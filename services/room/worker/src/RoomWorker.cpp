@@ -13,12 +13,16 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <openssl/rand.h>
+
+#include "concurrent/ThreadPool.h"
 
 #include "persistence/AtomicJournal.h"
 #include "room/RoomWire.h"
@@ -181,6 +185,23 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         /// First replacement not yet admitted to the private writer.
         std::size_t next{0};
     };
+    using RoomKey = std::pair<std::uint64_t, std::uint64_t>;
+    struct Computation
+    {
+        explicit Computation(boost::asio::any_io_executor executor)
+            : wakeup(executor)
+        {
+        }
+        arena::rpc::Response response;
+        std::atomic<bool> ready{false};
+        /// Registered before CPU admission; only that CPU cancels it
+        /// after ready.
+        boost::asio::steady_timer wakeup;
+    };
+    struct Credit
+    {
+        std::size_t jobs{0}, bytes{0}, operations{0};
+    };
     struct Job
     {
         arena::rpc::Request request;
@@ -188,6 +209,9 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         Server::Completion completion;
         std::shared_ptr<std::atomic<bool>> cancelled;
         bool finished{false};
+        RoomKey room{};
+        std::size_t bytes{0}, operations{0};
+        std::shared_ptr<Computation> computation;
     };
     State(boost::asio::any_io_executor executor, Config value)
         : config(std::move(value))
@@ -199,7 +223,13 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             config.maxInflight > 256 || !config.maxRooms ||
             config.maxRooms > 16384 || !config.maxStages ||
             config.maxStages > 16384 || config.maxCacheBytes < 1024 ||
-            config.maxCacheBytes > 16 * 1024 * 1024)
+            config.maxCacheBytes > 16 * 1024 * 1024 ||
+            !config.maxRoomJobs || !config.maxPendingBytes ||
+            !config.maxRoomPendingBytes ||
+            !config.maxPendingOperations ||
+            !config.maxRoomPendingOperations ||
+            !config.messageBudget || config.messageBudget > 257 ||
+            config.computeThreads < 2 || config.computeThreads > 32)
             throw std::invalid_argument(
                 "invalid Room worker configuration"
             );
@@ -469,8 +499,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         return value;
     }
     template <class Message>
-    arena::rpc::Response
-    response(const Job& job, const Message& message) const
+    static arena::rpc::Response
+    response(const Job& job, const Message& message)
     {
         arena::rpc::Response r;
         r.set_request_id(job.request.request_id());
@@ -501,6 +531,22 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         {
             std::lock_guard lock(mutex);
             --activeJobs;
+            if (job->operations)
+                --dataJobs;
+            if (job->operations)
+            {
+                pendingBytes -= job->bytes;
+                pendingOperations -= job->operations;
+                auto found = credits.find(job->room);
+                if (found != credits.end())
+                {
+                    --found->second.jobs;
+                    found->second.bytes -= job->bytes;
+                    found->second.operations -= job->operations;
+                    if (!found->second.jobs)
+                        credits.erase(found);
+                }
+            }
         }
         if (running)
             busy = false;
@@ -899,33 +945,45 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         }
         durable(job, std::move(changes), std::move(reply));
     }
-    void execute(const std::shared_ptr<Job>& job)
+    void qualify(const std::shared_ptr<Job>& job)
     {
+        check(journal->stats().accepting, arena::rpc::UNAVAILABLE);
         const auto request = parse<pb::ExecuteRequest>(*job);
+        check(request.owner_epoch() && request.has_base());
+        const auto& image = request.base();
+        const auto route = record(
+            false,
+            image.room_id(),
+            image.incarnation()
+        );
+        check(
+            route && route->active() && route->has_image() &&
+                route->worker_id() == workerId &&
+                route->owner_epoch() == request.owner_epoch() &&
+                route->incarnation() == image.incarnation() &&
+                route->cursor() <= image.cursor() &&
+                route->logical_tick() <= image.logical_tick() &&
+                route->image().physical_tick() <=
+                    image.physical_tick(),
+            arena::rpc::CONFLICT
+        );
+    }
+    static arena::rpc::Response compute(
+        const std::shared_ptr<Job>& job, const std::string& workerId
+    )
+    {
+        pb::ExecuteRequest request;
+        check(
+            bool(wire::parseMessage(job->request.payload(), request))
+        );
+        check(
+            request.version() == 1 && request.worker_id() == workerId,
+            request.version() == 1 ? arena::rpc::CONFLICT
+                                   : arena::rpc::INCOMPATIBLE_VERSION
+        );
         check(request.owner_epoch() && request.has_base());
         const auto base = decoded(wire::unpackImage(request.base()));
         validated(base);
-        const auto route = record(
-            false,
-            base.actor.roomId.value(),
-            base.actor.incarnation
-        );
-        check(
-            route && route->active() &&
-                route->worker_id() == workerId &&
-                route->owner_epoch() == request.owner_epoch() &&
-                route->incarnation() == base.actor.incarnation,
-            arena::rpc::CONFLICT
-        );
-        check(
-            route->cursor() <= request.base().cursor() &&
-                route->logical_tick() <=
-                    request.base().logical_tick() &&
-                route->has_image() &&
-                route->image().physical_tick() <=
-                    request.base().physical_tick(),
-            arena::rpc::CONFLICT
-        );
         check(
             base.logicalCutoff !=
                 std::numeric_limits<std::uint64_t>::max(),
@@ -1006,7 +1064,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         reply.set_retire(proposal->retire);
         // The proposal never changes the active cache or any
         // canonical image.
-        finish(job, response(*job, reply));
+        return response(*job, reply);
     }
     void hint(const std::shared_ptr<Job>& job, bool retire)
     {
@@ -1069,7 +1127,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     }
     /** @brief Serializes cache transitions while asynchronous durable
      * work is held. */
-    void pump() noexcept
+    void pumpControl() noexcept
     {
         while (!busy)
         {
@@ -1112,8 +1170,6 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                     stage(job);
                 else if (method == "room.activate")
                     activate(job);
-                else if (method == "room.execute")
-                    execute(job);
                 else if (method == "room.freeze")
                     hint(job, false);
                 else if (method == "room.retire")
@@ -1135,6 +1191,262 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             }
         }
     }
+    /** @brief Shutdown drains FIFO storage directly, even if a failed
+     * allocation lost its runnable-ring entry. CPU loans remain
+     * separate. */
+    void drainMailboxes() noexcept
+    {
+        for (auto& [room, mailbox] : mailboxes)
+        {
+            (void)room;
+            while (!mailbox.empty())
+            {
+                auto job = std::move(mailbox.front());
+                mailbox.pop_front();
+                finish(job, arena::rpc::UNAVAILABLE, false);
+            }
+        }
+        mailboxes.clear();
+        readyRooms.clear();
+    }
+    /** @brief Consumes one physically completed CPU loan on the
+     * owner. */
+    void completeComputation(const std::shared_ptr<Job>& job) noexcept
+    {
+        if (!job->computation->ready.load(std::memory_order_acquire))
+        {
+            completionFailed.store(true);
+            stopping.store(true);
+            server->stop();
+            drainMailboxes();
+            return;
+        }
+        try
+        {
+            qualify(job);
+            if (job->cancelled->load())
+                finish(job, arena::rpc::CANCELLED, false);
+            else if (stopping.load())
+                finish(job, arena::rpc::UNAVAILABLE, false);
+            else if (
+                std::chrono::steady_clock::now() >=
+                job->context.deadline
+            )
+                finish(job, arena::rpc::DEADLINE_EXCEEDED, false);
+            else
+                finish(
+                    job,
+                    std::move(job->computation->response),
+                    false
+                );
+        }
+        catch (const Rejected& error)
+        {
+            finish(job, error.status, false);
+        }
+        catch (...)
+        {
+            finish(job, arena::rpc::INTERNAL, false);
+        }
+        const auto room = job->room;
+        runningRooms.erase(room);
+        std::erase(computations, job);
+        {
+            std::lock_guard lock(mutex);
+            --computing;
+        }
+        try
+        {
+            const auto queued = mailboxes.find(room);
+            if (queued != mailboxes.end() && !queued->second.empty())
+                readyRooms.push_back(room);
+            else if (queued != mailboxes.end())
+                mailboxes.erase(queued);
+        }
+        catch (...)
+        {
+            stopping.store(true);
+            server->stop();
+            drainMailboxes();
+        }
+        pump();
+    }
+    /** @brief All potentially allocating notification setup precedes
+     * CPU work. */
+    void prepareCompletion(const std::shared_ptr<Job>& job)
+    {
+        auto cell = std::make_shared<Computation>(strand);
+        cell->wakeup.expires_at(
+            std::chrono::steady_clock::time_point::max()
+        );
+        cell->wakeup.async_wait([self = shared_from_this(), job](auto)
+                                { self->completeComputation(job); });
+        job->computation = std::move(cell);
+    }
+    /** @brief Completes idle shutdown without allocating another
+     * wakeup. CPU and control loans must already be physically
+     * complete. */
+    void finishQuiescentStop() noexcept
+    {
+        if (!stopping.load())
+            return;
+        std::size_t count;
+        {
+            std::lock_guard lock(mutex);
+            count = activeJobs;
+        }
+        if (!count)
+            journal->stop();
+        if (!count && !busy)
+        {
+            pool->shutdown();
+            poolStopped.store(true);
+        }
+    }
+    /** @brief Serial cache transitions and fair immutable computation
+     * use separate loans. */
+    void pump() noexcept
+    {
+        pumpControl();
+        if (stopping.load())
+            drainMailboxes();
+        try
+        {
+            while (computations.size() < config.computeThreads &&
+                   !readyRooms.empty())
+            {
+                const auto room = readyRooms.front();
+                readyRooms.pop_front();
+                auto found = mailboxes.find(room);
+                if (found == mailboxes.end() ||
+                    found->second.empty() ||
+                    runningRooms.contains(room))
+                    continue;
+                auto job = found->second.front();
+                found->second.pop_front();
+                try
+                {
+                    if (job->cancelled->load())
+                        throw Rejected{arena::rpc::CANCELLED};
+                    if (stopping.load() || !intent())
+                        throw Rejected{arena::rpc::UNAVAILABLE};
+                    if (std::chrono::steady_clock::now() >=
+                        job->context.deadline)
+                        throw Rejected{arena::rpc::DEADLINE_EXCEEDED};
+                    qualify(job);
+                    // Copy metadata before registering a completion
+                    // that owns a loan.
+                    const auto identity = workerId;
+                    runningRooms.insert(room);
+                    // Reserved once for every CPU slot; this cannot
+                    // allocate.
+                    computations.push_back(job);
+                    try
+                    {
+                        prepareCompletion(job);
+                    }
+                    catch (...)
+                    {
+                        computations.pop_back();
+                        runningRooms.erase(room);
+                        throw;
+                    }
+                    {
+                        std::lock_guard lock(mutex);
+                        ++computing;
+                    }
+                    // After registration every failure uses the same
+                    // ready/cancel delivery.
+                    try
+                    {
+                        pool->submit(
+                            [job, identity]() mutable
+                            {
+                                auto cell = job->computation;
+                                try
+                                {
+                                    cell->response = compute(
+                                        job,
+                                        identity
+                                    );
+                                }
+                                catch (const Rejected& error)
+                                {
+                                    cell->response.set_status(
+                                        error.status
+                                    );
+                                }
+                                catch (const std::bad_alloc&)
+                                {
+                                    cell->response.set_status(
+                                        arena::rpc::OVERLOADED
+                                    );
+                                }
+                                catch (...)
+                                {
+                                    cell->response.set_status(
+                                        arena::rpc::INTERNAL
+                                    );
+                                }
+                                // ThreadPool may retain its last
+                                // callable while idle. Release the
+                                // request before returning its byte
+                                // credit.
+                                job.reset();
+                                cell->ready.store(
+                                    true,
+                                    std::memory_order_release
+                                );
+                                boost::system::error_code ignored;
+                                cell->wakeup.cancel(ignored);
+                            }
+                        );
+                        std::lock_guard lock(mutex);
+                        maxRoundOperations = std::max(
+                            maxRoundOperations,
+                            job->operations
+                        );
+                    }
+                    catch (...)
+                    {
+                        const auto cell = job->computation;
+                        cell->response.set_status(
+                            arena::rpc::OVERLOADED
+                        );
+                        cell->ready.store(
+                            true,
+                            std::memory_order_release
+                        );
+                        boost::system::error_code ignored;
+                        cell->wakeup.cancel(ignored);
+                    }
+                }
+                catch (const Rejected& error)
+                {
+                    finish(job, error.status, false);
+                }
+                catch (...)
+                {
+                    finish(job, arena::rpc::OVERLOADED, false);
+                }
+                if (!runningRooms.contains(room))
+                {
+                    if (!found->second.empty())
+                        readyRooms.push_back(room);
+                    else
+                        mailboxes.erase(found);
+                }
+            }
+            finishQuiescentStop();
+        }
+        catch (...)
+        {
+            stopping.store(true);
+            server->stop();
+            drainMailboxes();
+            finishQuiescentStop();
+        }
+    }
     Server::Cancellation admit(
         arena::rpc::Request request,
         arena::internal_rpc::Context context,
@@ -1149,15 +1461,87 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                 cancelled}
         );
         Status rejected = arena::rpc::OK;
+        if (job->request.method() == "room.execute")
+        {
+            pb::ExecuteRequest request;
+            if (!wire::parseMessage(
+                    job->request.payload(),
+                    request
+                ) ||
+                !request.has_base())
+                rejected = arena::rpc::INVALID_ARGUMENT;
+            else
+            {
+                job->room = {
+                    request.base().room_id(),
+                    request.base().incarnation()
+                };
+                job->operations = static_cast<std::size_t>(
+                    request.operations_size()
+                );
+                job->bytes = job->request.ByteSizeLong();
+                if (!job->operations ||
+                    job->operations > config.messageBudget)
+                    rejected = arena::rpc::OVERLOADED;
+            }
+        }
         {
             std::lock_guard lock(mutex);
             if (stopping.load() ||
-                !initialized.load(std::memory_order_acquire))
+                !initialized.load(std::memory_order_acquire) ||
+                !journal->stats().accepting)
                 rejected = arena::rpc::UNAVAILABLE;
-            else if (activeJobs >= config.maxInflight)
-                rejected = arena::rpc::OVERLOADED;
-            else
-                ++activeJobs;
+            else if (rejected == arena::rpc::OK)
+            {
+                const auto perRoom = std::min(
+                    config.maxRoomJobs,
+                    std::max<std::size_t>(1, config.maxInflight / 2)
+                );
+                Credit before;
+                if (const auto found = credits.find(job->room);
+                    found != credits.end())
+                    before = found->second;
+                const auto controlLimit = std::max<std::size_t>(
+                    1,
+                    config.maxInflight / 2
+                );
+                const auto dataLimit = std::max<std::size_t>(
+                    1,
+                    config.maxInflight - 1
+                );
+                if (activeJobs >= config.maxInflight ||
+                    (!job->operations &&
+                     activeJobs - dataJobs >= controlLimit) ||
+                    (job->operations && dataJobs >= dataLimit) ||
+                    (job->operations &&
+                     (before.jobs >= perRoom ||
+                      job->bytes >
+                          config.maxRoomPendingBytes - before.bytes ||
+                      job->operations >
+                          config.maxRoomPendingOperations -
+                              before.operations ||
+                      job->bytes >
+                          config.maxPendingBytes - pendingBytes ||
+                      job->operations > config.maxPendingOperations -
+                                            pendingOperations)))
+                    rejected = arena::rpc::OVERLOADED;
+                else
+                {
+                    if (job->operations)
+                    {
+                        auto& credit = credits[job->room];
+                        ++credit.jobs;
+                        ++dataJobs;
+                        credit.bytes += job->bytes;
+                        credit.operations += job->operations;
+                        pendingBytes += job->bytes;
+                        pendingOperations += job->operations;
+                    }
+                    ++activeJobs;
+                }
+            }
+            if (rejected == arena::rpc::OVERLOADED)
+                ++dropped;
         }
         if (rejected != arena::rpc::OK)
         {
@@ -1174,10 +1558,42 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                 {
                     try
                     {
-                        self->queue.push_back(job);
+                        if (job->operations)
+                        {
+                            auto&
+                                mailbox = self->mailboxes[job->room];
+                            const bool ready = mailbox.empty() &&
+                                               !self->runningRooms
+                                                    .contains(
+                                                        job->room
+                                                    );
+                            if (ready)
+                                self->readyRooms.push_back(job->room);
+                            try
+                            {
+                                mailbox.push_back(job);
+                            }
+                            catch (...)
+                            {
+                                if (ready)
+                                    self->readyRooms.pop_back();
+                                throw;
+                            }
+                        }
+                        else
+                            self->queue.push_back(job);
                     }
                     catch (...)
                     {
+                        if (job->operations)
+                        {
+                            const auto found = self->mailboxes.find(
+                                job->room
+                            );
+                            if (found != self->mailboxes.end() &&
+                                found->second.empty())
+                                self->mailboxes.erase(found);
+                        }
                         self->finish(
                             job,
                             arena::rpc::OVERLOADED,
@@ -1190,9 +1606,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         }
         catch (...)
         {
-            std::lock_guard lock(mutex);
-            --activeJobs;
-            throw;
+            finish(job, arena::rpc::OVERLOADED, false);
+            return {};
         }
         return [cancelled] { cancelled->store(true); };
     }
@@ -1225,6 +1640,12 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     }
     void listen(boost::asio::any_io_executor executor)
     {
+        pool = std::make_unique<service::ThreadPool>(
+            config.computeThreads,
+            config.computeThreads
+        );
+        computations.reserve(config.computeThreads);
+        pool->start();
         auto weak = weak_from_this();
         Server::Handlers handlers;
         auto roomHandler =
@@ -1301,6 +1722,11 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             s.stages = numbers.stages;
             s.cacheBytes = numbers.bytes;
             s.activeJobs = activeJobs;
+            s.pendingOperations = pendingOperations;
+            s.pendingBytes = pendingBytes;
+            s.computing = computing;
+            s.maxRoundOperations = maxRoundOperations;
+            s.dropped = dropped;
         }
         s.journalPending = disk.pending;
         s.journalFileBytes = disk.fileBytes;
@@ -1308,11 +1734,12 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         s.rpcPeers = rpc.peers;
         s.rpcActive = rpc.active;
         s.stopping = stopping.load();
+        s.completionFailed = completionFailed.load();
         s.ready = server &&
                   initialized.load(std::memory_order_acquire) &&
                   !s.stopping && disk.accepting && intent();
         s.stopped = s.stopping && !s.activeJobs && disk.closed &&
-                    rpc.stopped;
+                    rpc.stopped && poolStopped.load();
         return s;
     }
     const Config config;
@@ -1322,7 +1749,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     std::unique_ptr<Server> server;
     mutable std::mutex mutex;
     Numbers numbers;
-    std::size_t activeJobs{0};
+    std::size_t activeJobs{0}, dataJobs{0};
     std::atomic<bool> stopping{false};
     /// Release-published only after every startup fence replacement
     /// is durable.
@@ -1330,6 +1757,20 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     std::map<std::string, std::string> values;
     std::deque<std::shared_ptr<Job>> queue;
     bool busy{true};
+    /// Count/byte credits are mutex-protected across RPC producer
+    /// threads.
+    std::map<RoomKey, Credit> credits;
+    std::size_t pendingBytes{0}, pendingOperations{0}, computing{0},
+        maxRoundOperations{0};
+    std::uint64_t dropped{0};
+    /// Owner-only runnable ring and FIFO queues, with one computation
+    /// per room.
+    std::map<RoomKey, std::deque<std::shared_ptr<Job>>> mailboxes;
+    std::deque<RoomKey> readyRooms;
+    std::set<RoomKey> runningRooms;
+    std::vector<std::shared_ptr<Job>> computations;
+    std::unique_ptr<service::ThreadPool> pool;
+    std::atomic<bool> poolStopped{false}, completionFailed{false};
 };
 RoomWorker::RoomWorker(
     boost::asio::any_io_executor executor, Config config

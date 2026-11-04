@@ -84,8 +84,7 @@ try
         required("ARENA_ROOM_STATE_DIR", 4096)
     );
     if (!directory.is_absolute())
-        throw std::invalid_argument(
-            "Room state path must be absolute"
+        throw std::invalid_argument("Room state path must be absolute"
         );
     auto token = required("ARENA_ROOM_TOKEN", 256);
     if (token.size() < 32)
@@ -95,13 +94,11 @@ try
     if (const auto* path = std::getenv("ARENA_RUNTIME_CONFIG"))
     {
         configPath = path;
-        auto loaded = arena::runtime::ConfigSnapshot::read(
-            configPath
+        auto loaded = arena::runtime::ConfigSnapshot::read(configPath
         );
         if (!loaded)
             throw std::invalid_argument("invalid Room runtime file");
-        store = std::make_shared<arena::runtime::ConfigStore>(
-            *loaded
+        store = std::make_shared<arena::runtime::ConfigStore>(*loaded
         );
     }
     auto holder = std::make_shared<
@@ -133,9 +130,39 @@ try
     config.directory = directory;
     config.endpoint = {
         boost::asio::ip::address_v4::loopback(),
-        static_cast<std::uint16_t>(port)
-    };
+        static_cast<std::uint16_t>(port)};
     config.maxInflight = setting("ARENA_ROOM_MAX_INFLIGHT", 32, 256);
+    config.maxRoomJobs = setting("ARENA_ROOM_MAX_ROOM_JOBS", 4, 256);
+    config.maxPendingBytes = setting(
+        "ARENA_ROOM_MAX_PENDING_BYTES",
+        4 * 1024 * 1024,
+        16 * 1024 * 1024
+    );
+    config.maxRoomPendingBytes = setting(
+        "ARENA_ROOM_MAX_ROOM_PENDING_BYTES",
+        256 * 1024,
+        16 * 1024 * 1024
+    );
+    config.maxPendingOperations = setting(
+        "ARENA_ROOM_MAX_PENDING_OPERATIONS",
+        8192,
+        65536
+    );
+    config.maxRoomPendingOperations = setting(
+        "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS",
+        1028,
+        65536
+    );
+    config.messageBudget = setting(
+        "ARENA_ROOM_MESSAGE_BUDGET",
+        257,
+        257
+    );
+    config.computeThreads = setting(
+        "ARENA_ROOM_COMPUTE_THREADS",
+        4,
+        32
+    );
     config.maxRooms = setting("ARENA_ROOM_MAX_ROOMS", 4096, 16384);
     config.maxStages = setting("ARENA_ROOM_MAX_STAGES", 4096, 16384);
     config.maxCacheBytes = setting(
@@ -228,6 +255,14 @@ try
               << ",\"stages\":" << ended.stages
               << ",\"active_routes\":" << ended.activeRoutes
               << ",\"cache_bytes\":" << ended.cacheBytes
+              << ",\"pending_bytes\":" << ended.pendingBytes
+              << ",\"pending_operations\":" << ended.pendingOperations
+              << ",\"computing\":" << ended.computing
+              << ",\"max_round_operations\":"
+              << ended.maxRoundOperations
+              << ",\"dropped\":" << ended.dropped
+              << ",\"completion_failed\":"
+              << (ended.completionFailed ? "true" : "false")
               << ",\"physical_descriptors\":" << descriptors()
               << "}\n"
               << std::flush;

@@ -1,8 +1,74 @@
 # Room runtime
 
-`arena_room` implements `service::room::RoomActor`, an owner-affine, deterministic
-integer room-state kernel. The gateway's `RoomService` hosts actors in process.
-This is an implemented library, with no independent Room process yet.
+The production Room service is the independent `ArenaRoom` executable. Gateway
+forwards authenticated requests to Lobby; Lobby commits ordered ingress and
+canonical Room images, while Room workers calculate isolated proposals.
+
+## Production ownership
+
+| Component | Owner and responsibility |
+| --- | --- |
+| `RoomActor` | A deterministic integer simulation, constructed and destroyed on its computation thread |
+| `RoomRuntime` | A value kernel: an immutable base and ordered cutoff produce a proposal and replay record |
+| `RoomWorker` | One owner strand for private routes/cache/WAL, per-room FIFO queues and a bounded CPU pool |
+| `RoomCoordinator` | Lobby-side RPC orchestration and instance/epoch fencing; no local simulation |
+| `LobbyAuthority` | The single canonical transaction owner; publication follows the actual complete WAL ACK |
+
+A worker Execute never updates canonical state or its private active cache.
+It receives the current canonical base from Lobby. After the first activation
+for a worker UUID and ownership epoch, its private cached image may lag behind
+that base. Migration transfers the canonical image; a restarted worker UUID,
+new ownership epoch or new room incarnation requires its own activation.
+
+### Bounded computation and control
+
+Execute admission retains actual operation counts and encoded request bytes
+until computation and owner completion have ended. Each room has one FIFO and
+at most one computation in flight. A ready-ring visit dispatches one complete
+cutoff whose operation count fits `messageBudget`; the terminal Tick counts as
+an operation. Over-capacity admission explicitly returns `OVERLOADED`.
+
+Stage, Activate, Freeze and Retire remain serialized through the private-cache
+control lane. Pure computations on other active rooms can proceed while an
+unrelated control job waits for disk. CPU tasks never access mutable cache
+state. The owner checks the active route, worker instance, epoch and private
+journal availability before dispatch and before returning a proposal. Lobby
+still validates the exact canonical base and ordered ingress before publishing.
+
+Completion notification is prepared before CPU dispatch. A finished task
+releases its request capture and wakes the existing owner wait. Cancellation
+does not release its physical credit while calculation is still running.
+Stop fences admission, drains queued work and waits for real CPU, RPC and
+journal cleanup. Private-journal failure rejects both new and returning work.
+
+| Environment setting | Default | Meaning |
+| --- | --- | --- |
+| `ARENA_ROOM_MAX_INFLIGHT` | 32 | Physical control and Execute jobs together |
+| `ARENA_ROOM_MAX_ROOM_JOBS` | 4 | Execute jobs per room; also capped at half the global limit |
+| `ARENA_ROOM_MAX_PENDING_BYTES` | 4194304 | Encoded Execute request bytes retained globally |
+| `ARENA_ROOM_MAX_ROOM_PENDING_BYTES` | 262144 | Encoded Execute request bytes per room |
+| `ARENA_ROOM_MAX_PENDING_OPERATIONS` | 8192 | Retained ordered operations globally |
+| `ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS` | 1028 | Retained ordered operations per room |
+| `ARENA_ROOM_MESSAGE_BUDGET` | 257 | Maximum actual operations in one ready-ring visit |
+| `ARENA_ROOM_COMPUTE_THREADS` | 4 | Independent CPU slots; supported range is 2..32 |
+
+Global admission also reserves capacity between control and data work. A global
+limit of one is a serial configuration. Encoded-byte credits are not a total
+RSS measurement: decoded CPU state, transport buffers, cache snapshots and
+journal storage have separate bounds. Passive C++ statistics expose retained
+operations/bytes, CPU loans, the largest dispatched operation count and rejects;
+the process's stopped log includes their final values.
+
+The 100,000 messages/s hotspot plus 1,000 ordinary rooms with P99 canonical tick
+lag <=10 ms is **not yet accepted**. Authority scheduling and retained replay
+capacity still require their own verification. The legacy timing description
+below does not establish that distributed performance guarantee.
+
+## Legacy in-process library reference
+
+The following sections describe the retained `RoomService` in-process library
+and its tests. Their Gateway-local ownership and restart limitations are not
+the production `ArenaRoom` / Lobby path described above.
 
 ## Ownership and mailbox
 

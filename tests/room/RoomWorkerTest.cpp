@@ -1,5 +1,7 @@
 #include "room/RoomWorker.h"
 
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -7,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -23,6 +26,59 @@ namespace
 {
 std::atomic<bool> holdSync{false}, syncEntered{false},
     failSync{false};
+std::atomic<unsigned> failScheduling{0}, failedScheduling{0};
+std::atomic<std::uint64_t> slowRoom{0};
+std::atomic<bool> cpuEntered{false};
+} // namespace
+extern "C" void* realNew(std::size_t) asm("__real__Znwm");
+extern "C" void* wrappedNew(std::size_t) asm("__wrap__Znwm");
+extern "C" void* wrappedNew(std::size_t size)
+{
+    static thread_local bool probing = false;
+    const auto mode = failScheduling.load();
+    if (mode && !probing && size >= 64)
+    {
+        probing = true;
+        void* frames[32];
+        const auto n = ::backtrace(frames, 32);
+        probing = false;
+        const auto* needle = mode == 2 ? "prepareCompletion"
+                                       : "ThreadPool6submit";
+        bool point = false, ring = false;
+        for (int i = 0; i < n; ++i)
+        {
+            Dl_info info{};
+            if (!::dladdr(frames[i], &info) || !info.dli_sname)
+                continue;
+            if (mode == 4)
+            {
+                point =
+                    point ||
+                    std::strcmp(
+                        info.dli_sname,
+                        "_ZN7service4room10RoomWorker5State4pumpEv"
+                    ) == 0;
+                ring = ring ||
+                       (std::strstr(info.dli_sname, "St4pairImm") &&
+                        (std::strstr(info.dli_sname, "_Deque_base") ||
+                         std::strstr(info.dli_sname, "St5deque")));
+            }
+            else
+                point = point ||
+                        std::strstr(info.dli_sname, needle) !=
+                            nullptr;
+        }
+        if (point && (mode != 4 || (ring && size == 512)) &&
+            failScheduling.exchange(0))
+        {
+            ++failedScheduling;
+            const char message[] =
+                "[TEST-FAULT] targeted allocation rejected\n";
+            ::write(2, message, sizeof(message) - 1);
+            throw std::bad_alloc{};
+        }
+    }
+    return realNew(size);
 }
 extern "C" int __real_fdatasync(int);
 /** @brief Test-only linker barrier, never a production worker
@@ -62,6 +118,41 @@ extern "C" int __wrap_fdatasync(int descriptor)
         }
     }
     return __real_fdatasync(descriptor);
+}
+
+extern "C" std::expected<
+    service::room::RuntimeProposal,
+    service::room::RuntimeError>
+realRoomStep(
+    const service::room::RuntimeImage&,
+    const service::room::RuntimeCutoff&
+) asm("__real__ZN7service4room11RoomRuntime4stepERKNS0_"
+      "12RuntimeImageERKNS0_13RuntimeCutoffE");
+extern "C" std::expected<
+    service::room::RuntimeProposal,
+    service::room::RuntimeError>
+wrappedRoomStep(
+    const service::room::RuntimeImage&,
+    const service::room::RuntimeCutoff&
+) asm("__wrap__ZN7service4room11RoomRuntime4stepERKNS0_"
+      "12RuntimeImageERKNS0_13RuntimeCutoffE");
+extern "C" std::expected<
+    service::room::RuntimeProposal,
+    service::room::RuntimeError>
+wrappedRoomStep(
+    const service::room::RuntimeImage& image,
+    const service::room::RuntimeCutoff& cutoff
+)
+{
+    if (slowRoom.load() == image.actor.roomId.value())
+    {
+        cpuEntered.store(true);
+        const auto until = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(500);
+        while (std::chrono::steady_clock::now() < until)
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    return realRoomStep(image, cutoff);
 }
 namespace
 {
@@ -134,7 +225,8 @@ struct Harness
     void start(
         std::size_t maxInflight = 8,
         std::size_t maxRooms = 16,
-        bool waitReady = true
+        bool waitReady = true,
+        std::function<void(RoomWorker::Config&)> configure = {}
     )
     {
         RoomWorker::Config config;
@@ -144,6 +236,8 @@ struct Harness
         config.maxInflight = maxInflight;
         config.maxRooms = maxRooms;
         config.maxStages = 16;
+        if (configure)
+            configure(config);
         worker = std::make_unique<RoomWorker>(
             io.get_executor(),
             std::move(config)
@@ -1125,3 +1219,539 @@ TEST(RoomWorker, StartupCleansMultipleBatchesBeforeReadiness)
     );
 }
 } // namespace
+TEST(RoomWorker, UnrelatedExecuteDoesNotWaitForControlJournalAck)
+{
+    Harness h;
+    const auto a = h.create(7), b = h.create(8), c = h.create(9);
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(b)).status(),
+        arena::rpc::OK
+    );
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(c)).status(),
+        arena::rpc::OK
+    );
+    holdSync.store(true);
+    syncEntered.store(false);
+    SyncRelease release;
+    std::optional<arena::rpc::Response> ar, br, cr;
+    auto submit =
+        [&](std::string method, const auto& request, auto& result)
+    {
+        return h.client->call(
+            h.request(
+                method,
+                unwrap(wire::serializeMessage(request))
+            ),
+            {},
+            [&result](auto response) { result = std::move(response); }
+        );
+    };
+    auto ac = submit("room.activate", h.activation(a), ar);
+    ASSERT_TRUE(ac);
+    ASSERT_TRUE(h.until([] { return syncEntered.load(); }));
+    auto bc = submit("room.execute", h.execution(b), br);
+    auto cc = submit("room.execute", h.execution(c), cr);
+    ASSERT_TRUE(bc);
+    ASSERT_TRUE(cc);
+    EXPECT_TRUE(h.until([&] { return br && cr; }, 100ms));
+    EXPECT_FALSE(ar.has_value());
+    EXPECT_EQ(h.worker->stats().journalPending, 1);
+    holdSync.store(false);
+    ASSERT_TRUE(h.until([&] { return ar && br && cr; }));
+    EXPECT_EQ(ar->status(), arena::rpc::OK);
+    EXPECT_EQ(br->status(), arena::rpc::OK);
+    EXPECT_EQ(cr->status(), arena::rpc::OK);
+}
+
+TEST(RoomWorker, SlowRoomCannotOccupyOwnerOrAnotherRoomCpuSlot)
+{
+    Harness h;
+    const auto a = h.create(7), b = h.create(8);
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(a)).status(),
+        arena::rpc::OK
+    );
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(b)).status(),
+        arena::rpc::OK
+    );
+    slowRoom.store(7);
+    cpuEntered.store(false);
+    struct Reset
+    {
+        ~Reset()
+        {
+            slowRoom.store(0);
+        }
+    } reset;
+    std::optional<arena::rpc::Response> ar, br;
+    auto ac = h.client->call(
+        h.request(
+            "room.execute",
+            unwrap(wire::serializeMessage(h.execution(a)))
+        ),
+        {},
+        [&](auto r) { ar = std::move(r); }
+    );
+    ASSERT_TRUE(ac);
+    ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+    auto bc = h.client->call(
+        h.request(
+            "room.execute",
+            unwrap(wire::serializeMessage(h.execution(b)))
+        ),
+        {},
+        [&](auto r) { br = std::move(r); }
+    );
+    ASSERT_TRUE(bc);
+    ASSERT_TRUE(h.until([&] { return br.has_value(); }, 100ms));
+    EXPECT_EQ(br->status(), arena::rpc::OK);
+    EXPECT_FALSE(ar.has_value());
+    EXPECT_GE(h.worker->stats().activeJobs, 1);
+    ac->cancel();
+    ASSERT_TRUE(h.until([&] { return ar.has_value(); }, 100ms));
+    EXPECT_EQ(ar->status(), arena::rpc::CANCELLED);
+    EXPECT_GE(h.worker->stats().activeJobs, 1);
+    h.worker->stop();
+    EXPECT_FALSE(h.worker->stats().stopped);
+    ASSERT_TRUE(h.until([&] { return h.worker->stats().stopped; }));
+    EXPECT_EQ(h.worker->stats().activeJobs, 0);
+    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
+}
+
+TEST(
+    RoomWorker, RoomPhysicalLimitRejectsFloodWhileAnotherRoomAdvances
+)
+{
+    Harness h;
+    h.close();
+    h.start(8, 16, true, [](auto& c) { c.maxRoomJobs = 2; });
+    const auto a = h.create(7), b = h.create(8);
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(a)).status(),
+        arena::rpc::OK
+    );
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(b)).status(),
+        arena::rpc::OK
+    );
+    slowRoom.store(7);
+    cpuEntered.store(false);
+    struct Reset
+    {
+        ~Reset()
+        {
+            slowRoom.store(0);
+        }
+    } reset;
+    std::optional<arena::rpc::Response> first, second, third;
+    auto submit = [&](auto& result)
+    {
+        return h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(h.execution(a)))
+            ),
+            {},
+            [&result](auto r) { result = std::move(r); }
+        );
+    };
+    auto one = submit(first);
+    ASSERT_TRUE(one);
+    ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+    auto two = submit(second);
+    ASSERT_TRUE(two);
+    ASSERT_TRUE(h.until(
+        [&] { return h.worker->stats().activeJobs == 2; },
+        100ms
+    ));
+    auto three = submit(third);
+    ASSERT_TRUE(three);
+    ASSERT_TRUE(h.until([&] { return third.has_value(); }, 100ms));
+    EXPECT_EQ(third->status(), arena::rpc::OVERLOADED);
+    EXPECT_FALSE(first.has_value());
+    EXPECT_FALSE(second.has_value());
+    EXPECT_EQ(h.worker->stats().pendingOperations, 2);
+    EXPECT_EQ(h.worker->stats().computing, 1);
+    EXPECT_GT(h.worker->stats().pendingBytes, 0);
+    EXPECT_GT(h.worker->stats().dropped, 0);
+    EXPECT_EQ(
+        h.call("room.execute", h.execution(b)).status(),
+        arena::rpc::OK
+    );
+    EXPECT_FALSE(first.has_value());
+    EXPECT_FALSE(second.has_value());
+    slowRoom.store(0);
+    ASSERT_TRUE(h.until([&] { return first && second; }));
+    EXPECT_EQ(first->status(), arena::rpc::OK);
+    EXPECT_EQ(second->status(), arena::rpc::OK);
+    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
+    EXPECT_EQ(h.worker->stats().maxRoundOperations, 1);
+}
+TEST(
+    RoomWorker,
+    EncodedByteBoundsAndActualOperationBudgetRejectBeforeCpu
+)
+{
+    for (int gate = 0; gate < 5; ++gate)
+    {
+        Harness h;
+        h.close();
+        h.start(
+            8,
+            16,
+            true,
+            [&](auto& c)
+            {
+                if (gate == 0)
+                    c.maxRoomPendingBytes = 1;
+                if (gate == 1)
+                    c.maxPendingBytes = 1;
+                if (gate == 2)
+                    c.maxRoomPendingOperations = 1;
+                if (gate == 4)
+                    c.maxPendingOperations = 1;
+                c.messageBudget = 2;
+            }
+        );
+        const auto image = h.create();
+        ASSERT_EQ(
+            h.call("room.activate", h.activation(image)).status(),
+            arena::rpc::OK
+        );
+        const auto rejected = h.execution(
+            image,
+            1,
+            gate == 3
+                ? std::vector<RuntimeCommand>{input(1), input(2)}
+                : std::vector<RuntimeCommand>{input(1)}
+        );
+        EXPECT_EQ(
+            h.call("room.execute", rejected).status(),
+            arena::rpc::OVERLOADED
+        );
+        EXPECT_EQ(h.worker->stats().computing, 0);
+        EXPECT_EQ(h.worker->stats().pendingBytes, 0);
+        EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+        EXPECT_EQ(h.worker->stats().maxRoundOperations, 0);
+        if (gate == 3)
+        {
+            EXPECT_EQ(
+                h.call(
+                     "room.execute",
+                     h.execution(image, 1, {input(1)})
+                )
+                    .status(),
+                arena::rpc::OK
+            );
+            EXPECT_EQ(h.worker->stats().maxRoundOperations, 2);
+        }
+    }
+}
+TEST(RoomWorker, NewEpochDuringCpuFencesOldReplyBeforeDelivery)
+{
+    Harness h;
+    const auto image = h.create();
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image)).status(),
+        arena::rpc::OK
+    );
+    slowRoom.store(7);
+    cpuEntered.store(false);
+    struct Reset
+    {
+        ~Reset()
+        {
+            slowRoom.store(0);
+        }
+    } reset;
+    std::optional<arena::rpc::Response> result;
+    auto call = h.client->call(
+        h.request(
+            "room.execute",
+            unwrap(wire::serializeMessage(h.execution(image)))
+        ),
+        {},
+        [&](auto r) { result = std::move(r); }
+    );
+    ASSERT_TRUE(call);
+    ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image, 2, 2)).status(),
+        arena::rpc::OK
+    );
+    EXPECT_FALSE(result.has_value());
+    slowRoom.store(0);
+    ASSERT_TRUE(h.until([&] { return result.has_value(); }));
+    EXPECT_EQ(result->status(), arena::rpc::CONFLICT);
+    EXPECT_EQ(
+        h.call("room.execute", h.execution(image, 2)).status(),
+        arena::rpc::OK
+    );
+}
+
+TEST(RoomWorker, DestroyWithQueuedAndComputingJobsJoinsRealThreads)
+{
+    const auto threadCount = []
+    {
+        std::size_t n = 0;
+        for (const auto& entry :
+             std::filesystem::directory_iterator("/proc/self/task"))
+        {
+            (void)entry;
+            ++n;
+        }
+        return n;
+    };
+    const auto threads = threadCount(), fds = descriptors();
+    {
+        Harness h;
+        const auto image = h.create();
+        ASSERT_EQ(
+            h.call("room.activate", h.activation(image)).status(),
+            arena::rpc::OK
+        );
+        slowRoom.store(7);
+        cpuEntered.store(false);
+        struct Reset
+        {
+            ~Reset()
+            {
+                slowRoom.store(0);
+            }
+        } reset;
+        std::optional<arena::rpc::Response> first, second;
+        auto one = h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(h.execution(image)))
+            ),
+            {},
+            [&](auto r) { first = std::move(r); }
+        );
+        ASSERT_TRUE(one);
+        ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+        auto two = h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(h.execution(image)))
+            ),
+            {},
+            [&](auto r) { second = std::move(r); }
+        );
+        ASSERT_TRUE(two);
+        ASSERT_TRUE(h.until(
+            [&] { return h.worker->stats().activeJobs == 2; },
+            100ms
+        ));
+        h.worker.reset();
+        EXPECT_GT(threadCount(), threads);
+        ASSERT_TRUE(h.until(
+            [&]
+            { return first && second && threadCount() == threads; },
+            2s
+        ));
+        EXPECT_NE(first->status(), arena::rpc::OK);
+        EXPECT_NE(second->status(), arena::rpc::OK);
+    }
+    EXPECT_EQ(threadCount(), threads);
+    EXPECT_EQ(descriptors(), fds);
+}
+
+TEST(RoomWorker, PoisonedJournalRejectsAlreadyActivatedRoomExecute)
+{
+    Harness h;
+    const auto image = h.create(8);
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image)).status(),
+        arena::rpc::OK
+    );
+    const auto other = h.create(7);
+    failSync.store(true);
+    ASSERT_EQ(
+        h.call("room.stage", h.staging(other)).status(),
+        arena::rpc::OUTCOME_UNKNOWN
+    );
+    EXPECT_FALSE(h.worker->stats().ready);
+    EXPECT_EQ(
+        h.call("room.execute", h.execution(image)).status(),
+        arena::rpc::UNAVAILABLE
+    );
+}
+
+TEST(
+    RoomWorker,
+    CompletionPreparationAndSubmitFailureReleaseExactlyOneLoan
+)
+{
+    for (unsigned mode : {2u, 3u})
+    {
+        Harness h;
+        const auto image = h.create();
+        ASSERT_EQ(
+            h.call("room.activate", h.activation(image)).status(),
+            arena::rpc::OK
+        );
+        failedScheduling.store(0);
+        failScheduling.store(mode);
+        struct Reset
+        {
+            ~Reset()
+            {
+                failScheduling.store(0);
+            }
+        } reset;
+        EXPECT_EQ(
+            h.call("room.execute", h.execution(image)).status(),
+            arena::rpc::OVERLOADED
+        );
+        EXPECT_EQ(failedScheduling.load(), 1);
+        EXPECT_EQ(failScheduling.load(), 0);
+        EXPECT_EQ(h.worker->stats().activeJobs, 0);
+        EXPECT_EQ(h.worker->stats().pendingBytes, 0);
+        EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+        EXPECT_EQ(h.worker->stats().computing, 0);
+        EXPECT_EQ(
+            h.call("room.execute", h.execution(image)).status(),
+            arena::rpc::OK
+        );
+        h.close();
+    }
+}
+TEST(RoomWorker, JournalPoisonDuringCpuRejectsTheCompletedProposal)
+{
+    Harness h;
+    const auto image = h.create(8), other = h.create(7);
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image)).status(),
+        arena::rpc::OK
+    );
+    slowRoom.store(8);
+    cpuEntered.store(false);
+    struct Reset
+    {
+        ~Reset()
+        {
+            slowRoom.store(0);
+        }
+    } reset;
+    std::optional<arena::rpc::Response> result;
+    auto call = h.client->call(
+        h.request(
+            "room.execute",
+            unwrap(wire::serializeMessage(h.execution(image)))
+        ),
+        {},
+        [&](auto r) { result = std::move(r); }
+    );
+    ASSERT_TRUE(call);
+    ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+    failSync.store(true);
+    ASSERT_EQ(
+        h.call("room.stage", h.staging(other)).status(),
+        arena::rpc::OUTCOME_UNKNOWN
+    );
+    EXPECT_FALSE(result.has_value());
+    ASSERT_TRUE(h.until([&] { return result.has_value(); }));
+    EXPECT_EQ(result->status(), arena::rpc::UNAVAILABLE);
+    EXPECT_EQ(h.worker->stats().activeJobs, 0);
+}
+
+TEST(
+    RoomWorker,
+    FailedReadyRingAllocationStillFinishesQuiescentShutdown
+)
+{
+    Harness h;
+    h.close();
+    h.start(
+        256,
+        16,
+        true,
+        [](auto& config)
+        {
+            config.maxRoomJobs = 128;
+            config.maxRoomPendingBytes = 1024 * 1024;
+            config.maxPendingBytes = 4 * 1024 * 1024;
+            config.maxRoomPendingOperations = 128;
+        }
+    );
+    h.client = std::make_unique<Client>(
+        h.io.get_executor(),
+        boost::asio::ip::tcp::endpoint{
+            boost::asio::ip::address_v4::loopback(),
+            h.worker->port()
+        },
+        256
+    );
+    const auto image = h.create();
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image)).status(),
+        arena::rpc::OK
+    );
+    slowRoom.store(7);
+    cpuEntered.store(false);
+    failedScheduling.store(0);
+    struct Reset
+    {
+        ~Reset()
+        {
+            slowRoom.store(0);
+            failScheduling.store(0);
+        }
+    } reset;
+    std::vector<std::optional<arena::rpc::Response>> replies(97);
+    auto submit = [&](std::size_t i)
+    {
+        return h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(h.execution(image)))
+            ),
+            {},
+            [&, i](auto r) { replies[i] = std::move(r); }
+        );
+    };
+    auto first = submit(0);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+    for (std::size_t i = 1; i < replies.size(); ++i)
+        ASSERT_TRUE(submit(i));
+    ASSERT_TRUE(h.until(
+        [&] { return h.worker->stats().activeJobs == 97; },
+        250ms
+    ));
+    ASSERT_EQ(h.worker->stats().pendingOperations, 97);
+    ASSERT_EQ(h.worker->stats().computing, 1);
+    ASSERT_EQ(h.worker->stats().dropped, 0);
+    for (const auto& reply : replies)
+        ASSERT_FALSE(reply.has_value());
+    pb::HintRequest frozen;
+    frozen.set_version(1);
+    frozen.set_worker_id(h.worker->stats().workerId);
+    frozen.set_owner_epoch(1);
+    frozen.set_directory_revision(2);
+    frozen.set_room_id(7);
+    frozen.set_incarnation(9);
+    ASSERT_EQ(h.call("room.freeze", frozen).status(), arena::rpc::OK);
+    ASSERT_EQ(h.worker->stats().journalPending, 0);
+    ASSERT_EQ(h.worker->stats().activeRoutes, 0);
+    ASSERT_EQ(h.worker->stats().activeJobs, 97);
+    failScheduling.store(4);
+    ASSERT_TRUE(
+        h.until([] { return failedScheduling.load() == 1; }, 1s)
+    );
+    EXPECT_EQ(failScheduling.load(), 0);
+    EXPECT_TRUE(h.worker->stats().stopping);
+    EXPECT_TRUE(
+        h.until([&] { return h.worker->stats().stopped; }, 1500ms)
+    );
+    EXPECT_EQ(h.worker->stats().activeJobs, 0);
+    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
+    EXPECT_EQ(h.worker->stats().computing, 0);
+    EXPECT_TRUE(h.worker->stats().journalClosed);
+}

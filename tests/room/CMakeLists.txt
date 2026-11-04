@@ -104,7 +104,8 @@ add_executable(arena_room_worker_tests RoomWorkerTest.cpp)
 target_link_libraries(arena_room_worker_tests PRIVATE arena_room_worker GTest::gtest_main)
 target_compile_options(arena_room_worker_tests PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
-target_link_options(arena_room_worker_tests PRIVATE -Wl,--wrap=fdatasync
+target_link_options(arena_room_worker_tests PRIVATE -rdynamic -Wl,--wrap=_Znwm -Wl,--wrap=fdatasync
+    -Wl,--wrap=_ZN7service4room11RoomRuntime4stepERKNS0_12RuntimeImageERKNS0_13RuntimeCutoffE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_room_worker_tests)
 

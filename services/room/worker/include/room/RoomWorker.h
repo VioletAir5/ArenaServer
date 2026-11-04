@@ -48,6 +48,22 @@ public:
         /// Includes queued, computing and physically pending disk
         /// work.
         std::size_t maxInflight{32};
+        /// Physical execute loans retained per room, below the global
+        /// bound.
+        std::size_t maxRoomJobs{4};
+        /// Encoded execute request bytes retained globally and per
+        /// room.
+        std::size_t maxPendingBytes{4 * 1024 * 1024};
+        std::size_t maxRoomPendingBytes{256 * 1024};
+        /// Actual ordered operations admitted globally and per room.
+        std::size_t maxPendingOperations{8192};
+        std::size_t maxRoomPendingOperations{1028};
+        /// One visit dispatches one complete cutoff within this
+        /// operation budget.
+        std::size_t messageBudget{257};
+        /// Independent CPU slots; mutable cache state stays on the
+        /// owner.
+        std::size_t computeThreads{4};
         /// Includes retired routes because their epoch high-water is
         /// retained.
         std::size_t maxRooms{4096};
@@ -75,6 +91,15 @@ public:
         std::size_t cacheBytes{0};
         /// Physical accepted handler jobs not yet completed.
         std::size_t activeJobs{0};
+        /// Execute loans include queued work, CPU work and owner
+        /// delivery.
+        std::size_t pendingOperations{0}, pendingBytes{0},
+            computing{0};
+        /// Maximum actual operation count dispatched in one room
+        /// visit.
+        std::size_t maxRoundOperations{0};
+        /// Explicit count/byte/budget admission rejections.
+        std::uint64_t dropped{0};
         /// Private journal jobs awaiting physical or owner
         /// completion.
         std::size_t journalPending{0};
@@ -88,6 +113,9 @@ public:
         bool ready{false};
         /// New work has been fenced permanently.
         bool stopping{false};
+        /// Unexpected completion before physical CPU readiness;
+        /// physical loans stay visible.
+        bool completionFailed{false};
         /// Listener, peers, handlers and private writer are
         /// physically drained.
         bool stopped{false};
