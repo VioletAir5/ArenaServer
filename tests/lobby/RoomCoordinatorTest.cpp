@@ -1228,13 +1228,14 @@ TEST(
                        ->ownerEpoch > before.ownerEpoch;
         }
     ));
-    const auto* next = s.authority->snapshot()->directory->find(id);
-    EXPECT_NE(next->owner, before.owner);
-    EXPECT_EQ(next->image, before.image);
+    // Later owner turns may replace this immutable directory record.
+    const auto next = *s.authority->snapshot()->directory->find(id);
+    EXPECT_NE(next.owner, before.owner);
+    EXPECT_EQ(next.image, before.image);
     const auto fresh = s.manual(8, 2);
     EXPECT_EQ(
         s.authority->snapshot()->directory->find(fresh)->owner,
-        next->owner
+        next.owner
     );
     const auto inputKey = s.input(id, 1);
     s.tick(id);

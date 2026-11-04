@@ -88,10 +88,7 @@ public:
     private:
         struct Auxiliary;
         friend struct State;
-        explicit WorkingState(
-            std::shared_ptr<Auxiliary>,
-            std::shared_ptr<const Snapshot>
-        );
+        explicit WorkingState(std::shared_ptr<Auxiliary>, std::shared_ptr<const Snapshot>);
         /// Owns the frozen clocks, metadata and disposable effect
         /// collector.
         std::shared_ptr<Auxiliary> m_aux;
@@ -154,6 +151,14 @@ public:
         std::size_t pending{0}, roomPending{0};
         std::uint64_t committed{0}, rejected{0}, cancelled{0},
             callbackFailures{0};
+        /// Automatic steady-clock due in this process generation.
+        /// Admitted counts ingress WAL ACK; applied counts canonical
+        /// RoomApply WAL ACK. Unapplied due remains debt on shutdown.
+        std::uint64_t autoDue{0}, autoAdmitted{0}, autoApplied{0},
+            pendingAutoDebt{0}, maxAutoAckLagNanos{0};
+        /// Last automatic canonical ACK sample, in steady
+        /// nanoseconds.
+        std::uint64_t lastAutoAckDueNanos{0}, lastAutoAckNanos{0};
         AtomicJournal::Stats journal;
     };
 
@@ -177,8 +182,10 @@ public:
         Completion,
         bool atTick = false
     );
-    /** @brief Coalesces one explicit logical cutoff, including in
-     * manual tick mode. */
+    /** @brief Coalesces one logical round over the currently eligible
+     * rooms, including in manual mode. Finite WAL batches continue
+     * that round; an already pending tick satisfies its room target.
+     * An unadmitted pulse is not a durable restart obligation. */
     void requestTick() noexcept;
     /** @brief Closes admission and drains physical I/O without
      * blocking its caller. */
