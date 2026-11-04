@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "lobby/ReplayArchiveStore.h"
 #include "persistence/AtomicJournal.h"
 
 namespace service::lobby
@@ -157,6 +158,33 @@ struct RoomRouteRecord
     RoomRouteLifecycle lifecycle{RoomRouteLifecycle::Active};
     bool operator==(const RoomRouteRecord&) const = default;
 };
+/** @brief Anchors an immutable file chain while keeping only its live
+ * WAL tail.
+ *
+ * Counts cover singleton source records and original key/value byte
+ * sizes, excluding file framing. Metadata validation does not verify
+ * archive files.
+ */
+struct RoomArchiveHead
+{
+    /// Stable lifetime owning this archive chain.
+    RoomIdentity identity;
+    /// Most recent immutable pack group; earlier references live in
+    /// that pack.
+    ReplayArchiveStore::Reference reference;
+    /// Physical anchor before the first directory replay record.
+    std::uint64_t initialTick{0};
+    /// Inclusive last archived tick, strictly below the current
+    /// physical image.
+    std::uint64_t archivedThrough{0};
+    /// Cumulative original singleton count, equal to through minus
+    /// initialTick.
+    std::uint64_t recordCount{0};
+    /// Cumulative original canonical key/value bytes; no digest
+    /// replaces them.
+    std::uint64_t sourceBytes{0};
+    bool operator==(const RoomArchiveHead&) const = default;
+};
 struct RoomDirectoryLimits
 {
     /// Total retained routes, including Closing and Retired
@@ -198,6 +226,13 @@ public:
     }
     std::size_t size() const noexcept;
     const RoomRouteRecord* find(RoomIdentity) const noexcept;
+    /** @brief Borrows committed archive metadata while this directory
+     * is retained. File contents and chain durability are not
+     * verified by this observation. */
+    const RoomArchiveHead* archive(RoomIdentity) const noexcept;
+    /** @brief Reports whether full recovery/export needs an archive
+     * file view. */
+    bool hasArchives() const noexcept;
     /** @brief Lists all retained identities, including retired
      * lifetimes. */
     std::vector<RoomIdentity> ids() const;
@@ -213,6 +248,12 @@ private:
     RoomDirectoryLimits m_limits;
     std::map<RoomIdentity, std::shared_ptr<const RoomRouteRecord>>
         m_rooms;
+    /// One fixed-size head per room lifetime; no growing file list is
+    /// retained.
+    using ArchiveHeads = std::map<RoomIdentity, RoomArchiveHead>;
+    /// Immutable shared heads; ordinary room candidates do not copy
+    /// this map.
+    std::shared_ptr<const ArchiveHeads> m_archives;
     /// Exact persisted replay-key count, including retired room
     /// history.
     std::size_t m_replayRecords{0};

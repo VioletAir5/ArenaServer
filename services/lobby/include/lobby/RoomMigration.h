@@ -103,6 +103,26 @@ struct RoomPruneReceipts
 {
     RoomIdentity room;
 };
+/** @brief Publishes one already durable raw archive group and removes
+ * exact WAL keys.
+ *
+ * The planner requires previously ACK-committed canonical source
+ * records and verifies their current writes-first view. The
+ * controller retains both archive and journal locks and unresolved
+ * file leases. This command performs neither file I/O nor simulation.
+ */
+struct RoomArchivePublish
+{
+    /// Stable lifetime whose live replay tail is shortened.
+    RoomIdentity room;
+    /// Exact prior head; missing only for the first archived range.
+    std::optional<RoomArchiveHead> priorHead;
+    /// Private durable witness from the currently configured healthy
+    /// store.
+    std::shared_ptr<const ReplayArchiveStore::Receipt> receipt;
+    /// Group index in the receipt's immutable raw pack.
+    std::uint32_t group{0};
+};
 using RoomDirectoryCommand = std::variant<
     RoomCreate,
     RoomAccept,
@@ -114,7 +134,8 @@ using RoomDirectoryCommand = std::variant<
     RoomCommit,
     RoomAbort,
     RoomRetire,
-    RoomPruneReceipts>;
+    RoomPruneReceipts,
+    RoomArchivePublish>;
 
 /** @brief Uses value candidates, never a second writer, executor or
  * simulation.
@@ -153,8 +174,13 @@ public:
 
     /** @brief Checks finite bounds and the same-Linux-boot identity.
      */
-    RoomMigration(RoomDirectoryLimits, std::string bootId);
-    /** @brief Recovers committed routes; unknown schema or boot
+    RoomMigration(
+        RoomDirectoryLimits,
+        std::string bootId,
+        const ReplayArchiveStore* archiveStore = nullptr
+    );
+    /** @brief Recovers committed routes and archive metadata only.
+     * Archive files are not read or verified; unknown schema or boot
      * mismatch fails closed. */
     std::expected<std::shared_ptr<const RoomDirectory>, Error>
     load(const AtomicJournal&) const;
@@ -179,5 +205,8 @@ public:
 private:
     RoomDirectoryLimits m_limits;
     std::string m_boot;
+    /// Borrowed through this planner lifetime. publish() never
+    /// consults it.
+    const ReplayArchiveStore* m_archiveStore;
 };
 } // namespace service::lobby

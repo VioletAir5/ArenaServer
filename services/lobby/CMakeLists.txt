@@ -100,3 +100,11 @@ add_library(arena_lobby_room_coordinator src/RoomCoordinator.cpp)
 target_link_libraries(arena_lobby_room_coordinator PUBLIC arena_lobby_authority arena_lobby_room_client arena_lobby_legacy_room_import)
 target_compile_options(arena_lobby_room_coordinator PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+
+# Standalone storage slice; canonical pruning integration is separate.
+add_library(arena_lobby_replay_store src/ReplayArchiveStore.cpp)
+target_include_directories(arena_lobby_replay_store PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(arena_lobby_replay_store PUBLIC arena_shared PRIVATE OpenSSL::Crypto)
+target_compile_options(arena_lobby_replay_store PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_libraries(arena_lobby_migration PUBLIC arena_lobby_replay_store)

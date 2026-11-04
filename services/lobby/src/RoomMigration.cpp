@@ -27,6 +27,7 @@ constexpr std::size_t itemLimit = 65536;
 constexpr std::string_view prefix = "room-directory/";
 constexpr std::string_view roomPrefix = "room-directory/room/";
 constexpr std::string_view replayPrefix = "room-directory/replay/";
+constexpr std::string_view archivePrefix = "room-directory/archive/";
 constexpr std::string_view metaKey = "room-directory/meta";
 constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
 
@@ -404,6 +405,53 @@ encodeReplay(RoomIdentity id, const RoomReplayExtent& extent)
     out.set_payload(extent.bytes);
     return out.SerializeAsString();
 }
+/** @brief Uses a separate bounded namespace without changing
+ * directory v2. */
+std::string archiveKey(RoomIdentity id)
+{
+    return std::string(archivePrefix) + suffix(id);
+}
+bool validArchiveHead(const RoomArchiveHead& head)
+{
+    return identity(head.identity) &&
+           validImageProof(head.reference.digest) &&
+           head.reference.group < 64 &&
+           head.archivedThrough > head.initialTick &&
+           head.recordCount ==
+               head.archivedThrough - head.initialTick &&
+           head.sourceBytes >= head.recordCount &&
+           (head.recordCount > maximum / (wireLimit + 256) ||
+            head.sourceBytes <= head.recordCount * (wireLimit + 256));
+}
+std::string encodeArchiveHead(const RoomArchiveHead& head)
+{
+    wire::DirectoryArchiveHead out;
+    out.set_version(1);
+    out.set_room_id(head.identity.room);
+    out.set_incarnation(head.identity.incarnation);
+    out.set_pack_digest(head.reference.digest);
+    out.set_pack_group(head.reference.group);
+    out.set_initial_tick(head.initialTick);
+    out.set_archived_through(head.archivedThrough);
+    out.set_record_count(head.recordCount);
+    out.set_source_bytes(head.sourceBytes);
+    return out.SerializeAsString();
+}
+bool decodeArchiveHead(std::string_view bytes, RoomArchiveHead& head)
+{
+    wire::DirectoryArchiveHead in;
+    if (!parse(bytes, in) || in.version() != 1)
+        return false;
+    head = {
+        {in.room_id(), in.incarnation()},
+        {in.pack_digest(), in.pack_group()},
+        in.initial_tick(),
+        in.archived_through(),
+        in.record_count(),
+        in.source_bytes()
+    };
+    return validArchiveHead(head);
+}
 std::string metadata(std::string_view boot)
 {
     wire::DirectoryMeta out;
@@ -429,10 +477,13 @@ RoomMigration::Candidate::planned() const noexcept
     return *m_planned;
 }
 RoomMigration::RoomMigration(
-    RoomDirectoryLimits limits, std::string boot
+    RoomDirectoryLimits limits,
+    std::string boot,
+    const ReplayArchiveStore* archiveStore
 )
     : m_limits(limits)
     , m_boot(std::move(boot))
+    , m_archiveStore(archiveStore)
 {
     if (!label(m_boot) || !limits.maxRooms ||
         limits.maxRooms > itemLimit || !limits.maxInbox ||
@@ -465,6 +516,8 @@ RoomMigration::load(const AtomicJournal& store) const
     try
     {
         auto out = std::shared_ptr<RoomDirectory>(new RoomDirectory);
+        auto archives = std::make_shared<
+            RoomDirectory::ArchiveHeads>();
         if (store.stats().poisoned)
             return std::unexpected(Error::NotDurable);
         out->m_boot = m_boot;
@@ -534,6 +587,18 @@ RoomMigration::load(const AtomicJournal& store) const
                     {r.first_tick(), r.last_tick()}
                 );
             }
+            else if (key.starts_with(archivePrefix))
+            {
+                RoomArchiveHead head;
+                if (!decodeArchiveHead(bytes, head) ||
+                    key != archiveKey(head.identity))
+                    return std::unexpected(Error::Invalid);
+                if (archives->size() >= m_limits.maxRooms)
+                    return std::unexpected(Error::Capacity);
+                if (!archives->emplace(head.identity, std::move(head))
+                         .second)
+                    return std::unexpected(Error::Invalid);
+            }
             else
                 return std::unexpected(Error::Invalid);
         }
@@ -550,11 +615,22 @@ RoomMigration::load(const AtomicJournal& store) const
         for (const auto& [id, spans] : extents)
             if (!out->m_rooms.contains(id))
                 return std::unexpected(Error::Invalid);
+        for (const auto& [id, head] : *archives)
+        {
+            const auto* room = out->find(id);
+            if (!room || head.initialTick != room->initialTick ||
+                head.archivedThrough >= room->image.tick)
+                return std::unexpected(Error::Invalid);
+        }
+        if (!archives->empty())
+            out->m_archives = std::move(archives);
         for (const auto& [id, room] : out->m_rooms)
         {
             auto& spans = extents[id];
             std::sort(spans.begin(), spans.end());
-            auto end = room->initialTick;
+            const auto* archived = out->archive(id);
+            auto end = archived ? archived->archivedThrough
+                                : room->initialTick;
             for (const auto& [first, last] : spans)
             {
                 if (end == maximum || first != end + 1)
@@ -596,6 +672,9 @@ RoomMigration::plan(
             new RoomDirectory(base)
         );
         std::map<std::string, std::optional<std::string>> writes;
+        // Detach at most once, only after a real archive mutation
+        // passes all gates.
+        std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
         const auto reject =
             [](Error error) -> std::expected<void, Error>
         { return std::unexpected(error); };
@@ -652,6 +731,173 @@ RoomMigration::plan(
                         room->image = c.image;
                         room->initialTick = c.image.tick;
                         room->admittedTick = c.image.logicalTick;
+                        return {};
+                    }
+                    else if constexpr (
+                        std::is_same_v<T, RoomArchivePublish>
+                    )
+                    {
+                        if (!m_archiveStore || !c.receipt ||
+                            !m_archiveStore->owns(*c.receipt))
+                            return reject(Error::NotDurable);
+                        if (!room)
+                            return reject(Error::NotFound);
+                        const auto& pack = c.receipt->pack();
+                        if (c.group >= pack.groups.size())
+                            return reject(Error::Invalid);
+                        const auto& group = pack.groups[c.group];
+                        if (group.room != id.room ||
+                            group.incarnation != id.incarnation ||
+                            group.records.empty() ||
+                            !group.firstTick ||
+                            group.lastTick < group.firstTick ||
+                            group.lastTick - group.firstTick >=
+                                4096 ||
+                            group.records.size() !=
+                                group.lastTick - group.firstTick + 1)
+                            return reject(Error::Invalid);
+                        if (c.priorHead &&
+                            (!validArchiveHead(*c.priorHead) ||
+                             c.priorHead->identity != id ||
+                             c.priorHead->initialTick !=
+                                 room->initialTick))
+                            return reject(Error::Invalid);
+                        const auto
+                            previous = c.priorHead
+                                           ? std::optional(
+                                                 c.priorHead
+                                                     ->reference
+                                             )
+                                           : std::nullopt;
+                        const auto from = c.priorHead
+                                              ? c.priorHead
+                                                    ->archivedThrough
+                                              : room->initialTick;
+                        if (group.previous != previous)
+                            return reject(Error::Conflict);
+                        if (from == maximum ||
+                            group.firstTick != from + 1)
+                            return reject(Error::Invalid);
+                        auto count = c.priorHead
+                                         ? c.priorHead->recordCount
+                                         : 0;
+                        auto bytes = c.priorHead
+                                         ? c.priorHead->sourceBytes
+                                         : 0;
+                        if (group.records.size() > maximum - count)
+                            return reject(Error::Exhausted);
+                        count += group.records.size();
+                        for (const auto& record : group.records)
+                        {
+                            const auto size = record.key.size() +
+                                              record.value.size();
+                            if (size > maximum - bytes)
+                                return reject(Error::Exhausted);
+                            bytes += size;
+                        }
+                        RoomArchiveHead head{
+                            id,
+                            {pack.digest, c.group},
+                            room->initialTick,
+                            group.lastTick,
+                            count,
+                            bytes
+                        };
+                        if (!validArchiveHead(head))
+                            return reject(Error::Invalid);
+                        const auto* current = next->archive(id);
+                        if (archiveChanges)
+                        {
+                            const auto found = archiveChanges->find(
+                                id
+                            );
+                            current = found == archiveChanges->end()
+                                          ? nullptr
+                                          : &found->second;
+                        }
+                        // An exact repeated publication no longer has
+                        // inline source keys.
+                        if (current && *current == head)
+                            return {};
+                        if (current ? (!c.priorHead ||
+                                       *current != *c.priorHead)
+                                    : c.priorHead.has_value())
+                            return reject(Error::Conflict);
+                        const auto* canonicalRoom = base.find(id);
+                        if (!canonicalRoom ||
+                            group.lastTick >=
+                                canonicalRoom->image.tick ||
+                            group.lastTick >= room->image.tick)
+                            return reject(Error::NotDurable);
+                        for (std::size_t index = 0;
+                             index < group.records.size();
+                             ++index)
+                        {
+                            const auto& record = group.records[index];
+                            wire::DirectoryReplay extent;
+                            if (record.tick !=
+                                    group.firstTick + index ||
+                                record.key !=
+                                    replayKey(id, record.tick) ||
+                                !parse(record.value, extent) ||
+                                extent.version() != 2 ||
+                                extent.room_id() != id.room ||
+                                extent.incarnation() !=
+                                    id.incarnation ||
+                                extent.first_tick() != record.tick ||
+                                extent.last_tick() != record.tick ||
+                                extent.payload().empty() ||
+                                extent.payload().size() >
+                                    m_limits.maxReplayBytes)
+                                return reject(Error::Invalid);
+                            // A durable file alone cannot promote a
+                            // staged proposal into its first
+                            // canonical record. The source must
+                            // already be ACKed.
+                            const auto canonical = base.m_durable
+                                                       ->values.find(
+                                                           record.key
+                                                       );
+                            if (canonical ==
+                                base.m_durable->values.end())
+                                return reject(Error::NotDurable);
+                            if (canonical->second != record.value)
+                                return reject(Error::Conflict);
+                            // Earlier commands may have removed or
+                            // replaced a canonical key. Read their
+                            // current overlay before planning
+                            // deletion.
+                            const auto changed = writes.find(
+                                record.key
+                            );
+                            if (changed != writes.end() &&
+                                (!changed->second ||
+                                 *changed->second != record.value))
+                                return reject(Error::Conflict);
+                        }
+                        // All source checks precede this command's
+                        // first mutation.
+                        if (!archiveChanges)
+                            archiveChanges =
+                                next->m_archives
+                                    ? std::make_shared<
+                                          RoomDirectory::
+                                              ArchiveHeads>(
+                                          *next->m_archives
+                                      )
+                                    : std::make_shared<
+                                          RoomDirectory::
+                                              ArchiveHeads>();
+                        archiveChanges->insert_or_assign(id, head);
+                        writes.insert_or_assign(
+                            archiveKey(id),
+                            encodeArchiveHead(head)
+                        );
+                        for (const auto& record : group.records)
+                            writes.insert_or_assign(
+                                record.key,
+                                std::nullopt
+                            );
                         return {};
                     }
                     else
@@ -1121,6 +1367,8 @@ RoomMigration::plan(
                 writes.erase(roomKey(id));
             next->m_rooms[id] = std::move(room);
         }
+        if (archiveChanges)
+            next->m_archives = std::move(archiveChanges);
         Candidate candidate;
         candidate.m_expected = base.revision();
         if (!writes.empty())
