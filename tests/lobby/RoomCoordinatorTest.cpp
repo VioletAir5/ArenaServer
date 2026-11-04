@@ -86,14 +86,48 @@ class ReplyProxy
                         [self](auto error, auto)
                         {
                             arena::rpc::Request parsed;
-                            if (error || !parsed.ParseFromString(
-                                             self->request
-                                         ))
+                            if (error ||
+                                !parsed.ParseFromString(self->request
+                                ))
                             {
                                 self->close();
                                 return;
                             }
                             self->method = parsed.method();
+                            if (self->method == "room.activate")
+                            {
+                                arena::room::ActivateRequest
+                                    activation;
+                                if (!activation.ParseFromString(
+                                        parsed.payload()
+                                    ))
+                                {
+                                    ADD_FAILURE()
+                                        << "invalid forwarded "
+                                           "activation";
+                                    self->close();
+                                    return;
+                                }
+                                self->owner.activations.push_back(
+                                    std::move(activation)
+                                );
+                            }
+                            if (self->method == "room.stage")
+                            {
+                                arena::room::StageRequest stage;
+                                if (!stage.ParseFromString(
+                                        parsed.payload()
+                                    ))
+                                {
+                                    ADD_FAILURE()
+                                        << "invalid forwarded stage";
+                                    self->close();
+                                    return;
+                                }
+                                self->owner.stages.push_back(
+                                    std::move(stage)
+                                );
+                            }
                             self->back.async_connect(
                                 self->owner.target,
                                 [self](auto error)
@@ -190,13 +224,29 @@ class ReplyProxy
                                 }
                             }
                             arena::rpc::Response parsed;
-                            if (!parsed.ParseFromString(
-                                    self->response
+                            if (!parsed.ParseFromString(self->response
                                 ) ||
                                 parsed.status() != arena::rpc::OK)
                             {
                                 self->send();
                                 return;
+                            }
+                            if (self->method == "room.freeze")
+                            {
+                                arena::room::CacheReceipt receipt;
+                                if (!receipt.ParseFromString(
+                                        parsed.payload()
+                                    ))
+                                {
+                                    ADD_FAILURE()
+                                        << "invalid forwarded freeze "
+                                           "receipt";
+                                    self->close();
+                                    return;
+                                }
+                                self->owner.freezes.push_back(
+                                    std::move(receipt)
+                                );
                             }
                             if (self->method ==
                                 self->owner.holdMethod)
@@ -240,6 +290,29 @@ public:
     bool holdNext{false}, holdNextHint{false}, holdNextProbe{false};
     std::string holdMethod{"room.execute"};
     std::size_t executions{0}, hints{0}, probes{0};
+    /// Requests observed before forwarding, including failed
+    /// attempts.
+    std::vector<arena::room::ActivateRequest> activations;
+    /// Actual inactive transfer images observed before forwarding.
+    std::vector<arena::room::StageRequest> stages;
+    /// Successful physical cache-freeze receipts, independent of
+    /// canonical images.
+    std::vector<arena::room::CacheReceipt> freezes;
+    /** @brief Counts actual activation attempts for one room
+     * lifetime. */
+    std::size_t activationCount(RoomIdentity id) const
+    {
+        return std::count_if(
+            activations.begin(),
+            activations.end(),
+            [&](const auto& request)
+            {
+                return request.image().room_id() == id.room &&
+                       request.image().incarnation() ==
+                           id.incarnation;
+            }
+        );
+    }
     ReplyProxy(boost::asio::io_context& context, std::uint16_t port)
         : io(context)
         , acceptor(
@@ -287,8 +360,8 @@ struct Stack
 {
     boost::asio::io_context io;
     std::filesystem::path directory;
-    const Authority::Clock::time_point
-        origin = Authority::Clock::now();
+    const Authority::Clock::time_point origin = Authority::Clock::now(
+    );
     std::atomic<std::int64_t> elapsed{0};
     std::unique_ptr<service::room::RoomWorker> a, b;
     std::shared_ptr<arena::runtime::ConfigStore> discovery;
@@ -348,19 +421,24 @@ struct Stack
             std::move(config)
         );
     }
-    void reload()
+    /** @brief Publishes real discovery; one node isolates same-node
+     * restart recovery. */
+    void reload(bool onlyA = false)
     {
-        const std::string json =
+        std::string json =
             "{\"version\":\"" + std::to_string(++configVersion) +
             "\",\"desiredReady\":true,\"drainGraceMs\":0,\"nodes\":["
             "{\"service\":\"room\",\"nodeId\":\"room-a\",\"host\":"
             "\"127.0.0.1\",\"port\":" +
             std::to_string(proxyA.value_or(a->port())) +
-            ",\"ready\":true},"
-            "{\"service\":\"room\",\"nodeId\":\"room-b\",\"host\":"
-            "\"127.0.0.1\",\"port\":" +
-            std::to_string(proxyB.value_or(b->port())) +
-            ",\"ready\":true}]}";
+            ",\"ready\":true}";
+        if (!onlyA)
+            json += ",{\"service\":\"room\",\"nodeId\":\"room-b\","
+                    "\"host\":"
+                    "\"127.0.0.1\",\"port\":" +
+                    std::to_string(proxyB.value_or(b->port())) +
+                    ",\"ready\":true}";
+        json += "]}";
         auto snapshot = arena::runtime::ConfigSnapshot::parse(json);
         if (!snapshot)
             throw std::runtime_error("discovery fixture invalid");
@@ -380,8 +458,7 @@ struct Stack
             {"room-a",
              {boost::asio::ip::address_v4::loopback(), a->port()}},
             {"room-b",
-             {boost::asio::ip::address_v4::loopback(), b->port()}}
-        };
+             {boost::asio::ip::address_v4::loopback(), b->port()}}};
         config.client.maxInflight = 64;
         config.maxInflight = 32;
         config.maxBatch = 32;
@@ -413,8 +490,8 @@ struct Stack
         if (!coordinator)
             return;
         coordinator->stop();
-        EXPECT_TRUE(until([&]
-                          { return coordinator->stats().stopped; }));
+        EXPECT_TRUE(until([&] { return coordinator->stats().stopped; }
+        ));
         EXPECT_EQ(coordinator->stats().rpcInflight, 0);
         EXPECT_EQ(coordinator->stats().walInflight, 0);
         EXPECT_EQ(coordinator->stats().migrations, 0);
@@ -506,13 +583,11 @@ struct Stack
                     "verified-fixture-candidate",
                     {arena::domain::PlayerId{player},
                      epoch,
-                     1700003600}
-                };
+                     1700003600}};
                 SessionBinding binding{
                     verified.claims.playerId,
                     handle,
-                    epoch
-                };
+                    epoch};
                 auto installed = work.online->installVerified(
                     verified,
                     handle,
@@ -554,15 +629,12 @@ struct Stack
     {
         const auto id = reserve(room);
         if (!until(
-                [&]
-                {
-                    return authority->snapshot()->directory->find(
-                               id
+                [&] {
+                    return authority->snapshot()->directory->find(id
                            ) != nullptr;
                 }
             ))
-            throw std::runtime_error(
-                "worker create was not committed"
+            throw std::runtime_error("worker create was not committed"
             );
         join(id, player);
         tick(id);
@@ -610,8 +682,7 @@ struct Stack
             {session.playerId, session.sessionId, session.roomEpoch},
             session.epoch,
             session.connectionId,
-            true
-        };
+            true};
         command.incarnation = id.incarnation;
         command.sequence = sequence;
         command.dx = 1;
@@ -626,19 +697,58 @@ struct Stack
              key,
              bytes = *encoded](auto& work, auto complete)
             {
-                work.roomChanges.push_back(
-                    RoomAccept{
-                        id,
-                        epoch,
-                        {key, RoomIngressKind::Input, 0, bytes}
-                    }
-                );
+                work.roomChanges.push_back(RoomAccept{
+                    id,
+                    epoch,
+                    {key, RoomIngressKind::Input, 0, bytes}});
                 capture(complete);
             }
         );
         return key;
     }
 };
+TEST(
+    RoomCoordinator, StableOwnerUsesOneActivationAcrossCanonicalTicks
+)
+{
+    Stack s;
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.coordinator->stats().ready &&
+                   s.coordinator->stats().healthyWorkers == 2;
+        }
+    ));
+    const auto id = s.manual();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ASSERT_EQ(a.activationCount(id) + b.activationCount(id), 1U);
+    for (std::uint64_t sequence = 1; sequence != 5; ++sequence)
+    {
+        const auto key = s.input(id, sequence);
+        s.tick(id);
+        const auto snapshot = s.authority->snapshot();
+        const auto* route = snapshot->directory->find(id);
+        ASSERT_TRUE(route->receipts.at(key).applied);
+        EXPECT_EQ(route->owner, before.owner);
+        EXPECT_EQ(route->ownerEpoch, before.ownerEpoch);
+        EXPECT_EQ(
+            snapshot->roomImages.at(id)
+                ->actor.players.front()
+                .sequence,
+            sequence
+        );
+    }
+    EXPECT_EQ(a.activationCount(id) + b.activationCount(id), 1U);
+    EXPECT_GT(
+        s.authority->snapshot()->directory->find(id)->image.cursor,
+        before.image.cursor
+    );
+    s.stopCoordinator();
+}
 TEST(
     RoomCoordinator,
     ManualCreationRemainsPinnedUntilJoinThenRealCutoffPublishes
@@ -647,8 +757,7 @@ TEST(
     Stack s;
     const auto id = s.reserve();
     ASSERT_TRUE(s.until(
-        [&]
-        {
+        [&] {
             return s.authority->snapshot()->directory->find(id) !=
                    nullptr;
         }
@@ -659,8 +768,7 @@ TEST(
     s.elapsed += 50;
     s.authority->requestTick();
     ASSERT_TRUE(s.until(
-        [&]
-        {
+        [&] {
             return s.authority->snapshot()->revision >
                    before->revision;
         }
@@ -686,7 +794,12 @@ TEST(
 )
 {
     Stack s;
+    ReplyProxy a(s.io, s.a->port());
+    s.proxyA = a.port();
+    s.reload(true);
     const auto id = s.manual();
+    const auto
+        owner = s.authority->snapshot()->directory->find(id)->owner;
     s.stopCoordinator();
     const auto operation = s.input(id, 1);
     const auto oldTick = s.authority->snapshot()
@@ -702,8 +815,7 @@ TEST(
             return std::any_of(
                 route->inbox.begin(),
                 route->inbox.end(),
-                [](const auto& item)
-                {
+                [](const auto& item) {
                     return item.operation.kind ==
                            RoomIngressKind::Tick;
                 }
@@ -719,15 +831,12 @@ TEST(
             if (!work.online->leaveRoom(binding))
                 throw std::runtime_error("fixture leave failed");
             const auto& route = *work.base->directory->find(id);
-            work.roomChanges.push_back(
-                RoomRetire{
-                    id,
-                    route.owner,
-                    route.ownerEpoch,
-                    route.image.cursor,
-                    roomImageFingerprint(id, route.image)
-                }
-            );
+            work.roomChanges.push_back(RoomRetire{
+                id,
+                route.owner,
+                route.ownerEpoch,
+                route.image.cursor,
+                roomImageFingerprint(id, route.image)});
             Stack::capture(complete);
         }
     );
@@ -756,15 +865,12 @@ TEST(
         [id](auto& work, auto complete)
         {
             const auto& route = *work.base->directory->find(id);
-            work.roomChanges.push_back(
-                RoomRetire{
-                    id,
-                    route.owner,
-                    route.ownerEpoch,
-                    route.image.cursor,
-                    roomImageFingerprint(id, route.image)
-                }
-            );
+            work.roomChanges.push_back(RoomRetire{
+                id,
+                route.owner,
+                route.ownerEpoch,
+                route.image.cursor,
+                roomImageFingerprint(id, route.image)});
             Stack::capture(complete);
         }
     );
@@ -785,6 +891,11 @@ TEST(
     ));
     const auto replacement = s.manual(id.room);
     ASSERT_NE(replacement.incarnation, id.incarnation);
+    const auto* replacementRoute = s.authority->snapshot()
+                                       ->directory->find(replacement);
+    EXPECT_EQ(replacementRoute->owner, owner);
+    EXPECT_EQ(replacementRoute->ownerEpoch, 1U);
+    EXPECT_EQ(a.activationCount(replacement), 1U);
     EXPECT_EQ(s.authority->snapshot()->directory->size(), 2);
     EXPECT_FALSE(s.authority->snapshot()->roomImages.contains(id));
     EXPECT_TRUE(
@@ -803,6 +914,8 @@ TEST(
             .sequence,
         1
     );
+    EXPECT_EQ(a.activationCount(replacement), 1U);
+    s.stopCoordinator();
 }
 TEST(
     RoomCoordinator,
@@ -835,6 +948,213 @@ TEST(
 }
 TEST(
     RoomCoordinator,
+    LaggingPrivateCacheMigratesTheLatestCanonicalImage
+)
+{
+    Stack s;
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    const auto id = s.manual();
+    const auto
+        owner = s.authority->snapshot()->directory->find(id)->owner;
+    const bool sourceA = *RoomClient::nodeOf(owner) == "room-a";
+    auto& source = sourceA ? a : b;
+    auto& target = sourceA ? b : a;
+    ASSERT_EQ(source.activationCount(id), 1U);
+    const auto installed = source.activations.front().image();
+    for (std::uint64_t sequence = 1; sequence != 3; ++sequence)
+    {
+        s.input(id, sequence);
+        s.tick(id);
+    }
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ASSERT_GT(before.image.cursor, installed.cursor());
+    ASSERT_EQ(source.activationCount(id), 1U);
+    auto prepared = std::make_shared<std::optional<
+        std::expected<RoomHandoff, arena::rpc::Status>>>();
+    ASSERT_TRUE(s.coordinator->startMigration(
+        id,
+        before.ownerEpoch,
+        1,
+        sourceA ? "room-b" : "room-a",
+        s.now() + 1s,
+        [prepared](auto result) { *prepared = std::move(result); }
+    ));
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto* route = s.authority->snapshot()
+                                    ->directory->find(id);
+            return prepared->has_value() && route->ownerEpoch == 2 &&
+                   route->handoff->phase ==
+                       RoomMigrationPhase::Committed &&
+                   !source.freezes.empty() && !target.stages.empty();
+        }
+    ));
+    ASSERT_TRUE(**prepared);
+    const auto& freeze = source.freezes.front();
+    EXPECT_FALSE(freeze.active());
+    EXPECT_EQ(freeze.cursor(), installed.cursor());
+    EXPECT_EQ(freeze.fingerprint(), installed.fingerprint());
+    EXPECT_LT(freeze.cursor(), before.image.cursor);
+    const auto& stage = target.stages.front();
+    EXPECT_EQ(stage.image().opaque(), before.image.checkpoint);
+    EXPECT_EQ(stage.image().cursor(), before.image.cursor);
+    EXPECT_EQ(stage.image().checksum(), before.image.checksum);
+    EXPECT_EQ(
+        stage.image().fingerprint(),
+        roomImageFingerprint(id, before.image)
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->image,
+        before.image
+    );
+    s.input(id, 3);
+    s.tick(id);
+    ASSERT_EQ(target.activationCount(id), 1U);
+    const auto& activation = target.activations.front();
+    EXPECT_EQ(activation.owner_epoch(), 2U);
+    EXPECT_EQ(activation.transfer_id(), stage.transfer_id());
+    EXPECT_EQ(
+        activation.image().SerializeAsString(),
+        stage.image().SerializeAsString()
+    );
+    const auto image = s.authority->snapshot()->roomImages.at(id);
+    EXPECT_EQ(image->actor.players.front().sequence, 3U);
+    EXPECT_EQ(image->actor.players.front().x, 3);
+    EXPECT_EQ(target.activationCount(id), 1U);
+    s.stopCoordinator();
+}
+TEST(
+    RoomCoordinator,
+    RollbackOnTheSameWorkerRequiresANewEpochActivation
+)
+{
+    Stack s;
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    const auto id = s.manual();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    const bool sourceA = *RoomClient::nodeOf(before.owner) ==
+                         "room-a";
+    auto& source = sourceA ? a : b;
+    auto& target = sourceA ? b : a;
+    auto& sourceWorker = sourceA ? s.a : s.b;
+    target.holdMethod = "room.stage";
+    target.holdNext = true;
+    auto prepared = std::make_shared<std::optional<
+        std::expected<RoomHandoff, arena::rpc::Status>>>();
+    ASSERT_TRUE(s.coordinator->startMigration(
+        id,
+        before.ownerEpoch,
+        1,
+        sourceA ? "room-b" : "room-a",
+        s.now() + 1s,
+        [prepared](auto result) { *prepared = std::move(result); }
+    ));
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return bool(target.held) &&
+                   sourceWorker->stats().activeRoutes == 0;
+        }
+    ));
+    const auto frozen = *s.authority->snapshot()->directory->find(id);
+    ASSERT_EQ(frozen.handoff->phase, RoomMigrationPhase::Frozen);
+    s.transact(
+        [id](auto& work, auto complete)
+        {
+            work.roomChanges.push_back(RoomAbort{id, 1});
+            Stack::capture(complete);
+        }
+    );
+    const auto aborted = *s.authority->snapshot()->directory->find(id
+    );
+    ASSERT_EQ(aborted.owner, before.owner);
+    ASSERT_EQ(aborted.ownerEpoch, 3U);
+    s.tick(id);
+    ASSERT_EQ(source.activationCount(id), 2U);
+    EXPECT_EQ(source.activations.back().worker_id(), before.owner);
+    EXPECT_EQ(source.activations.back().owner_epoch(), 3U);
+    const auto
+        resumed = s.authority->snapshot()->directory->find(id)->image;
+    EXPECT_GT(resumed.logicalTick, before.image.logicalTick);
+    target.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return !s.coordinator->stats().rpcInflight &&
+                   !s.coordinator->stats().cacheHintInflight;
+        }
+    ));
+    const auto* current = s.authority->snapshot()->directory->find(id
+    );
+    EXPECT_EQ(current->owner, before.owner);
+    EXPECT_EQ(current->ownerEpoch, 3U);
+    EXPECT_EQ(current->handoff->phase, RoomMigrationPhase::Aborted);
+    EXPECT_EQ(current->image, resumed);
+    s.stopCoordinator();
+}
+TEST(
+    RoomCoordinator, RestartedWorkerUuidRequiresANewDurableActivation
+)
+{
+    Stack s;
+    ReplyProxy a(s.io, s.a->port());
+    s.proxyA = a.port();
+    s.reload(true);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.coordinator->stats().ready &&
+                   s.coordinator->stats().healthyWorkers == 1;
+        }
+    ));
+    const auto id = s.manual();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ASSERT_EQ(a.activationCount(id), 1U);
+    s.a->stop();
+    ASSERT_TRUE(s.until([&] { return s.a->stats().stopped; }));
+    s.a.reset();
+    s.a = s.openWorker("room-a");
+    a.target.port(s.a->port());
+    const auto restarted = s.a->stats().workerId;
+    ASSERT_NE(restarted, before.owner);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto* route = s.authority->snapshot()
+                                    ->directory->find(id);
+            return route->owner == restarted &&
+                   route->ownerEpoch == 2;
+        }
+    ));
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->image,
+        before.image
+    );
+    s.tick(id);
+    ASSERT_EQ(a.activationCount(id), 2U);
+    EXPECT_EQ(s.a->stats().activeRoutes, 1U);
+    EXPECT_EQ(a.activations.back().worker_id(), restarted);
+    EXPECT_EQ(a.activations.back().owner_epoch(), 2U);
+    EXPECT_FALSE(a.activations.back().transfer_id().empty());
+    s.tick(id);
+    EXPECT_EQ(a.activationCount(id), 2U);
+    EXPECT_GT(
+        s.authority->snapshot()
+            ->directory->find(id)
+            ->image.logicalTick,
+        before.image.logicalTick
+    );
+    s.stopCoordinator();
+}
+TEST(
+    RoomCoordinator,
     PrepareAckPrecedesBackgroundTransferAndTargetKeepsInputSequence
 )
 {
@@ -863,8 +1183,7 @@ TEST(
     ASSERT_TRUE(s.until(
         [&]
         {
-            auto* route = s.authority->snapshot()->directory->find(
-                id
+            auto* route = s.authority->snapshot()->directory->find(id
             );
             return route->ownerEpoch == 2 &&
                    route->handoff->phase ==
@@ -943,8 +1262,7 @@ TEST(
     Stack s;
     const auto id = s.reserve();
     ASSERT_TRUE(s.until(
-        [&]
-        {
+        [&] {
             return s.authority->snapshot()->directory->find(id) !=
                    nullptr;
         }
@@ -952,18 +1270,16 @@ TEST(
     s.elapsed += 11000;
     s.coordinator->wake();
     ASSERT_TRUE(s.until(
-        [&]
-        {
-            return s.authority->snapshot()
-                       ->meta.pending_rooms_size() == 0;
+        [&] {
+            return s.authority->snapshot()->meta.pending_rooms_size(
+                   ) == 0;
         }
     ));
     const auto* route = s.authority->snapshot()->directory->find(id);
     ASSERT_NE(route, nullptr);
     EXPECT_EQ(route->lifecycle, RoomRouteLifecycle::Retired);
     EXPECT_FALSE(s.authority->snapshot()->roomImages.contains(id));
-    EXPECT_TRUE(
-        s.authority->snapshot()->core.registry.entries.empty()
+    EXPECT_TRUE(s.authority->snapshot()->core.registry.entries.empty()
     );
 }
 TEST(
@@ -991,8 +1307,7 @@ TEST(
     (*call)();
     ASSERT_TRUE(s.until([&] { return result->has_value(); }));
     ASSERT_FALSE(**result);
-    EXPECT_FALSE(
-        s.authority->snapshot()->directory->find(id)->handoff
+    EXPECT_FALSE(s.authority->snapshot()->directory->find(id)->handoff
     );
     auto rejected = s.coordinator->startMigration(
         id,
@@ -1055,8 +1370,7 @@ TEST(
         s.now() + 1s,
         [prepared](auto value) { *prepared = std::move(value); }
     ));
-    ASSERT_TRUE(
-        s.until([&] { return prepared->has_value(); }, 300ms)
+    ASSERT_TRUE(s.until([&] { return prepared->has_value(); }, 300ms)
     );
     ASSERT_TRUE(**prepared);
     const bool advanced = s.until(
@@ -1081,8 +1395,7 @@ TEST(
         s.elapsed += 50;
         s.authority->requestTick();
         s.coordinator->wake();
-        EXPECT_TRUE(
-            s.until([&] { return bool(target.held); }, 200ms)
+        EXPECT_TRUE(s.until([&] { return bool(target.held); }, 200ms)
         );
         const auto calls = target.executions;
         source.release();
@@ -1223,8 +1536,7 @@ TEST(
 {
     Stack s;
     const auto id = s.manual();
-    const auto initial = *s.authority->snapshot()->directory->find(
-        id
+    const auto initial = *s.authority->snapshot()->directory->find(id
     );
     const bool sourceA = *RoomClient::nodeOf(initial.owner) ==
                          "room-a";
@@ -1260,8 +1572,7 @@ TEST(
          actual.image().opaque(),
          actual.image().logical_tick()},
         {{before.inbox.front().sequence, {}}},
-        std::nullopt
-    };
+        std::nullopt};
     ASSERT_TRUE(actual.has_replay());
     auto tick = rw::decodeTick(actual.replay());
     auto old = rw::decodeImage(before.image.checkpoint);
@@ -1274,8 +1585,7 @@ TEST(
     apply.replay = RoomReplayExtent{
         tick->tick,
         tick->tick,
-        std::move(*replay)
-    };
+        std::move(*replay)};
     auto first = std::make_shared<std::optional<
         std::expected<RoomHandoff, arena::rpc::Status>>>();
     auto duplicate = std::make_shared<std::optional<
@@ -1393,8 +1703,7 @@ TEST(
                 packed->checksum(),
                 0,
                 packed->opaque(),
-                packed->logical_tick()
-            };
+                packed->logical_tick()};
             changes.push_back(RoomCreate{id, owner, image});
             changes.push_back(
                 RoomRetire{id, owner, 1, 0, packed->fingerprint()}
@@ -1560,15 +1869,12 @@ TEST(
             if (!work.online->leaveRoom(binding))
                 throw std::runtime_error("fixture leave failed");
             const auto& route = *work.base->directory->find(id);
-            work.roomChanges.push_back(
-                RoomRetire{
-                    id,
-                    route.owner,
-                    route.ownerEpoch,
-                    route.image.cursor,
-                    roomImageFingerprint(id, route.image)
-                }
-            );
+            work.roomChanges.push_back(RoomRetire{
+                id,
+                route.owner,
+                route.ownerEpoch,
+                route.image.cursor,
+                roomImageFingerprint(id, route.image)});
             Stack::capture(complete);
         }
     );
@@ -1751,8 +2057,8 @@ TEST(
     s.proxyB = pb.port();
     s.reload();
     const auto id = s.reserve();
-    ASSERT_TRUE(s.until([&]
-                        { return bool(pa.held) || bool(pb.held); }));
+    ASSERT_TRUE(s.until([&] { return bool(pa.held) || bool(pb.held); }
+    ));
     ASSERT_EQ(s.authority->snapshot()->directory->find(id), nullptr);
     EXPECT_EQ(s.a->stats().stages + s.b->stats().stages, 0);
     s.elapsed += 11000;
@@ -1762,8 +2068,8 @@ TEST(
     ASSERT_TRUE(s.until(
         [&]
         {
-            return s.authority->snapshot()
-                           ->meta.pending_rooms_size() == 0 &&
+            return s.authority->snapshot()->meta.pending_rooms_size(
+                   ) == 0 &&
                    s.coordinator->stats().inflight == 0;
         }
     ));

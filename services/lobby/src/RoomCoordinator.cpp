@@ -98,8 +98,7 @@ RoomWorkerImage directoryImage(const pb::Image& image)
         image.checksum(),
         image.cursor(),
         image.opaque(),
-        image.logical_tick()
-    };
+        image.logical_tick()};
 }
 bool sameBase(
     const RoomRouteRecord* current, const RoomRouteRecord& before
@@ -161,18 +160,15 @@ service::room::RuntimeAllocation allocation(const ManagedRoom& room)
     const service::room::Member first{
         room.members[0].playerId,
         room.members[0].sessionId,
-        room.members[0].roomEpoch
-    };
+        room.members[0].roomEpoch};
     const service::room::Member second{
         room.members[1].playerId,
         room.members[1].sessionId,
-        room.members[1].roomEpoch
-    };
+        room.members[1].roomEpoch};
     return {
         room.matchId,
         {first, second},
-        {room.members[0].initialMmr, room.members[1].initialMmr}
-    };
+        {room.members[0].initialMmr, room.members[1].initialMmr}};
 } /** @brief A stable rendezvous score chooses initial owners, never
      an alternate route. */
 std::uint64_t score(RoomIdentity room, std::string_view node)
@@ -286,7 +282,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     };
     struct Installed
     {
-        std::string owner, fingerprint;
+        /// Confirmed process instance; a restart cannot reuse its
+        /// grant.
+        std::string owner;
+        /// Canonical ownership epoch, independent of advancing tick
+        /// images.
         std::uint64_t epoch{0};
     };
     struct Action
@@ -400,8 +400,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         return {
             Mono::now() + config.client.timeout,
             "lobby-room-coordinator",
-            {"lobby"}
-        };
+            {"lobby"}};
     }
     void refresh()
     {
@@ -524,10 +523,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto completion = std::move(action->complete);
         action->complete = [self = shared_from_this(),
                             token = currentJob,
-                            completion = std::move(completion)](
-                               bool ok,
-                               Status status
-                           )
+                            completion = std::move(completion
+                            )](bool ok, Status status)
         {
             JobScope scope(*self, token);
             completion(ok, status);
@@ -587,8 +584,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             {
                 for (std::size_t index = 0; index < batch->size();
                      ++index)
-                    (*accepted)[index] = (*batch)[index]->mutate(
-                        work
+                    (*accepted)[index] = (*batch)[index]->mutate(work
                     );
                 arena::protocol::Envelope reply;
                 reply.set_msg_id(arena::protocol::MSG_PONG);
@@ -698,14 +694,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             current.due = Mono::now() + config.probe;
             rpc<pb::HealthReply>(
                 {},
-                [&](auto cb)
-                {
+                [&](auto cb) {
                     return jobClient()
                         .probe(node, context(), std::move(cb));
                 },
-                [self = shared_from_this(),
-                 node,
-                 version](auto result)
+                [self = shared_from_this(), node, version](auto result
+                )
                 {
                     const auto found = self->health.find(node);
                     if (found == self->health.end())
@@ -844,15 +838,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 return true;
             if (!samePrepareBase(current, before))
                 return false;
-            work.roomChanges.push_back(
-                RoomPrepare{
-                    before.identity,
-                    admin->epoch,
-                    admin->migration,
-                    target,
-                    cutoff
-                }
-            );
+            work.roomChanges.push_back(RoomPrepare{
+                before.identity,
+                admin->epoch,
+                admin->migration,
+                target,
+                cutoff});
             return true;
         };
         action->complete =
@@ -890,8 +881,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         const RoomIdentity id{
             reservation.room_id(),
-            reservation.incarnation()
-        };
+            reservation.incarnation()};
         const auto snapshot = authority.snapshot();
         pb::CreateRequest request;
         request.set_version(1);
@@ -905,8 +895,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             return;
         }
         *request.mutable_policy() = std::move(*policy);
-        request.set_created_wall_millis(
-            reservation.created_unix_ms()
+        request.set_created_wall_millis(reservation.created_unix_ms()
         );
         std::optional<ManagedRoom> cohort;
         if (reservation.match_id())
@@ -927,8 +916,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         rpc<pb::CreateReply>(
             id,
-            [&](auto cb)
-            {
+            [&](auto cb) {
                 return jobClient()
                     .create(request, context(), std::move(cb));
             },
@@ -1024,8 +1012,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         *request.mutable_image() = image;
         rpc<pb::StageReceipt>(
             id,
-            [&](auto cb)
-            {
+            [&](auto cb) {
                 return jobClient()
                     .stage(request, context(), std::move(cb));
             },
@@ -1037,8 +1024,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         const RoomIdentity id{
             image.actor.roomId.value(),
-            image.actor.incarnation
-        };
+            image.actor.incarnation};
         auto encoded = rw::packImage(image, 0);
         if (!encoded)
         {
@@ -1113,8 +1099,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     );
                     std::erase_if(
                         work.legacyRooms.matches,
-                        [&](const auto& value)
-                        {
+                        [&](const auto& value) {
                             return value.allocation.roomId.value() ==
                                    id.room;
                         }
@@ -1146,8 +1131,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         const RoomIdentity id{
             reservation.room_id(),
-            reservation.incarnation()
-        };
+            reservation.incarnation()};
         auto action = std::make_shared<Action>();
         action->room = id;
         action->deadline = config.now() + std::chrono::seconds(1);
@@ -1167,9 +1151,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 );
                 work.queue->release(reservation.match_id(), work.now);
             }
-            else if (
-                const auto* route = work.base->directory->find(id)
-            )
+            else if (const auto* route = work.base->directory->find(id))
             {
                 const auto registry = work.online->checkpoint();
                 const bool bound = std::any_of(
@@ -1184,15 +1166,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 );
                 if (!bound &&
                     route->lifecycle != RoomRouteLifecycle::Retired)
-                    work.roomChanges.push_back(
-                        RoomRetire{
-                            id,
-                            route->owner,
-                            route->ownerEpoch,
-                            route->image.cursor,
-                            roomImageFingerprint(id, route->image)
-                        }
-                    );
+                    work.roomChanges.push_back(RoomRetire{
+                        id,
+                        route->owner,
+                        route->ownerEpoch,
+                        route->image.cursor,
+                        roomImageFingerprint(id, route->image)});
             }
             removePending(work, id);
             return true;
@@ -1201,18 +1180,19 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             [self = shared_from_this(), id](bool ok, Status)
         { self->done(id, ok); };
         enqueue(std::move(action));
-    } /** @brief Reinstalls a WAL-authorized cache before any isolated
-         calculation. */
+    } /** @brief Confirms one cache grant per worker instance and
+         ownership epoch. */
     void run(RoomRouteRecord route, std::uint64_t revision)
     {
         const auto id = route.identity;
-        const auto proof = roomImageFingerprint(id, route.image);
         auto found = installed.find(id);
         if (found != installed.end() &&
             found->second.owner == route.owner &&
-            found->second.epoch == route.ownerEpoch &&
-            found->second.fingerprint == proof)
+            found->second.epoch == route.ownerEpoch)
         {
+            // Execute carries the current canonical base; advancing
+            // an image does not grant ownership again. UUID/epoch
+            // changes still activate.
             execute(std::move(route));
             return;
         }
@@ -1231,14 +1211,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             );
         rpc<pb::CacheReceipt>(
             id,
-            [&](auto cb)
-            {
+            [&](auto cb) {
                 return jobClient()
                     .activate(request, context(), std::move(cb));
             },
             [self = shared_from_this(),
-             route = std::move(route),
-             proof](auto result) mutable
+             route = std::move(route)](auto result) mutable
             {
                 if (!result || self->stopping.load())
                 {
@@ -1257,9 +1235,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 }
                 self->installed[route.identity] = {
                     route.owner,
-                    proof,
-                    route.ownerEpoch
-                };
+                    route.ownerEpoch};
                 self->execute(std::move(route));
             }
         );
@@ -1325,8 +1301,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         rpc<pb::ExecuteReply>(
             id,
-            [&](auto cb)
-            {
+            [&](auto cb) {
                 return jobClient()
                     .execute(request, context(), std::move(cb));
             },
@@ -1370,8 +1345,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             before.ownerEpoch,
             directoryImage(reply.image()),
             {},
-            std::nullopt
-        };
+            std::nullopt};
         for (std::size_t index = 0; index < commands.size(); ++index)
             apply.replies.push_back(
                 {before.inbox[index].sequence,
@@ -1381,8 +1355,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                      *image
                  )}
             );
-        apply.replies.push_back(
-            {before.inbox[count - 1].sequence, {}}
+        apply.replies.push_back({before.inbox[count - 1].sequence, {}}
         );
         if (reply.has_replay())
         {
@@ -1404,8 +1377,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             apply.replay = RoomReplayExtent{
                 tick->tick,
                 tick->tick,
-                std::move(*segment)
-            };
+                std::move(*segment)};
         }
         const bool release = reply.release_membership(),
                    retire = reply.retire();
@@ -1451,22 +1423,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 );
             }
             work.roomChanges.push_back(apply);
-            if (retire &&
-                (image.managed ||
-                 work.online
-                     ->roomMembers(
-                         arena::domain::RoomId{before.identity.room}
-                     )
-                     .empty()))
-                work.roomChanges.push_back(
-                    RoomRetire{
-                        before.identity,
-                        before.owner,
-                        before.ownerEpoch,
-                        apply.image.cursor,
-                        proof
-                    }
-                );
+            if (retire && (image.managed ||
+                           work.online
+                               ->roomMembers(arena::domain::RoomId{
+                                   before.identity.room})
+                               .empty()))
+                work.roomChanges.push_back(RoomRetire{
+                    before.identity,
+                    before.owner,
+                    before.ownerEpoch,
+                    apply.image.cursor,
+                    proof});
             return true;
         };
         action->complete =
@@ -1513,8 +1480,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             *request.mutable_image() = wireImage(id, route.image);
             rpc<pb::StageReceipt>(
                 id,
-                [&](auto cb)
-                {
+                [&](auto cb) {
                     return jobClient()
                         .stage(request, context(), std::move(cb));
                 },
@@ -1535,8 +1501,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                             h.id,
                             h.target,
                             h.targetEpoch,
-                            result->fingerprint()
-                        }
+                            result->fingerprint()}
                     );
                 }
             );
@@ -1583,8 +1548,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 route.ownerEpoch,
                 route.migrationWatermark + 1,
                 target,
-                now + migrationBudget
-            }
+                now + migrationBudget}
         );
     }
     bool eligible(
@@ -1654,8 +1618,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         {
             const RoomIdentity id{
                 reservation.room_id(),
-                reservation.incarnation()
-            };
+                reservation.incarnation()};
             if (nanos(config.now()) >= reservation.deadline_nanos())
             {
                 if (eligible(id))
@@ -1670,16 +1633,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         if (!snapshot->core.rooms.actors.empty())
         {
-            const auto legacy = splitLegacyRooms(
-                snapshot->core.rooms
+            const auto legacy = splitLegacyRooms(snapshot->core.rooms
             );
             if (legacy)
                 for (const auto& image : legacy->images)
                 {
                     const RoomIdentity id{
                         image.actor.roomId.value(),
-                        image.actor.incarnation
-                    };
+                        image.actor.incarnation};
                     auto owner = initialOwner(id);
                     if (owner && eligible(id))
                         adopt(image, std::move(*owner));
@@ -1784,8 +1745,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             const bool hasTick = std::any_of(
                 route->inbox.begin(),
                 route->inbox.end(),
-                [](const auto& input)
-                {
+                [](const auto& input) {
                     return input.operation.kind ==
                            RoomIngressKind::Tick;
                 }
@@ -1832,8 +1792,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     h.phase == RoomMigrationPhase::Committed)
                     desired[{id, h.source}] = {
                         h.sourceEpoch,
-                        h.phase == RoomMigrationPhase::Committed
-                    };
+                        h.phase == RoomMigrationPhase::Committed};
                 if (h.phase == RoomMigrationPhase::Aborted)
                     desired[{id, h.target}] = {h.targetEpoch, true};
             }
@@ -1932,9 +1891,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                              std::move(cb)
                                          );
                 },
-                [self = shared_from_this(),
-                 key,
-                 expected](auto result)
+                [self = shared_from_this(), key, expected](auto result
+                )
                 {
                     --self->hintTransports;
                     const auto found = self->hints.find(key);
@@ -2057,11 +2015,9 @@ RoomCoordinator::RoomCoordinator(
     LobbyAuthority& authority,
     Config config
 )
-    : m_state(
-          std::make_shared<State>(
-              executor, authority, std::move(config)
-          )
-      )
+    : m_state(std::make_shared<State>(
+          executor, authority, std::move(config)
+      ))
 {
     boost::asio::post(
         m_state->strand,
