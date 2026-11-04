@@ -46,6 +46,161 @@ bool sameBinding(
            left.connectionId == right.connectionId &&
            left.epoch == right.epoch;
 }
+/** @brief Validates recovery values without constructing leases or
+ * invoking hooks. */
+std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
+    const RegistryCheckpoint& checkpoint,
+    const OnlineRegistryConfig& config,
+    bool hasWallClock,
+    bool hasKickFactory
+)
+{
+    using Error = RegistryRecoveryError;
+    if (!validConfiguration(config) || !hasWallClock)
+        return std::unexpected(Error::Configuration);
+    if (checkpoint.entries.size() > config.maxPlayers ||
+        checkpoint.rooms.size() > config.maxRooms)
+        return std::unexpected(Error::Capacity);
+    if (checkpoint.stopped &&
+        (!checkpoint.entries.empty() || !checkpoint.rooms.empty()))
+        return std::unexpected(Error::Entry);
+
+    std::unordered_map<std::uint64_t, const RegistryEntryCheckpoint*>
+        entries;
+    std::unordered_set<std::uint64_t> epochs, sessions, connections;
+    std::unordered_map<std::uint64_t, std::uint64_t> sessionOwners;
+    entries.reserve(checkpoint.entries.size());
+    for (const auto& entry : checkpoint.entries)
+    {
+        const auto& snapshot = entry.snapshot;
+        const auto player = snapshot.playerId.value();
+        const auto session = snapshot.sessionId.value();
+        if (!snapshot.epoch ||
+            snapshot.epoch > checkpoint.epochWatermark ||
+            session > checkpoint.sessionWatermark ||
+            !entries.emplace(player, &entry).second ||
+            !epochs.insert(snapshot.epoch).second ||
+            !sessions.insert(session).second)
+            return std::unexpected(Error::Identity);
+        sessionOwners.emplace(session, player);
+        if (entry.binding.playerId != snapshot.playerId ||
+            entry.binding.epoch != snapshot.epoch ||
+            !entry.binding.connectionId || entry.expiresAt <= 0 ||
+            (snapshot.roomId && !snapshot.roomEpoch))
+            return std::unexpected(Error::Entry);
+        switch (snapshot.presence)
+        {
+        case Presence::Online:
+            if (snapshot.connectionId != entry.binding.connectionId ||
+                snapshot.graceDeadline || !entry.leaseValid ||
+                !connections.insert(snapshot.connectionId).second)
+                return std::unexpected(Error::Entry);
+            if (!hasKickFactory)
+                return std::unexpected(Error::Callback);
+            break;
+        case Presence::Detached:
+            if (snapshot.connectionId || !snapshot.graceDeadline ||
+                entry.leaseValid)
+                return std::unexpected(Error::Entry);
+            break;
+        default:
+            return std::unexpected(Error::Entry);
+        }
+    }
+
+    std::unordered_set<std::uint64_t> roomIds, indexedPlayers,
+        cohortSessions;
+    for (const auto& room : checkpoint.rooms)
+    {
+        const auto id = room.roomId.value();
+        if (!roomIds.insert(id).second)
+            return std::unexpected(Error::Room);
+        if (room.players.size() > config.maxRoomMembers)
+            return std::unexpected(Error::Capacity);
+        if (static_cast<bool>(id & managedRoomBit) !=
+                room.managed.has_value() ||
+            (!room.managed && room.players.empty()))
+            return std::unexpected(Error::Room);
+        if (room.managed)
+        {
+            const auto& allocation = *room.managed;
+            if (!allocation.matchId ||
+                (allocation.matchId & managedRoomBit) ||
+                allocation.roomId != room.roomId ||
+                (managedRoomBit | allocation.matchId) != id ||
+                config.maxRoomMembers < 2 ||
+                allocation.members[0].playerId.value() >=
+                    allocation.members[1].playerId.value() ||
+                allocation.members[0].sessionId ==
+                    allocation.members[1].sessionId)
+                return std::unexpected(Error::Cohort);
+            for (const auto& member : allocation.members)
+            {
+                if (!member.roomEpoch ||
+                    member.roomEpoch == UINT64_MAX ||
+                    member.initialMmr > 10000 ||
+                    member.sessionId.value() >
+                        checkpoint.sessionWatermark ||
+                    !cohortSessions.insert(member.sessionId.value())
+                         .second)
+                    return std::unexpected(Error::Cohort);
+                const auto [owner, inserted] = sessionOwners.emplace(
+                    member.sessionId.value(),
+                    member.playerId.value()
+                );
+                if (!inserted &&
+                    owner->second != member.playerId.value())
+                    return std::unexpected(Error::Cohort);
+                const auto found = entries.find(
+                    member.playerId.value()
+                );
+                if (found != entries.end() &&
+                    found->second->snapshot.sessionId ==
+                        member.sessionId)
+                {
+                    const auto& current = found->second->snapshot;
+                    if (current.roomId != room.roomId ||
+                        current.roomEpoch != member.roomEpoch ||
+                        std::find(
+                            room.players.begin(),
+                            room.players.end(),
+                            member.playerId
+                        ) == room.players.end())
+                        return std::unexpected(Error::Cohort);
+                }
+            }
+        }
+        for (const auto player : room.players)
+        {
+            const auto found = entries.find(player.value());
+            if (!indexedPlayers.insert(player.value()).second ||
+                found == entries.end() ||
+                found->second->snapshot.roomId != room.roomId)
+                return std::unexpected(Error::Room);
+            if (room.managed)
+            {
+                const auto& current = found->second->snapshot;
+                const auto& members = room.managed->members;
+                const auto member = std::find_if(
+                    members.begin(),
+                    members.end(),
+                    [&](const auto& value)
+                    { return value.playerId == player; }
+                );
+                if (member == members.end() ||
+                    member->sessionId != current.sessionId ||
+                    member->roomEpoch != current.roomEpoch)
+                    return std::unexpected(Error::Cohort);
+            }
+        }
+    }
+    for (const auto& [player, entry] : entries)
+        if (entry->snapshot.roomId.has_value() !=
+            indexedPlayers.contains(player))
+            return std::unexpected(Error::Room);
+
+    return {};
+}
 } // namespace
 
 struct OnlineRegistry::State
@@ -444,6 +599,28 @@ RegistryCheckpoint OnlineRegistry::checkpoint() const
     return result;
 }
 
+std::expected<void, RegistryRecoveryError>
+OnlineRegistry::validateCheckpoint(
+    const RegistryCheckpoint& checkpoint,
+    const OnlineRegistryConfig& config
+) noexcept
+try
+{
+    return validateRegistryCheckpoint(checkpoint, config, true, true);
+}
+catch (const std::bad_alloc&)
+{
+    return std::unexpected(RegistryRecoveryError::Allocation);
+}
+catch (const std::length_error&)
+{
+    return std::unexpected(RegistryRecoveryError::Allocation);
+}
+catch (...)
+{
+    return std::unexpected(RegistryRecoveryError::Entry);
+}
+
 std::expected<std::shared_ptr<OnlineRegistry>, RegistryRecoveryError>
 OnlineRegistry::restore(
     const RegistryCheckpoint& checkpoint,
@@ -454,148 +631,14 @@ OnlineRegistry::restore(
 try
 {
     using Error = RegistryRecoveryError;
-    if (!validConfiguration(config) || !wallNow)
-        return std::unexpected(Error::Configuration);
-    if (checkpoint.entries.size() > config.maxPlayers ||
-        checkpoint.rooms.size() > config.maxRooms)
-        return std::unexpected(Error::Capacity);
-    if (checkpoint.stopped &&
-        (!checkpoint.entries.empty() || !checkpoint.rooms.empty()))
-        return std::unexpected(Error::Entry);
-
-    std::unordered_map<std::uint64_t, const RegistryEntryCheckpoint*>
-        entries;
-    std::unordered_set<std::uint64_t> epochs, sessions, connections;
-    std::unordered_map<std::uint64_t, std::uint64_t> sessionOwners;
-    entries.reserve(checkpoint.entries.size());
-    for (const auto& entry : checkpoint.entries)
-    {
-        const auto& snapshot = entry.snapshot;
-        const auto player = snapshot.playerId.value();
-        const auto session = snapshot.sessionId.value();
-        if (!snapshot.epoch ||
-            snapshot.epoch > checkpoint.epochWatermark ||
-            session > checkpoint.sessionWatermark ||
-            !entries.emplace(player, &entry).second ||
-            !epochs.insert(snapshot.epoch).second ||
-            !sessions.insert(session).second)
-            return std::unexpected(Error::Identity);
-        sessionOwners.emplace(session, player);
-        if (entry.binding.playerId != snapshot.playerId ||
-            entry.binding.epoch != snapshot.epoch ||
-            !entry.binding.connectionId || entry.expiresAt <= 0 ||
-            (snapshot.roomId && !snapshot.roomEpoch))
-            return std::unexpected(Error::Entry);
-        switch (snapshot.presence)
-        {
-        case Presence::Online:
-            if (snapshot.connectionId != entry.binding.connectionId ||
-                snapshot.graceDeadline || !entry.leaseValid ||
-                !connections.insert(snapshot.connectionId).second)
-                return std::unexpected(Error::Entry);
-            if (!kickFactory)
-                return std::unexpected(Error::Callback);
-            break;
-        case Presence::Detached:
-            if (snapshot.connectionId || !snapshot.graceDeadline ||
-                entry.leaseValid)
-                return std::unexpected(Error::Entry);
-            break;
-        default:
-            return std::unexpected(Error::Entry);
-        }
-    }
-
-    std::unordered_set<std::uint64_t> roomIds, indexedPlayers,
-        cohortSessions;
-    for (const auto& room : checkpoint.rooms)
-    {
-        const auto id = room.roomId.value();
-        if (!roomIds.insert(id).second)
-            return std::unexpected(Error::Room);
-        if (room.players.size() > config.maxRoomMembers)
-            return std::unexpected(Error::Capacity);
-        if (static_cast<bool>(id & managedRoomBit) !=
-                room.managed.has_value() ||
-            (!room.managed && room.players.empty()))
-            return std::unexpected(Error::Room);
-        if (room.managed)
-        {
-            const auto& allocation = *room.managed;
-            if (!allocation.matchId ||
-                (allocation.matchId & managedRoomBit) ||
-                allocation.roomId != room.roomId ||
-                (managedRoomBit | allocation.matchId) != id ||
-                config.maxRoomMembers < 2 ||
-                allocation.members[0].playerId.value() >=
-                    allocation.members[1].playerId.value() ||
-                allocation.members[0].sessionId ==
-                    allocation.members[1].sessionId)
-                return std::unexpected(Error::Cohort);
-            for (const auto& member : allocation.members)
-            {
-                if (!member.roomEpoch ||
-                    member.roomEpoch == UINT64_MAX ||
-                    member.initialMmr > 10000 ||
-                    member.sessionId.value() >
-                        checkpoint.sessionWatermark ||
-                    !cohortSessions.insert(member.sessionId.value())
-                         .second)
-                    return std::unexpected(Error::Cohort);
-                const auto [owner, inserted] = sessionOwners.emplace(
-                    member.sessionId.value(),
-                    member.playerId.value()
-                );
-                if (!inserted &&
-                    owner->second != member.playerId.value())
-                    return std::unexpected(Error::Cohort);
-                const auto found = entries.find(
-                    member.playerId.value()
-                );
-                if (found != entries.end() &&
-                    found->second->snapshot.sessionId ==
-                        member.sessionId)
-                {
-                    const auto& current = found->second->snapshot;
-                    if (current.roomId != room.roomId ||
-                        current.roomEpoch != member.roomEpoch ||
-                        std::find(
-                            room.players.begin(),
-                            room.players.end(),
-                            member.playerId
-                        ) == room.players.end())
-                        return std::unexpected(Error::Cohort);
-                }
-            }
-        }
-        for (const auto player : room.players)
-        {
-            const auto found = entries.find(player.value());
-            if (!indexedPlayers.insert(player.value()).second ||
-                found == entries.end() ||
-                found->second->snapshot.roomId != room.roomId)
-                return std::unexpected(Error::Room);
-            if (room.managed)
-            {
-                const auto& current = found->second->snapshot;
-                const auto& members = room.managed->members;
-                const auto member = std::find_if(
-                    members.begin(),
-                    members.end(),
-                    [&](const auto& value)
-                    { return value.playerId == player; }
-                );
-                if (member == members.end() ||
-                    member->sessionId != current.sessionId ||
-                    member->roomEpoch != current.roomEpoch)
-                    return std::unexpected(Error::Cohort);
-            }
-        }
-    }
-    for (const auto& [player, entry] : entries)
-        if (entry->snapshot.roomId.has_value() !=
-            indexedPlayers.contains(player))
-            return std::unexpected(Error::Room);
+    const auto valid = validateRegistryCheckpoint(
+        checkpoint,
+        config,
+        bool(wallNow),
+        bool(kickFactory)
+    );
+    if (!valid)
+        return std::unexpected(valid.error());
 
     // Prepare leases off-directory: a failed factory/allocation
     // leaves the candidate empty, so its destructor cannot emit

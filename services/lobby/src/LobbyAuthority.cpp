@@ -1011,6 +1011,87 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     {
     }
 
+    /** @brief Shares the exact queue restoration configuration and
+     * eligibility. */
+    std::unique_ptr<service::match::MatchQueue> makeQueue(
+        const service::match::QueueCheckpoint* checkpoint,
+        std::shared_ptr<OnlineRegistry> registry,
+        const std::shared_ptr<WorkingState::Auxiliary>& auxiliary
+    )
+    {
+        auto queueConfig = config.queue;
+        queueConfig.ticketIdSource =
+            [auxiliary]() -> std::optional<std::uint64_t>
+        {
+            const auto value = auxiliary->meta.ticket_next();
+            if (!value || value > auxiliary->meta.ticket_last() ||
+                value >= idCeiling)
+                return {};
+            auxiliary->meta.set_ticket_next(value + 1);
+            return value;
+        };
+        auto eligibility = [registry = std::move(registry)](
+                               auto player,
+                               auto session
+                           )
+        {
+            const auto current = registry->snapshot(player);
+            if (!current || current->sessionId != session ||
+                current->roomId)
+                return service::match::Availability::Gone;
+            return current->presence == Presence::Online
+                       ? service::match::Availability::Ready
+                       : service::match::Availability::Paused;
+        };
+        if (!checkpoint)
+            return std::make_unique<service::match::MatchQueue>(
+                queueConfig,
+                std::move(eligibility)
+            );
+        auto queue = service::match::MatchQueue::restore(
+            *checkpoint,
+            std::move(queueConfig),
+            std::move(eligibility)
+        );
+        if (!queue)
+            throw std::invalid_argument("invalid queue checkpoint");
+        return std::move(*queue);
+    }
+    /** @brief Proves frozen recovery values without constructing a
+     * second registry. */
+    void validateFrozen(
+        const Snapshot& saved, const WorkingState& candidate
+    )
+    {
+        auto registryConfig = config.registry;
+        registryConfig.now = [auxiliary = candidate.m_aux]
+        { return auxiliary->now; };
+        if (!OnlineRegistry::validateCheckpoint(
+                saved.core.registry,
+                registryConfig
+            ))
+            throw std::invalid_argument(
+                "invalid registry checkpoint"
+            );
+        // Queue restoration still checks its complete FSM and
+        // accounting rules.
+        auto validatedQueue = makeQueue(
+            &saved.core.queue,
+            candidate.online,
+            candidate.m_aux
+        );
+        if (!samePolicy(
+                saved.core.rooms.policy,
+                emptyLegacy(config.rooms, candidate.now).policy
+            ))
+            throw std::invalid_argument(
+                "passive legacy room policy changed"
+            );
+        if (!splitLegacyRooms(saved.core.rooms))
+            throw std::invalid_argument(
+                "invalid passive legacy room checkpoint"
+            );
+    }
     std::unique_ptr<WorkingState> working(
         std::shared_ptr<const Snapshot> source,
         const WorkingState::Auxiliary* frozen = nullptr
@@ -1063,44 +1144,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 candidate->online->epochWatermark()
             );
         }
-        auto queueConfig = config.queue;
-        queueConfig.ticketIdSource =
-            [aux]() -> std::optional<std::uint64_t>
-        {
-            const auto value = aux->meta.ticket_next();
-            if (!value || value > aux->meta.ticket_last() ||
-                value >= idCeiling)
-                return {};
-            aux->meta.set_ticket_next(value + 1);
-            return value;
-        };
-        auto eligibility =
-            [registry = candidate->online](auto player, auto session)
-        {
-            const auto current = registry->snapshot(player);
-            if (!current || current->sessionId != session ||
-                current->roomId)
-                return service::match::Availability::Gone;
-            return current->presence == Presence::Online
-                       ? service::match::Availability::Ready
-                       : service::match::Availability::Paused;
-        };
-        if (source)
-        {
-            auto queue = service::match::MatchQueue::restore(
-                source->core.queue,
-                queueConfig,
-                eligibility
-            );
-            if (!queue)
-                throw std::invalid_argument(
-                    "invalid queue checkpoint"
-                );
-            candidate->queue = std::move(*queue);
-        }
-        else
-            candidate->queue = std::make_unique<
-                service::match::MatchQueue>(queueConfig, eligibility);
+        candidate->queue = makeQueue(
+            source ? &source->core.queue : nullptr,
+            candidate->online,
+            aux
+        );
         candidate->legacyRooms = source ? source->core.rooms
                                         : emptyLegacy(
                                               config.rooms,
@@ -1921,7 +1969,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     );
             }
         }
-        auto validated = working(result, candidate.m_aux.get());
+        validateFrozen(*result, candidate);
         return result;
     }
     std::vector<AtomicJournal::Mutation>

@@ -216,6 +216,10 @@ protected:
             std::vector<service::lobby::SessionBinding>>();
         const auto before = describe(online->checkpoint());
         const auto liveBefore = liveEffects->size();
+        const auto valid = service::lobby::OnlineRegistry::
+            validateCheckpoint(saved, configuration());
+        ASSERT_FALSE(valid);
+        EXPECT_EQ(valid.error(), expected);
         auto result = service::lobby::OnlineRegistry::restore(
             saved,
             configuration(),
@@ -1006,3 +1010,102 @@ TEST_F(
     );
 }
 } // namespace
+
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    PureCheckpointValidationPreservesExpiredValuesAndLeavesCallbackChecksToRestore
+)
+{
+    auto alice = login(1), bob = login(2);
+    ASSERT_TRUE(online->joinRoom(alice.lease->binding, RoomId{99}));
+    ASSERT_TRUE(online->joinRoom(bob.lease->binding, RoomId{99}));
+    bob.lease->release();
+    wall = 1300;
+    steady = 500;
+    const auto saved = online->checkpoint();
+    const auto before = describe(saved);
+    const auto effectsBefore = liveEffects->size();
+    rejectClock = true;
+    const auto
+        valid = service::lobby::OnlineRegistry::validateCheckpoint(
+            saved,
+            configuration()
+        );
+    EXPECT_TRUE(valid);
+    EXPECT_EQ(describe(saved), before);
+    EXPECT_EQ(describe(online->checkpoint()), before);
+    EXPECT_EQ(liveEffects->size(), effectsBefore);
+    unsigned calls = 0;
+    auto restored = service::lobby::OnlineRegistry::restore(
+        saved,
+        configuration(),
+        wallClock(),
+        [&calls](auto) -> std::function<void()>
+        {
+            ++calls;
+            throw std::runtime_error("unavailable callback factory");
+        }
+    );
+    EXPECT_FALSE(restored);
+    if (!restored)
+        EXPECT_EQ(
+            restored.error(),
+            service::lobby::RegistryRecoveryError::Callback
+        );
+    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(liveEffects->size(), effectsBefore);
+    rejectClock = false;
+    auto limited = configuration();
+    limited.maxRoomMembers = 1;
+    const auto
+        capacity = service::lobby::OnlineRegistry::validateCheckpoint(
+            saved,
+            limited
+        );
+    ASSERT_FALSE(capacity);
+    EXPECT_EQ(
+        capacity.error(),
+        service::lobby::RegistryRecoveryError::Capacity
+    );
+    limited = configuration();
+    limited.now = {};
+    const auto configurationError = service::lobby::OnlineRegistry::
+        validateCheckpoint(saved, limited);
+    ASSERT_FALSE(configurationError);
+    EXPECT_EQ(
+        configurationError.error(),
+        service::lobby::RegistryRecoveryError::Configuration
+    );
+}
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    RestoreRetainsCallbackErrorPriorityBeforeLaterMalformedEntry
+)
+{
+    auto alice = login(1), bob = login(2);
+    auto saved = online->checkpoint();
+    saved.entries[1].snapshot.epoch = saved.entries[0].snapshot.epoch;
+    const auto
+        data = service::lobby::OnlineRegistry::validateCheckpoint(
+            saved,
+            configuration()
+        );
+    ASSERT_FALSE(data);
+    EXPECT_EQ(
+        data.error(),
+        service::lobby::RegistryRecoveryError::Identity
+    );
+    const auto restored = service::lobby::OnlineRegistry::restore(
+        saved,
+        configuration(),
+        wallClock(),
+        {}
+    );
+    ASSERT_FALSE(restored);
+    EXPECT_EQ(
+        restored.error(),
+        service::lobby::RegistryRecoveryError::Callback
+    );
+    EXPECT_TRUE(alice.lease->current());
+    EXPECT_TRUE(bob.lease->current());
+}

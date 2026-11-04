@@ -302,6 +302,15 @@ public:
     RegistryCheckpoint checkpoint() const;
     using KickFactory = std::function<
         std::function<void()>(SessionBinding)>;
+    /** @brief Checks recovery data and configured capacities without
+     * building leases, reading clocks, or invoking callbacks. Runtime
+     * callback availability is checked separately by restore().
+     * Scratch allocation failures are typed.
+     */
+    static std::expected<void, RegistryRecoveryError>
+    validateCheckpoint(
+        const RegistryCheckpoint&, const OnlineRegistryConfig&
+    ) noexcept;
     /** @brief Builds an isolated authority from a complete validated
      * checkpoint.
      *

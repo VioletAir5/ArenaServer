@@ -1915,3 +1915,35 @@ TEST_F(
     );
 }
 } // namespace
+
+TEST_F(
+    LobbyAuthorityTest,
+    FrozenValidationRejectsForeignQueuePolicyWithoutPublishing
+)
+{
+    open();
+    const auto before = authority->snapshot();
+    const auto original = bytes(directory / "authority.wal");
+    auto invalid = submit(
+        [this](auto& candidate, auto capture)
+        {
+            auto foreign = config.queue;
+            foreign.expansionInterval += 1ms;
+            foreign.ticketIdSource =
+                []() -> std::optional<std::uint64_t> { return {}; };
+            candidate
+                .queue = std::make_unique<service::match::MatchQueue>(
+                std::move(foreign),
+                [](auto, auto)
+                { return service::match::Availability::Gone; }
+            );
+            capture(pong());
+        }
+    );
+    auto result = await(invalid);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(bytes(directory / "authority.wal"), original);
+    EXPECT_TRUE(authority->stats().ready);
+}
