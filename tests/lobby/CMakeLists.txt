@@ -228,3 +228,19 @@ target_compile_options(arena_lobby_room_coordinator_tests PRIVATE -Wall -Wextra 
 target_link_options(arena_lobby_room_coordinator_tests PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_lobby_room_coordinator_tests)
+
+add_executable(arena_lobby_replay_store_tests ReplayArchiveStoreTest.cpp)
+target_link_libraries(arena_lobby_replay_store_tests PRIVATE arena_lobby_replay_store GTest::gtest_main ${CMAKE_DL_LIBS})
+target_compile_options(arena_lobby_replay_store_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_lobby_replay_store_tests PRIVATE -Wl,--wrap=fdatasync -Wl,--wrap=fsync -Wl,--wrap=renameat2 -Wl,--wrap=_Znwm -rdynamic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_lobby_replay_store_tests)
+add_executable(arena_room_archive_migration_tests RoomArchiveMigrationTest.cpp)
+target_link_libraries(arena_room_archive_migration_tests PRIVATE
+    arena_lobby_migration arena_lobby_replay GTest::gtest_main)
+target_compile_options(arena_room_archive_migration_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_room_archive_migration_tests PRIVATE -Wl,--wrap=fdatasync
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_room_archive_migration_tests)

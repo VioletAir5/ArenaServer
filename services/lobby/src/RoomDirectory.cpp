@@ -24,6 +24,18 @@ RoomDirectory::find(RoomIdentity id) const noexcept
     const auto found = m_rooms.find(id);
     return found == m_rooms.end() ? nullptr : found->second.get();
 }
+const RoomArchiveHead*
+RoomDirectory::archive(RoomIdentity id) const noexcept
+{
+    if (!m_archives)
+        return nullptr;
+    const auto found = m_archives->find(id);
+    return found == m_archives->end() ? nullptr : &found->second;
+}
+bool RoomDirectory::hasArchives() const noexcept
+{
+    return m_archives && !m_archives->empty();
+}
 std::vector<RoomIdentity> RoomDirectory::ids() const
 {
     std::vector<RoomIdentity> out;

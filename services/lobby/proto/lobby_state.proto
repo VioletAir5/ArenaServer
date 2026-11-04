@@ -430,3 +430,18 @@ message DirectoryReplay
     uint64 last_tick = 5;
     bytes payload = 6;
 }
+
+// Independent version-one archive metadata; existing directory v2 is
+// unchanged.
+message DirectoryArchiveHead
+{
+    uint32 version = 1;
+    uint64 room_id = 2;
+    uint64 incarnation = 3;
+    string pack_digest = 4;
+    uint32 pack_group = 5;
+    uint64 initial_tick = 6;
+    uint64 archived_through = 7;
+    uint64 record_count = 8;
+    uint64 source_bytes = 9;
+}
