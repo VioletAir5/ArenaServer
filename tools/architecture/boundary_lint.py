@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import defaultdict
+from functools import lru_cache
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -32,6 +33,7 @@ def _owner(path):
     return bits[1] if bits and bits[0] == "services" and len(bits)>1 else (bits[0] if bits else '')
 
 
+@lru_cache(maxsize=128)
 def _cpp(text):
     """Blank comments while preserving source positions and string contents."""
     def replace(match):
@@ -40,6 +42,7 @@ def _cpp(text):
     return CPP_TOKEN.sub(replace, text)
 
 
+@lru_cache(maxsize=128)
 def _cpp_code(text):
     """Mask literals for code-position discovery while retaining exact offsets."""
     return CPP_TOKEN.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), _cpp(text))
@@ -208,6 +211,7 @@ def _cpp_arguments(text):
     return result
 
 
+@lru_cache(maxsize=128)
 def _cpp_function(text, name):
     """Find one actual definition, not a declaration, call or string decoy."""
     code = _cpp_code(text)
@@ -228,6 +232,7 @@ def _compact(text):
     return re.sub(r'\s+', '', _cpp(text))
 
 
+@lru_cache(maxsize=128)
 def _cpp_scope(code, position):
     """Identify the lexical brace scope of a literal registration or consumer."""
     stack = []
@@ -314,50 +319,217 @@ def _strict_room_wire(sources):
             and 'require(message.SerializeToString(&result));returnresult;' in serialized)
 
 
+def _native_worker_mailbox(clean, bodies):
+    '''Prove the current immutable Job handoffs; unknown queue code fails closed.
+
+    Exact expressions bind admission, queues, CPU and completion to one Job.
+    Call discovery masks literals; the frame only permits its const getters.
+    '''
+    code = _cpp_code(clean)
+
+    def calls(body, name):
+        result = []
+        for match in re.finditer(r'\b' + re.escape(name) + r'\s*\(', _cpp_code(body)):
+            end = _balanced_end(body, match.end() - 1, '(', ')')
+            result.append(_compact(body[match.start():end + 1]))
+        return result
+
+    def exact_call(body, name, expected):
+        return calls(body, name) == [_compact(expected)]
+
+    job = re.search(r'\bstruct\s+Job\s*\{', code)
+    if not job:
+        return False
+    end = _balanced_end(clean, job.end() - 1, '{', '}')
+    if _compact(clean[job.end():end]) != (
+            'arena::rpc::Requestrequest;arena::internal_rpc::Contextcontext;'
+            'Server::Completioncompletion;std::shared_ptr<std::atomic<bool>>cancelled;'
+            'boolfinished{false};RoomKeyroom{};std::size_tbytes{0},operations{0};'
+            'std::shared_ptr<Computation>computation;'):
+        return False
+    getters = []
+    for match in re.finditer(r'\bjob\s*(?:->|\.)\s*request\b', code):
+        getter = re.match(r'\s*\.\s*(method|payload|ByteSizeLong|request_id|correlation_id)\s*\(\s*\)', code[match.end():])
+        if not getter:
+            return False
+        getters.append(getter.group(1))
+    if sorted(getters) != sorted(['method'] * 2 + ['payload'] * 3 +
+                                ['ByteSizeLong', 'request_id', 'correlation_id']):
+        return False
+    control = bodies['pumpControl'][0]
+    binding = re.search(r'const\s+auto\s*&\s*method\s*=\s*job\s*->\s*request\s*\.\s*method\s*\(\s*\)\s*;', _cpp_code(control))
+    expected_control = '''
+        while (!busy) {
+            if (queue.empty()) {
+                std::size_t count;
+                { std::lock_guard lock(mutex); count = activeJobs; }
+                if (stopping.load() && !count) journal->stop();
+                return;
+            }
+            auto job = std::move(queue.front()); queue.pop_front(); busy = true;
+            try {
+                if (job->cancelled->load()) { finish(job, arena::rpc::CANCELLED); continue; }
+                if (std::chrono::steady_clock::now() >= job->context.deadline) {
+                    finish(job, arena::rpc::DEADLINE_EXCEEDED); continue;
+                }
+                if (!intent() || !journal->stats().accepting) {
+                    finish(job, arena::rpc::UNAVAILABLE); continue;
+                }
+    '''
+    if not binding or _compact(control[:binding.start()]) != _compact(expected_control):
+        return False
+    admission = bodies['admit'][0]
+    boundary = re.search(r'\{\s*std::lock_guard\s+lock\(mutex\);', _cpp_code(admission))
+    expected_admission = '''
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        auto job = std::make_shared<Job>(Job{std::move(request), std::move(context),
+                                           std::move(completion), cancelled});
+        Status rejected = arena::rpc::OK;
+        if (job->request.method() == "room.execute") {
+            pb::ExecuteRequest request;
+            if (!wire::parseMessage(job->request.payload(), request) || !request.has_base())
+                rejected = arena::rpc::INVALID_ARGUMENT;
+            else {
+                job->room = {request.base().room_id(), request.base().incarnation()};
+                job->operations = static_cast<std::size_t>(request.operations_size());
+                job->bytes = job->request.ByteSizeLong();
+                if (!job->operations || job->operations > config.messageBudget)
+                    rejected = arena::rpc::OVERLOADED;
+            }
+        }
+    '''
+    if not boundary or _compact(admission[:boundary.start()]) != _compact(expected_admission):
+        return False
+    expected_post = '''
+        boost::asio::post(strand, [self = shared_from_this(), job] {
+            try {
+                if (job->operations) {
+                    auto& mailbox = self->mailboxes[job->room];
+                    const bool ready = mailbox.empty() && !self->runningRooms.contains(job->room);
+                    if (ready) self->readyRooms.push_back(job->room);
+                    try { mailbox.push_back(job); }
+                    catch (...) { if (ready) self->readyRooms.pop_back(); throw; }
+                } else self->queue.push_back(job);
+            } catch (...) {
+                if (job->operations) {
+                    const auto found = self->mailboxes.find(job->room);
+                    if (found != self->mailboxes.end() && found->second.empty())
+                        self->mailboxes.erase(found);
+                }
+                self->finish(job, arena::rpc::OVERLOADED, false);
+            }
+            self->pump();
+        })
+    '''
+    if not exact_call(admission, 'boost::asio::post', expected_post):
+        return False
+    pump = bodies['pump'][0]
+    expected_prefix = '''
+        pumpControl(); if (stopping.load()) drainMailboxes();
+        try {
+            while (computations.size() < config.computeThreads && !readyRooms.empty()) {
+                const auto room = readyRooms.front(); readyRooms.pop_front();
+                auto found = mailboxes.find(room);
+                if (found == mailboxes.end() || found->second.empty() || runningRooms.contains(room)) continue;
+                auto job = found->second.front(); found->second.pop_front();
+                try {
+                    if (job->cancelled->load()) throw Rejected{arena::rpc::CANCELLED};
+                    if (stopping.load() || !intent()) throw Rejected{arena::rpc::UNAVAILABLE};
+                    if (std::chrono::steady_clock::now() >= job->context.deadline)
+                        throw Rejected{arena::rpc::DEADLINE_EXCEEDED};
+                    qualify(job); const auto identity = workerId; runningRooms.insert(room);
+                    computations.push_back(job);
+                    try { prepareCompletion(job); }
+                    catch (...) { computations.pop_back(); runningRooms.erase(room); throw; }
+                    { std::lock_guard lock(mutex); ++computing; }
+                    try {
+    '''
+    submit = calls(pump, 'pool->submit')
+    submit_at = re.search(r'\bpool\s*->\s*submit\s*\(', _cpp_code(pump))
+    if not submit_at or _compact(pump[:submit_at.start()]) != _compact(expected_prefix):
+        return False
+    expected_submit = '''
+        pool->submit([job, identity]() mutable {
+            auto cell = job->computation;
+            try { cell->response = compute(job, identity); }
+            catch (const Rejected& error) { cell->response.set_status(error.status); }
+            catch (const std::bad_alloc&) { cell->response.set_status(arena::rpc::OVERLOADED); }
+            catch (...) { cell->response.set_status(arena::rpc::INTERNAL); }
+            job.reset(); cell->ready.store(true, std::memory_order_release);
+            boost::system::error_code ignored; cell->wakeup.cancel(ignored);
+        })
+    '''
+    if submit != [_compact(expected_submit)]:
+        return False
+    if _compact(bodies['prepareCompletion'][0]) != _compact('''
+        auto cell = std::make_shared<Computation>(strand);
+        cell->wakeup.expires_at(std::chrono::steady_clock::time_point::max());
+        cell->wakeup.async_wait([self = shared_from_this(), job](auto) { self->completeComputation(job); });
+        job->computation = std::move(cell);
+    '''):
+        return False
+    completed = bodies['completeComputation'][0]
+    selected = re.search(r'\btry\s*\{', _cpp_code(completed))
+    if not selected:
+        return False
+    end = _balanced_end(completed, selected.end() - 1, '{', '}')
+    if _compact(completed[selected.end():end]) != _compact('''
+        qualify(job);
+        if (job->cancelled->load()) finish(job, arena::rpc::CANCELLED, false);
+        else if (stopping.load()) finish(job, arena::rpc::UNAVAILABLE, false);
+        else if (std::chrono::steady_clock::now() >= job->context.deadline)
+            finish(job, arena::rpc::DEADLINE_EXCEEDED, false);
+        else finish(job, std::move(job->computation->response), false);
+    ''') or len(re.findall(r'\breturn\b', _cpp_code(completed))) != 1:
+        return False
+    if not exact_call(completed, 'qualify', 'qualify(job)'):
+        return False
+    if calls(completed, 'finish') != [_compact(value) for value in (
+            'finish(job, arena::rpc::CANCELLED, false)',
+            'finish(job, arena::rpc::UNAVAILABLE, false)',
+            'finish(job, arena::rpc::DEADLINE_EXCEEDED, false)',
+            'finish(job, std::move(job->computation->response), false)',
+            'finish(job, error.status, false)', 'finish(job, arena::rpc::INTERNAL, false)')]:
+        return False
+    # Neither the control consumer nor the CPU consumer may substitute a Job.
+    if len(re.findall(r'\bjob\s*=(?!=)', code)) != 4:
+        return False
+    return True
+
+
 def _native_worker_dispatch(text, sources):
-    """Prove the finite Room handler->Job->queue->pump->typed handler path."""
+    """Prove the finite control queue and immutable CPU mailbox dispatch."""
     clean, code = _cpp(text), _cpp_code(text)
     aliases = _cpp_aliases(text)
     problem = 'unsupported native shared-handler dispatch or strict codec dataflow'
     if aliases.get('pb') != 'arena::room' or 'wire' in aliases or not _strict_room_wire(sources):
         return {}, problem
     bodies = {name: _cpp_function(clean, name) for name in
-              ('admit', 'pump', 'parse', 'response', 'receipt', 'health')}
+              ('admit', 'pump', 'pumpControl', 'qualify', 'compute', 'prepareCompletion',
+               'completeComputation', 'parse', 'response', 'receipt', 'health')}
     if not all(bodies.values()):
         return {}, problem
-    admission = _compact(bodies['admit'][0])
-    pump = _compact(bodies['pump'][0])
     parsed = _compact(bodies['parse'][0])
     serialized = _compact(bodies['response'][0])
     if (not re.search(r'\btemplate\s*<\s*class\s+Message\s*>\s*Message\s*$', bodies['parse'][1])
             or not parsed.startswith('Messagevalue;autoparsed=wire::parseMessage(job.request.payload(),value);')
             or 'if(!parsed)throwRejected{codecStatus(parsed.error())};' not in parsed
             or not parsed.endswith('returnvalue;')
+            or len(re.findall(r'\breturn\b', _cpp_code(bodies['parse'][0]))) != 1
             or 'r.set_payload(decoded(wire::serializeMessage(message)));' not in serialized
             or not serialized.endswith('returnr;')
-            or 'autojob=std::make_shared<Job>(Job{std::move(request),std::move(context),std::move(completion),cancelled});' not in admission
-            or len(re.findall(r'\brequest\b', _cpp_code(bodies['admit'][0]))) != 1
-            or 'self->queue.push_back(job);' not in admission or 'self->pump();' not in admission
-            or 'autojob=std::move(queue.front());queue.pop_front();' not in pump
-            or len(re.findall(r'job\s*->\s*request\b', code)) != 1):
+            or len(re.findall(r'\breturn\b', _cpp_code(bodies['response'][0]))) != 1
+            or not _native_worker_mailbox(clean, bodies)):
         return {}, problem
     for function, signature in (('parse', 'parse(constJob&job)const'),
-                                ('response', 'response(constJob&job,constMessage&message)const')):
+                                ('response', 'response(constJob&job,constMessage&message)')):
         at = bodies[function][2]
         if _compact(clean[at:clean.find('{', at)]) != signature:
             return {}, problem
-    job = re.search(r'\bstruct\s+Job\s*\{', code)
-    if not job:
-        return {}, problem
-    end = _balanced_end(clean, job.end() - 1, '{', '}')
-    if _compact(clean[job.end():end]) != ('arena::rpc::Requestrequest;'
-            'arena::internal_rpc::Contextcontext;Server::Completioncompletion;'
-            'std::shared_ptr<std::atomic<bool>>cancelled;boolfinished{false};'):
-        return {}, problem
-    binding = re.search(r'const\s+auto\s*&\s*(\w+)\s*=\s*job\s*->\s*request\s*\.\s*method\s*\(\s*\)\s*;', bodies['pump'][0])
+    binding = re.search(r'const\s+auto\s*&\s*(\w+)\s*=\s*job\s*->\s*request\s*\.\s*method\s*\(\s*\)\s*;', bodies['pumpControl'][0])
     if not binding:
         return {}, problem
-    tail = bodies['pump'][0][binding.end():]
+    tail = bodies['pumpControl'][0][binding.end():]
     tail = tail[:tail.find('}')].strip()
     selector = re.escape(binding.group(1))
     branch = re.compile(r'(?:else\s+)?if\s*\(\s*' + selector +
@@ -416,6 +588,22 @@ def _native_worker_dispatch(text, sources):
         if len(requests) != 1 or emitted is None:
             return {}, problem
         result[method] = (_cpp_type(requests[0], aliases), emitted, body[0])
+    compute = bodies['compute'][0]
+    request = re.search(r'\b((?:\w+::)+\w+)\s+request\s*;', _cpp_code(compute))
+    qualified = re.findall(r'\bparse\s*<\s*((?:\w+::)+\w+)\s*>\s*\(\s*\*job\s*\)', _cpp_code(bodies['qualify'][0]))
+    if (not request or qualified != [request.group(1)]
+            or not _compact(compute).startswith(_compact('''
+                pb::ExecuteRequest request;
+                check(bool(wire::parseMessage(job->request.payload(), request)));
+            '''))
+            or len(re.findall(r'\bwire\s*::\s*parseMessage\s*\(', _cpp_code(compute))) != 1
+            or not _compact(compute).endswith('returnresponse(*job,reply);')
+            or len(re.findall(r'\breturn\b', _cpp_code(compute))) != 1):
+        return {}, problem
+    emitted = response_types(compute)
+    if emitted is None:
+        return {}, problem
+    result['room.execute'] = (_cpp_type(request.group(1), aliases), emitted, compute)
     health = bodies['health'][0]
     emitted = response_types(health)
     if emitted is None or 'Jobjob{request,{},{},{}};' not in _compact(health):
@@ -702,7 +890,8 @@ def analyze(root, contract_path=None, policy_path=None):
                 candidate=(PurePosixPath(path).parent/name).as_posix()
                 # Resolve relative ../ paths without requiring the included file
                 # to exist on the host's native path syntax.
-                candidate=Path(root/candidate).resolve().relative_to(root).as_posix() if Path(root/candidate).resolve().is_relative_to(root) else ''
+                resolved_candidate=(root/candidate).resolve()
+                candidate=resolved_candidate.relative_to(root).as_posix() if resolved_candidate.is_relative_to(root) else ''
                 target=candidate if candidate in sources else include_index.get(name)
                 if target:
                     includes.append(dict(source=path,target=target,line=line))
@@ -738,8 +927,9 @@ def analyze(root, contract_path=None, policy_path=None):
             except SyntaxError as error:
                 issue('parse_error',path,error.lineno or 1,str(error))
                 continue
-            docs={id(node.value) for node in ast.walk(tree) if isinstance(node,ast.Expr) and isinstance(node.value,ast.Constant) and isinstance(node.value.value,str)}
-            for node in ast.walk(tree):
+            nodes=list(ast.walk(tree))
+            docs={id(node.value) for node in nodes if isinstance(node,ast.Expr) and isinstance(node.value,ast.Constant) and isinstance(node.value.value,str)}
+            for node in nodes:
                 for module in _module_path(node,path):
                     first=module.split('.')[0]
                     if first in policy['database_driver_modules'] and not is_sql_allowed:

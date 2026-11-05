@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -78,6 +79,21 @@ def main():
           and messages['AuthenticateRequest']['credential_kind'] == ('CredentialKind', 2),
           'nested enum must not hide its enclosing message fields')
     cases.append(dict(name='current_production_sources_and_twenty_two_qualified_rpc_contracts', passed=True))
+    worker_source = (root/'services/room/worker/src/RoomWorker.cpp').read_text()
+    cache_before = module._cpp_function.cache_info()
+    original_compute = module._cpp_function(worker_source, 'compute')
+    check(module._cpp_function(worker_source, 'compute') == original_compute,
+          'an exact source cache hit changed its immutable function evidence')
+    changed_source = worker_source.replace('pb::ExecuteReply reply;', 'pb::AlteredReply reply;', 1)
+    check(len(changed_source) == len(worker_source) and changed_source != worker_source,
+          'lexical cache fixture must change bytes without changing source length')
+    changed_compute = module._cpp_function(changed_source, 'compute')
+    cache_after = module._cpp_function.cache_info()
+    check(changed_compute != original_compute and cache_after.hits > cache_before.hits
+          and cache_after.misses > cache_before.misses and cache_after.maxsize == 128,
+          'bounded lexical cache must miss when the actual source bytes change')
+    cases.append(dict(name='lexical_cache_keeps_exact_source_identity', passed=True,
+                      cache_before=cache_before._asdict(), cache_after=cache_after._asdict()))
 
     def mutation(name, mutate, code):
         with tempfile.TemporaryDirectory(prefix='arena-boundary-') as directory:
@@ -94,8 +110,111 @@ def main():
             codes = {item['code'] for item in result['issues']}
             check(not result['passed'] and code in codes,
                   f'{name}: expected {code}, got {result["issues"]}')
-            cases.append(dict(name=name, passed=True, expected_rejection=code,
+            cases.append(dict(name=name, passed=True, scope='full source analyze', expected_rejection=code,
                               diagnostics=result['issues'], cycles=result['cycles']))
+
+    def room_function_change(tree, function, pattern, replacement):
+        path = tree/'services/room/worker/src/RoomWorker.cpp'
+        value = path.read_text()
+        found = module._cpp_function(module._cpp(value), function)
+        check(found, f'Room function fixture is no longer unique: {function}')
+        brace = value.index('{', found[2])
+        end = module._balanced_end(module._cpp(value), brace, '{', '}')
+        body, count = re.subn(pattern, replacement, value[brace + 1:end], count=1)
+        check(count == 1, f'Room function fixture no longer matches {function}: {pattern}')
+        path.write_text(value[:brace + 1] + body + value[end:])
+
+    def room_shape_mutation(name, mutate, code):
+        # These added unit cases exercise the exact native registration seam;
+        # the existing full-source cases still prove analyze() integration.
+        check(code == 'contract_registration_dynamic', 'wrong Room unit diagnostic category')
+        worker_path = 'services/room/worker/src/RoomWorker.cpp'
+        wire_path = 'services/room/worker/src/RoomWire.cpp'
+        with tempfile.TemporaryDirectory(prefix='arena-room-boundary-') as directory:
+            tree = Path(directory)
+            originals = {path: (root/path).read_text() for path in (worker_path, wire_path)}
+            for path, value in originals.items():
+                text(tree/path, value)
+            mutate(tree)
+            sources = {path: (tree/path).read_text() for path in originals}
+            check(sources[worker_path] != originals[worker_path]
+                  and sources[wire_path] == originals[wire_path]
+                  and module._strict_room_wire(sources),
+                  f'{name}: unit must mutate the actual Worker while retaining the real strict codec')
+            registered, handlers, problems = module._native_registrations(sources[worker_path], sources)
+            check(len(problems) == 7 and all(message ==
+                'unsupported native shared-handler dispatch or strict codec dataflow'
+                for _, message in problems), f'{name}: wrong finite dispatch diagnostics: {problems}')
+            check(set(registered) == {'health.ready'} and set(handlers) == {'health.ready'}
+                  and handlers['health.ready'][2] is None,
+                  f'{name}: unsupported shared path accepted a business method or a typed health reply')
+            cases.append(dict(name=name, passed=True, scope='native registration source unit',
+                              expected_rejection=code, diagnostics=problems,
+                              registered_methods=sorted(registered), typed_health_reply=False))
+
+    room_shape_mutation('native_control_consumer_must_use_the_job_popped_from_its_queue',
+        lambda tree: room_function_change(tree, 'pumpControl',
+            r'auto job = std::move\(queue.front\(\)\);', 'auto job = replacementJob;'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_execute_admission_requires_its_exact_literal_branch',
+        lambda tree: room_function_change(tree, 'admit', '"room.execute"', '"room.stage"'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_execute_admission_cannot_use_a_fake_parser',
+        lambda tree: room_function_change(tree, 'admit',
+            r'wire::parseMessage\(', 'wire::fakeParseMessage('),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_execute_admission_cannot_parse_into_an_unused_output',
+        lambda tree: room_function_change(tree, 'admit',
+            r'job->request.payload\(\),\s*request', 'job->request.payload(), unused'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_control_lane_cannot_succeed_before_its_typed_handler',
+        lambda tree: room_function_change(tree, 'admit',
+            r'else\s*self->queue.push_back\(job\);',
+            'else self->finish(job, arena::rpc::OK, false);'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_mailbox_must_forward_the_admitted_job',
+        lambda tree: room_function_change(tree, 'admit',
+            r'mailbox.push_back\(job\)', 'mailbox.push_back(replacementJob)'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_cpu_dispatch_cannot_substitute_another_job',
+        lambda tree: room_function_change(tree, 'pump',
+            r'compute\(\s*job,\s*identity\s*\)', 'compute(replacementJob, identity)'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_prepared_completion_must_capture_the_dispatched_job',
+        lambda tree: room_function_change(tree, 'prepareCompletion',
+            r'completeComputation\(job\)', 'completeComputation(replacementJob)'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_cpu_parser_cannot_trust_a_helper_name',
+        lambda tree: room_function_change(tree, 'compute',
+            r'wire::parseMessage\(', 'wire::fakeParseMessage('),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_cpu_parser_cannot_fill_an_unused_message',
+        lambda tree: room_function_change(tree, 'compute',
+            r'job->request.payload\(\), request', 'job->request.payload(), unused'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_cpu_parser_cannot_ignore_its_failure',
+        lambda tree: room_function_change(tree, 'compute',
+            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\)\s*\);',
+            '(void)wire::parseMessage(job->request.payload(), request);'),
+        'contract_registration_dynamic')
+    mutation('native_cpu_reply_must_match_the_execute_contract',
+        lambda tree: room_function_change(tree, 'compute',
+            r'pb::ExecuteReply reply;', 'pb::HealthReply reply;'),
+        'contract_response')
+    room_shape_mutation('native_cpu_reply_must_use_the_verified_serializer',
+        lambda tree: room_function_change(tree, 'compute',
+            r'return response\(\*job, reply\);', 'return fakeResponse(*job, reply);'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_completion_cannot_return_another_job_response',
+        lambda tree: room_function_change(tree, 'completeComputation',
+            r'std::move\(job->computation->response\)', 'std::move(replacementJob->computation->response)'),
+        'contract_registration_dynamic')
+    room_shape_mutation('native_admitted_frame_cannot_be_aliased_for_mutation',
+        lambda tree: room_function_change(tree, 'qualify',
+            r'check\(journal->stats\(\).accepting, arena::rpc::UNAVAILABLE\);',
+            'check(journal->stats().accepting, arena::rpc::UNAVAILABLE); auto& mutableFrame = job->request;'),
+        'contract_registration_dynamic')
+
 
     mutation('lobby_includes_room_private_implementation',
         lambda tree: text(tree/'services/lobby/src/Bad.cpp',
@@ -425,6 +544,9 @@ def main():
     report = dict(passed=True, scope='normal source boundary and executable contract acceptance',
         cases=cases, elapsed_seconds=time.monotonic()-started,
         source_inventory=baseline['inventory'], baseline_cycles=baseline['cycles'],
+        coverage=dict(full_source_mutations=sum(c.get('scope') == 'full source analyze' for c in cases),
+                      native_registration_units=sum(c.get('scope') == 'native registration source unit' for c in cases),
+                      full_source_baselines=1, lexical_cache_identity=1),
         baseline_contracts=baseline['contracts'], limitations=baseline['limitations'])
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
