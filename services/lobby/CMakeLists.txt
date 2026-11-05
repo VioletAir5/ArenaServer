@@ -110,3 +110,7 @@ target_compile_options(arena_lobby_replay_store PRIVATE -Wall -Wextra -Wpedantic
 target_link_libraries(arena_lobby_migration PUBLIC arena_lobby_replay_store)
 target_sources(arena_lobby_replay PRIVATE src/ReplayArchiveView.cpp)
 target_link_libraries(arena_lobby_replay PUBLIC arena_lobby_replay_store)
+add_library(arena_lobby_replay_archiver src/ReplayArchiver.cpp)
+target_link_libraries(arena_lobby_replay_archiver PUBLIC arena_lobby_authority arena_lobby_replay_store)
+target_compile_options(arena_lobby_replay_archiver PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)

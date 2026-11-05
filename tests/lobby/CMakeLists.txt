@@ -110,10 +110,10 @@ if(ARENA_ENABLE_POSTGRES_TESTS)
 endif()
 
 add_executable(arena_lobby_authority_tests LobbyAuthorityTest.cpp)
-target_link_libraries(arena_lobby_authority_tests PRIVATE arena_lobby_authority arena_room_runtime arena_room_wire GTest::gtest_main)
+target_link_libraries(arena_lobby_authority_tests PRIVATE arena_lobby_authority arena_lobby_replay_archiver arena_room_runtime arena_room_wire GTest::gtest_main)
 target_compile_options(arena_lobby_authority_tests PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
-target_link_options(arena_lobby_authority_tests PRIVATE -Wl,--wrap=fdatasync
+target_link_options(arena_lobby_authority_tests PRIVATE -Wl,--wrap=fdatasync -Wl,--wrap=pread
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_lobby_authority_tests)
 

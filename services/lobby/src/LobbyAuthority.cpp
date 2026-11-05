@@ -1071,9 +1071,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     State(boost::asio::any_io_executor executor, Config configured)
         : owner(boost::asio::make_strand(executor))
         , config(std::move(configured))
-        , migration(config.directoryLimits, config.bootId)
+        , migration(
+              config.directoryLimits,
+              config.bootId,
+              config.archiveStore.get()
+          )
         , tickTimer(owner)
         , closeTimer(owner)
+        , recoveryTailTimer(owner)
     {
     }
 
@@ -1967,7 +1972,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 else
                     std::visit(
                         [&](const auto& value)
-                        { changed = changed || value.room == id; },
+                        {
+                            using T = std::decay_t<decltype(value)>;
+                            if constexpr (!std::is_same_v<
+                                              T,
+                                              RoomArchivePublish>)
+                                changed = changed || value.room == id;
+                        },
                         change
                     );
             }
@@ -3090,7 +3101,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
 
     void validateReplays(
         const AtomicJournal::Snapshot& durable,
-        const Snapshot& current
+        const Snapshot& current,
+        const std::vector<ReplayArchiveTail>* validated = nullptr
     )
     {
         for (const auto& [key, value] : durable.values)
@@ -3131,15 +3143,21 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             config.journal.maxStateBytes,
             multiply(config.journal.maxKeys, authorityCodecMaxItems)
         );
-        auto archives = inspectReplayArchives(
-            durable,
-            limits,
-            config.journal.maxKeys
-        );
-        if (!archives)
-            throw std::invalid_argument(
-                "committed replay archive is invalid"
+        std::optional<std::vector<ReplayArchiveTail>> local;
+        if (!validated)
+        {
+            auto archives = inspectReplayArchives(
+                durable,
+                limits,
+                config.journal.maxKeys
             );
+            if (!archives)
+                throw std::invalid_argument(
+                    "committed replay archive is invalid"
+                );
+            local.emplace(std::move(*archives));
+            validated = &*local;
+        }
         using Identity = std::pair<std::uint64_t, std::uint64_t>;
         std::map<Identity, const service::room::Snapshot*> actors;
         for (const auto& actor : current.core.rooms.actors)
@@ -3148,7 +3166,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 &actor
             );
         std::set<Identity> histories;
-        for (const auto& archive : *archives)
+        for (const auto& archive : *validated)
         {
             if (archive.incarnation >
                 current.meta.incarnation_high_water())
@@ -3183,6 +3201,290 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     "history"
                 );
         }
+    }
+    struct Recovery
+    {
+        using Reader = ReplayArchiveViewReader;
+        static_assert(std::is_nothrow_move_constructible_v<
+                      Reader::ViewResult>);
+        static_assert(std::is_nothrow_move_constructible_v<
+                      Reader::InspectResult>);
+        /// Only the owner changes stage and notification admission.
+        /// Store callback writes one result, publishes ready, then
+        /// only cancels wake.
+        bool inspecting{false}, waiting{false}, rejected{false};
+        /// Release/acquire publication from the Store callback to the
+        /// owner.
+        std::atomic<bool> ready{false};
+        /// First-stage chain proof, consumed only after producer
+        /// delivery ends.
+        std::optional<Reader::ViewResult> viewResult;
+        /// Structural ordered history tails, without evaluating room
+        /// physics.
+        std::optional<Reader::InspectResult> inspectResult;
+        /// Private read capability matching exactly the startup head
+        /// set.
+        std::shared_ptr<const ReplayArchiveView> view;
+        /// Exact retained source and unexposed candidate through
+        /// physical drain.
+        std::shared_ptr<const AtomicJournal::Snapshot> durable;
+        std::shared_ptr<Snapshot> snapshot;
+        /// Concrete consumer borrows the Store retained by immutable
+        /// Config.
+        std::shared_ptr<Reader> reader;
+        /// Prepared before admission; reused only after the callback
+        /// returns.
+        boost::asio::steady_timer wake;
+        Recovery(
+            boost::asio::any_io_executor owner,
+            std::shared_ptr<const AtomicJournal::Snapshot> source,
+            std::shared_ptr<Snapshot> candidate,
+            std::shared_ptr<Reader> consumer
+        )
+            : durable(std::move(source))
+            , snapshot(std::move(candidate))
+            , reader(std::move(consumer))
+            , wake(owner)
+        {
+        }
+    };
+    /** @brief Publishes a completely validated startup candidate on
+     * its owner. */
+    void publishRecovered(std::shared_ptr<Snapshot> snapshot)
+    {
+        if (stopping.load())
+        {
+            close();
+            return;
+        }
+        armTick();
+        published.store(
+            std::move(snapshot),
+            std::memory_order_release
+        );
+        {
+            std::lock_guard lock(mutex);
+            counts.initialized = true;
+            counts.ready = !stopping.load();
+        }
+        if (stopping.load())
+            close();
+        else
+            pump();
+    }
+    /** @brief Prepares an owner notification or an independent
+     * delivery-tail poll. */
+    void armRecovery(
+        const std::shared_ptr<Recovery>& job, bool tail = false
+    )
+    {
+        auto& timer = tail ? recoveryTailTimer : job->wake;
+        if (tail)
+            timer.expires_after(std::chrono::milliseconds(5));
+        else
+            timer.expires_at(
+                std::chrono::steady_clock::time_point::max()
+            );
+        timer.async_wait(
+            [self = shared_from_this(), job](auto error)
+            {
+                job->waiting = false;
+                if (self->recovery != job)
+                    return;
+                if (error &&
+                    error != boost::asio::error::operation_aborted)
+                {
+                    self->fail();
+                    return;
+                }
+                self->advanceRecovery(job);
+            }
+        );
+        job->waiting = true;
+    }
+    /** @brief Registers notification before admitting one concrete
+     * Reader stage. */
+    void launchRecovery(const std::shared_ptr<Recovery>& job)
+    {
+        job->ready.store(false, std::memory_order_relaxed);
+        job->rejected = false;
+        if (!job->inspecting)
+        {
+            Recovery::Reader::ViewCompletion completed =
+                [job](auto result) noexcept
+            {
+                job->viewResult.emplace(std::move(result));
+                job->ready.store(true, std::memory_order_release);
+                boost::system::error_code ignored;
+                job->wake.cancel(ignored);
+            };
+            armRecovery(job);
+            try
+            {
+                job->rejected = !job->reader->validate(
+                    *job->durable,
+                    std::move(completed)
+                );
+            }
+            catch (...)
+            {
+                job->rejected = true;
+            }
+        }
+        else
+        {
+            auto limits = config.archiveReplayLimits;
+            limits.maxSnapshotKeys = config.journal.maxKeys;
+            limits.perFile.maxMembers = std::min(
+                limits.perFile.maxMembers,
+                static_cast<std::uint64_t>(
+                    config.rooms.actor.maxMembers
+                )
+            );
+            limits.perFile.maxInputsPerTick = std::min(
+                limits.perFile.maxInputsPerTick,
+                static_cast<std::uint64_t>(
+                    config.rooms.actor.maxInputsPerTick
+                )
+            );
+            limits.perFile.maxHistoryTicks = std::min(
+                limits.perFile.maxHistoryTicks,
+                static_cast<std::uint64_t>(
+                    config.rooms.actor.historyTicks
+                )
+            );
+            Recovery::Reader::InspectCompletion completed =
+                [job](auto result) noexcept
+            {
+                job->inspectResult.emplace(std::move(result));
+                job->ready.store(true, std::memory_order_release);
+                boost::system::error_code ignored;
+                job->wake.cancel(ignored);
+            };
+            armRecovery(job);
+            try
+            {
+                job->rejected = !job->reader->inspect(
+                    job->durable,
+                    job->view,
+                    limits,
+                    std::move(completed)
+                );
+            }
+            catch (...)
+            {
+                job->rejected = true;
+            }
+        }
+        if (job->rejected)
+        {
+            job->ready.store(true, std::memory_order_release);
+            boost::system::error_code ignored;
+            job->wake.cancel(ignored);
+        }
+    }
+    /** @brief Consumes one signaled stage after its real producer
+     * delivery drains. */
+    void advanceRecovery(const std::shared_ptr<Recovery>& job
+    ) noexcept
+    {
+        try
+        {
+            if (!job->ready.load(std::memory_order_acquire))
+                throw std::invalid_argument(
+                    "unexpected archive recovery notification"
+                );
+            // A different io_context thread may deliver this wake
+            // before the Reader callback and Store delivery tail have
+            // returned. No new operation may race the Reader's
+            // still-busy completion boundary.
+            const auto storage = config.archiveStore->stats();
+            if (job->reader->stats().pending || storage.pending)
+            {
+                armRecovery(job, true);
+                return;
+            }
+            if (stopping.load())
+            {
+                close();
+                return;
+            }
+            if (!storage.accepting || storage.poisoned ||
+                storage.writerStopped)
+                throw std::invalid_argument(
+                    "archive Store closed during startup"
+                );
+            if (job->rejected)
+                throw std::invalid_argument(
+                    "archive recovery admission rejected"
+                );
+            if (!job->inspecting)
+            {
+                if (!job->viewResult || !*job->viewResult)
+                    throw std::invalid_argument(
+                        "archive chain recovery failed"
+                    );
+                job->view = std::move(**job->viewResult);
+                job->viewResult.reset();
+                job->inspecting = true;
+                launchRecovery(job);
+                return;
+            }
+            if (!job->inspectResult || !*job->inspectResult)
+                throw std::invalid_argument(
+                    "archive replay recovery failed"
+                );
+            validateReplays(
+                *job->durable,
+                *job->snapshot,
+                &**job->inspectResult
+            );
+            auto candidate = std::move(job->snapshot);
+            job->durable.reset();
+            recovery.reset();
+            publishRecovered(std::move(candidate));
+        }
+        catch (...)
+        {
+            fail();
+        }
+    }
+    /** @brief Retains exact startup source and unexposed state across
+     * both reads. */
+    void recoverArchives(
+        std::shared_ptr<const AtomicJournal::Snapshot> durable,
+        std::shared_ptr<Snapshot> snapshot
+    )
+    {
+        if (!config.archiveStore)
+            throw std::invalid_argument(
+                "archive Store required for startup"
+            );
+        auto consumer = std::make_shared<ReplayArchiveViewReader>(
+            *config.archiveStore,
+            config.archiveViewLimits
+        );
+        auto job = std::make_shared<Recovery>(
+            owner,
+            std::move(durable),
+            std::move(snapshot),
+            std::move(consumer)
+        );
+        recovery = job;
+        launchRecovery(job);
+    }
+    /** @brief Releases recovery only after its prepared wait and
+     * Store loans drain. */
+    bool recoveryDrained() noexcept
+    {
+        if (!recovery)
+            return true;
+        recovery->reader->stop();
+        if (recovery->waiting || recovery->reader->stats().pending ||
+            config.archiveStore->stats().pending)
+            return false;
+        recovery.reset();
+        return true;
     }
     void bootstrap()
     {
@@ -3271,25 +3573,24 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     "authority metadata or boot identity mismatch"
                 );
             auto validated = working(snapshot);
+            const auto first = durable->values.lower_bound(
+                "room-directory/archive/"
+            );
+            const bool heads = first != durable->values.end() &&
+                               first->first.starts_with(
+                                   "room-directory/archive/"
+                               );
+            if (heads)
+            {
+                validated.reset();
+                domain.reset();
+                recoverArchives(durable, std::move(snapshot));
+                return;
+            }
             validateReplays(*durable, *snapshot);
             validated.reset();
-            domain.reset(
-            ); // Recovery validation precedes immutable publication.
-            if (!stopping.load())
-                armTick();
-            published.store(
-                std::move(snapshot),
-                std::memory_order_release
-            );
-            {
-                std::lock_guard lock(mutex);
-                counts.initialized = true;
-                counts.ready = !stopping.load();
-            }
-            if (stopping.load())
-                close();
-            else
-                pump();
+            domain.reset();
+            publishRecovered(std::move(snapshot));
         }
         catch (...)
         {
@@ -3332,6 +3633,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         }
         boost::system::error_code ignored;
         tickTimer.cancel(ignored);
+        recoveryDrained();
         if (!store)
         {
             std::lock_guard lock(mutex);
@@ -3343,7 +3645,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     }
     void pollClosed() noexcept
     {
-        if (store->stats().closed)
+        const bool recovered = recoveryDrained();
+        if (store->stats().closed && recovered)
         {
             std::lock_guard lock(mutex);
             counts.stopped = true;
@@ -3372,6 +3675,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     boost::asio::strand<boost::asio::any_io_executor> owner;
     const Config config;
     RoomMigration migration;
+    /// Owner owns recovery and its prepared notification; callback
+    /// retains only Recovery. Config keeps the shared Store wrapper
+    /// alive throughout.
+    std::shared_ptr<Recovery> recovery;
     /// Owner-local round robin prevents one bounded cutoff batch
     /// starving later rooms.
     std::optional<RoomIdentity> cutoffAfter;
@@ -3396,6 +3703,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     std::atomic<bool> stopping{false}, tickRequested{false};
     bool writing{false}, wakeQueued{false}, lastWasTick{false};
     boost::asio::steady_timer tickTimer, closeTimer;
+    /// Only the owner rearms this timer; it never races Store
+    /// cancel(wake).
+    boost::asio::steady_timer recoveryTailTimer;
 };
 
 LobbyAuthority::LobbyAuthority(
@@ -3607,6 +3917,25 @@ void LobbyAuthority::stop() noexcept
         if (state->store)
             state->store->stop();
     }
+}
+std::expected<RoomMigration::ArchiveSelection, RoomDirectoryError>
+LobbyAuthority::selectArchives(
+    RoomMigration::ArchiveBudget budget,
+    std::optional<RoomIdentity> after
+) const
+{
+    const auto state = m_state;
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->counts.ready || state->counts.failed ||
+            state->stopping.load())
+            return std::unexpected(RoomDirectoryError::NotDurable);
+    }
+    auto source = state->published.load(std::memory_order_acquire);
+    if (!source || !source->directory)
+        return std::unexpected(RoomDirectoryError::NotDurable);
+    return state->migration
+        .selectArchives(*source->directory, budget, after);
 }
 LobbyAuthority::Stats LobbyAuthority::stats() const noexcept
 {
