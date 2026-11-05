@@ -529,7 +529,8 @@ class Acceptance(ServiceStack):
                 'committed Lobby metrics disagree with four acknowledged matches')
         directory = self.cluster.root/'exported-replays'
         exported = subprocess.run([str(self.args.replay_export), '--state-dir',
-            str(self.cluster.root/'lobby-state'), '--output-dir', str(directory)],
+            str(self.cluster.root/'lobby-state'), '--archive-dir',
+            str(self.cluster.root/'lobby-state'/'archives'), '--output-dir', str(directory)],
             cwd=self.args.repository_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, timeout=10)
         require(exported.returncode == 0, 'offline durable replay export failed: '+exported.stdout[-1000:])
