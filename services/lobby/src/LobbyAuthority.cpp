@@ -1666,6 +1666,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             found->second.pending = admitted;
         }
         std::uint64_t applied = 0, maximumLag = 0, lastDue = 0;
+        std::uint64_t observationFailures = 0;
         for (auto& [id, cell] : schedules)
         {
             const auto* route = batch.snapshot->directory->find(id);
@@ -1694,7 +1695,32 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     .count()
             );
             ++applied;
-            cell.pending.reset();
+            if (config.onAutoAck && cell.firstDue)
+            {
+                const AutoAckObservation observation{
+                    id,
+                    cell.pending->ordinal,
+                    *cell.firstDue,
+                    cell.pending->due,
+                    acknowledged};
+                cell.pending.reset();
+                try
+                {
+                    config.onAutoAck(observation);
+                }
+                catch (...)
+                {
+                    // Observation cannot undo an already published
+                    // ACK.
+                    ++observationFailures;
+                }
+            }
+            else
+            {
+                if (config.onAutoAck)
+                    ++observationFailures;
+                cell.pending.reset();
+            }
         }
         if (batch.cutoffAfter)
             cutoffAfter = batch.cutoffAfter;
@@ -1709,6 +1735,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             return false;
         counts.autoAdmitted += batch.scheduled.size();
         counts.autoApplied += applied;
+        const auto observationRoom = UINT64_MAX -
+                                     counts
+                                         .autoAckObservationFailures;
+        counts.autoAckObservationFailures += std::min(
+            observationRoom,
+            observationFailures
+        );
         counts.pendingAutoDebt = counts.autoDue - counts.autoApplied;
         counts.maxAutoAckLagNanos = std::max(
             counts.maxAutoAckLagNanos,

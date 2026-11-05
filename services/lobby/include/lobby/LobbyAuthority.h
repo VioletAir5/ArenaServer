@@ -44,6 +44,29 @@ public:
     using Capture = std::function<void(Reply)>;
     using Cancellation = std::function<void()>;
 
+    /** @brief Borrows one current-instance automatic canonical ACK.
+     * The event is valid only during the observer call. After a real
+     * warmup ACK, (Authority instance, room, firstDue) identifies the
+     * measured schedule generation. It does not distinguish every
+     * reconstruction before that first ACK.
+     */
+    struct AutoAckObservation
+    {
+        /// Exact durable room incarnation.
+        RoomIdentity room;
+        /// Original automatic ordinal, independent of manual logical
+        /// ticks.
+        std::uint64_t ordinal;
+        /// Existing absolute origin of this room's automatic
+        /// schedule.
+        Clock::time_point firstDue;
+        /// Original steady due of the acknowledged automatic cutoff.
+        Clock::time_point due;
+        /// Real steady time after canonical WAL proof and
+        /// publication.
+        Clock::time_point acknowledged;
+    };
+
     struct Config
     {
         /// Exclusive local journal; opening/recovery precedes
@@ -92,6 +115,14 @@ public:
         /// Post-commit nonblocking revocation notification;
         /// exceptions are isolated.
         std::function<void(SessionBinding)> onRevoked;
+        /// Optional nonblocking ACK observer, empty by default. Runs
+        /// on the owner outside the Stats mutex and must not
+        /// allocate, perform I/O, wait, or recursively drive the
+        /// owner. The stack event cannot escape. The published
+        /// snapshot is current; same-batch aggregate Stats may still
+        /// be old. Exceptions invalidate observation without undoing
+        /// ACKs.
+        std::function<void(const AutoAckObservation&)> onAutoAck;
     };
     struct Snapshot
     {
@@ -219,6 +250,10 @@ public:
         std::size_t pending{0}, roomPending{0};
         std::uint64_t committed{0}, rejected{0}, cancelled{0},
             callbackFailures{0};
+        /// Observer exceptions or missing schedule origin. Saturates
+        /// without wrapping; any nonzero value invalidates an
+        /// observed benchmark.
+        std::uint64_t autoAckObservationFailures{0};
         /// Automatic steady-clock due in this process generation.
         /// Admitted counts ingress WAL ACK; applied counts canonical
         /// RoomApply WAL ACK. Unapplied due remains debt on shutdown.

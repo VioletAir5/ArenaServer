@@ -12,9 +12,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -28,6 +30,7 @@
 #include <boost/crc.hpp>
 #include <gtest/gtest.h>
 
+#include "lobby/AckLatencyHistogram.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
 #include "lobby/ReplayArchiver.h"
@@ -254,6 +257,48 @@ std::set<std::string> lastWalKeys(const std::filesystem::path& path)
     }
     return keys;
 }
+
+struct AutoAckCapture
+{
+    Authority* owner{nullptr};
+    std::array<Authority::AutoAckObservation, 4> observations{};
+    std::array<std::uint64_t, 4> revisions{}, logical{}, counters{};
+    AckLatencyHistogram histogram;
+    std::size_t count{0};
+    bool invalid{false};
+
+    void observe(const Authority::AutoAckObservation& observation)
+    {
+        if (!owner || count == observations.size())
+        {
+            invalid = true;
+            return;
+        }
+        const auto committed = owner->snapshot();
+        const auto stats = owner->stats();
+        const auto image = committed->roomImages.find(observation.room
+        );
+        if (image == committed->roomImages.end())
+        {
+            invalid = true;
+            return;
+        }
+        observations[count] = observation;
+        revisions[count] = committed->revision;
+        logical[count] = image->second->logicalCutoff;
+        counters[count] = stats.autoApplied;
+        if (observation.acknowledged < observation.due)
+            histogram.recordInvalidLag();
+        else
+            histogram.recordLagNanos(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    observation.acknowledged - observation.due
+                )
+                    .count()
+            ));
+        ++count;
+    }
+};
 
 struct Pending
 {
@@ -867,7 +912,7 @@ protected:
             }
         );
     }
-    Pending applyAcceptedCutoff(RoomIdentity id)
+    RoomApply prepareAcceptedCutoff(RoomIdentity id)
     {
         const auto base = authority->snapshot();
         const auto* route = base->directory->find(id);
@@ -936,22 +981,22 @@ protected:
                 proposal->replay->tick,
                 std::move(*encoded)};
         }
+        return {
+            id,
+            route->owner,
+            route->ownerEpoch,
+            value,
+            replies,
+            replay};
+    }
+    Pending applyAcceptedCutoff(RoomIdentity id)
+    {
         return submit(
-            [id,
-             owner = route->owner,
-             epoch = route->ownerEpoch,
-             value,
-             replies,
-             replay](auto& work, auto capture)
+            [applied = prepareAcceptedCutoff(id
+             )](auto& work, auto capture)
             {
-                work.roomChanges.push_back(RoomApply{
-                    id,
-                    owner,
-                    epoch,
-                    value,
-                    replies,
-                    replay});
-                capture(pong(value.checksum));
+                work.roomChanges.push_back(applied);
+                capture(pong(applied.image.checksum));
             }
         );
     }
@@ -3814,4 +3859,301 @@ TEST_F(
     EXPECT_EQ(archives->stats().written, 1);
     EXPECT_FALSE(archiver->stats().failed);
     closeArchiver();
+}
+
+TEST(AckLatencyHistogramTest, EveryFiniteBoundaryIsRightClosed)
+{
+    static_assert(sizeof(AckLatencyHistogram) == 992);
+    static_assert(sizeof(Authority::AutoAckObservation) == 48);
+    for (std::size_t index = 0;
+         index < AckLatencyHistogram::bucketCount;
+         ++index)
+    {
+        const auto upper = *AckLatencyHistogram::upperBoundNanos(index
+        );
+        EXPECT_EQ(AckLatencyHistogram::bucketIndex(upper), index);
+        if (index + 1 < AckLatencyHistogram::bucketCount)
+            EXPECT_EQ(
+                AckLatencyHistogram::bucketIndex(upper + 1),
+                index + 1
+            );
+        else
+            EXPECT_FALSE(AckLatencyHistogram::bucketIndex(upper + 1));
+    }
+    EXPECT_EQ(AckLatencyHistogram::bucketIndex(0), 0);
+    EXPECT_FALSE(AckLatencyHistogram::upperBoundNanos(116));
+    AckLatencyHistogram histogram;
+    for (auto lag :
+         {0ULL, 100'000ULL, 100'001ULL, 10'000'000ULL, 10'000'001ULL})
+        histogram.recordLagNanos(lag);
+    EXPECT_EQ(histogram.buckets[0], 2);
+    EXPECT_EQ(histogram.buckets[1], 1);
+    EXPECT_EQ(histogram.buckets[99], 1);
+    EXPECT_EQ(histogram.buckets[100], 1);
+    EXPECT_EQ(histogram.over10ms, 1);
+    EXPECT_EQ(histogram.sampleCount, 5);
+    EXPECT_EQ(histogram.totalAckCount, 5);
+    EXPECT_EQ(histogram.totalLagNanos, 20'200'002);
+}
+
+TEST(
+    AckLatencyHistogramTest,
+    OverflowRemainsCountedAndInvalidatesPercentile
+)
+{
+    AckLatencyHistogram histogram;
+    histogram.recordLagNanos(AckLatencyHistogram::finiteMaxNanos);
+    histogram.recordLagNanos(AckLatencyHistogram::finiteMaxNanos + 1);
+    EXPECT_EQ(histogram.buckets.back(), 1);
+    EXPECT_EQ(histogram.sampleCount, 2);
+    EXPECT_EQ(histogram.totalAckCount, 2);
+    EXPECT_EQ(histogram.over10ms, 2);
+    EXPECT_EQ(histogram.overflow, 1);
+    EXPECT_EQ(
+        std::accumulate(
+            histogram.buckets.begin(),
+            histogram.buckets.end(),
+            std::uint64_t{0}
+        ) + histogram.overflow,
+        histogram.sampleCount
+    );
+    EXPECT_FALSE(histogram.p99UpperBoundNanos());
+}
+
+TEST(AckLatencyHistogramTest, MissingAndInvalidNeverBecomeFastSamples)
+{
+    AckLatencyHistogram histogram;
+    histogram.recordLagNanos(0);
+    histogram.recordMissingDue();
+    histogram.recordInvalidLag();
+    EXPECT_EQ(histogram.totalAckCount, 3);
+    EXPECT_EQ(histogram.sampleCount, 1);
+    EXPECT_EQ(histogram.missingDue, 1);
+    EXPECT_EQ(histogram.invalidLag, 1);
+    EXPECT_EQ(histogram.buckets.front(), 1);
+    EXPECT_EQ(
+        histogram.totalAckCount,
+        histogram.sampleCount + histogram.missingDue +
+            histogram.invalidLag
+    );
+    EXPECT_FALSE(histogram.p99UpperBoundNanos());
+}
+
+TEST(AckLatencyHistogramTest, SaturatingCountersNeverWrap)
+{
+    AckLatencyHistogram histogram;
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    histogram.buckets.front() = max;
+    histogram.totalAckCount = max;
+    histogram.sampleCount = max;
+    histogram.over10ms = max;
+    histogram.overflow = max;
+    histogram.totalLagNanos = max;
+    histogram.missingDue = max;
+    histogram.invalidLag = max;
+    histogram.recordLagNanos(1);
+    histogram.recordLagNanos(AckLatencyHistogram::finiteMaxNanos + 1);
+    histogram.recordMissingDue();
+    histogram.recordInvalidLag();
+    EXPECT_EQ(histogram.saturationMask, 255);
+    EXPECT_EQ(histogram.totalAckCount, max);
+    EXPECT_EQ(histogram.sampleCount, max);
+    EXPECT_EQ(histogram.totalLagNanos, max);
+    EXPECT_EQ(histogram.buckets.front(), max);
+    EXPECT_FALSE(histogram.p99UpperBoundNanos());
+}
+
+TEST(AckLatencyHistogramTest, ExactP99RankReturnsOnlyAnUpperBound)
+{
+    AckLatencyHistogram single;
+    EXPECT_FALSE(single.p99UpperBoundNanos());
+    single.recordLagNanos(0);
+    EXPECT_EQ(single.p99UpperBoundNanos(), 100'000);
+    for (const std::uint64_t count : {99, 100, 101})
+    {
+        AckLatencyHistogram histogram;
+        for (std::uint64_t index = 1; index < count; ++index)
+            histogram.recordLagNanos(10'000'000);
+        histogram.recordLagNanos(10'000'001);
+        EXPECT_EQ(
+            histogram.p99UpperBoundNanos(),
+            count == 99 ? 20'000'000 : 10'000'000
+        );
+    }
+    AckLatencyHistogram inconsistent;
+    inconsistent.recordLagNanos(1);
+    ++inconsistent.buckets.front();
+    EXPECT_FALSE(inconsistent.p99UpperBoundNanos());
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    AutoAckObserverCountsEveryRoomOnlyAfterTheSharedWalAck
+)
+{
+    auto capture = std::make_shared<AutoAckCapture>();
+    config.onAutoAck = [capture](const auto& observation)
+    { capture->observe(observation); };
+    open();
+    capture->owner = authority.get();
+    const std::array ids{manual(55), manual(56)};
+    close();
+    config.autoTicks = true;
+    milliseconds = 777;
+    open();
+    capture->owner = authority.get();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto saved = authority->snapshot();
+            const auto stats = authority->stats();
+            return stats.autoAdmitted == 2 && !stats.writeInFlight &&
+                   saved->directory->find(ids[0])->admittedTick ==
+                       1 &&
+                   saved->directory->find(ids[1])->admittedTick == 1;
+        }
+    ));
+    const auto before = authority->snapshot();
+    {
+        std::lock_guard lock(syncMutex);
+        releaseSync = false;
+        syncHeld = false;
+        holdNextSync = true;
+    }
+    const std::array applies{
+        prepareAcceptedCutoff(ids[0]),
+        prepareAcceptedCutoff(ids[1])};
+    auto pending = submit(
+        [applies](auto& work, auto complete)
+        {
+            for (const auto& apply : applies)
+                work.roomChanges.push_back(apply);
+            complete(pong());
+        }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(capture->count, 0);
+    EXPECT_EQ(capture->histogram.totalAckCount, 0);
+    EXPECT_EQ(authority->stats().autoApplied, 0);
+    EXPECT_EQ(authority->snapshot(), before);
+    unblockSync();
+    const auto ack = await(pending);
+    ASSERT_TRUE(ack);
+    ASSERT_EQ(ack->committed->revision, before->revision + 1);
+    ASSERT_EQ(capture->count, 2);
+    EXPECT_FALSE(capture->invalid);
+    EXPECT_EQ(capture->histogram.totalAckCount, 2);
+    EXPECT_EQ(capture->histogram.sampleCount, 2);
+    EXPECT_EQ(capture->histogram.missingDue, 0);
+    EXPECT_EQ(capture->histogram.invalidLag, 0);
+    EXPECT_EQ(capture->histogram.saturationMask, 0);
+    EXPECT_EQ(
+        capture->observations[0].acknowledged,
+        capture->observations[1].acknowledged
+    );
+    for (std::size_t index = 0; index < ids.size(); ++index)
+    {
+        const auto& observation = capture->observations[index];
+        EXPECT_EQ(observation.room, ids[index]);
+        EXPECT_EQ(observation.ordinal, 1);
+        EXPECT_EQ(observation.due, observation.firstDue);
+        EXPECT_GE(observation.acknowledged, observation.due);
+        EXPECT_EQ(
+            capture->revisions[index],
+            ack->committed->revision
+        );
+        EXPECT_EQ(capture->logical[index], 1);
+        EXPECT_LE(capture->counters[index], 2);
+        EXPECT_EQ(
+            ack->committed->roomImages.at(ids[index])->logicalCutoff,
+            1
+        );
+    }
+    EXPECT_EQ(authority->stats().autoApplied, 2);
+    EXPECT_EQ(authority->stats().autoAckObservationFailures, 0);
+    call([](auto&, auto complete) { complete(pong()); });
+    EXPECT_EQ(capture->count, 2);
+    authority->stop();
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_EQ(
+        authority->stats().autoApplied,
+        capture->histogram.totalAckCount
+    );
+    EXPECT_TRUE(authority->stats().journal.closed);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    ThrowingAutoAckObserverDoesNotUndoTheBusinessAck
+)
+{
+    auto capture = std::make_shared<AutoAckCapture>();
+    config.onAutoAck = [capture](const auto& observation)
+    {
+        capture->observe(observation);
+        throw std::runtime_error("observer failure");
+    };
+    open();
+    capture->owner = authority.get();
+    const auto id = manual();
+    close();
+    config.autoTicks = true;
+    open();
+    capture->owner = authority.get();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->snapshot()
+                       ->directory->find(id)
+                       ->admittedTick == 1;
+        }
+    ));
+    auto applied = applyAcceptedCutoff(id);
+    const auto ack = await(applied);
+    ASSERT_TRUE(ack);
+    EXPECT_EQ(ack->committed->roomImages.at(id)->logicalCutoff, 1);
+    EXPECT_EQ(authority->stats().autoApplied, 1);
+    EXPECT_EQ(authority->stats().autoAckObservationFailures, 1);
+    EXPECT_EQ(authority->stats().callbackFailures, 0);
+    EXPECT_FALSE(authority->stats().failed);
+    EXPECT_EQ(capture->count, 1);
+    EXPECT_EQ(capture->histogram.totalAckCount, 1);
+    call([](auto&, auto complete) { complete(pong()); });
+    EXPECT_EQ(capture->count, 1);
+    authority->stop();
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_EQ(authority->stats().autoAckObservationFailures, 1);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    ManualCutoffNeverFabricatesAnAutomaticAckSample
+)
+{
+    auto capture = std::make_shared<AutoAckCapture>();
+    config.onAutoAck = [capture](const auto& observation)
+    { capture->observe(observation); };
+    open();
+    capture->owner = authority.get();
+    const auto id = manual();
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->snapshot()
+                       ->directory->find(id)
+                       ->admittedTick == 1;
+        }
+    ));
+    auto applied = applyAcceptedCutoff(id);
+    const auto ack = await(applied);
+    ASSERT_TRUE(ack);
+    EXPECT_EQ(ack->committed->roomImages.at(id)->logicalCutoff, 1);
+    EXPECT_EQ(authority->stats().autoDue, 0);
+    EXPECT_EQ(authority->stats().autoAdmitted, 0);
+    EXPECT_EQ(authority->stats().autoApplied, 0);
+    EXPECT_EQ(authority->stats().autoAckObservationFailures, 0);
+    EXPECT_EQ(capture->count, 0);
+    EXPECT_EQ(capture->histogram.totalAckCount, 0);
+    EXPECT_FALSE(capture->histogram.p99UpperBoundNanos());
 }
