@@ -74,9 +74,26 @@ public:
     };
     struct Snapshot
     {
+    private:
+        struct DomainBacking;
+        friend struct State;
+        explicit Snapshot(std::shared_ptr<const DomainBacking>);
+        /// Declared before the public references that borrow this
+        /// owner.
+        std::shared_ptr<const DomainBacking> m_domain;
+
+    public:
+        Snapshot(const Snapshot&);
+        Snapshot(Snapshot&&) noexcept;
+        Snapshot& operator=(const Snapshot&) = delete;
+        Snapshot& operator=(Snapshot&&) = delete;
         std::uint64_t revision{0};
-        CoreCheckpoint core;
-        arena::lobby_meta::Metadata meta;
+        /// Exact validated domain values shared by room-only
+        /// publications.
+        const CoreCheckpoint& core;
+        /// Read-only even through a const Snapshot: never a mutable
+        /// reference.
+        const arena::lobby_meta::Metadata& meta;
         std::shared_ptr<const RoomDirectory> directory;
         std::map<
             RoomIdentity,
@@ -128,6 +145,36 @@ public:
     /// external effects, or escaping references to WorkingState.
     /// Capture must occur once before freeze.
     using Mutation = std::function<void(WorkingState&, Capture)>;
+    /** @brief Bounds returned directory commands and encoded payload
+     * bytes. These units are not Worker mailbox operations. Encoded
+     * bytes include opaque command payloads and the returned
+     * Envelope, not arbitrary std::function captures or journal
+     * framing.
+     */
+    struct RoomBudget
+    {
+        /// Maximum returned RoomDirectoryCommand count, not Worker
+        /// operations.
+        std::size_t commands{0};
+        /// Maximum encoded command strings and Reply Envelope bytes.
+        /// No arbitrary callable capture or journal framing is
+        /// introspected.
+        std::size_t bytes{0};
+    };
+    struct RoomDelta
+    {
+        /// Bounded Apply, PruneReceipts or ArchivePublish outputs
+        /// only.
+        std::vector<RoomDirectoryCommand> commands;
+        /// Delivered with the actual committed Snapshot after
+        /// physical ACK.
+        Reply reply;
+    };
+    /// Builds only Apply, PruneReceipts or ArchivePublish values from
+    /// the current immutable view and the candidate's once-frozen
+    /// clocks.
+    using RoomBuilder = std::function<
+        RoomDelta(const Snapshot&, Clock::time_point, std::int64_t)>;
     enum class Error
     {
         Cancelled,
@@ -181,6 +228,21 @@ public:
         Clock::time_point deadline,
         Completion,
         bool atTick = false
+    );
+    /** @brief Returns immutable per-job typed admission limits.
+     * Active queue occupancy may still cause a transient Capacity
+     * rejection. */
+    RoomBudget roomBudgetLimits() const noexcept;
+    /** @brief Admits bounded room-local work with the same
+     * cancellation and physical completion contract as submit(). This
+     * entry cannot authorize public inputs or change
+     * membership/retirement state.
+     */
+    std::expected<Cancellation, Error> submitRooms(
+        RoomBudget,
+        RoomBuilder,
+        Clock::time_point deadline,
+        Completion
     );
     /** @brief Coalesces one logical round over the currently eligible
      * rooms, including in manual mode. Finite WAL batches continue

@@ -369,7 +369,10 @@ struct Stack
     std::unique_ptr<RoomCoordinator> coordinator;
     unsigned configVersion{0};
     std::optional<std::uint16_t> proxyA, proxyB;
-    explicit Stack(std::size_t maxRooms = 32)
+    explicit Stack(
+        std::size_t maxRooms = 32,
+        std::size_t maxRecordBytes = authorityCodecMaxBytes
+    )
     {
         std::string pattern = "/tmp/arena-room-coordinator-XXXXXX";
         std::vector<char> text(pattern.begin(), pattern.end());
@@ -384,6 +387,7 @@ struct Stack
         Authority::Config config;
         config.bootId = "same-test-boot";
         config.journal.directory = directory / "lobby";
+        config.journal.maxRecordBytes = maxRecordBytes;
         config.autoTicks = false;
         config.rooms.maxPendingPerRoom = 256;
         config.rooms.maxRooms = maxRooms;
@@ -707,6 +711,198 @@ struct Stack
         return key;
     }
 };
+TEST(RoomCoordinator, OrdinaryReplyRetainsTheQualifiedCutoffDomain)
+{
+    Stack s;
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.coordinator->stats().ready &&
+                   s.coordinator->stats().healthyWorkers == 2;
+        }
+    ));
+    const auto id = s.manual();
+    const auto initial = s.authority->snapshot();
+    const auto* route = initial->directory->find(id);
+    ASSERT_TRUE(route);
+    auto& source = *RoomClient::nodeOf(route->owner) == "room-a" ? a
+                                                                 : b;
+    source.holdNext = true;
+    s.elapsed += 50;
+    s.authority->requestTick();
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until([&] { return bool(source.held); }, 300ms));
+    arena::rpc::Response frame;
+    ASSERT_TRUE(frame.ParseFromString(source.held->response));
+    ASSERT_EQ(frame.status(), arena::rpc::OK);
+    arena::room::ExecuteReply reply;
+    ASSERT_TRUE(reply.ParseFromString(frame.payload()));
+    ASSERT_FALSE(reply.release_membership());
+    ASSERT_FALSE(reply.retire());
+    const auto cutoff = s.authority->snapshot();
+    ASSERT_GT(
+        cutoff->directory->find(id)->admittedTick,
+        route->admittedTick
+    );
+    source.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                       ->directory->find(id)
+                       ->image.cursor >= reply.image().cursor();
+        },
+        300ms
+    ));
+    const auto committed = s.authority->snapshot();
+    EXPECT_EQ(&committed->core, &cutoff->core);
+    EXPECT_EQ(&committed->meta, &cutoff->meta);
+    EXPECT_EQ(
+        committed->directory->find(id)->ownerEpoch,
+        route->ownerEpoch
+    );
+    EXPECT_EQ(
+        committed->roomImages.at(id)->actor.tick,
+        reply.image().physical_tick()
+    );
+    EXPECT_FALSE(s.authority->stats().failed);
+    s.stopCoordinator();
+}
+
+void exerciseRetainedReceiptReservation(
+    std::size_t journalBytes,
+    unsigned groups,
+    std::size_t responseBytes
+)
+{
+    Stack s(32, journalBytes);
+    const auto large = s.manual();
+    const auto ordinary = s.manual(8, 2);
+    s.stopCoordinator();
+    // These opaque, applied receipts are trusted setup through the
+    // public full transaction boundary, not fabricated RPC
+    // completions. The canonical record fits the unchanged 4 MiB
+    // journal limit; retaining its C++ receipt values exceeds the
+    // typed reservation.
+    for (unsigned group = 0; group != groups; ++group)
+        s.transact(
+            [large, group, responseBytes](auto& work, auto complete)
+            {
+                const auto& route = *work.base->directory->find(large
+                );
+                service::room::RuntimeCommand priorCommand;
+                priorCommand.kind = service::room::
+                    RuntimeCommandKind::Snapshot;
+                priorCommand.incarnation = large.incarnation;
+                const auto encoded = rw::encodeCommand(priorCommand);
+                if (!encoded)
+                    throw std::runtime_error(
+                        "retained fixture command encoding failed"
+                    );
+                RoomApply apply{
+                    large,
+                    route.owner,
+                    route.ownerEpoch,
+                    route.image,
+                    {},
+                    std::nullopt};
+                for (unsigned index = 0; index != 64; ++index)
+                {
+                    const auto number = group * 64 + index;
+                    work.roomChanges.push_back(RoomAccept{
+                        large,
+                        route.ownerEpoch,
+                        {"retained/" + std::to_string(number),
+                         RoomIngressKind::Input,
+                         0,
+                         *encoded}});
+                    apply.replies.push_back(
+                        {route.nextSequence + index,
+                         std::string(responseBytes, 'R')}
+                    );
+                }
+                // Only the ordered cursor advances in this setup.
+                // The genuine physical image and its replay stay
+                // intact.
+                apply.image.cursor += 64;
+                work.roomChanges.push_back(std::move(apply));
+                Stack::capture(complete);
+            }
+        );
+    const auto retained = s.authority->snapshot();
+    const auto* route = retained->directory->find(large);
+    ASSERT_TRUE(route);
+    std::size_t retainedLowerBound = 0;
+    for (const auto& [key, receipt] : route->receipts)
+        retainedLowerBound += sizeof(RoomReceipt) + key.size() +
+                              receipt.fingerprint.size() +
+                              receipt.response.size();
+    ASSERT_GT(retainedLowerBound, journalBytes);
+    ASSERT_EQ(route->inbox.size(), 0);
+    const auto oldLargeTick = route->image.logicalTick;
+    const auto oldOrdinaryTick = retained->directory->find(ordinary)
+                                     ->image.logicalTick;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.coordinator->stats().ready &&
+                   s.coordinator->stats().healthyWorkers == 2;
+        }
+    ));
+    const auto input = s.input(large, 1);
+    s.elapsed += 50;
+    s.authority->requestTick();
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto current = s.authority->snapshot();
+            const auto* applied = current->directory->find(large);
+            return applied->receipts.at(input).applied &&
+                   applied->image.logicalTick > oldLargeTick &&
+                   current->directory->find(ordinary)
+                           ->image.logicalTick > oldOrdinaryTick;
+        }
+    ));
+    const auto committed = s.authority->snapshot();
+    EXPECT_EQ(
+        committed->roomImages.at(large)
+            ->actor.players.front()
+            .sequence,
+        1
+    );
+    EXPECT_EQ(
+        committed->directory->find(large)->ownerEpoch,
+        route->ownerEpoch
+    );
+    EXPECT_FALSE(s.authority->stats().failed);
+    s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator,
+    RetainedReceiptReservationFallsBackWithoutStarvingCanonicalApply
+)
+{
+    exerciseRetainedReceiptReservation(
+        authorityCodecMaxBytes,
+        2,
+        32640
+    );
+}
+TEST(
+    RoomCoordinator,
+    ConfiguredRecordBudgetFallsBackWithoutStarvingCanonicalApply
+)
+{
+    exerciseRetainedReceiptReservation(32 * 1024, 1, 384);
+}
+
 TEST(
     RoomCoordinator, StableOwnerUsesOneActivationAcrossCanonicalTicks
 )

@@ -118,7 +118,9 @@ extern "C" int __wrap_fdatasync(int descriptor)
 extern "C" int __real_fsync(int descriptor);
 extern "C" int __wrap_fsync(int descriptor)
 {
-    struct stat info{};
+    struct stat info
+    {
+    };
     if (failNextDirectorySync.load() &&
         ::fstat(descriptor, &info) == 0 && S_ISDIR(info.st_mode) &&
         failNextDirectorySync.exchange(false))
@@ -229,11 +231,9 @@ bool reapChild(pid_t child, int& status)
 struct Harness
 {
     explicit Harness(Store::Config config)
-        : store(
-              std::make_unique<Store>(
-                  io.get_executor(), std::move(config)
-              )
-          )
+        : store(std::make_unique<Store>(
+              io.get_executor(), std::move(config)
+          ))
         , runner([this] { io.run(); })
     {
     }
@@ -257,8 +257,7 @@ struct Harness
                 std::move(mutations),
                 [result](auto value) { result->set_value(value); }
             ))
-            throw std::runtime_error(
-                "journal test admission rejected"
+            throw std::runtime_error("journal test admission rejected"
             );
         if (future.wait_for(3s) != std::future_status::ready)
             throw std::runtime_error(
@@ -286,6 +285,108 @@ struct HeldWalSync
     }
 };
 
+TEST(AtomicJournalTest, WholeProofRejectsForeignChangedNamespaces)
+{
+    Directory directory;
+    Harness owner({directory.root});
+    ASSERT_TRUE(owner.commit(
+        0,
+        {{"authority/core", "stable"},
+         {"room-directory/a", "old"},
+         {"unknown/removed", "old"}}
+    ));
+    const auto base = owner.store->snapshot();
+    ASSERT_TRUE(owner.commit(
+        base->revision,
+        {{"authority/core", "changed"},
+         {"room-directory/a", "new"},
+         {"unknown/added", "new"},
+         {"unknown/removed", std::nullopt}}
+    ));
+    const auto current = owner.store->snapshot();
+    const std::vector<Store::Mutation> room{
+        {"room-directory/a", "new"}};
+    EXPECT_TRUE(current->verifiesNamespaceTransition(
+        *base,
+        "room-directory/",
+        room
+    ));
+    EXPECT_FALSE(current->verifiesTransition(*base, room));
+    const std::vector<Store::Mutation> complete{
+        {"authority/core", "changed"},
+        {"room-directory/a", "new"},
+        {"unknown/added", "new"},
+        {"unknown/removed", std::nullopt}};
+    EXPECT_TRUE(current->verifiesTransition(*base, complete));
+    EXPECT_FALSE(current->verifiesTransition(*base, {}));
+}
+
+TEST(
+    AtomicJournalTest, WholeProofRequiresActualIdentityAndPredecessor
+)
+{
+    Directory directory;
+    Harness owner({directory.root});
+    ASSERT_TRUE(owner.commit(0, {{"key", "old"}}));
+    const auto base = owner.store->snapshot();
+    const std::vector<Store::Mutation> expected{{"key", "new"}};
+    ASSERT_TRUE(owner.commit(base->revision, expected));
+    const auto current = owner.store->snapshot();
+    ASSERT_TRUE(current->verifiesTransition(*base, expected));
+    Store::Snapshot copied = *current;
+    EXPECT_FALSE(copied.verifiesTransition(*base, expected));
+    copied.values["foreign"] = "forged";
+    EXPECT_FALSE(copied.verifiesTransition(*base, expected));
+    Store::Snapshot detached{base->revision, base->values};
+    EXPECT_FALSE(current->verifiesTransition(detached, expected));
+    detached.revision = UINT64_MAX;
+    EXPECT_FALSE(current->verifiesTransition(detached, expected));
+    const std::vector<Store::Mutation> duplicate{
+        {"key", "new"},
+        {"key", "new"}};
+    const std::vector<Store::Mutation> unsorted{
+        {"key", "new"},
+        {"a", std::nullopt}};
+    const std::vector<Store::Mutation> emptyKey{{"", std::nullopt}};
+    EXPECT_FALSE(current->verifiesTransition(*base, duplicate));
+    EXPECT_FALSE(current->verifiesTransition(*base, unsorted));
+    EXPECT_FALSE(current->verifiesTransition(*base, emptyKey));
+}
+
+TEST(AtomicJournalTest, WholeProofNoopStillWaitsForPhysicalSync)
+{
+    Directory directory;
+    Harness owner({directory.root});
+    const std::vector<Store::Mutation> anchor{
+        {"authority/core", "stable"}};
+    ASSERT_TRUE(owner.commit(0, anchor));
+    auto base = owner.store->snapshot();
+    const std::weak_ptr<const Store::Snapshot> weak = base;
+    auto result = std::make_shared<std::promise<Store::Result>>();
+    auto delivered = result->get_future();
+    HeldWalSync held;
+    ASSERT_TRUE(owner.store->commit(
+        base->revision,
+        anchor,
+        [result](auto value) { result->set_value(value); }
+    ));
+    ASSERT_TRUE(until([] { return walSyncHeld.load(); }));
+    EXPECT_EQ(owner.store->snapshot(), base);
+    EXPECT_FALSE(base->verifiesTransition(*base, anchor));
+    EXPECT_TRUE(base->verifiesTransition(*base, {}));
+    EXPECT_EQ(delivered.wait_for(0ms), std::future_status::timeout);
+    releaseWalSync = true;
+    ASSERT_EQ(delivered.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(delivered.get());
+    const auto current = owner.store->snapshot();
+    EXPECT_EQ(current->revision, base->revision + 1);
+    EXPECT_TRUE(current->verifiesTransition(*base, anchor));
+    EXPECT_TRUE(current->verifiesTransition(*base, {}));
+    EXPECT_FALSE(current->verifiesTransition(*current, anchor));
+    base.reset();
+    EXPECT_TRUE(until([&] { return weak.expired(); }));
+}
+
 TEST(
     AtomicJournalTest,
     NamespaceProofWaitsForRealSyncAndDoesNotRetainItsBase
@@ -300,8 +401,7 @@ TEST(
     const std::weak_ptr<const Store::Snapshot> weak = base;
     const std::vector<Store::Mutation> expected{
         {"room/a", "new"},
-        {"room/b", "added"}
-    };
+        {"room/b", "added"}};
     auto result = std::make_shared<std::promise<Store::Result>>();
     auto delivered = result->get_future();
     HeldWalSync held;
@@ -316,8 +416,7 @@ TEST(
     EXPECT_FALSE(
         base->verifiesNamespaceTransition(*base, "room/", expected)
     );
-    EXPECT_TRUE(
-        base->verifiesNamespaceTransition(*base, "room/", {})
+    EXPECT_TRUE(base->verifiesNamespaceTransition(*base, "room/", {})
     );
     releaseWalSync = true;
     ASSERT_EQ(delivered.wait_for(3s), std::future_status::ready);
@@ -388,8 +487,7 @@ TEST(
     );
     auto added = *acknowledged;
     added.values.emplace("room/forged", "not-acknowledged");
-    EXPECT_FALSE(
-        added.verifiesNamespaceTransition(*base, "room/", {})
+    EXPECT_FALSE(added.verifiesNamespaceTransition(*base, "room/", {})
     );
     auto deleted = *acknowledged;
     deleted.values.erase("room/existing");
@@ -422,13 +520,11 @@ TEST(
          {"roomish/a", "outside"}}
     ));
     const auto same = owner.store->snapshot();
-    EXPECT_TRUE(
-        same->verifiesNamespaceTransition(*base, "room/", {})
+    EXPECT_TRUE(same->verifiesNamespaceTransition(*base, "room/", {})
     );
     const std::vector<Store::Mutation> noop{
         {"room/a", "one"},
-        {"room/missing", std::nullopt}
-    };
+        {"room/missing", std::nullopt}};
     EXPECT_TRUE(
         same->verifiesNamespaceTransition(*base, "room/", noop)
     );
@@ -438,12 +534,10 @@ TEST(
     const std::vector<Store::Mutation> foreign{{"core/a", "other"}};
     const std::vector<Store::Mutation> duplicates{
         {"room/a", "one"},
-        {"room/a", "one"}
-    };
+        {"room/a", "one"}};
     const std::vector<Store::Mutation> unsorted{
         {"room/b", "two"},
-        {"room/a", "one"}
-    };
+        {"room/a", "one"}};
     EXPECT_FALSE(
         same->verifiesNamespaceTransition(*base, "room/", foreign)
     );
@@ -463,27 +557,22 @@ TEST(
     const std::vector<Store::Mutation> complete{
         {"room/a", "changed"},
         {"room/b", std::nullopt},
-        {"room/c", "new"}
-    };
+        {"room/c", "new"}};
     EXPECT_TRUE(
         changed->verifiesNamespaceTransition(*same, "room/", complete)
     );
     const std::vector<Store::Mutation> onlyChanged{
-        {"room/a", "changed"}
-    };
+        {"room/a", "changed"}};
     const std::vector<Store::Mutation> missingDelete{
         {"room/a", "changed"},
-        {"room/c", "new"}
-    };
+        {"room/c", "new"}};
     const std::vector<Store::Mutation> missingAdd{
         {"room/a", "changed"},
-        {"room/b", std::nullopt}
-    };
+        {"room/b", std::nullopt}};
     const std::vector<Store::Mutation> wrongValue{
         {"room/a", "wrong"},
         {"room/b", std::nullopt},
-        {"room/c", "new"}
-    };
+        {"room/c", "new"}};
     EXPECT_FALSE(changed->verifiesNamespaceTransition(
         *same,
         "room/",
@@ -599,8 +688,7 @@ TEST(
     Directory directory;
     std::shared_ptr<const Store::Snapshot> base;
     const std::vector<Store::Mutation> uncertain{
-        {"room/a", "uncertain"}
-    };
+        {"room/a", "uncertain"}};
     {
         Harness owner({directory.root});
         ASSERT_TRUE(owner.commit(0, {{"room/a", "one"}}));
@@ -661,8 +749,8 @@ TEST(
             [](auto) {}
         ));
         owner.store->stop();
-        ASSERT_TRUE(until([&]
-                          { return owner.store->stats().closed; }));
+        ASSERT_TRUE(until([&] { return owner.store->stats().closed; })
+        );
         EXPECT_EQ(owner.store->stats().pending, 0);
         EXPECT_EQ(owner.store->stats().pendingBytes, 0);
     }
@@ -844,8 +932,7 @@ TEST(
                 {{"data", std::string(80, '0')}}
             ));
         ASSERT_TRUE(owner.commit(3, {{"data", std::nullopt}}));
-        ASSERT_TRUE(
-            owner.commit(4, {{"again", std::string(80, 'x')}})
+        ASSERT_TRUE(owner.commit(4, {{"again", std::string(80, 'x')}})
         );
         EXPECT_GT(owner.store->stats().compactions, 0);
     }
@@ -900,11 +987,9 @@ TEST(
     std::shared_ptr<const Store::Snapshot> old;
     {
         Harness owner(config);
-        ASSERT_TRUE(
-            owner.commit(0, {{"left", std::string(80, 'a')}})
+        ASSERT_TRUE(owner.commit(0, {{"left", std::string(80, 'a')}})
         );
-        ASSERT_TRUE(
-            owner.commit(1, {{"right", std::string(80, 'b')}})
+        ASSERT_TRUE(owner.commit(1, {{"right", std::string(80, 'b')}})
         );
         ASSERT_TRUE(
             owner.commit(2, {{"stable", std::string(80, 'c')}})
@@ -973,9 +1058,8 @@ TEST(
         EXPECT_EQ(*next, 2);
         EXPECT_EQ(old->values.at("session/42"), "epoch-1");
         EXPECT_TRUE(old->values.contains("room/7"));
-        EXPECT_FALSE(
-            owner.store->snapshot()->values.contains("room/7")
-        );
+        EXPECT_FALSE(owner.store->snapshot()->values.contains("room/7"
+        ));
     }
     {
         Harness restored({directory.root});
@@ -998,8 +1082,8 @@ TEST(AtomicJournalTest, ConcurrentCompareAndSwapHasExactlyOneWinner)
     std::atomic<unsigned> rejected{0};
     for (unsigned index = 0; index < results.size(); ++index)
     {
-        auto
-            promise = std::make_shared<std::promise<Store::Result>>();
+        auto promise = std::make_shared<std::promise<Store::Result>>(
+        );
         results[index] = promise->get_future();
         callers.emplace_back(
             [&, index, promise]
@@ -1108,8 +1192,7 @@ TEST(
     retained.reserve(8192);
     std::vector<Store::Mutation> reserved;
     reserved.push_back({"x", std::move(retained)});
-    EXPECT_FALSE(
-        owner.store->commit(0, std::move(reserved), callback)
+    EXPECT_FALSE(owner.store->commit(0, std::move(reserved), callback)
     );
     EXPECT_EQ(unexpected, 0);
     ASSERT_TRUE(owner.commit(0, {{"a", "12345678"}}));
@@ -1294,8 +1377,8 @@ TEST(
         EXPECT_FALSE(
             owner.store->commit(0, {{"other", "x"}}, [](auto) {})
         );
-        EXPECT_TRUE(until([&]
-                          { return owner.store->stats().closed; }));
+        EXPECT_TRUE(until([&] { return owner.store->stats().closed; })
+        );
         EXPECT_EQ(owner.store->stats().ioFailures, 1);
     }
     EXPECT_EQ(injectedSyncFailures.load(), before + 1);

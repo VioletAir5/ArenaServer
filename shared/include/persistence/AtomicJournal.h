@@ -111,6 +111,17 @@ public:
             std::string_view prefix,
             std::span<const Mutation> expected
         ) const noexcept;
+        /** @brief Verifies the exact published whole-keyspace
+         * transition. Unexpected changed puts/deletes in any
+         * namespace fail. As with the namespace proof, unchanged
+         * writes are permitted and a copied/recovered target cannot
+         * borrow another object's proof. The sorted, unique expected
+         * set and admitted writes bound the cost; this method does
+         * not allocate or scan retained values.
+         */
+        bool verifiesTransition(
+            const Snapshot& base, std::span<const Mutation> expected
+        ) const noexcept;
 
     private:
         friend struct AtomicJournal::State;

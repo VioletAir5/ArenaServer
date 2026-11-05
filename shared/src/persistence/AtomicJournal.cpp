@@ -152,7 +152,9 @@ bool syncDirectory(int descriptor)
  * touching bytes. */
 struct stat inspect(int descriptor)
 {
-    struct stat result{};
+    struct stat result
+    {
+    };
     if (descriptor < 0 || ::fstat(descriptor, &result) != 0 ||
         !S_ISREG(result.st_mode) || result.st_nlink != 1 ||
         result.st_uid != ::geteuid() || (result.st_mode & 0077))
@@ -360,11 +362,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
     State(boost::asio::any_io_executor executor, Config value)
         : config(std::move(value))
         , strand(boost::asio::make_strand(executor))
-        , work(
-              boost::asio::make_work_guard(
-                  strand.get_inner_executor()
-              )
-          )
+        , work(boost::asio::make_work_guard(strand.get_inner_executor(
+          )))
     {
         if (!executor || config.directory.empty() ||
             config.maxBytes < 128 ||
@@ -382,39 +381,33 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 "invalid atomic journal limits"
             );
         std::filesystem::create_directories(config.directory);
-        directory = FileDescriptor(
-            ::open(
-                config.directory.c_str(),
-                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
-            )
-        );
-        struct stat directoryInfo{};
+        directory = FileDescriptor(::open(
+            config.directory.c_str(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        ));
+        struct stat directoryInfo
+        {
+        };
         if (!directory.valid() ||
             ::fstat(directory.get(), &directoryInfo) != 0 ||
             directoryInfo.st_uid != ::geteuid() ||
             (directoryInfo.st_mode & 0022))
             invalidJournal();
-        lock = FileDescriptor(
-            ::openat(
-                directory.get(),
-                ".authority.lock",
-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
-                    O_NONBLOCK,
-                0600
-            )
-        );
+        lock = FileDescriptor(::openat(
+            directory.get(),
+            ".authority.lock",
+            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0600
+        ));
         inspect(lock.get());
         if (::flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
             invalidJournal();
-        journal = FileDescriptor(
-            ::openat(
-                directory.get(),
-                "authority.wal",
-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
-                    O_NONBLOCK,
-                0600
-            )
-        );
+        journal = FileDescriptor(::openat(
+            directory.get(),
+            "authority.wal",
+            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0600
+        ));
         auto before = inspect(journal.get());
         if (before.st_size < 0 ||
             static_cast<std::uintmax_t>(before.st_size) >
@@ -460,9 +453,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             current->revision = get64(
                 std::string_view(bytes).substr(12)
             );
-            checkpointFrames = get32(
-                std::string_view(bytes).substr(20)
-            );
+            checkpointFrames = get32(std::string_view(bytes).substr(20
+            ));
             if (!current->revision ||
                 checkpointFrames > config.maxKeys)
                 invalidJournal();
@@ -494,21 +486,19 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             if (checksum(std::string_view(bytes).substr(0, 20)) !=
                 get32(std::string_view(bytes).substr(20)))
                 invalidJournal();
-            const auto length = get32(
-                std::string_view(bytes).substr(4)
-            );
+            const auto length = get32(std::string_view(bytes).substr(4
+            ));
             const auto revision = get64(
                 std::string_view(bytes).substr(8)
             );
-            const auto crc = get32(
-                std::string_view(bytes).substr(16)
+            const auto crc = get32(std::string_view(bytes).substr(16)
             );
             if (!length || length > config.maxRecordBytes ||
                 (checkpointFrames
                      ? revision != current->revision
                      : (current->revision ==
-                            std::numeric_limits<
-                                std::uint64_t>::max() ||
+                            std::numeric_limits<std::uint64_t>::max(
+                            ) ||
                         revision != current->revision + 1)))
                 invalidJournal();
             if (length > remaining - frameHeaderBytes)
@@ -573,15 +563,12 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
      */
     bool replaceJournal(std::string_view bytes)
     {
-        FileDescriptor replacement(
-            ::openat(
-                directory.get(),
-                ".authority.compact",
-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
-                    O_NONBLOCK,
-                0600
-            )
-        );
+        FileDescriptor replacement(::openat(
+            directory.get(),
+            ".authority.compact",
+            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+            0600
+        ));
         try
         {
             inspect(replacement.get());
@@ -625,8 +612,7 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             if (counts.poisoned)
                 return std::unexpected(Error::Unavailable);
         }
-        const auto current = published.load(
-            std::memory_order_acquire
+        const auto current = published.load(std::memory_order_acquire
         );
         if (current->revision != job.expected)
         {
@@ -797,6 +783,55 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
     std::thread writer;
 };
 
+bool AtomicJournal::Snapshot::verifiesTransition(
+    const Snapshot& base, std::span<const Mutation> expected
+) const noexcept
+{
+    if (this == &base)
+        return expected.empty();
+    if (base.revision == std::numeric_limits<std::uint64_t>::max() ||
+        revision != base.revision + 1 ||
+        m_predecessor.lock().get() != &base ||
+        m_identity.lock().get() != this)
+        return false;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        const auto& mutation = expected[i];
+        if (mutation.key.empty() ||
+            (i && !(expected[i - 1].key < mutation.key)))
+            return false;
+        const auto value = values.find(mutation.key);
+        if (mutation.value ? value == values.end() ||
+                                 value->second != *mutation.value
+                           : value != values.end())
+            return false;
+    }
+    for (const auto& actual : m_writes)
+    {
+        const auto planned = std::lower_bound(
+            expected.begin(),
+            expected.end(),
+            actual.key,
+            [](const auto& mutation, const auto& key)
+            { return mutation.key < key; }
+        );
+        if (planned != expected.end() && planned->key == actual.key)
+        {
+            if (actual.value != planned->value)
+                return false;
+        }
+        else
+        {
+            const auto before = base.values.find(actual.key);
+            if (actual.value ? before == base.values.end() ||
+                                   before->second != *actual.value
+                             : before != base.values.end())
+                return false;
+        }
+    }
+    return true;
+}
+
 bool AtomicJournal::Snapshot::verifiesNamespaceTransition(
     const Snapshot& base,
     std::string_view prefix,
@@ -855,14 +890,12 @@ bool AtomicJournal::Snapshot::verifiesNamespaceTransition(
 AtomicJournal::AtomicJournal(
     boost::asio::any_io_executor executor, Config config
 )
-    : m_state(
-          std::make_shared<State>(
-              std::move(executor), std::move(config)
-          )
-      )
+    : m_state(std::make_shared<State>(
+          std::move(executor), std::move(config)
+      ))
 {
-    m_state->writer = std::thread([state = m_state]
-                                  { state->run(); });
+    m_state->writer = std::thread([state = m_state] { state->run(); }
+    );
 }
 
 AtomicJournal::~AtomicJournal() noexcept
@@ -948,14 +981,11 @@ bool AtomicJournal::commit(
     }
     try
     {
-        state->queue.push_back(
-            State::Job{
-                expectedRevision,
-                std::move(mutations),
-                std::move(completion),
-                charge
-            }
-        );
+        state->queue.push_back(State::Job{
+            expectedRevision,
+            std::move(mutations),
+            std::move(completion),
+            charge});
     }
     catch (...)
     {

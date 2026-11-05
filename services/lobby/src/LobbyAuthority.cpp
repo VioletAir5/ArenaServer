@@ -8,12 +8,14 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -921,6 +923,40 @@ void logRoomPublications(
 }
 } // namespace
 
+struct LobbyAuthority::Snapshot::DomainBacking
+{
+    CoreCheckpoint core;
+    arena::lobby_meta::Metadata meta;
+    std::string encodedCore, encodedMeta;
+};
+LobbyAuthority::Snapshot::Snapshot(
+    std::shared_ptr<const DomainBacking> domain
+)
+    : m_domain(std::move(domain))
+    , core(m_domain->core)
+    , meta(m_domain->meta)
+{
+}
+LobbyAuthority::Snapshot::Snapshot(const Snapshot& other)
+    : m_domain(other.m_domain)
+    , revision(other.revision)
+    , core(m_domain->core)
+    , meta(m_domain->meta)
+    , directory(other.directory)
+    , roomImages(other.roomImages)
+{
+}
+LobbyAuthority::Snapshot::Snapshot(Snapshot&& other) noexcept
+    : m_domain(other.m_domain)
+    , revision(other.revision)
+    , core(m_domain->core)
+    , meta(m_domain->meta)
+    , directory(std::move(other.directory))
+    , roomImages(std::move(other.roomImages))
+{
+    // Moving a view must not orphan its readable domain references.
+}
+
 struct LobbyAuthority::WorkingState::Auxiliary
 {
     arena::lobby_meta::Metadata meta;
@@ -986,6 +1022,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::shared_ptr<std::atomic<bool>> cancelled;
         bool atTick;
         std::uint64_t roomSequence{0};
+        RoomBuilder roomBuilder;
+        RoomBudget roomBudget;
     };
     struct ScheduledAdmission
     {
@@ -1000,6 +1038,21 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::uint64_t blockedRevision{0};
         std::optional<ScheduledAdmission> pending;
     };
+    struct FrozenSnapshot
+    {
+        // Mutable ownership exists only while this unexposed
+        // candidate is being validated/encoded. encode() seals it
+        // before admission.
+        std::shared_ptr<Snapshot::DomainBacking> domain;
+        std::shared_ptr<Snapshot> snapshot;
+    };
+    static std::shared_ptr<Snapshot>
+    makeSnapshot(std::shared_ptr<const Snapshot::DomainBacking> domain
+    )
+    {
+        return std::shared_ptr<Snapshot>(new Snapshot(std::move(domain
+        )));
+    }
     struct Batch
     {
         std::shared_ptr<Snapshot> snapshot;
@@ -1012,6 +1065,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::optional<RoomIdentity> cutoffAfter;
         std::uint64_t maintenanceThrough{0};
         bool roomTurn{false}, bootstrap{false};
+        std::shared_ptr<const AtomicJournal::Snapshot> predecessor;
+        std::vector<AtomicJournal::Mutation> expectedWrites;
     };
     State(boost::asio::any_io_executor executor, Config configured)
         : owner(boost::asio::make_strand(executor))
@@ -1022,6 +1077,182 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     {
     }
 
+    static std::size_t encodedRoomBytes(const RoomDelta& delta)
+    {
+        std::size_t bytes = delta.reply ? delta.reply->ByteSizeLong()
+                                        : 0;
+        const auto add = [&](std::size_t amount)
+        {
+            if (amount >
+                std::numeric_limits<std::size_t>::max() - bytes)
+                throw std::bad_alloc();
+            bytes += amount;
+        };
+        for (const auto& command : delta.commands)
+            std::visit(
+                [&](const auto& value)
+                {
+                    using T = std::decay_t<decltype(value)>;
+                    if constexpr (std::is_same_v<T, RoomApply>)
+                    {
+                        add(value.owner.size());
+                        add(value.image.checkpoint.size());
+                        for (const auto& reply : value.replies)
+                            add(reply.response.size());
+                        if (value.replay)
+                            add(value.replay->bytes.size());
+                    }
+                    else if constexpr (std::is_same_v<
+                                           T,
+                                           RoomArchivePublish>)
+                    {
+                        if (!value.receipt ||
+                            value.group >=
+                                value.receipt->pack().groups.size())
+                            throw std::invalid_argument(
+                                "invalid archive group"
+                            );
+                        const auto& pack = value.receipt->pack();
+                        add(pack.digest.size());
+                        const auto& group = pack.groups[value.group];
+                        if (group.previous)
+                            add(group.previous->digest.size());
+                        for (const auto& record : group.records)
+                        {
+                            add(record.key.size());
+                            add(record.value.size());
+                        }
+                        if (value.priorHead)
+                            add(value.priorHead->reference.digest
+                                    .size());
+                    }
+                    else if constexpr (!std::is_same_v<
+                                           T,
+                                           RoomPruneReceipts>)
+                        throw std::invalid_argument(
+                            "not a public room-local command"
+                        );
+                },
+                command
+            );
+        return bytes;
+    }
+    static void validateDelta(
+        const Job& job, const RoomDelta& delta, const Snapshot& source
+    )
+    {
+        const auto bytes = encodedRoomBytes(delta);
+        for (const auto& command : delta.commands)
+            if (const auto* apply = std::get_if<RoomApply>(&command))
+            {
+                const auto before = source.roomImages.find(apply->room
+                );
+                const auto* route = source.directory->find(apply->room
+                );
+                const auto image = service::room::wire::decodeImage(
+                    apply->image.checkpoint
+                );
+                if (!route || before == source.roomImages.end() ||
+                    !image ||
+                    route->lifecycle == RoomRouteLifecycle::Retired ||
+                    image->actor.roomId.value() != apply->room.room ||
+                    image->actor.incarnation !=
+                        apply->room.incarnation ||
+                    bool(image->managed) !=
+                        bool(before->second->managed) ||
+                    (image->managed &&
+                     (image->managed->phase ==
+                          service::room::RuntimePhase::Finished ||
+                      image->managed->allocation !=
+                          before->second->managed->allocation)) ||
+                    (!image->managed &&
+                     (image->actor.players.empty() ||
+                      apply->image.tick <= route->image.tick)))
+                    throw std::invalid_argument(
+                        "room apply requires full lifecycle effects"
+                    );
+            }
+
+        if (delta.commands.size() > job.roomBudget.commands ||
+            bytes > job.roomBudget.bytes)
+            throw std::bad_alloc();
+    }
+    bool canUseRoomOnly(
+        const Snapshot& current,
+        Clock::time_point now,
+        std::int64_t wall
+    ) const
+    {
+        if (maintenanceRequested != maintenanceCommitted ||
+            !current.m_domain || !current.core.distributedRooms ||
+            !current.core.rooms.actors.empty() ||
+            !current.core.rooms.matches.empty() ||
+            current.core.queue.metrics.queued ||
+            (current.core.queue.lastNow &&
+             now < *current.core.queue.lastNow))
+            return false;
+        for (const auto& entry : current.core.registry.entries)
+            if (entry.expiresAt <= wall ||
+                (entry.snapshot.graceDeadline &&
+                 now >= *entry.snapshot.graceDeadline))
+                return false;
+        for (const auto& entry : current.core.queue.entries)
+            if (entry.reclaimFrom && elapsed(
+                                         now,
+                                         *entry.reclaimFrom,
+                                         config.queue.retention
+                                     ))
+                return false;
+        for (const auto& transport : current.meta.transports())
+            if (transport.lease_deadline_nanos() <= nanos(now))
+                return false;
+        for (const auto& receipt : current.meta.receipts())
+            if (receipt.expires_nanos() <= nanos(now))
+                return false;
+        for (const auto& pending : current.meta.pending_rooms())
+            if (pending.deadline_nanos() <= nanos(now))
+                return false;
+        for (const auto& delivery : current.meta.settlements())
+            if (delivery.phase() ==
+                    arena::lobby_meta::SettlementDelivery::
+                        ACKNOWLEDGED &&
+                delivery.retention_deadline_nanos() <= nanos(now))
+                return false;
+        return true;
+    }
+    std::shared_ptr<Snapshot> freezeRooms(
+        const std::shared_ptr<const Snapshot>& source,
+        const std::vector<RoomDirectoryCommand>& changes,
+        Clock::time_point now,
+        std::optional<RoomMigration::Candidate>& directoryCandidate
+    )
+    {
+        auto planned = migration.plan(
+            *source->directory,
+            changes,
+            nanos(now)
+        );
+        if (!planned)
+            throw std::invalid_argument(
+                "room-only directory candidate rejected"
+            );
+        auto result = makeSnapshot(source->m_domain);
+        result->revision = source->revision + 1;
+        result->directory = source->directory;
+        result->roomImages = projectImages(
+            planned->planned(),
+            source.get()
+        );
+        // Core/meta are the exact validated immutable values. Changed
+        // images still pass the complete cross-domain consistency
+        // check.
+        if (!validMetadata(*result, config, &planned->planned()))
+            throw std::invalid_argument(
+                "invalid room-only authority metadata"
+            );
+        directoryCandidate.emplace(std::move(*planned));
+        return result;
+    }
     /** @brief Shares the exact queue restoration configuration and
      * eligibility. */
     std::unique_ptr<service::match::MatchQueue> makeQueue(
@@ -1202,6 +1433,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         }
         std::lock_guard lock(mutex);
         --counts.pending;
+        if (job->roomBuilder)
+            pendingRoomBytes -= job->roomBudget.bytes;
         if (job->atTick)
             --counts.roomPending;
     }
@@ -1630,16 +1863,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         }
     }
     void appendRoomCutoffs(
-        WorkingState& candidate,
+        const std::shared_ptr<const Snapshot>& base,
         const RegistryCheckpoint& registry,
+        const arena::lobby_meta::Metadata& meta,
+        Clock::time_point now,
+        std::int64_t wall,
+        std::vector<RoomDirectoryCommand>& roomChanges,
         std::vector<ScheduledAdmission>& scheduled,
         std::vector<RoomIdentity>& blocked,
         std::optional<RoomIdentity>& after
     )
     {
-        if (!candidate.base || candidate.base->roomImages.empty() ||
-            candidate.roomChanges.size() >=
-                config.directoryLimits.maxCommands)
+        if (!base || base->roomImages.empty() ||
+            roomChanges.size() >= config.directoryLimits.maxCommands)
             return;
         std::map<std::uint64_t, const OnlineSnapshot*> current;
         std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
@@ -1663,7 +1899,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 value.connectionId,
                 value.presence == Presence::Online};
         };
-        const auto& views = candidate.base->roomImages;
+        const auto& views = base->roomImages;
         auto first = cutoffAfter ? views.upper_bound(*cutoffAfter)
                                  : views.begin();
         if (first == views.end())
@@ -1678,18 +1914,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             if (selected == schedules.end())
                 continue;
             auto& cell = selected->second;
-            const auto* admittedRoute = candidate.base->directory
-                                            ->find(id);
+            const auto* admittedRoute = base->directory->find(id);
             if (!admittedRoute ||
-                cell.blockedRevision == candidate.base->revision ||
+                cell.blockedRevision == base->revision ||
                 (cell.manualTarget <= admittedRoute->admittedTick &&
                  cell.observedDue <= cell.admitted))
                 continue;
             // Qualification belongs to this disposable candidate.
             blocked.push_back(id);
             const bool manualPending = std::any_of(
-                candidate.meta.pending_rooms().begin(),
-                candidate.meta.pending_rooms().end(),
+                meta.pending_rooms().begin(),
+                meta.pending_rooms().end(),
                 [&](const auto& pending)
                 {
                     return !pending.match_id() &&
@@ -1699,7 +1934,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             );
             if (manualPending)
                 continue;
-            const auto* route = candidate.base->directory->find(id);
+            const auto* route = base->directory->find(id);
             if (!route ||
                 route->lifecycle == RoomRouteLifecycle::Retired ||
                 route->admittedTick == UINT64_MAX ||
@@ -1720,7 +1955,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             std::vector<const RoomOperation*> pending;
             for (const auto& ingress : route->inbox)
                 pending.push_back(&ingress.operation);
-            for (const auto& change : candidate.roomChanges)
+            for (const auto& change : roomChanges)
             {
                 if (const auto* accepted = std::get_if<RoomAccept>(
                         &change
@@ -1771,10 +2006,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                  pending.empty()))
                 continue;
             service::room::RuntimeCutoff cutoff;
-            cutoff.nowNanos = nanos(candidate.now);
-            cutoff.wallMillis = static_cast<std::uint64_t>(
-                                    candidate.wallNow
-                                ) *
+            cutoff.nowNanos = nanos(now);
+            cutoff.wallMillis = static_cast<std::uint64_t>(wall) *
                                 1000;
             if (const auto roster = rosters.find(id.room);
                 roster != rosters.end())
@@ -1805,7 +2038,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 config.directoryLimits.maxOperationBytes)
                 continue;
             const auto logical = route->admittedTick + 1;
-            candidate.roomChanges.push_back(RoomAccept{
+            roomChanges.push_back(RoomAccept{
                 id,
                 route->ownerEpoch,
                 {"tick/" + std::to_string(logical),
@@ -1821,7 +2054,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 );
             blocked.pop_back();
             after = id;
-            if (candidate.roomChanges.size() ==
+            if (roomChanges.size() ==
                 config.directoryLimits.maxCommands)
                 break;
         } while (position != first);
@@ -1883,17 +2116,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             // queue.release().
         }
     }
-    std::shared_ptr<Snapshot> freeze(
+    FrozenSnapshot freeze(
         WorkingState& candidate,
         RegistryCheckpoint registry,
         std::uint64_t revision,
         const Snapshot* previous = nullptr
     )
     {
-        auto result = std::make_shared<Snapshot>();
+        auto domain = std::make_shared<Snapshot::DomainBacking>();
+        auto result = makeSnapshot(domain);
         result->revision = revision;
-        result->core.registry = std::move(registry);
-        result->core.queue = candidate.queue->checkpoint();
+        domain->core.registry = std::move(registry);
+        domain->core.queue = candidate.queue->checkpoint();
         candidate.legacyRooms
             .incarnationHighWater = candidate.meta
                                         .incarnation_high_water();
@@ -1902,8 +2136,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             throw std::invalid_argument(
                 "invalid remaining legacy values"
             );
-        result->core.rooms = candidate.legacyRooms;
-        result->core.distributedRooms = result->core.rooms.actors
+        domain->core.rooms = candidate.legacyRooms;
+        domain->core.distributedRooms = domain->core.rooms.actors
                                             .empty();
         const auto baseDirectory = candidate.base
                                        ? candidate.base->directory
@@ -1931,8 +2165,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     if (image->managed->phase !=
                             service::room::RuntimePhase::Finished ||
                         std::any_of(
-                            result->core.registry.rooms.begin(),
-                            result->core.registry.rooms.end(),
+                            domain->core.registry.rooms.begin(),
+                            domain->core.registry.rooms.end(),
                             [&](const auto& room)
                             { return room.roomId.value() == id.room; }
                         ))
@@ -1942,8 +2176,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         );
                 }
                 else if (std::any_of(
-                             result->core.registry.entries.begin(),
-                             result->core.registry.entries.end(),
+                             domain->core.registry.entries.begin(),
+                             domain->core.registry.entries.end(),
                              [&](const auto& entry)
                              {
                                  return entry.snapshot.roomId &&
@@ -1961,7 +2195,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
         }
         normalizeLegacy(candidate.legacyRooms);
-        result->core.rooms = candidate.legacyRooms;
+        domain->core.rooms = candidate.legacyRooms;
         result
             ->directory = baseDirectory; // Bound to the actual synced
                                          // directory after ACK.
@@ -2064,8 +2298,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             for (const auto& actor : previous->core.rooms.actors)
                 if (std::none_of(
-                        result->core.rooms.actors.begin(),
-                        result->core.rooms.actors.end(),
+                        domain->core.rooms.actors.begin(),
+                        domain->core.rooms.actors.end(),
                         [&](const auto& retained)
                         { return retained.roomId == actor.roomId; }
                     ) &&
@@ -2078,7 +2312,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         }
         candidate.m_aux->directoryCandidate.emplace(std::move(*planned
         ));
-        result->meta = candidate.meta;
+        domain->meta = candidate.meta;
         if (!validMetadata(
                 *result,
                 config,
@@ -2088,28 +2322,28 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (previous)
         {
             const auto& old = previous->meta;
-            if (result->meta.reserved_epoch() <
+            if (domain->meta.reserved_epoch() <
                     old.reserved_epoch() ||
-                result->meta.transport_high_water() <
+                domain->meta.transport_high_water() <
                     old.transport_high_water() ||
-                result->meta.incarnation_high_water() <
+                domain->meta.incarnation_high_water() <
                     old.incarnation_high_water() ||
-                result->meta.ticket_last() < old.ticket_last() ||
-                result->meta.ticket_next() < old.ticket_next() ||
-                result->core.registry.epochWatermark <
+                domain->meta.ticket_last() < old.ticket_last() ||
+                domain->meta.ticket_next() < old.ticket_next() ||
+                domain->core.registry.epochWatermark <
                     previous->core.registry.epochWatermark ||
-                result->core.registry.sessionWatermark <
+                domain->core.registry.sessionWatermark <
                     previous->core.registry.sessionWatermark ||
-                result->core.queue.lastTicketId <
+                domain->core.queue.lastTicketId <
                     previous->core.queue.lastTicketId ||
-                result->core.queue.lastDurableId <
+                domain->core.queue.lastDurableId <
                     previous->core.queue.lastDurableId ||
-                result->core.rooms.incarnationHighWater <
+                domain->core.rooms.incarnationHighWater <
                     previous->core.rooms.incarnationHighWater)
                 throw std::invalid_argument(
                     "authority watermarks cannot decrease"
                 );
-            for (const auto& pending : result->meta.pending_rooms())
+            for (const auto& pending : domain->meta.pending_rooms())
             {
                 const auto prior = std::find_if(
                     old.pending_rooms().begin(),
@@ -2149,12 +2383,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             for (const auto& receipt : old.receipts())
             {
                 const auto found = std::find_if(
-                    result->meta.receipts().begin(),
-                    result->meta.receipts().end(),
+                    domain->meta.receipts().begin(),
+                    domain->meta.receipts().end(),
                     [&](const auto& value)
                     { return value.key() == receipt.key(); }
                 );
-                if (found != result->meta.receipts().end() &&
+                if (found != domain->meta.receipts().end() &&
                     found->expires_nanos() != receipt.expires_nanos())
                     throw std::invalid_argument(
                         "receipt retention cannot be renewed"
@@ -2163,14 +2397,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             for (const auto& delivery : old.settlements())
             {
                 const auto found = std::find_if(
-                    result->meta.settlements().begin(),
-                    result->meta.settlements().end(),
+                    domain->meta.settlements().begin(),
+                    domain->meta.settlements().end(),
                     [&](const auto& value) {
                         return value.match_id() ==
                                delivery.match_id();
                     }
                 );
-                if (found == result->meta.settlements().end())
+                if (found == domain->meta.settlements().end())
                 {
                     if (delivery.phase() !=
                             arena::lobby_meta::SettlementDelivery::
@@ -2178,8 +2412,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         delivery.retention_deadline_nanos() >
                             nanos(candidate.now) ||
                         std::any_of(
-                            result->core.rooms.matches.begin(),
-                            result->core.rooms.matches.end(),
+                            domain->core.rooms.matches.begin(),
+                            domain->core.rooms.matches.end(),
                             [&](const auto& match) {
                                 return match.allocation.matchId ==
                                        delivery.match_id();
@@ -2223,16 +2457,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
         }
         validateFrozen(*result, candidate);
-        return result;
+        return {std::move(domain), std::move(result)};
     }
     std::vector<AtomicJournal::Mutation>
-    encode(const Snapshot& next, WorkingState* candidate)
+    encode(FrozenSnapshot& frozen, WorkingState* candidate)
     {
+        const auto& next = *frozen.snapshot;
         auto core = encodeCoreCheckpoint(next.core);
         std::string metadata;
         if (!core || !next.meta.SerializeToString(&metadata) ||
             metadata.size() > authorityCodecMaxBytes)
             throw std::invalid_argument("authority encoding failed");
+        frozen.domain->encodedCore = *core;
+        frozen.domain->encodedMeta = metadata;
         std::vector<AtomicJournal::Mutation> mutations;
         const auto& changes = candidate->m_aux->directoryCandidate
                                   ->mutations();
@@ -2243,6 +2480,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         );
         mutations
             .insert(mutations.end(), changes.begin(), changes.end());
+        frozen.domain.reset(
+        ); // No mutable backing survives admission.
         return mutations;
     }
 
@@ -2260,6 +2499,38 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (batch->bootstrap && !stopping.load())
             armTick(); // Allocate the initial timer before journal
                        // admission.
+        batch->predecessor = store->snapshot();
+        if (batch->predecessor->revision !=
+            batch->snapshot->revision - 1)
+        {
+            writing = false;
+            {
+                std::lock_guard lock(mutex);
+                counts.writeInFlight = false;
+            }
+            failJobs(batch->jobs, Error::OutcomeUnknown);
+            fail();
+            return;
+        }
+        std::size_t proofBytes = 4;
+        for (const auto& mutation : mutations)
+        {
+            const auto bytes = mutation.key.size() +
+                               (mutation.value
+                                    ? mutation.value->size()
+                                    : 0) +
+                               9;
+            if (bytes > config.journal.maxRecordBytes ||
+                proofBytes > config.journal.maxRecordBytes - bytes)
+                throw std::bad_alloc();
+            proofBytes += bytes;
+        }
+        batch->expectedWrites = mutations;
+        std::sort(
+            batch->expectedWrites.begin(),
+            batch->expectedWrites.end(),
+            [](const auto& a, const auto& b) { return a.key < b.key; }
+        );
         const auto accepted = store->commit(
             batch->snapshot->revision - 1,
             std::move(mutations),
@@ -2273,6 +2544,21 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 }
                 if (result && *result == batch->snapshot->revision)
                 {
+                    const auto durable = self->store->snapshot();
+                    if (durable->revision !=
+                            batch->snapshot->revision ||
+                        !durable->verifiesTransition(
+                            *batch->predecessor,
+                            batch->expectedWrites
+                        ))
+                    {
+                        self->failJobs(
+                            batch->jobs,
+                            Error::OutcomeUnknown
+                        );
+                        self->fail();
+                        return;
+                    }
                     auto directory = self->migration.publish(
                         std::move(*batch->directoryCandidate),
                         *self->store,
@@ -2415,24 +2701,103 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 resume();
                 return;
             }
-            auto candidate = working(source, &frozen);
+            if (frozen.wall < 0 ||
+                frozen.wall >
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::duration::max()
+                    )
+                        .count())
+                throw std::invalid_argument(
+                    "invalid authority wall clock"
+                );
+            const bool roomOnly = std::all_of(
+                                      jobs.begin(),
+                                      jobs.end(),
+                                      [](const auto& job) {
+                                          return bool(job->roomBuilder
+                                          );
+                                      }
+                                  ) &&
+                                  canUseRoomOnly(
+                                      *source,
+                                      frozen.now,
+                                      frozen.wall
+                                  );
+            std::unique_ptr<WorkingState> candidate;
+            std::vector<RoomDirectoryCommand> roomChanges;
+            if (!roomOnly)
+                candidate = working(source, &frozen);
+            auto& changes = roomOnly ? roomChanges
+                                     : candidate->roomChanges;
+            std::set<RoomIdentity> selectedRooms;
             slots.reserve(jobs.size());
-            for (const auto& job : jobs)
+            for (std::size_t index = 0; index < jobs.size(); ++index)
             {
+                const auto& job = jobs[index];
                 auto slot = std::make_shared<CaptureSlot>();
                 slots.push_back(slot);
-                job->mutation(
-                    *candidate,
-                    [slot](Reply reply)
+                if (job->roomBuilder)
+                {
+                    auto delta = job->roomBuilder(
+                        *source,
+                        frozen.now,
+                        frozen.wall
+                    );
+                    validateDelta(*job, delta, *source);
+                    std::set<RoomIdentity> rooms;
+                    for (const auto& command : delta.commands)
+                        rooms.insert(std::visit(
+                            [](const auto& value)
+                            { return value.room; },
+                            command
+                        ));
+                    const bool overlap = std::any_of(
+                        rooms.begin(),
+                        rooms.end(),
+                        [&](const auto& id)
+                        { return selectedRooms.contains(id); }
+                    );
+                    if (overlap)
                     {
-                        if (!slot->open)
-                            return;
-                        if (slot->reply)
-                            slot->invalid = true;
-                        else
-                            slot->reply.emplace(std::move(reply));
+                        // A later builder must observe the first
+                        // room's ACK. Put its FIFO suffix back before
+                        // any candidate state or scheduling admission
+                        // has escaped this turn.
+                        std::lock_guard lock(mutex);
+                        auto prepared = controlJobs;
+                        for (auto it = jobs.rbegin();
+                             it != std::make_reverse_iterator(
+                                       jobs.begin() + index
+                                   );
+                             ++it)
+                            prepared.push_front(*it);
+                        controlJobs.swap(prepared);
+                        jobs.resize(index);
+                        slots.pop_back();
+                        break;
                     }
-                );
+                    selectedRooms.insert(rooms.begin(), rooms.end());
+                    changes.insert(
+                        changes.end(),
+                        std::make_move_iterator(delta.commands.begin()
+                        ),
+                        std::make_move_iterator(delta.commands.end())
+                    );
+                    slot->reply.emplace(std::move(delta.reply));
+                }
+                else
+                    job->mutation(
+                        *candidate,
+                        [slot](Reply reply)
+                        {
+                            if (!slot->open)
+                                return;
+                            if (slot->reply)
+                                slot->invalid = true;
+                            else
+                                slot->reply.emplace(std::move(reply));
+                        }
+                    );
             }
             std::vector<ScheduledAdmission> scheduled;
             std::vector<RoomIdentity> blocked;
@@ -2444,22 +2809,26 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 if (maintenance)
                     advance(*candidate);
             }
-            // Reuse values captured after the final domain mutation.
-            auto registry = candidate->online->checkpoint();
+            std::optional<RegistryCheckpoint> capturedRegistry;
+            if (!roomOnly)
+                capturedRegistry = candidate->online->checkpoint();
+            const auto& registry = roomOnly ? source->core.registry
+                                            : *capturedRegistry;
             if (tick)
             {
                 appendRoomCutoffs(
-                    *candidate,
+                    source,
                     registry,
+                    roomOnly ? source->meta : candidate->meta,
+                    frozen.now,
+                    frozen.wall,
+                    changes,
                     scheduled,
                     blocked,
                     after
                 );
-                if (!maintenance && jobs.empty() &&
-                    candidate->roomChanges.empty())
+                if (!maintenance && jobs.empty() && changes.empty())
                 {
-                    // No mutation or WAL: these proofs describe the
-                    // exact still-published predecessor only.
                     for (const auto id : blocked)
                         if (auto found = schedules.find(id);
                             found != schedules.end())
@@ -2469,7 +2838,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     return;
                 }
             }
-            reconcileTransports(*candidate, registry);
+            if (!roomOnly)
+                reconcileTransports(*candidate, registry);
             for (const auto& slot : slots)
                 if (!slot->reply || slot->invalid ||
                     (slot->reply->has_value() &&
@@ -2479,13 +2849,36 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         "mutation did not capture exactly one "
                         "bounded reply"
                     );
-            auto next = freeze(
-                *candidate,
-                std::move(registry),
-                source->revision + 1,
-                source.get()
-            );
-            auto mutations = encode(*next, candidate.get());
+            std::optional<RoomMigration::Candidate>
+                roomDirectoryCandidate;
+            std::shared_ptr<Snapshot> next;
+            std::vector<AtomicJournal::Mutation> mutations;
+            if (roomOnly)
+            {
+                next = freezeRooms(
+                    source,
+                    changes,
+                    frozen.now,
+                    roomDirectoryCandidate
+                );
+                mutations = roomDirectoryCandidate->mutations();
+                if (mutations.empty())
+                    mutations.push_back(
+                        {std::string(coreKey),
+                         source->m_domain->encodedCore}
+                    );
+            }
+            else
+            {
+                auto frozenView = freeze(
+                    *candidate,
+                    std::move(*capturedRegistry),
+                    source->revision + 1,
+                    source.get()
+                );
+                mutations = encode(frozenView, candidate.get());
+                next = std::move(frozenView.snapshot);
+            }
             auto batch = std::make_shared<Batch>();
             batch->snapshot = next;
             batch->scheduled = std::move(scheduled);
@@ -2493,16 +2886,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             batch->maintenanceThrough = maintenanceThrough;
             batch->roomTurn = tick;
             batch->roomEvents = roomPublicationEvents(*source, *next);
-            batch->directoryCandidate = std::move(
-                candidate->m_aux->directoryCandidate
-            );
+            batch->directoryCandidate =
+                roomOnly
+                    ? std::move(roomDirectoryCandidate)
+                    : std::move(candidate->m_aux->directoryCandidate);
             batch->jobs = jobs;
             batch->replies.reserve(jobs.size());
             for (auto& slot : slots)
                 batch->replies.push_back(
                     {std::move(*slot->reply), next}
                 );
-            batch->revoked = candidate->m_aux->revoked;
+            if (candidate)
+                batch->revoked = candidate->m_aux->revoked;
             closeSlots(slots);
             candidate.reset();
             if (stopping.load())
@@ -2620,9 +3015,42 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             else if (!controlJobs.empty())
             {
-                jobs.reserve(1);
-                jobs.push_back(std::move(controlJobs.front()));
-                controlJobs.pop_front();
+                if (!controlJobs.front()->roomBuilder)
+                {
+                    jobs.reserve(1);
+                    jobs.push_back(std::move(controlJobs.front()));
+                    controlJobs.pop_front();
+                }
+                else
+                {
+                    std::size_t commands = 0, bytes = 0;
+                    const auto limit = std::max<std::size_t>(
+                        1,
+                        std::min(
+                            config.maxPending,
+                            config.directoryLimits.maxCommands
+                        )
+                    );
+                    jobs.reserve(std::min(limit, controlJobs.size()));
+                    while (!controlJobs.empty() &&
+                           jobs.size() < limit &&
+                           controlJobs.front()->roomBuilder)
+                    {
+                        const auto& budget = controlJobs.front()
+                                                 ->roomBudget;
+                        if (budget.commands >
+                                config.directoryLimits.maxCommands -
+                                    commands ||
+                            budget.bytes >
+                                config.journal.maxRecordBytes - bytes)
+                            break;
+                        commands += budget.commands;
+                        bytes += budget.bytes;
+                        jobs.push_back(std::move(controlJobs.front())
+                        );
+                        controlJobs.pop_front();
+                    }
+                }
             }
         }
         lastWasTick = tick;
@@ -2792,12 +3220,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         "nonzero authority revision has no core"
                     );
                 auto candidate = working(nullptr);
-                auto snapshot = freeze(
+                auto frozenView = freeze(
                     *candidate,
                     candidate->online->checkpoint(),
                     1
                 );
-                auto mutations = encode(*snapshot, candidate.get());
+                auto mutations = encode(frozenView, candidate.get());
+                auto snapshot = std::move(frozenView.snapshot);
                 auto batch = std::make_shared<Batch>();
                 batch->snapshot = snapshot;
                 batch->directoryCandidate = std::move(
@@ -2821,14 +3250,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     "incomplete authority checkpoint"
                 );
             auto decoded = decodeCoreCheckpoint(core->second);
-            auto snapshot = std::make_shared<Snapshot>();
+            auto domain = std::make_shared<Snapshot::DomainBacking>();
+            auto snapshot = makeSnapshot(domain);
             snapshot->revision = durable->revision;
             if (!decoded ||
-                !snapshot->meta.ParseFromString(metadata->second))
+                !domain->meta.ParseFromString(metadata->second))
                 throw std::invalid_argument(
                     "authority decoding failed"
                 );
-            snapshot->core = std::move(*decoded);
+            domain->core = std::move(*decoded);
+            domain->encodedCore = core->second;
+            domain->encodedMeta = metadata->second;
             snapshot->directory = *directory;
             snapshot->roomImages = projectImages(
                 **directory,
@@ -2841,6 +3273,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             auto validated = working(snapshot);
             validateReplays(*durable, *snapshot);
             validated.reset();
+            domain.reset(
+            ); // Recovery validation precedes immutable publication.
             if (!stopping.load())
                 armTick();
             published.store(
@@ -2955,6 +3389,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     std::shared_ptr<AtomicJournal> store;
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::deque<std::shared_ptr<Job>> controlJobs, roomJobs;
+    /// Mutex-protected encoded-payload credit through completion
+    /// delivery.
+    std::size_t pendingRoomBytes{0};
     std::uint64_t lastRoomSequence{0}, roomDueThrough{0};
     std::atomic<bool> stopping{false}, tickRequested{false};
     bool writing{false}, wakeQueued{false}, lastWasTick{false};
@@ -3056,6 +3493,76 @@ try
             --state->counts.pending;
             if (atTick)
                 --state->counts.roomPending;
+            return std::unexpected(Error::Capacity);
+        }
+    }
+    return cancel;
+}
+catch (const std::bad_alloc&)
+{
+    return std::unexpected(Error::Capacity);
+}
+LobbyAuthority::RoomBudget
+LobbyAuthority::roomBudgetLimits() const noexcept
+{
+    return {
+        m_state->config.directoryLimits.maxCommands,
+        std::min(
+            m_state->config.journal.maxRecordBytes,
+            m_state->config.journal.maxPendingBytes
+        )};
+}
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::submitRooms(
+    RoomBudget budget,
+    RoomBuilder builder,
+    Clock::time_point deadline,
+    Completion completion
+)
+try
+{
+    if (!builder || !completion || !budget.commands || !budget.bytes)
+        return std::unexpected(Error::InvalidState);
+    auto state = m_state;
+    if (budget.commands > state->config.directoryLimits.maxCommands ||
+        budget.bytes > state->config.journal.maxRecordBytes ||
+        budget.bytes > state->config.journal.maxPendingBytes)
+        return std::unexpected(Error::Capacity);
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    auto job = std::make_shared<State::Job>();
+    job->complete = std::move(completion);
+    job->deadline = deadline;
+    job->cancelled = cancelled;
+    job->atTick = false;
+    job->roomBuilder = std::move(builder);
+    job->roomBudget = budget;
+    Cancellation cancel = [cancelled]
+    { cancelled->store(true, std::memory_order_release); };
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->counts.ready || state->stopping.load())
+            return std::unexpected(Error::Unavailable);
+        const auto controls = state->counts.pending -
+                              state->counts.roomPending;
+        if (controls >= state->config.maxPending ||
+            budget.bytes > state->config.journal.maxPendingBytes -
+                               state->pendingRoomBytes)
+        {
+            ++state->counts.rejected;
+            return std::unexpected(Error::Capacity);
+        }
+        state->controlJobs.push_back(job);
+        ++state->counts.pending;
+        state->pendingRoomBytes += budget.bytes;
+        try
+        {
+            state->scheduleLocked();
+        }
+        catch (...)
+        {
+            state->controlJobs.pop_back();
+            --state->counts.pending;
+            state->pendingRoomBytes -= budget.bytes;
             return std::unexpected(Error::Capacity);
         }
     }
