@@ -85,6 +85,21 @@ class ServiceChild(Child):
                         'room_inflight','journal_pending','owner_pending','coordinator_pending')) and
                         rows[-1].get('journal_closed') is True and rows[-1].get('local_room_actors') == 0,
                         'Lobby retained actual operations or journal resources at shutdown')
+                require(rows[-1].get('archive_enabled') is True and
+                        rows[-1].get('archive_closed') is True and
+                        all(rows[-1].get(key) == 0 for key in
+                            ('archive_controller_pending', 'archive_controller_bytes',
+                             'archive_store_pending', 'archive_store_bytes')),
+                        'Lobby archive controller or Store physical work did not drain')
+                require(all(isinstance(rows[-1].get(key), int) and rows[-1][key] >= 0
+                            for key in ('archive_published_groups', 'archive_files',
+                                        'archive_file_bytes')),
+                        'Lobby archive accounting is missing or invalid')
+                self.test.report.setdefault('lobby_archive_shutdowns', []).append({
+                    key: rows[-1][key] for key in ('archive_enabled', 'archive_closed',
+                        'archive_controller_pending', 'archive_controller_bytes',
+                        'archive_store_pending', 'archive_store_bytes',
+                        'archive_published_groups', 'archive_files', 'archive_file_bytes')})
         self.test.report['shutdowns'].append(dict(role=self.role,pid=process.pid,crash_injected=crash,
                                                   exit_code=process.returncode))
 

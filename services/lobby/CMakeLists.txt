@@ -114,3 +114,4 @@ add_library(arena_lobby_replay_archiver src/ReplayArchiver.cpp)
 target_link_libraries(arena_lobby_replay_archiver PUBLIC arena_lobby_authority arena_lobby_replay_store)
 target_compile_options(arena_lobby_replay_archiver PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_libraries(arena_lobby_service PUBLIC arena_lobby_replay_archiver)
