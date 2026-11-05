@@ -182,6 +182,7 @@ def scenario(args, mode):
         directory = stack.cluster.root / "exported-replays"
         exported = subprocess.run(
             [str(args.replay_export), "--state-dir", str(stack.cluster.root / "lobby-state"),
+             "--archive-dir", str(stack.cluster.root / "lobby-state" / "archives"),
              "--output-dir", str(directory)], cwd=args.repository_root,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         stack.assert_no_secrets(exported.stdout + exported.stderr)

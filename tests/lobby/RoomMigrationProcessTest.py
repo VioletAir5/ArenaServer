@@ -594,7 +594,7 @@ class Acceptance(ServiceStack):
         output.mkdir(mode=0o700,parents=True)
         self.report['replay_directory']=str(output)
         exported=subprocess.run([str(self.args.replay_export),'--state-dir',str(self.cluster.root/'lobby-state'),
-            '--output-dir',str(output)],cwd=self.args.repository_root,stdin=subprocess.DEVNULL,
+            '--archive-dir',str(self.cluster.root/'lobby-state'/'archives'),'--output-dir',str(output)],cwd=self.args.repository_root,stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=self.remaining(60))
         self.assert_no_secrets(exported.stdout+exported.stderr)
         check(exported.returncode == 0,'offline migration replay export failed')
