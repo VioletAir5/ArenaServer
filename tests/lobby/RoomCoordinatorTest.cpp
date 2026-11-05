@@ -10,6 +10,7 @@
 #include <ctime>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -367,6 +368,7 @@ struct Stack
     std::unique_ptr<boost::asio::io_context> authorityIo;
     bool driveAuthority{true};
     std::chrono::milliseconds coordinatorPoll{2ms};
+    std::size_t coordinatorInflight{32};
     std::filesystem::path directory;
     const Authority::Clock::time_point origin = Authority::Clock::now(
     );
@@ -475,7 +477,7 @@ struct Stack
             {"room-b",
              {boost::asio::ip::address_v4::loopback(), b->port()}}};
         config.client.maxInflight = 64;
-        config.maxInflight = 32;
+        config.maxInflight = coordinatorInflight;
         config.maxBatch = 32;
         config.poll = coordinatorPoll;
         config.probe = 20ms;
@@ -2816,5 +2818,207 @@ TEST(
     EXPECT_EQ(stopped->stats().rpcInflight, 0);
     EXPECT_EQ(stopped->stats().inflight, 0);
     EXPECT_EQ(stopped->stats().walInflight, 0);
+    s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator,
+    UnrelatedWalKeepsReceiptIdentityAndWeakMemoDoesNotRetainIt
+)
+{
+    Stack s;
+    const auto id = s.manual();
+    const auto key = s.input(id, 1);
+    s.tick(id);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.walInflight;
+        }
+    ));
+    const auto old = s.authority->snapshot()->directory->weakRecord(id
+    );
+    const auto receipt = s.authority->snapshot()
+                             ->directory->find(id)
+                             ->receipts.at(key);
+    ASSERT_TRUE(receipt.applied);
+    const auto revision = s.authority->snapshot()->revision;
+    for (unsigned i = 0; i != 3; ++i)
+        s.transact([](auto&, auto complete)
+                   { Stack::capture(complete); });
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.walInflight;
+        }
+    ));
+    const auto current = s.authority->snapshot()
+                             ->directory->weakRecord(id);
+    EXPECT_FALSE(old.owner_before(current));
+    EXPECT_FALSE(current.owner_before(old));
+    EXPECT_GT(s.authority->snapshot()->revision, revision);
+    const auto expires = Authority::Clock::time_point(
+        std::chrono::nanoseconds(receipt.expiresAt)
+    );
+    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    expires - s.origin
+                )
+                    .count() +
+                1;
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return !s.authority->snapshot()
+                        ->directory->find(id)
+                        ->receipts.contains(key);
+        }
+    ));
+    EXPECT_TRUE(s.until([&] { return old.expired(); }));
+    s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator,
+    ReceiptMemoRechecksMixedExpiryAndRollbackBeforeData
+)
+{
+    Stack s;
+    const auto id = s.manual();
+    const auto first = s.input(id, 1);
+    s.tick(id);
+    s.elapsed += 100;
+    const auto second = s.input(id, 2);
+    s.tick(id);
+    const auto pending = s.input(id, 3);
+    s.stopCoordinator();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ASSERT_TRUE(before.receipts.at(first).applied);
+    ASSERT_TRUE(before.receipts.at(second).applied);
+    ASSERT_FALSE(before.receipts.at(pending).applied);
+    std::int64_t firstExpiry = std::numeric_limits<std::int64_t>::max(
+                 ),
+                 lastExpiry = 0;
+    for (const auto& [key, receipt] : before.receipts)
+    {
+        (void)key;
+        if (receipt.applied)
+        {
+            firstExpiry = std::min(firstExpiry, receipt.expiresAt);
+            lastExpiry = std::max(lastExpiry, receipt.expiresAt);
+        }
+    }
+    ASSERT_LT(firstExpiry, lastExpiry);
+    const auto elapsedAt = [&](std::int64_t nanos)
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Authority::Clock::time_point(
+                       std::chrono::nanoseconds(nanos)
+                   ) -
+                   s.origin
+        )
+            .count();
+    };
+    // A real Create reply retains the sole Control job; no fake work
+    // or callback substitutes for that physical loan.
+    const auto other = s.reserve(9);
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto* route = s.authority->snapshot()
+                                    ->directory->find(id);
+            return std::any_of(
+                route->inbox.begin(),
+                route->inbox.end(),
+                [](const auto& item) {
+                    return item.operation.kind ==
+                           RoomIngressKind::Tick;
+                }
+            );
+        }
+    ));
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    a.holdMethod = b.holdMethod = "room.create";
+    a.holdNext = b.holdNext = true;
+    s.reload();
+    s.coordinatorInflight = 1;
+    s.elapsed = elapsedAt(firstExpiry) + 1;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until([&] { return bool(a.held) || bool(b.held); })
+    );
+    const auto revision = s.authority->snapshot()->revision;
+    const auto rejections = s.coordinator->stats().rejected;
+    s.coordinator->wake();
+    s.until([] { return false; }, 10ms);
+    EXPECT_EQ(s.authority->snapshot()->revision, revision);
+    EXPECT_TRUE(s.authority->snapshot()
+                    ->directory->find(id)
+                    ->receipts.contains(first));
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->image,
+        before.image
+    );
+    // Expired entries remain pending Prune while later applied
+    // receipts cross their own deadline; pending receipts never
+    // trigger pruning.
+    s.elapsed = elapsedAt(lastExpiry) + 1;
+    s.coordinator->wake();
+    s.until([] { return false; }, 10ms);
+    EXPECT_EQ(s.authority->snapshot()->revision, revision);
+    EXPECT_FALSE(s.authority->snapshot()
+                     ->directory->find(id)
+                     ->receipts.at(pending)
+                     .applied);
+    // Roll back before all applied expiries without any intervening
+    // WAL publication. The same record must be reclassified as Data.
+    s.elapsed = elapsedAt(firstExpiry) - 1;
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                       ->directory->find(id)
+                       ->image.logicalTick > before.image.logicalTick;
+        }
+    ));
+    EXPECT_TRUE(bool(a.held) || bool(b.held));
+    EXPECT_EQ(
+        s.coordinator->stats().rejected,
+        rejections
+    ) << "Data must advance without timing out the held Control loan";
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(other),
+        nullptr
+    );
+    const auto after = *s.authority->snapshot()->directory->find(id);
+    EXPECT_TRUE(after.receipts.contains(first));
+    EXPECT_TRUE(after.receipts.contains(second));
+    EXPECT_TRUE(after.receipts.at(pending).applied);
+    EXPECT_EQ(after.owner, before.owner);
+    EXPECT_EQ(after.ownerEpoch, before.ownerEpoch);
+    a.release();
+    b.release();
+    EXPECT_TRUE(s.until(
+        [&] {
+            return s.authority->snapshot()->directory->find(other) !=
+                   nullptr;
+        }
+    ));
     s.stopCoordinator();
 }
