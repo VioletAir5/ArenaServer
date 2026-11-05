@@ -274,6 +274,20 @@ public:
     /** @brief Returns detached immutable committed data from any
      * thread. */
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
+    /** @brief Borrows the sole optional publication wake slot.
+     * A ready snapshot causes an immediate catch-up outside the
+     * mutex; otherwise recovery notifies when ready. Successful WAL
+     * publications notify after their complete proof. The callback
+     * may run on the registering thread or owner and must only
+     * request nonblocking work. Exceptions cannot undo publication.
+     * Capacity preserves an existing subscriber; callers may keep
+     * polling and retry later. Cancellation disables only this entry
+     * and releases its stored callback. A callback already acquired
+     * by a publisher may finish later, so external state requires
+     * weak or otherwise safe ownership.
+     */
+    std::expected<Cancellation, Error>
+    subscribePublications(std::function<void()> notify);
     /** @brief Admits one bounded transaction; synchronous rejection
      * never calls back. Cancellation/deadline before WAL admission
      * excludes the mutation. After admission, publication and exactly

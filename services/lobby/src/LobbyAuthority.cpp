@@ -1009,6 +1009,49 @@ LobbyAuthority::WorkingState::metadataHandle() const
 
 struct LobbyAuthority::State : std::enable_shared_from_this<State>
 {
+    /** @brief Owns one optional wake callback independently of its
+     * caller. */
+    struct Publication
+    {
+        /// Immutable callable may be acquired by publication before
+        /// cancel.
+        const std::function<void()> notify;
+        /// Cancellation is nonblocking and fences only this
+        /// generation.
+        std::atomic<bool> enabled{true};
+        explicit Publication(std::function<void()> callback)
+            : notify(std::move(callback))
+        {
+        }
+    };
+    /** @brief Isolates optional wake failures from already durable
+     * state. */
+    void notifyPublication(const std::shared_ptr<Publication>& entry
+    ) noexcept
+    {
+        if (!entry || !entry->enabled.load(std::memory_order_acquire))
+            return;
+        try
+        {
+            entry->notify();
+        }
+        catch (...)
+        {
+            std::lock_guard lock(mutex);
+            ++counts.callbackFailures;
+        }
+    }
+    /** @brief Acquires the bounded slot before invoking outside the
+     * mutex. */
+    void notifyPublication() noexcept
+    {
+        std::shared_ptr<Publication> entry;
+        {
+            std::lock_guard lock(mutex);
+            entry = publication;
+        }
+        notifyPublication(entry);
+    }
     struct CaptureSlot
     {
         std::optional<Reply> reply;
@@ -2645,6 +2688,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         self->fail();
                         return;
                     }
+                    self->notifyPublication();
                     logRoomPublications(batch->roomEvents);
                     for (const auto binding : batch->revoked)
                         if (self->config.onRevoked)
@@ -3300,6 +3344,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             counts.initialized = true;
             counts.ready = !stopping.load();
         }
+        notifyPublication();
         if (stopping.load())
             close();
         else
@@ -3726,6 +3771,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     /// callbacks.
     mutable std::mutex mutex;
     Stats counts;
+    /// One optional subscriber; cancellation and replacement use
+    /// entry identity.
+    std::shared_ptr<Publication> publication;
     std::shared_ptr<AtomicJournal> store;
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::deque<std::shared_ptr<Job>> controlJobs, roomJobs;
@@ -3777,6 +3825,54 @@ std::shared_ptr<const LobbyAuthority::Snapshot>
 LobbyAuthority::snapshot() const noexcept
 {
     return m_state->published.load(std::memory_order_acquire);
+}
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::subscribePublications(std::function<void()> notify)
+try
+{
+    if (!notify)
+        return std::unexpected(Error::InvalidState);
+    const auto state = m_state;
+    auto entry = std::make_shared<State::Publication>(std::move(notify
+    ));
+    Cancellation cancel =
+        [weakState = std::weak_ptr<State>(state),
+         weakEntry = std::weak_ptr<State::Publication>(entry)](
+        ) noexcept
+    {
+        if (const auto current = weakEntry.lock())
+        {
+            current->enabled.store(false, std::memory_order_release);
+            if (const auto owner = weakState.lock())
+            {
+                std::lock_guard lock(owner->mutex);
+                if (owner->publication == current)
+                    owner->publication.reset();
+            }
+            // current keeps arbitrary callback destruction outside
+            // the mutex.
+        }
+    };
+    bool catchUp = false;
+    {
+        std::lock_guard lock(state->mutex);
+        if (state->stopping.load() || state->counts.failed)
+            return std::unexpected(Error::Unavailable);
+        if (state->publication && state->publication->enabled.load())
+            return std::unexpected(Error::Capacity);
+        state->publication = entry;
+        catchUp = state->counts.ready && state->published.load();
+    }
+    if (catchUp)
+        state->notifyPublication(entry);
+    return std::expected<Cancellation, Error>(
+        std::in_place,
+        std::move(cancel)
+    );
+}
+catch (const std::bad_alloc&)
+{
+    return std::unexpected(Error::Capacity);
 }
 std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
 LobbyAuthority::submit(

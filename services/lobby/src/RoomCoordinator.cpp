@@ -2311,6 +2311,71 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             }
         );
     }
+    /** @brief Posts a publication hint without synchronous owner
+     * reentry. */
+    void publicationWake() noexcept
+    {
+        std::lock_guard lock(mutex);
+        if (stopping.load() || wakePosted.exchange(true))
+            return;
+        try
+        {
+            boost::asio::post(
+                strand,
+                [self = shared_from_this()]
+                {
+                    self->wakePosted.store(false);
+                    self->pass();
+                }
+            );
+        }
+        catch (...)
+        {
+            // Publication owns no loan here; the existing poll
+            // retries work.
+            wakePosted.store(false);
+        }
+    }
+    /** @brief Retries the optional slot only from an accepted owner
+     * pass. */
+    void watchPublications()
+    {
+        {
+            std::lock_guard lock(mutex);
+            if (publicationCancellation || stopping.load())
+                return;
+        }
+        std::expected<Authority::Cancellation, Authority::Error>
+            registered;
+        try
+        {
+            registered = authority.subscribePublications(
+                [weak = weak_from_this()]
+                {
+                    if (const auto state = weak.lock())
+                        state->publicationWake();
+                }
+            );
+        }
+        catch (const std::bad_alloc&)
+        {
+            return; // Optional callable construction must not skip
+                    // this pass.
+        }
+        if (!registered)
+            return; // An occupied slot or allocation failure
+                    // preserves polling.
+        Authority::Cancellation cancel;
+        {
+            std::lock_guard lock(mutex);
+            if (stopping.load())
+                cancel = std::move(*registered);
+            else
+                publicationCancellation = std::move(*registered);
+        }
+        if (cancel)
+            cancel();
+    }
     /** @brief Batches ready completions behind one existing owner
      * wake. */
     void requestPass() noexcept
@@ -2352,6 +2417,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 refresh();
                 return;
             }
+            watchPublications();
             JobScope scope(*this, 0);
             probeNodes();
             const auto snapshot = authority.snapshot();
@@ -2403,6 +2469,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     bool writing{false}, timerPending{false};
     std::atomic<bool> stopping{false}, wakePosted{false};
     mutable std::mutex mutex;
+    /// Protected with stop/post admission; the callable owns no
+    /// Coordinator.
+    Authority::Cancellation publicationCancellation;
     /// Guards the published statistics' discovery provenance with
     /// counts.
     std::uint64_t countsVersion{0};
@@ -2522,8 +2591,15 @@ RoomCoordinator::Stats RoomCoordinator::stats() const
 void RoomCoordinator::stop() noexcept
 {
     const auto state = m_state;
-    if (state->stopping.exchange(true))
-        return;
+    Authority::Cancellation cancel;
+    {
+        std::lock_guard lock(state->mutex);
+        if (state->stopping.exchange(true))
+            return;
+        cancel = std::move(state->publicationCancellation);
+    }
+    if (cancel)
+        cancel();
     try
     {
         state->client.stop();

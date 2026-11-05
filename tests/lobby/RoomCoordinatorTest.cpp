@@ -362,6 +362,11 @@ public:
 struct Stack
 {
     boost::asio::io_context io;
+    /// Tests may pause only Authority recovery while the real Co
+    /// drains.
+    std::unique_ptr<boost::asio::io_context> authorityIo;
+    bool driveAuthority{true};
+    std::chrono::milliseconds coordinatorPoll{2ms};
     std::filesystem::path directory;
     const Authority::Clock::time_point origin = Authority::Clock::now(
     );
@@ -472,7 +477,7 @@ struct Stack
         config.client.maxInflight = 64;
         config.maxInflight = 32;
         config.maxBatch = 32;
-        config.poll = 2ms;
+        config.poll = coordinatorPoll;
         config.probe = 20ms;
         config.now = [this] { return now(); };
         config.wallNow = [] { return std::int64_t{1700000000}; };
@@ -491,6 +496,11 @@ struct Stack
         {
             io.restart();
             io.run_for(1ms);
+            if (authorityIo && driveAuthority)
+            {
+                authorityIo->restart();
+                authorityIo->poll();
+            }
             std::this_thread::sleep_for(1ms);
         }
         return predicate();
@@ -509,6 +519,7 @@ struct Stack
     }
     ~Stack()
     {
+        driveAuthority = true;
         stopCoordinator();
         authority->stop();
         a->stop();
@@ -2590,5 +2601,220 @@ TEST(RoomCoordinator, CachedEmptyWorkRunsWhenOnlyItsOwnerBecomesReady)
     EXPECT_EQ(s.discovery->snapshot()->version(), version);
     s.readyA.store(true);
     s.readyB.store(true);
+    s.stopCoordinator();
+}
+
+TEST(RoomCoordinator, PublicationRunsTickBeforeTheFirstPollCanBeDue)
+{
+    Stack s;
+    const auto id = s.manual();
+    s.stopCoordinator();
+    s.coordinatorPoll = 100ms;
+    const auto started = Authority::Clock::now();
+    const auto earliestPoll = started + s.coordinatorPoll;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return stats.ready && stats.healthyWorkers == 2 &&
+                   !stats.inflight && !stats.rpcInflight &&
+                   !stats.walInflight;
+        }
+    ));
+    s.io.restart();
+    s.io.poll();
+    ASSERT_LT(Authority::Clock::now(), earliestPoll)
+        << "fixture qualification exceeded the original poll window";
+    const auto before = s.authority->snapshot()
+                            ->directory->find(id)
+                            ->image.logicalTick;
+    s.elapsed += 50;
+    s.authority->requestTick();
+    bool applied = false;
+    auto observed = Authority::Clock::now();
+    while (observed < earliestPoll)
+    {
+        s.io.restart();
+        s.io.poll();
+        observed = Authority::Clock::now();
+        applied = s.authority->snapshot()
+                      ->directory->find(id)
+                      ->image.logicalTick > before;
+        if (applied)
+            break;
+        std::this_thread::sleep_for(100us);
+    }
+    const auto nanos = [](auto time)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   time.time_since_epoch()
+        )
+            .count();
+    };
+    RecordProperty(
+        "coordinator_constructor_before_ns",
+        std::to_string(nanos(started))
+    );
+    RecordProperty(
+        "first_poll_earliest_due_ns",
+        std::to_string(nanos(earliestPoll))
+    );
+    RecordProperty(
+        "tick_observed_ns",
+        std::to_string(nanos(observed))
+    );
+    RecordProperty(
+        "actual_applied_before_poll",
+        applied && observed < earliestPoll
+    );
+    EXPECT_TRUE(applied);
+    EXPECT_LT(observed, earliestPoll);
+    s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator,
+    OccupiedPublicationSlotKeepsPollingAndRetriesAfterCancel
+)
+{
+    Stack s;
+    const auto id = s.manual();
+    s.stopCoordinator();
+    auto calls = std::make_shared<unsigned>(0);
+    auto occupied = s.authority->subscribePublications([calls]
+                                                       { ++*calls; });
+    ASSERT_TRUE(occupied);
+    s.openCoordinator();
+    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().ready; })
+    );
+    const auto before = s.authority->snapshot()
+                            ->directory->find(id)
+                            ->image.logicalTick;
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                       ->directory->find(id)
+                       ->image.logicalTick > before;
+        }
+    ));
+    EXPECT_GT(*calls, 1);
+    (*occupied)();
+    bool rebound = false;
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            auto probe = s.authority->subscribePublications([] {});
+            if (probe)
+                (*probe)();
+            else
+                rebound = probe.error() == Authority::Error::Capacity;
+            return rebound;
+        }
+    ));
+    (*occupied)();
+    auto stillBound = s.authority->subscribePublications([] {});
+    if (stillBound)
+        (*stillBound)();
+    ASSERT_FALSE(stillBound);
+    EXPECT_EQ(stillBound.error(), Authority::Error::Capacity);
+    s.stopCoordinator();
+    auto available = s.authority->subscribePublications([] {});
+    ASSERT_TRUE(available);
+    (*available)();
+}
+
+TEST(
+    RoomCoordinator,
+    ReplacementBeforeRecoveryReadyIgnoresTheStoppedGeneration
+)
+{
+    Stack s;
+    const auto id = s.manual();
+    s.stopCoordinator();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return !s.authority->snapshot()
+                        ->directory->find(id)
+                        ->inbox.empty();
+        }
+    ));
+    s.authority->stop();
+    ASSERT_TRUE(s.until([&] { return s.authority->stats().stopped; })
+    );
+    s.authority.reset();
+    s.authorityIo = std::make_unique<boost::asio::io_context>();
+    s.driveAuthority = false;
+    Authority::Config config;
+    config.bootId = "same-test-boot";
+    config.journal.directory = s.directory / "lobby";
+    config.autoTicks = false;
+    config.rooms.maxPendingPerRoom = 256;
+    config.rooms.maxRooms = 32;
+    config.now = [&s] { return s.now(); };
+    config.wallNow = [] { return std::int64_t{1700000000}; };
+    s.authority = std::make_unique<Authority>(
+        s.authorityIo->get_executor(),
+        std::move(config)
+    );
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.coordinator->stats().healthyWorkers == 2 &&
+                   !s.coordinator->stats().rpcInflight;
+        }
+    ));
+    EXPECT_FALSE(s.authority->stats().ready);
+    auto boundBeforeReady = s.authority->subscribePublications([] {});
+    if (boundBeforeReady)
+        (*boundBeforeReady)();
+    ASSERT_FALSE(boundBeforeReady);
+    EXPECT_EQ(boundBeforeReady.error(), Authority::Error::Capacity);
+    auto stopped = std::move(s.coordinator);
+    stopped->stop();
+    ASSERT_TRUE(s.until([&] { return stopped->stats().stopped; }));
+    EXPECT_FALSE(s.authority->stats().ready);
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.coordinator->stats().healthyWorkers == 2 &&
+                   !s.coordinator->stats().rpcInflight;
+        }
+    ));
+    EXPECT_FALSE(s.authority->stats().ready);
+    s.driveAuthority = true;
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto snapshot = s.authority->snapshot();
+            return snapshot &&
+                   snapshot->directory->find(id)->image.logicalTick >
+                       before.image.logicalTick;
+        }
+    ));
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->owner,
+        before.owner
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->ownerEpoch,
+        before.ownerEpoch
+    );
+    s.transact([](auto&, auto complete) { Stack::capture(complete); }
+    );
+    s.until([] { return false; }, 20ms);
+    EXPECT_TRUE(stopped->stats().stopped);
+    EXPECT_EQ(stopped->stats().rpcInflight, 0);
+    EXPECT_EQ(stopped->stats().inflight, 0);
+    EXPECT_EQ(stopped->stats().walInflight, 0);
     s.stopCoordinator();
 }
