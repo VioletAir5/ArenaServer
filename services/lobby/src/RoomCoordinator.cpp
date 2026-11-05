@@ -296,6 +296,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::size_t cost{1};
         Clock::time_point deadline;
         std::function<bool(Work&)> mutate;
+        Authority::RoomBudget roomBudget;
+        std::function<
+            bool(const Authority::Snapshot&, std::vector<RoomDirectoryCommand>&)>
+            build;
+
         std::function<void(bool, Status)> complete;
     };
     struct Admin
@@ -542,6 +547,43 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         actions.push_back(std::move(action));
     }
+    static std::size_t
+    applyBudget(const RoomRouteRecord& before, const RoomApply& apply)
+    {
+        std::size_t bytes = 128;
+        const auto add = [&](std::size_t amount)
+        {
+            if (amount >
+                std::numeric_limits<std::size_t>::max() - bytes)
+                throw std::bad_alloc();
+            bytes += amount;
+        };
+        // The producer knows these retained values. This deliberately
+        // over-reserves encoded payload bytes; it is not
+        // introspection of an arbitrary builder's external captures.
+        add(before.owner.capacity());
+        add(before.image.checkpoint.capacity());
+        add(before.inbox.capacity() * sizeof(RoomOrderedInput));
+        for (const auto& input : before.inbox)
+        {
+            add(input.operation.id.capacity());
+            add(input.operation.payload.capacity());
+        }
+        for (const auto& [key, receipt] : before.receipts)
+        {
+            add(sizeof(RoomReceipt));
+            add(key.capacity());
+            add(receipt.fingerprint.capacity());
+            add(receipt.response.capacity());
+        }
+        add(apply.owner.capacity());
+        add(apply.image.checkpoint.capacity());
+        for (const auto& reply : apply.replies)
+            add(reply.response.capacity());
+        if (apply.replay)
+            add(apply.replay->bytes.capacity());
+        return bytes;
+    }
     /** @brief Batches independent, revalidated candidates into one
      * Authority WAL. */
     void flush()
@@ -554,9 +596,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto deadline = config.now() + std::chrono::seconds(1);
         std::set<RoomIdentity> rooms;
         const bool isolated = actions.front()->isolated;
+        const bool roomOnly = bool(actions.front()->build);
+        const auto limits = authority.roomBudgetLimits();
+        std::size_t roomCommands = 0, roomBytes = 0;
         while (!actions.empty() &&
                cost + actions.front()->cost <= config.maxBatch &&
                !rooms.contains(actions.front()->room) &&
+               bool(actions.front()->build) == roomOnly &&
+               (!roomOnly || (actions.front()->roomBudget.commands <=
+                                  limits.commands - roomCommands &&
+                              actions.front()->roomBudget.bytes <=
+                                  limits.bytes - roomBytes)) &&
                (batch->empty() ||
                 (!isolated && !actions.front()->isolated)))
         {
@@ -564,6 +614,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             auto item = std::move(actions.front());
             actions.pop_front();
             cost += item->cost;
+            if (roomOnly)
+            {
+                roomCommands += item->roomBudget.commands;
+                roomBytes += item->roomBudget.bytes;
+            }
             deadline = std::min(deadline, item->deadline);
             batch->push_back(std::move(item));
         }
@@ -579,54 +634,91 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             false
         );
         writing = true;
-        auto submitted = authority.submit(
-            [batch, accepted](Work& work, Authority::Capture capture)
-            {
-                for (std::size_t index = 0; index < batch->size();
-                     ++index)
-                    (*accepted)[index] = (*batch)[index]->mutate(work
-                    );
-                arena::protocol::Envelope reply;
-                reply.set_msg_id(arena::protocol::MSG_PONG);
-                reply.mutable_pong();
-                capture(std::move(reply));
-            },
-            deadline,
+        Authority::Completion completion =
             [self = shared_from_this(), batch, accepted](auto result)
-            {
-                boost::asio::post(
-                    self->strand,
-                    [self,
-                     batch,
-                     accepted,
-                     result = std::move(result)]() mutable
+        {
+            boost::asio::post(
+                self->strand,
+                [self, batch, accepted, result = std::move(result)](
+                ) mutable
+                {
+                    self->writing = false;
+                    const auto status = result ? arena::rpc::OK
+                                               : authorityStatus(
+                                                     result.error()
+                                                 );
+                    for (std::size_t index = 0; index < batch->size();
+                         ++index)
                     {
-                        self->writing = false;
-                        const auto status = result
-                                                ? arena::rpc::OK
-                                                : authorityStatus(
-                                                      result.error()
-                                                  );
-                        for (std::size_t index = 0;
-                             index < batch->size();
-                             ++index)
+                        try
                         {
-                            try
-                            {
-                                (*batch)[index]->complete(
-                                    result && (*accepted)[index],
-                                    status
-                                );
-                            }
-                            catch (...)
-                            {
-                            }
+                            (*batch)[index]->complete(
+                                result && (*accepted)[index],
+                                status
+                            );
                         }
-                        self->requestPass();
+                        catch (...)
+                        {
+                        }
                     }
-                );
-            }
-        );
+                    self->requestPass();
+                }
+            );
+        };
+        std::expected<Authority::Cancellation, Authority::Error>
+            submitted;
+        if (roomOnly)
+            submitted = authority.submitRooms(
+                {roomCommands, roomBytes},
+                [batch, accepted](
+                    const Authority::Snapshot& snapshot,
+                    auto,
+                    auto
+                )
+                {
+                    Authority::RoomDelta delta;
+                    std::fill(
+                        accepted->begin(),
+                        accepted->end(),
+                        false
+                    );
+                    for (std::size_t index = 0; index < batch->size();
+                         ++index)
+                        (*accepted)[index] = (*batch)[index]->build(
+                            snapshot,
+                            delta.commands
+                        );
+                    arena::protocol::Envelope reply;
+                    reply.set_msg_id(arena::protocol::MSG_PONG);
+                    reply.mutable_pong();
+                    delta.reply = std::move(reply);
+                    return delta;
+                },
+                deadline,
+                std::move(completion)
+            );
+        else
+            submitted = authority.submit(
+                [batch,
+                 accepted](Work& work, Authority::Capture capture)
+                {
+                    std::fill(
+                        accepted->begin(),
+                        accepted->end(),
+                        false
+                    );
+                    for (std::size_t index = 0; index < batch->size();
+                         ++index)
+                        (*accepted
+                        )[index] = (*batch)[index]->mutate(work);
+                    arena::protocol::Envelope reply;
+                    reply.set_msg_id(arena::protocol::MSG_PONG);
+                    reply.mutable_pong();
+                    capture(std::move(reply));
+                },
+                deadline,
+                std::move(completion)
+            );
         if (!submitted)
         {
             writing = false;
@@ -647,17 +739,39 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto action = std::make_shared<Action>();
         action->room = id;
         action->deadline = config.now() + std::chrono::seconds(1);
-        action->mutate = [route = std::move(route),
-                          command = std::move(command)](Work& work)
+        if (std::holds_alternative<RoomPruneReceipts>(command))
         {
-            if (!sameHandoff(
-                    work.base->directory->find(route.identity),
-                    route
-                ))
-                return false;
-            work.roomChanges.push_back(command);
-            return true;
-        };
+            action->roomBudget = {1, 64};
+            action->build =
+                [route = std::move(route),
+                 command = std::move(command
+                 )](const Authority::Snapshot& snapshot,
+                    std::vector<RoomDirectoryCommand>& changes)
+            {
+                if (!sameHandoff(
+                        snapshot.directory->find(route.identity),
+                        route
+                    ))
+                    return false;
+                changes.push_back(command);
+                return true;
+            };
+        }
+        else
+        {
+            action->mutate =
+                [route = std::move(route),
+                 command = std::move(command)](Work& work)
+            {
+                if (!sameHandoff(
+                        work.base->directory->find(route.identity),
+                        route
+                    ))
+                    return false;
+                work.roomChanges.push_back(command);
+                return true;
+            };
+        }
         action->complete =
             [self = shared_from_this(),
              id,
@@ -1386,56 +1500,109 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         action->cost = retire ? 2 : 1;
         action->room = id;
         action->deadline = config.now() + std::chrono::seconds(1);
-        action->mutate = [before = std::move(before),
-                          apply = std::move(apply),
-                          count,
-                          release,
-                          retire,
-                          proof,
-                          image = std::move(*image)](Work& work)
+        const bool
+            localApply = !release && !retire &&
+                         (!image->managed ||
+                          image->managed->phase !=
+                              service::room::RuntimePhase::Finished
+                         ) &&
+                         (image->managed ||
+                          apply.image.tick > before.image.tick);
+        const auto reservedBytes = localApply
+                                       ? applyBudget(before, apply)
+                                       : 0;
+        // Retained receipts may over-reserve a valid encoded Apply.
+        // Preserve the bounded full path instead of rejecting the
+        // room on every retry; its journal framing limit still
+        // applies.
+        const auto limits = authority.roomBudgetLimits();
+        if (localApply && limits.commands >= 1 &&
+            reservedBytes <= limits.bytes)
         {
-            const auto* current = work.base->directory->find(
-                before.identity
-            );
-            if (!sameBase(current, before) ||
-                current->inbox.size() < count ||
-                (current->handoff &&
-                 !terminal(current->handoff->phase) &&
-                 current->handoff->phase !=
-                     RoomMigrationPhase::Preparing))
-                return false;
-            for (std::size_t index = 0; index < count; ++index)
-                if (current->inbox[index] != before.inbox[index])
-                    return false;
-            if (release)
+            action->roomBudget = {1, reservedBytes};
+            action->build =
+                [before = std::move(before),
+                 apply = std::move(apply),
+                 count](
+                    const Authority::Snapshot& snapshot,
+                    std::vector<RoomDirectoryCommand>& changes
+                )
             {
-                if (!image.managed)
-                    return false;
-                const auto match = image.managed->allocation.matchId;
-                const auto currentCohort = work.online->managedRoom(
-                    arena::domain::RoomId{before.identity.room}
+                const auto* current = snapshot.directory->find(
+                    before.identity
                 );
-                if (currentCohort && currentCohort->matchId != match)
+                if (!sameBase(current, before) ||
+                    current->inbox.size() < count ||
+                    (current->handoff &&
+                     !terminal(current->handoff->phase) &&
+                     current->handoff->phase !=
+                         RoomMigrationPhase::Preparing))
                     return false;
-                work.online->finishMatch(
-                    arena::domain::RoomId{before.identity.room},
-                    match
+                for (std::size_t index = 0; index < count; ++index)
+                    if (current->inbox[index] != before.inbox[index])
+                        return false;
+                changes.push_back(apply);
+                return true;
+            };
+        }
+        else
+        {
+            action->mutate = [before = std::move(before),
+                              apply = std::move(apply),
+                              count,
+                              release,
+                              retire,
+                              proof,
+                              image = std::move(*image)](Work& work)
+            {
+                const auto* current = work.base->directory->find(
+                    before.identity
                 );
-            }
-            work.roomChanges.push_back(apply);
-            if (retire && (image.managed ||
-                           work.online
-                               ->roomMembers(arena::domain::RoomId{
-                                   before.identity.room})
-                               .empty()))
-                work.roomChanges.push_back(RoomRetire{
-                    before.identity,
-                    before.owner,
-                    before.ownerEpoch,
-                    apply.image.cursor,
-                    proof});
-            return true;
-        };
+                if (!sameBase(current, before) ||
+                    current->inbox.size() < count ||
+                    (current->handoff &&
+                     !terminal(current->handoff->phase) &&
+                     current->handoff->phase !=
+                         RoomMigrationPhase::Preparing))
+                    return false;
+                for (std::size_t index = 0; index < count; ++index)
+                    if (current->inbox[index] != before.inbox[index])
+                        return false;
+                if (release)
+                {
+                    if (!image.managed)
+                        return false;
+                    const auto match = image.managed->allocation
+                                           .matchId;
+                    const auto
+                        currentCohort = work.online->managedRoom(
+                            arena::domain::RoomId{
+                                before.identity.room}
+                        );
+                    if (currentCohort &&
+                        currentCohort->matchId != match)
+                        return false;
+                    work.online->finishMatch(
+                        arena::domain::RoomId{before.identity.room},
+                        match
+                    );
+                }
+                work.roomChanges.push_back(apply);
+                if (retire &&
+                    (image.managed ||
+                     work.online
+                         ->roomMembers(arena::domain::RoomId{
+                             before.identity.room})
+                         .empty()))
+                    work.roomChanges.push_back(RoomRetire{
+                        before.identity,
+                        before.owner,
+                        before.ownerEpoch,
+                        apply.image.cursor,
+                        proof});
+                return true;
+            };
+        }
         action->complete =
             [self = shared_from_this(), id](bool ok, Status)
         {

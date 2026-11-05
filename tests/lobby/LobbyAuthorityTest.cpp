@@ -16,11 +16,15 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/crc.hpp>
 #include <gtest/gtest.h>
 
 #include "lobby/LegacyRoomImport.h"
@@ -97,6 +101,69 @@ std::string bytes(const std::filesystem::path& path)
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), {}};
 }
+std::set<std::string> lastWalKeys(const std::filesystem::path& path)
+{
+    const auto file = bytes(path);
+    std::string_view data(file);
+    const auto number = [](std::string_view value)
+    {
+        if (value.size() < 4)
+            throw std::runtime_error("short WAL number");
+        std::uint32_t result = 0;
+        for (unsigned char c : value.substr(0, 4))
+            result = (result << 8) | c;
+        return result;
+    };
+    const auto crc = [](std::string_view value)
+    {
+        boost::crc_32_type result;
+        result.process_bytes(value.data(), value.size());
+        return result.checksum();
+    };
+    if (data.size() < 16 || data.substr(0, 8) != "ARLOBBY1" ||
+        number(data.substr(8)) != 1 ||
+        crc(data.substr(0, 12)) != number(data.substr(12)))
+        throw std::runtime_error("unexpected test WAL header");
+    data.remove_prefix(16);
+    std::set<std::string> keys;
+    while (!data.empty())
+    {
+        if (data.size() < 24 || data.substr(0, 4) != "KVTX" ||
+            crc(data.substr(0, 20)) != number(data.substr(20)))
+            throw std::runtime_error("invalid test WAL frame");
+        const auto length = number(data.substr(4));
+        if (length > data.size() - 24)
+            throw std::runtime_error("short test WAL frame");
+        auto payload = data.substr(24, length);
+        if (crc(payload) != number(data.substr(16)))
+            throw std::runtime_error("test WAL CRC mismatch");
+        const auto count = number(payload);
+        payload.remove_prefix(4);
+        if (!count || count > 65536)
+            throw std::runtime_error("invalid test WAL count");
+        keys.clear();
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            if (payload.size() < 9)
+                throw std::runtime_error("short test WAL mutation");
+            const auto tag = static_cast<unsigned char>(payload[0]);
+            const auto key = number(payload.substr(1)),
+                       value = number(payload.substr(5));
+            payload.remove_prefix(9);
+            if (tag > 1 || !key || key > 256 || (!tag && value) ||
+                key > payload.size() ||
+                value > payload.size() - key ||
+                !keys.emplace(payload.substr(0, key)).second)
+                throw std::runtime_error("invalid test WAL mutation");
+            payload.remove_prefix(key + value);
+        }
+        if (!payload.empty())
+            throw std::runtime_error("trailing test WAL payload");
+        data.remove_prefix(24 + length);
+    }
+    return keys;
+}
+
 struct Pending
 {
     std::shared_ptr<std::optional<Result>> result;
@@ -869,6 +936,358 @@ TEST_F(
     );
 }
 
+TEST_F(LobbyAuthorityTest, RoomOnlyNoopRetainsDomainAfterRealSync)
+{
+    open();
+    const auto id = manual();
+    const auto before = authority->snapshot();
+    const auto core = encodeCoreCheckpoint(before->core).value();
+    const auto meta = before->meta.SerializeAsString();
+    {
+        std::lock_guard lock(syncMutex);
+        releaseSync = false;
+        syncHeld = false;
+        holdNextSync = true;
+    }
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, 1024},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    pending.cancel = std::move(*admitted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), before);
+    pending.cancel();
+    unblockSync();
+    auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    const auto next = committed->committed;
+    EXPECT_EQ(next->revision, before->revision + 1);
+    EXPECT_EQ(next->directory->revision(), next->revision);
+    EXPECT_EQ(&next->core, &before->core);
+    EXPECT_EQ(&next->meta, &before->meta);
+    EXPECT_EQ(encodeCoreCheckpoint(next->core).value(), core);
+    EXPECT_EQ(next->meta.SerializeAsString(), meta);
+    close();
+    open();
+    EXPECT_EQ(authority->snapshot()->revision, next->revision);
+    EXPECT_EQ(
+        encodeCoreCheckpoint(authority->snapshot()->core).value(),
+        core
+    );
+    EXPECT_EQ(authority->snapshot()->meta.SerializeAsString(), meta);
+}
+
+TEST_F(LobbyAuthorityTest, RoomOnlyPruneDoesNotRewriteUnchangedDomain)
+{
+    open();
+    const auto id = manual();
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto view = authority->snapshot();
+            const auto* route = view->directory->find(id);
+            return route && !route->inbox.empty();
+        }
+    ));
+    auto applied = applyAcceptedCutoff(id);
+    ASSERT_TRUE(await(applied));
+    const auto before = authority->snapshot();
+    ASSERT_FALSE(before->directory->find(id)->receipts.empty());
+    milliseconds = 11001;
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, 1024},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    auto pruned = await(pending);
+    ASSERT_TRUE(pruned);
+    EXPECT_TRUE(
+        pruned->committed->directory->find(id)->receipts.empty()
+    );
+    EXPECT_EQ(pruned->committed->revision, before->revision + 1);
+    const auto keys = lastWalKeys(directory / "authority.wal");
+    EXPECT_FALSE(keys.contains("authority/core"));
+    EXPECT_FALSE(keys.contains("authority/meta"));
+    EXPECT_TRUE(std::any_of(
+        keys.begin(),
+        keys.end(),
+        [](const auto& key)
+        { return key.starts_with("room-directory/"); }
+    ));
+}
+
+TEST_F(
+    LobbyAuthorityTest, SnapshotCopiesKeepConstDomainAliveAfterMove
+)
+{
+    static_assert(std::is_const_v<std::remove_reference_t<decltype((
+                      std::declval<const Authority::Snapshot&>().core
+                  ))>>);
+    static_assert(std::is_const_v<std::remove_reference_t<decltype((
+                      std::declval<const Authority::Snapshot&>().meta
+                  ))>>);
+    open();
+    manual();
+    auto original = authority->snapshot();
+    const auto core = encodeCoreCheckpoint(original->core).value();
+    const auto meta = original->meta.SerializeAsString();
+    auto copied = std::make_unique<Authority::Snapshot>(*original);
+    auto moved = std::make_unique<Authority::Snapshot>(
+        std::move(*copied)
+    );
+    EXPECT_EQ(&copied->core, &moved->core);
+    EXPECT_EQ(&copied->meta, &moved->meta);
+    original.reset();
+    moved.reset();
+    call(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    close();
+    EXPECT_EQ(encodeCoreCheckpoint(copied->core).value(), core);
+    EXPECT_EQ(copied->meta.SerializeAsString(), meta);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    RoomBuilderCannotExceedEncodedPayloadDeclaration
+)
+{
+    open();
+    const auto id = manual();
+    const auto before = authority->snapshot();
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, 1},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong(123)};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    auto result = await(pending);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), Authority::Error::Capacity);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(authority->stats().pending, 0U);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    RoomBudgetCreditSurvivesQueueAndReturnsAfterCancelDelivery
+)
+{
+    config.maxPending = 8;
+    open();
+    const auto id = manual();
+    const auto credit = config.journal.maxRecordBytes;
+    ASSERT_EQ(config.journal.maxPendingBytes / credit, 4U);
+    std::vector<Pending> pending;
+    for (unsigned i = 0; i != 4; ++i)
+    {
+        Pending item{std::make_shared<std::optional<Result>>(), {}};
+        auto call = authority->submitRooms(
+            {1, credit},
+            [id](const auto&, auto, auto) {
+                return Authority::RoomDelta{
+                    {RoomPruneReceipts{id}},
+                    pong()};
+            },
+            Authority::Clock::now() + 3s,
+            [result = item.result](Result value)
+            { result->emplace(std::move(value)); }
+        );
+        ASSERT_TRUE(call);
+        item.cancel = std::move(*call);
+        pending.push_back(std::move(item));
+    }
+    EXPECT_EQ(authority->stats().pending, 4U);
+    auto rejected = authority->submitRooms(
+        {1, credit},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [](Result) { ADD_FAILURE() << "byte rejection called back"; }
+    );
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Authority::Error::Capacity);
+    pending.front().cancel();
+    auto cancelled = await(pending.front());
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error(), Authority::Error::Cancelled);
+    Pending retry{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, credit},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = retry.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    EXPECT_TRUE(await(retry));
+    for (std::size_t i = 1; i < pending.size(); ++i)
+        EXPECT_TRUE(await(pending[i]));
+    EXPECT_EQ(authority->stats().pending, 0U);
+}
+
+TEST_F(LobbyAuthorityTest, TypedBatchStopsAtGenericBarrierAndSameRoom)
+{
+    config.directoryLimits.maxCommands = 2;
+    open();
+    const auto first = manual(55), second = manual(56);
+    const auto before = authority->snapshot();
+    std::vector<Pending> pending;
+    std::vector<std::uint64_t> revisions;
+    auto enqueue = [&](RoomIdentity id)
+    {
+        Pending item{std::make_shared<std::optional<Result>>(), {}};
+        auto admitted = authority->submitRooms(
+            {1, 1024},
+            [id](const auto&, auto, auto) {
+                return Authority::RoomDelta{
+                    {RoomPruneReceipts{id}},
+                    pong()};
+            },
+            Authority::Clock::now() + 3s,
+            [result = item.result](Result value)
+            { result->emplace(std::move(value)); }
+        );
+        if (!admitted)
+            throw std::runtime_error("typed batch fixture rejected");
+        item.cancel = std::move(*admitted);
+        pending.push_back(std::move(item));
+    };
+    enqueue(first);
+    enqueue(first);
+    auto generic = submit(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    enqueue(first);
+    enqueue(second);
+    for (auto& item : pending)
+    {
+        auto result = await(item);
+        ASSERT_TRUE(result);
+        revisions.push_back(result->committed->revision);
+    }
+    auto control = await(generic);
+    ASSERT_TRUE(control);
+    EXPECT_LT(revisions[0], revisions[1]);
+    EXPECT_LT(revisions[1], control->committed->revision);
+    EXPECT_LT(control->committed->revision, revisions[2]);
+    EXPECT_EQ(revisions[2], revisions[3]);
+    EXPECT_EQ(revisions[0], before->revision + 1);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    UnacknowledgedPulsePreservesEmptyQueueMaintenance
+)
+{
+    open();
+    const auto id = manual();
+    const auto before = authority->snapshot();
+    milliseconds = 50;
+    authority->requestTick();
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, 1024},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    ASSERT_TRUE(await(pending));
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto view = authority->snapshot();
+            return view->core.queue.lastNow &&
+                   *view->core.queue.lastNow ==
+                       Authority::Clock::time_point{} + 50ms;
+        }
+    ));
+    EXPECT_NE(&authority->snapshot()->core, &before->core);
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(id)->admittedTick,
+        1U
+    );
+}
+
+TEST_F(LobbyAuthorityTest, RoomOnlyEntryCannotAdmitPublicIngress)
+{
+    open();
+    const auto id = manual();
+    const auto before = authority->snapshot();
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, 1024},
+        [id](const auto&, auto, auto)
+        {
+            return Authority::RoomDelta{
+                {RoomAccept{
+                    id,
+                    1,
+                    {"bypass", RoomIngressKind::Input, 0, "x"}}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    auto rejected = await(pending);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), before);
+}
+
 TEST_F(
     LobbyAuthorityTest,
     PhysicalSyncHoldsPublicationAndCancellationAfterAdmissionStillCommits
@@ -1310,6 +1729,32 @@ TEST_F(
         service::room::RuntimePhase::Finished
     );
     EXPECT_TRUE(authority->snapshot()->core.registry.rooms.empty());
+    const auto finished = authority->snapshot();
+    const auto finishedRoute = *finished->directory->find(id);
+    Pending forbidden{std::make_shared<std::optional<Result>>(), {}};
+    auto typed = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [finishedRoute](const auto&, auto, auto)
+        {
+            return Authority::RoomDelta{
+                {RoomApply{
+                    finishedRoute.identity,
+                    finishedRoute.owner,
+                    finishedRoute.ownerEpoch,
+                    finishedRoute.image,
+                    {},
+                    {}}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = forbidden.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(typed);
+    auto rejected = await(forbidden);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), finished);
     close();
     open();
     EXPECT_EQ(
