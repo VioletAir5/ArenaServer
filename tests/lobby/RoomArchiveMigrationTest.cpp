@@ -123,8 +123,8 @@ protected:
         if (journal)
         {
             journal->stop();
-            EXPECT_TRUE(until([&]
-                              { return journal->stats().closed; }));
+            EXPECT_TRUE(until([&] { return journal->stats().closed; })
+            );
             journal.reset();
         }
         migration.reset();
@@ -132,8 +132,8 @@ protected:
         if (archives)
         {
             archives->stop();
-            EXPECT_TRUE(until([&]
-                              { return archives->stats().closed; }));
+            EXPECT_TRUE(until([&] { return archives->stats().closed; }
+            ));
             archives.reset();
         }
         io.restart();
@@ -205,8 +205,7 @@ protected:
             1000 + tick,
             cursor,
             "opaque-image/" + std::to_string(tick),
-            tick
-        };
+            tick};
     }
     RoomAccept accept(std::uint64_t tick)
     {
@@ -216,8 +215,7 @@ protected:
             {"tick/" + std::to_string(tick),
              RoomIngressKind::Tick,
              tick,
-             {}}
-        };
+             {}}};
     }
     RoomApply apply(std::uint64_t tick, std::uint64_t cursor)
     {
@@ -230,9 +228,7 @@ protected:
             RoomReplayExtent{
                 tick,
                 tick,
-                "opaque-inputs/" + std::to_string(tick)
-            }
-        };
+                "opaque-inputs/" + std::to_string(tick)}};
     }
     void history(std::uint64_t initial = 0, std::uint64_t count = 3)
     {
@@ -252,8 +248,7 @@ protected:
             first,
             last,
             std::move(previous),
-            {}
-        };
+            {}};
         const auto snapshot = journal->snapshot();
         for (auto tick = first; tick <= last; ++tick)
         {
@@ -294,8 +289,7 @@ protected:
                 last,
                 prior ? std::optional(prior->reference) : std::nullopt
             )),
-            0
-        };
+            0};
     }
 };
 TEST_F(
@@ -311,8 +305,8 @@ TEST_F(
     ASSERT_TRUE(candidate);
     ASSERT_TRUE(candidate->planned().archive(room));
     EXPECT_FALSE(committed->hasArchives());
-    auto ack = std::make_shared<
-        std::optional<AtomicJournal::Result>>();
+    auto ack = std::make_shared<std::optional<AtomicJournal::Result>>(
+    );
     {
         SyncGuard barrier;
         ASSERT_TRUE(journal->commit(
@@ -464,8 +458,7 @@ TEST_F(
         1,
         1,
         first.receipt->pack().groups[0].records[0].key.size() +
-            first.receipt->pack().groups[0].records[0].value.size()
-    };
+            first.receipt->pack().groups[0].records[0].value.size()};
     auto second = command(2, 2, head);
     const auto before = *committed->find(room);
     commit({first, first, second, second, apply(3, 3)});
@@ -651,16 +644,14 @@ TEST_F(
 {
     history();
     commit({command(1, 2)});
-    const auto inspected = inspectReplayArchives(
-        *journal->snapshot()
+    const auto inspected = inspectReplayArchives(*journal->snapshot()
     );
     ASSERT_FALSE(inspected);
     EXPECT_EQ(
         inspected.error().reason,
         "unknown directory archive record"
     );
-    const auto exported = assembleReplayArchives(
-        *journal->snapshot()
+    const auto exported = assembleReplayArchives(*journal->snapshot()
     );
     ASSERT_FALSE(exported);
     EXPECT_EQ(
@@ -677,8 +668,7 @@ TEST_F(
     auto candidate = migration->plan(*committed, {command(1, 2)}, 10);
     ASSERT_TRUE(candidate);
     auto mutations = candidate->mutations();
-    mutations.push_back(
-        {"room-directory/archive/8/20", "not-planned"}
+    mutations.push_back({"room-directory/archive/8/20", "not-planned"}
     );
     const auto result = raw(std::move(mutations));
     ASSERT_TRUE(result);
@@ -690,6 +680,349 @@ TEST_F(
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error(), Error::NotDurable);
     EXPECT_FALSE(committed->archive(room));
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionCopiesAckBytesAndKeepsLatestReplay
+)
+{
+    history(0, 4);
+    const auto before = *committed->find(room);
+    const auto control = committed->controlRevision();
+    const auto original = journal->snapshot();
+    auto selected = migration->selectArchives(*committed, {});
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->groups.size(), 1);
+    ASSERT_EQ(selected->priorHeads.size(), 1);
+    EXPECT_FALSE(selected->priorHeads[0]);
+    EXPECT_EQ(selected->records, 3);
+    EXPECT_EQ(selected->visitedRooms, 1);
+    EXPECT_EQ(selected->blockedRooms, 0);
+    EXPECT_EQ(selected->after, room);
+    const auto& group = selected->groups[0];
+    EXPECT_EQ(group.firstTick, 1);
+    EXPECT_EQ(group.lastTick, 3);
+    std::size_t bytes = 0;
+    for (const auto& record : group.records)
+    {
+        EXPECT_EQ(record.key, replayKey(room, record.tick));
+        EXPECT_EQ(record.value, original->values.at(record.key));
+        bytes += record.key.size() + record.value.size();
+    }
+    EXPECT_EQ(selected->sourceBytes, bytes);
+    EXPECT_EQ(selected->wireBytes, 48 + 40 + 3 * 16 + bytes);
+    EXPECT_EQ(journal->snapshot().get(), original.get());
+    auto receipt = persist(group);
+    EXPECT_EQ(archives->stats().fileBytes, selected->wireBytes);
+    commit({RoomArchivePublish{
+        room,
+        selected->priorHeads[0],
+        receipt,
+        0}});
+    EXPECT_EQ(*committed->find(room), before);
+    EXPECT_EQ(committed->controlRevision(), control);
+    EXPECT_EQ(committed->archive(room)->archivedThrough, 3);
+    EXPECT_TRUE(
+        journal->snapshot()->values.contains(replayKey(room, 4))
+    );
+    for (unsigned tick = 1; tick < 4; ++tick)
+        EXPECT_FALSE(journal->snapshot()->values.contains(
+            replayKey(room, tick)
+        ));
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionRejectsUnacknowledgedDirectoryCandidate
+)
+{
+    history();
+    auto candidate = migration->plan(
+        *committed,
+        {accept(4), apply(4, 4)},
+        10
+    );
+    ASSERT_TRUE(candidate);
+    const auto selected = migration->selectArchives(
+        candidate->planned(),
+        {}
+    );
+    ASSERT_FALSE(selected);
+    EXPECT_EQ(selected.error(), Error::NotDurable);
+    EXPECT_FALSE(
+        journal->snapshot()->values.contains(replayKey(room, 4))
+    );
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionResumesExactPriorHeadWithoutRearchiving
+)
+{
+    history(0, 4);
+    commit({command(1, 2)});
+    const auto prior = *committed->archive(room);
+    auto selected = migration->selectArchives(*committed, {});
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->groups.size(), 1);
+    EXPECT_EQ(selected->groups[0].firstTick, 3);
+    EXPECT_EQ(selected->groups[0].lastTick, 3);
+    EXPECT_EQ(selected->groups[0].previous, prior.reference);
+    ASSERT_EQ(selected->priorHeads.size(), 1);
+    EXPECT_EQ(selected->priorHeads[0], prior);
+    const auto& record = selected->groups[0].records[0];
+    EXPECT_EQ(
+        selected->wireBytes,
+        48 + 108 + 16 + record.key.size() + record.value.size()
+    );
+    auto receipt = persist(selected->groups[0]);
+    commit({RoomArchivePublish{
+        room,
+        selected->priorHeads[0],
+        receipt,
+        0}});
+    auto empty = migration->selectArchives(*committed, {});
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->groups.empty());
+    EXPECT_EQ(empty->wireBytes, 0);
+    EXPECT_EQ(empty->visitedRooms, 1);
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionEnforcesExactWireAndRecordBounds
+)
+{
+    history(0, 5);
+    const auto first = journal->snapshot()->values.at(
+        replayKey(room, 1)
+    );
+    RoomMigration::ArchiveBudget budget;
+    budget.maxWireBytes = 48 + 40 + 16 + replayKey(room, 1).size() +
+                          first.size();
+    auto exact = migration->selectArchives(*committed, budget);
+    ASSERT_TRUE(exact);
+    ASSERT_EQ(exact->groups.size(), 1);
+    EXPECT_EQ(exact->records, 1);
+    EXPECT_EQ(exact->wireBytes, budget.maxWireBytes);
+    --budget.maxWireBytes;
+    auto tooSmall = migration->selectArchives(*committed, budget);
+    ASSERT_TRUE(tooSmall);
+    EXPECT_TRUE(tooSmall->groups.empty());
+    EXPECT_EQ(tooSmall->blockedRooms, 1);
+    EXPECT_EQ(tooSmall->after, room);
+    budget = {};
+    budget.maxRecords = 2;
+    auto count = migration->selectArchives(*committed, budget);
+    ASSERT_TRUE(count);
+    ASSERT_EQ(count->groups.size(), 1);
+    EXPECT_EQ(count->groups[0].lastTick, 2);
+    EXPECT_EQ(count->records, 2);
+    budget = {};
+    budget.maxRecordsPerRoom = 1;
+    auto perRoom = migration->selectArchives(*committed, budget);
+    ASSERT_TRUE(perRoom);
+    EXPECT_EQ(perRoom->records, 1);
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionRotatesRoomVisitsAndNeverStarvesLaterIdentities
+)
+{
+    const std::array<RoomIdentity, 3> ids{{{1, 2}, room, {11, 30}}};
+    for (const auto id : ids)
+    {
+        commit({RoomCreate{id, "source", image(0, 0)}});
+        for (unsigned tick = 1; tick <= 3; ++tick)
+        {
+            auto ingress = accept(tick);
+            ingress.room = id;
+            auto applied = apply(tick, tick);
+            applied.room = id;
+            commit({ingress, applied});
+        }
+    }
+    RoomMigration::ArchiveBudget budget;
+    budget.maxGroups = budget.maxRecords = budget
+                                               .maxRecordsPerRoom = 1;
+    budget.maxVisitedRooms = 2;
+    std::optional<RoomIdentity> after;
+    for (unsigned round = 0; round < 6; ++round)
+    {
+        auto selected = migration->selectArchives(
+            *committed,
+            budget,
+            after
+        );
+        ASSERT_TRUE(selected);
+        ASSERT_EQ(selected->groups.size(), 1);
+        const auto id = ids[round % ids.size()];
+        EXPECT_EQ(selected->groups[0].room, id.room);
+        EXPECT_EQ(selected->groups[0].incarnation, id.incarnation);
+        EXPECT_EQ(
+            selected->groups[0].firstTick,
+            1 + round / ids.size()
+        );
+        EXPECT_LE(selected->visitedRooms, budget.maxVisitedRooms);
+        after = selected->after;
+        auto receipt = persist(selected->groups[0]);
+        commit({RoomArchivePublish{
+            id,
+            selected->priorHeads[0],
+            receipt,
+            0}});
+    }
+    auto empty = migration->selectArchives(*committed, budget, after);
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->groups.empty());
+    EXPECT_EQ(empty->visitedRooms, 2);
+    EXPECT_NE(empty->after, after);
+    for (const auto id : ids)
+        EXPECT_TRUE(
+            journal->snapshot()->values.contains(replayKey(id, 3))
+        );
+}
+TEST_F(RoomArchiveMigrationTest, SelectionPreservesNonzeroInitialTick)
+{
+    history(5, 4);
+    auto selected = migration->selectArchives(*committed, {});
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->groups.size(), 1);
+    EXPECT_EQ(selected->groups[0].firstTick, 6);
+    EXPECT_EQ(selected->groups[0].lastTick, 8);
+    auto receipt = persist(selected->groups[0]);
+    commit({RoomArchivePublish{
+        room,
+        selected->priorHeads[0],
+        receipt,
+        0}});
+    EXPECT_EQ(committed->archive(room)->initialTick, 5);
+    EXPECT_TRUE(
+        journal->snapshot()->values.contains(replayKey(room, 9))
+    );
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionReportsWideLegacyExtentsWithoutDroppingHistory
+)
+{
+    history();
+    arena::lobby_state::DirectoryReplay wide;
+    wide.set_version(2);
+    wide.set_room_id(room.room);
+    wide.set_incarnation(room.incarnation);
+    wide.set_first_tick(1);
+    wide.set_last_tick(2);
+    wide.set_payload("opaque-wide-inputs");
+    ASSERT_TRUE(raw(
+        {{replayKey(room, 1), wide.SerializeAsString()},
+         {replayKey(room, 2), std::nullopt}}
+    ));
+    const auto loaded = migration->load(*journal);
+    ASSERT_TRUE(loaded);
+    committed = *loaded;
+    const auto durable = journal->snapshot();
+    auto selected = migration->selectArchives(*committed, {});
+    ASSERT_TRUE(selected);
+    EXPECT_TRUE(selected->groups.empty());
+    EXPECT_EQ(selected->blockedRooms, 1);
+    EXPECT_EQ(selected->visitedRooms, 1);
+    EXPECT_EQ(journal->snapshot().get(), durable.get());
+    EXPECT_EQ(
+        durable->values.at(replayKey(room, 1)),
+        wide.SerializeAsString()
+    );
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionValidatesBudgetsBeforeAnEmptySource
+)
+{
+    auto selected = migration->selectArchives(*committed, {});
+    ASSERT_TRUE(selected);
+    EXPECT_TRUE(selected->groups.empty());
+    EXPECT_EQ(selected->wireBytes, 0);
+    const std::array<RoomMigration::ArchiveBudget, 6> invalid{
+        {{.maxGroups = 0},
+         {.maxGroups = 65},
+         {.maxRecords = 4097},
+         {.maxWireBytes = 1024 * 1024 + 1},
+         {.maxRecordsPerRoom = 0},
+         {.maxVisitedRooms = 0}}};
+    for (const auto budget : invalid)
+    {
+        auto rejected = migration->selectArchives(*committed, budget);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error(), Error::Invalid);
+    }
+}
+TEST_F(
+    RoomArchiveMigrationTest,
+    SelectionByteLimitedPackResumesBeforeDeferredEligibleRoom
+)
+{
+    const std::array<RoomIdentity, 2> ids{{{1, 2}, room}};
+    for (const auto id : ids)
+    {
+        commit({RoomCreate{id, "source", image(0, 0)}});
+        const auto ticks = id == ids[0] ? 3U : 5U;
+        for (unsigned tick = 1; tick <= ticks; ++tick)
+        {
+            auto ingress = accept(tick);
+            ingress.room = id;
+            auto applied = apply(tick, tick);
+            applied.room = id;
+            commit({ingress, applied});
+        }
+        const auto key = replayKey(id, 1);
+        auto receipt = persist(Store::Group{
+            id.room,
+            id.incarnation,
+            1,
+            1,
+            {},
+            {{1, key, journal->snapshot()->values.at(key)}}});
+        commit({RoomArchivePublish{id, {}, receipt, 0}});
+    }
+    RoomMigration::ArchiveBudget budget;
+    budget.maxWireBytes = 0;
+    for (const auto id : ids)
+    {
+        const auto key = replayKey(id, 2);
+        budget.maxWireBytes = std::max(
+            budget.maxWireBytes,
+            std::size_t{48 + 108 + 16} + key.size() +
+                journal->snapshot()->values.at(key).size()
+        );
+    }
+    auto first = migration->selectArchives(*committed, budget);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->groups.size(), 1);
+    EXPECT_EQ(first->groups[0].room, ids[0].room);
+    EXPECT_EQ(first->groups[0].firstTick, 2);
+    EXPECT_EQ(first->groups[0].lastTick, 2);
+    EXPECT_EQ(first->after, ids[0]);
+    EXPECT_EQ(first->blockedRooms, 0);
+    EXPECT_EQ(first->visitedRooms, 2);
+    auto receipt = persist(first->groups[0]);
+    commit(
+        {RoomArchivePublish{ids[0], first->priorHeads[0], receipt, 0}}
+    );
+    auto ingress = accept(4);
+    ingress.room = ids[0];
+    auto applied = apply(4, 4);
+    applied.room = ids[0];
+    commit({ingress, applied});
+    auto second = migration->selectArchives(
+        *committed,
+        budget,
+        first->after
+    );
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->groups.size(), 1);
+    EXPECT_EQ(second->groups[0].room, ids[1].room);
+    EXPECT_EQ(second->groups[0].firstTick, 2);
+    EXPECT_EQ(second->blockedRooms, 0);
+    EXPECT_TRUE(
+        journal->snapshot()->values.contains(replayKey(ids[0], 3))
+    );
 }
 } // namespace
 extern "C" int __real_fdatasync(int);
