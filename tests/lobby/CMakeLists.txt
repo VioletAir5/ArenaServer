@@ -244,3 +244,14 @@ target_compile_options(arena_room_archive_migration_tests PRIVATE -Wall -Wextra 
 target_link_options(arena_room_archive_migration_tests PRIVATE -Wl,--wrap=fdatasync
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_room_archive_migration_tests)
+add_executable(arena_lobby_archive_view_tests ReplayArchiveViewTest.cpp)
+target_link_libraries(arena_lobby_archive_view_tests PRIVATE
+    arena_lobby_replay arena_lobby_migration arena_room_runtime GTest::gtest_main ${CMAKE_DL_LIBS})
+target_compile_options(arena_lobby_archive_view_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_lobby_archive_view_tests PRIVATE -Wl,--wrap=pread -Wl,--wrap=_Znwm -rdynamic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_lobby_archive_view_tests)
+add_dependencies(arena_lobby_archive_view_tests arena_replay_export)
+target_compile_definitions(arena_lobby_archive_view_tests PRIVATE
+    ARENA_REPLAY_EXPORT_PATH="$<TARGET_FILE:arena_replay_export>")

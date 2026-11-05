@@ -21,7 +21,10 @@ enum class ReplayArchiveErrorCode
 {
     Invalid,
     Desync,
-    Capacity
+    Capacity,
+    Unavailable,
+    Cancelled,
+    Io
 };
 struct ReplayArchiveError
 {
@@ -51,6 +54,22 @@ struct ReplayArchiveTail
     std::uint64_t firstTick{0}, lastTick{0}, checksum{0};
     service::room::ActorConfig config;
 };
+/** @brief Separates individual replay-file policy from aggregate
+ * output limits. */
+struct ReplayArchiveReadLimits
+{
+    /// Independent per-file byte/tick/member/input/history policy.
+    service::room::ReplayFileLimits perFile;
+    /// Aggregate output ticks, independent of offloaded source
+    /// records.
+    std::uint64_t maxTotalTicks{1000000};
+    /// Aggregate encoded output bytes, not a resident-memory
+    /// estimate.
+    std::uint64_t maxTotalBytes{64 * 1024 * 1024};
+    /// Live canonical map key limit; archived records have a separate
+    /// view budget.
+    std::size_t maxSnapshotKeys{65536};
+};
 /** @brief Checks canonical records, physical tick/checksum links and
  * Directory image metadata only. No RoomActor, runtime kernel, clock
  * or file I/O runs. Complete player-state continuity is verified by
@@ -79,5 +98,19 @@ assembleReplayArchives(
     const AtomicJournal::Snapshot&,
     service::room::ReplayFileLimits limits = {},
     std::size_t maxRecords = 65536
+);
+/** @brief Inspects snapshot-only histories with separate per-file and
+ * aggregate bounds. Archive heads require a validated View and fail
+ * closed through this entrypoint. */
+std::expected<std::vector<ReplayArchiveTail>, ReplayArchiveError>
+inspectReplayArchivesWithLimits(
+    const AtomicJournal::Snapshot&, ReplayArchiveReadLimits
+);
+/** @brief Assembles snapshot-only histories with explicit independent
+ * aggregate bounds; the strict tick-zero and complete anchor rules
+ * are identical to assembleReplayArchives(). */
+std::expected<std::vector<ReplayArchive>, ReplayArchiveError>
+assembleReplayArchivesWithLimits(
+    const AtomicJournal::Snapshot&, ReplayArchiveReadLimits
 );
 } // namespace service::lobby
