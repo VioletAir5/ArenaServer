@@ -20,6 +20,7 @@
 #include <boost/asio/strand.hpp>
 #include <openssl/crypto.h>
 
+#include "RoomJobIndex.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/Protocol.h"
 #include "room/RoomWire.h"
@@ -240,20 +241,9 @@ std::string publicReply(
 
 struct RoomCoordinator::State : std::enable_shared_from_this<State>
 {
-    enum class Lane
-    {
-        Data,
-        Control
-    };
-    struct JobKey
-    {
-        RoomIdentity room;
-        std::string owner;
-        std::uint64_t epoch{0};
-        Lane lane{Lane::Control};
-        auto operator<=>(const JobKey&) const = default;
-    };
-    using Token = std::uint64_t;
+    using Lane = detail::RoomJobLane;
+    using JobKey = detail::RoomJobKey;
+    using Token = detail::RoomJobIndex::Token;
     /** @brief Restores the exact physical loan across nested
      * continuations. */
     struct JobScope
@@ -438,25 +428,32 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     void done(RoomIdentity id, bool success = false)
     {
-        const auto found = running.find(currentJob);
-        if (found == running.end() || found->second.room != id)
+        auto key = running.release(currentJob, id);
+        if (!key)
             return;
-        const auto key = found->second;
-        running.erase(found);
         if (!success)
         {
-            retry[key] = Mono::now() + config.probe;
+            try
+            {
+                retry.insert_or_assign(
+                    std::move(*key),
+                    Mono::now() + config.probe
+                );
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Retry bookkeeping cannot retain a completed
+                // physical loan.
+            }
             std::lock_guard lock(mutex);
             ++counts.rejected;
         }
     }
     RoomClient& jobClient()
     {
-        const auto found = running.find(currentJob);
-        return found != running.end() &&
-                       found->second.lane == Lane::Data
-                   ? client
-                   : controlClient;
+        const auto* found = running.find(currentJob);
+        return found && found->lane == Lane::Data ? client
+                                                  : controlClient;
     }
     /** @brief Keeps the physical RPC loan until its owner
      * continuation executes. */
@@ -1738,26 +1735,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             }
         }
         JobKey key{id, std::move(owner), epoch, lane};
-        std::size_t count = 0;
-        for (const auto& [token, job] : running)
-        {
-            if (job.lane == lane)
-                ++count;
-            if (job == key || (lane == Lane::Control &&
-                               job.lane == lane && job.room == id))
-                return false;
-        }
-        if (count >= (lane == Lane::Data ? 2 * config.maxInflight
-                                         : config.maxInflight))
+        if (running.contains(key))
+            return false;
+        if (running.size(lane) >= (lane == Lane::Data
+                                       ? 2 * config.maxInflight
+                                       : config.maxInflight))
             return false;
         const auto found = retry.find(key);
         if (found != retry.end() && Mono::now() < found->second)
             return false;
         if (nextToken == UINT64_MAX)
             return false;
-        retry.erase(key);
-        currentJob = ++nextToken;
-        running.emplace(currentJob, std::move(key));
+        const auto token = nextToken + 1;
+        if (!running.insert(token, std::move(key)))
+            return false;
+        // All allocation has succeeded before qualification is
+        // consumed.
+        retry.erase(*running.find(token));
+        currentJob = nextToken = token;
         return true;
     }
     void schedule(
@@ -2187,7 +2182,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::map<std::string, Health> health;
     std::map<RoomIdentity, Installed> installed;
     std::map<JobKey, Mono::time_point> retry;
-    std::map<Token, JobKey> running;
+    detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
     std::optional<RoomIdentity> routeAfter;
     std::deque<std::shared_ptr<Action>> actions;

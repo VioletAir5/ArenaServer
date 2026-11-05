@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
@@ -21,6 +23,7 @@
 #include <boost/asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "../../services/lobby/src/RoomJobIndex.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
 
@@ -711,6 +714,132 @@ struct Stack
         return key;
     }
 };
+
+TEST(
+    RoomJobIndex, ExactTokensKeepLaneAndGenerationOwnershipIndependent
+)
+{
+    using Index = service::lobby::detail::RoomJobIndex;
+    using Lane = Index::Lane;
+    using Key = Index::Key;
+    static_assert(!std::is_copy_constructible_v<Index>);
+    static_assert(!std::is_copy_assignable_v<Index>);
+    static_assert(!std::is_move_constructible_v<Index>);
+    static_assert(!std::is_move_assignable_v<Index>);
+    Index jobs;
+    const RoomIdentity room{7, 3}, other{8, 4};
+    const Key old{room, "worker:old", 1, Lane::Data};
+    const Key next{room, "worker:new", 2, Lane::Data};
+    const Key control{room, "worker:old", 1, Lane::Control};
+    EXPECT_FALSE(jobs.insert(0, old));
+    ASSERT_TRUE(jobs.insert(1, old));
+    EXPECT_FALSE(jobs.insert(2, old));
+    ASSERT_TRUE(jobs.insert(2, next));
+    ASSERT_TRUE(jobs.insert(3, control));
+    EXPECT_FALSE(
+        jobs.insert(4, {room, "worker:new", 2, Lane::Control})
+    );
+    EXPECT_EQ(jobs.size(Lane::Data), 2U);
+    EXPECT_EQ(jobs.size(Lane::Control), 1U);
+    EXPECT_FALSE(jobs.release(1, other));
+    ASSERT_TRUE(jobs.release(1, room));
+    EXPECT_FALSE(jobs.release(1, room));
+    EXPECT_FALSE(jobs.contains(old));
+    EXPECT_TRUE(jobs.contains(next));
+    EXPECT_TRUE(jobs.contains(control));
+    ASSERT_NE(jobs.find(2), nullptr);
+    EXPECT_EQ(*jobs.find(2), next);
+    ASSERT_TRUE(jobs.release(3, room));
+    const Key replacement{room, "worker:new", 2, Lane::Control};
+    ASSERT_TRUE(jobs.insert(4, replacement));
+    EXPECT_FALSE(jobs.release(3, room));
+    EXPECT_TRUE(jobs.contains(replacement));
+    ASSERT_TRUE(jobs.release(2, room));
+    ASSERT_TRUE(jobs.release(4, room));
+    EXPECT_TRUE(jobs.empty());
+}
+TEST(RoomJobIndex, AdmissionAndReleaseMatchTheLinearLifetimeModel)
+{
+    using Index = service::lobby::detail::RoomJobIndex;
+    using Lane = Index::Lane;
+    using Key = Index::Key;
+    using Token = Index::Token;
+    Index jobs;
+    std::vector<std::pair<Token, Key>> model;
+    Token token = 0;
+    for (std::size_t step = 0; step < 384; ++step)
+    {
+        const RoomIdentity room{1 + step % 7, 1 + (step / 7) % 2};
+        const auto lane = step % 3 ? Lane::Data : Lane::Control;
+        Key key{
+            room,
+            step % 2 ? "worker:old" : "worker:new",
+            1 + (step / 3) % 3,
+            lane};
+        const bool duplicate = std::any_of(
+            model.begin(),
+            model.end(),
+            [&](const auto& entry)
+            {
+                return lane == Lane::Control
+                           ? entry.second.lane == lane &&
+                                 entry.second.room == room
+                           : entry.second == key;
+            }
+        );
+        // The model uses the documented independent lane quotas, not
+        // indexes.
+        const std::size_t cap = lane == Lane::Data ? 8 : 4;
+        const auto inLane = std::count_if(
+            model.begin(),
+            model.end(),
+            [&](const auto& entry)
+            { return entry.second.lane == lane; }
+        );
+        const bool available = !duplicate &&
+                               static_cast<std::size_t>(inLane) < cap;
+        const bool admitted = !jobs.contains(key) &&
+                              jobs.size(lane) < cap &&
+                              jobs.insert(++token, key);
+        EXPECT_EQ(admitted, available) << step;
+        if (admitted)
+            model.emplace_back(token, key);
+        if (step % 2 == 0 && !model.empty())
+        {
+            const auto at = (step / 2) % model.size();
+            const auto ended = model[at];
+            ASSERT_TRUE(jobs.release(ended.first, ended.second.room));
+            EXPECT_FALSE(jobs.release(ended.first, ended.second.room)
+            );
+            model.erase(
+                model.begin() + static_cast<std::ptrdiff_t>(at)
+            );
+        }
+        EXPECT_EQ(jobs.size(), model.size());
+        for (const auto expectedLane : {Lane::Data, Lane::Control})
+            EXPECT_EQ(
+                jobs.size(expectedLane),
+                static_cast<std::size_t>(std::count_if(
+                    model.begin(),
+                    model.end(),
+                    [&](const auto& entry)
+                    { return entry.second.lane == expectedLane; }
+                ))
+            );
+        for (const auto& entry : model)
+        {
+            ASSERT_NE(jobs.find(entry.first), nullptr);
+            EXPECT_EQ(*jobs.find(entry.first), entry.second);
+            EXPECT_TRUE(jobs.contains(entry.second));
+        }
+    }
+    for (const auto& entry : model)
+        EXPECT_TRUE(jobs.release(entry.first, entry.second.room));
+    EXPECT_TRUE(jobs.empty());
+    EXPECT_EQ(jobs.size(Lane::Data), 0U);
+    EXPECT_EQ(jobs.size(Lane::Control), 0U);
+}
+
 TEST(RoomCoordinator, OrdinaryReplyRetainsTheQualifiedCutoffDomain)
 {
     Stack s;
