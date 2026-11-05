@@ -1,5 +1,6 @@
 #include "lobby/LobbyAuthority.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,6 +30,7 @@
 
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
+#include "lobby/ReplayArchiver.h"
 #include "lobby_state.pb.h"
 #include "room/RoomRuntime.h"
 #include "room/RoomWire.h"
@@ -36,6 +38,57 @@
 
 namespace
 {
+std::atomic<bool> holdArchiveSync{false}, archiveSyncEntered{false};
+std::atomic<ino_t> archiveSyncInode{0};
+std::string archiveSyncPrefix;
+std::mutex archiveSyncMutex;
+std::condition_variable archiveSyncWake;
+struct ArchiveSyncBarrier
+{
+    explicit ArchiveSyncBarrier(const std::filesystem::path& path)
+    {
+        archiveSyncPrefix = (path / ".tmp-").string();
+        archiveSyncInode = 0;
+        archiveSyncEntered = false;
+        holdArchiveSync = true;
+    }
+    void release()
+    {
+        holdArchiveSync = false;
+        archiveSyncWake.notify_all();
+    }
+    ~ArchiveSyncBarrier()
+    {
+        release();
+    }
+};
+std::atomic<bool> holdArchiveRead{false}, archiveReadEntered{false};
+std::atomic<ino_t> archiveReadInode{0};
+std::mutex archiveReadMutex;
+std::condition_variable archiveReadWake;
+struct ArchiveReadBarrier
+{
+    explicit ArchiveReadBarrier(const std::filesystem::path& path)
+    {
+        struct stat info
+        {
+        };
+        if (::stat(path.c_str(), &info))
+            throw std::runtime_error("archive read target missing");
+        archiveReadInode = info.st_ino;
+        archiveReadEntered = false;
+        holdArchiveRead = true;
+    }
+    void release()
+    {
+        holdArchiveRead = false;
+        archiveReadWake.notify_all();
+    }
+    ~ArchiveReadBarrier()
+    {
+        release();
+    }
+};
 std::atomic<bool> holdNextSync{false}, failNextSync{false},
     syncHeld{false};
 std::mutex syncMutex;
@@ -58,6 +111,24 @@ extern "C" int __wrap_fdatasync(int descriptor)
         path.data(),
         path.size()
     );
+    if (count > 0 && holdArchiveSync.load() &&
+        std::string_view(path.data(), static_cast<std::size_t>(count))
+            .starts_with(archiveSyncPrefix))
+    {
+        struct stat info
+        {
+        };
+        if (::fstat(descriptor, &info) == 0)
+        {
+            archiveSyncInode = info.st_ino;
+            archiveSyncEntered = true;
+            std::unique_lock lock(archiveSyncMutex);
+            archiveSyncWake.wait(
+                lock,
+                [] { return !holdArchiveSync.load(); }
+            );
+        }
+    }
     if (count > 0 &&
         std::string_view(path.data(), static_cast<std::size_t>(count))
             .ends_with("/authority.wal"))
@@ -76,6 +147,26 @@ extern "C" int __wrap_fdatasync(int descriptor)
         }
     }
     return __real_fdatasync(descriptor);
+}
+
+extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+extern "C" ssize_t
+__wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
+{
+    struct stat info
+    {
+    };
+    if (holdArchiveRead.load() && ::fstat(fd, &info) == 0 &&
+        info.st_ino == archiveReadInode.load())
+    {
+        archiveReadEntered = true;
+        std::unique_lock lock(archiveReadMutex);
+        archiveReadWake.wait(
+            lock,
+            [] { return !holdArchiveRead.load(); }
+        );
+    }
+    return __real_pread(fd, bytes, size, offset);
 }
 
 namespace
@@ -173,10 +264,16 @@ class LobbyAuthorityTest : public testing::Test
 {
 protected:
     boost::asio::io_context context;
+    // Optional independent queues stay alive through fixture
+    // teardown.
+    std::unique_ptr<boost::asio::io_context> storeCompletionIo,
+        archiverIo;
     std::filesystem::path directory;
     std::atomic<std::int64_t> milliseconds{0}, wall{1700000000};
     Authority::Config config;
     std::unique_ptr<Authority> authority;
+    std::unique_ptr<ReplayArchiver> archiver;
+    std::shared_ptr<ReplayArchiveStore> archives;
     std::unique_ptr<service::auth::JwtTokens> tokens;
 
     void SetUp() override
@@ -215,6 +312,16 @@ protected:
         {
             context.restart();
             context.run_for(2ms);
+            if (storeCompletionIo)
+            {
+                storeCompletionIo->restart();
+                storeCompletionIo->poll();
+            }
+            if (archiverIo)
+            {
+                archiverIo->restart();
+                archiverIo->poll();
+            }
             if (predicate())
                 return true;
             std::this_thread::sleep_for(1ms);
@@ -251,9 +358,20 @@ protected:
     }
     void TearDown() override
     {
+        holdArchiveSync = false;
+        archiveSyncWake.notify_all();
+        holdArchiveRead = false;
+        archiveReadWake.notify_all();
         holdNextSync = false;
         failNextSync = false;
         unblockSync();
+        if (archiver)
+        {
+            archiver->stop();
+            EXPECT_TRUE(until([&]
+                              { return archiver->stats().stopped; }));
+            archiver.reset();
+        }
         if (authority)
         {
             authority->stop();
@@ -261,6 +379,16 @@ protected:
                 until([&] { return authority->stats().stopped; })
             );
             authority.reset();
+            context.restart();
+            context.poll();
+        }
+        if (archives)
+        {
+            archives->stop();
+            EXPECT_TRUE(until([&] { return archives->stats().closed; }
+            ));
+            config.archiveStore.reset();
+            archives.reset();
             context.restart();
             context.poll();
         }
@@ -891,6 +1019,153 @@ protected:
                 capture(pong());
             }
         );
+    }
+    void enableArchives()
+    {
+        archives = std::make_shared<ReplayArchiveStore>(
+            context.get_executor(),
+            ReplayArchiveStore::Config{
+                .directory = directory / "archives"}
+        );
+        config.archiveStore = archives;
+        config.archiveViewLimits.maxSourceRecords = 2000000;
+        config.archiveReplayLimits.maxTotalTicks = 2000000;
+        config.archiveReplayLimits.maxTotalBytes = 256ULL * 1024 *
+                                                   1024;
+    }
+    RoomIdentity archiveSource()
+    {
+        enableArchives();
+        open();
+        const auto id = match();
+        ready(id);
+        for (unsigned n = 0; n < 4; ++n)
+            workerStep(id);
+        return id;
+    }
+    ReplayArchiver::Config archiverConfig()
+    {
+        ReplayArchiver::Config value;
+        value.minRecords = 1;
+        value.pollInterval = 5ms;
+        value.maxDeferral = 50ms;
+        value.retryBase = 5ms;
+        value.retryMax = 20ms;
+        value.maxAttempts = 3;
+        value.publishTimeout = 100ms;
+        value.maxElapsed = 200ms;
+        return value;
+    }
+    void startArchiver(ReplayArchiver::Config value)
+    {
+        archiver = std::make_unique<ReplayArchiver>(
+            context.get_executor(),
+            *authority,
+            archives,
+            std::move(value)
+        );
+    }
+    void closeArchiver()
+    {
+        archiver->stop();
+        if (!until([&] { return archiver->stats().stopped; }))
+            throw std::runtime_error("archiver drain failed");
+        if (archiver->stats().pending ||
+            archiver->stats().pendingBytes)
+            throw std::runtime_error(
+                "archiver retained physical credit"
+            );
+        archiver.reset();
+    }
+    std::vector<ReplayArchive> offlineArchives()
+    {
+        close();
+        AtomicJournal journal(context.get_executor(), config.journal);
+        ReplayArchiveViewReader reader(*archives);
+        auto view = std::make_shared<
+            std::optional<ReplayArchiveViewReader::ViewResult>>();
+        if (!reader.validate(
+                *journal.snapshot(),
+                [view](auto result)
+                { view->emplace(std::move(result)); }
+            ) ||
+            !until([&] { return view->has_value(); }) || !**view)
+            throw std::runtime_error("offline View validation failed"
+            );
+        auto result = std::make_shared<
+            std::optional<ReplayArchiveViewReader::AssembleResult>>();
+        if (!reader.assemble(
+                journal.snapshot(),
+                ***view,
+                config.archiveReplayLimits,
+                [result](auto value)
+                { result->emplace(std::move(value)); }
+            ) ||
+            !until([&] { return result->has_value(); }) || !**result)
+            throw std::runtime_error("offline archive replay failed");
+        reader.stop();
+        if (!until(
+                [&] {
+                    return reader.stats().closed &&
+                           archives->stats().pending == 0;
+                }
+            ))
+            throw std::runtime_error("offline reader drain failed");
+        journal.stop();
+        if (!until([&] { return journal.stats().closed; }))
+            throw std::runtime_error("offline WAL drain failed");
+        return std::move(***result);
+    }
+    void holdWal()
+    {
+        std::lock_guard lock(syncMutex);
+        releaseSync = false;
+        syncHeld = false;
+        holdNextSync = true;
+    }
+    struct ArchivedRoom
+    {
+        RoomIdentity id;
+        std::shared_ptr<const ReplayArchiveStore::Receipt> receipt;
+        std::shared_ptr<const Authority::Snapshot> committed;
+    };
+    ArchivedRoom archiveHistory()
+    {
+        const auto id = archiveSource();
+        auto selected = authority->selectArchives(
+            RoomMigration::ArchiveBudget{}
+        );
+        if (!selected || selected->groups.size() != 1 ||
+            selected->groups[0].records.empty())
+            throw std::runtime_error("real ACK archive source missing"
+            );
+        const auto prior = selected->priorHeads.front();
+        auto written = std::make_shared<
+            std::optional<ReplayArchiveStore::WriteResult>>();
+        if (!archives->write(
+                std::move(selected->groups),
+                [written](auto result)
+                { written->emplace(std::move(result)); }
+            ) ||
+            !until([&] { return written->has_value(); }) ||
+            !**written)
+            throw std::runtime_error("real archive persistence failed"
+            );
+        const auto receipt = ***written;
+        auto published = call(
+            [id, prior, receipt](auto& work, auto capture)
+            {
+                work.roomChanges.push_back(
+                    RoomArchivePublish{id, prior, receipt, 0}
+                );
+                capture(pong());
+            }
+        );
+        if (!published.committed->directory->archive(id))
+            throw std::runtime_error(
+                "real archive WAL publication missing"
+            );
+        return {id, receipt, published.committed};
     }
     SessionBinding binding(std::uint64_t player)
     {
@@ -2881,4 +3156,662 @@ TEST_F(
     EXPECT_EQ(authority->snapshot(), before);
     EXPECT_EQ(bytes(directory / "authority.wal"), original);
     EXPECT_TRUE(authority->stats().ready);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    RealArchiveHeadReopensOnlyAfterStoreBackedStartupValidation
+)
+{
+    auto history = archiveHistory();
+    const auto before = history.committed;
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->revision, before->revision);
+    EXPECT_EQ(
+        recovered->roomImages.at(history.id)->actor,
+        before->roomImages.at(history.id)->actor
+    );
+    EXPECT_EQ(
+        encodeCoreCheckpoint(recovered->core),
+        encodeCoreCheckpoint(before->core)
+    );
+    EXPECT_EQ(
+        recovered->meta.SerializeAsString(),
+        before->meta.SerializeAsString()
+    );
+    EXPECT_EQ(
+        *recovered->directory->archive(history.id),
+        *before->directory->archive(history.id)
+    );
+    EXPECT_GE(archives->stats().read, 2);
+    EXPECT_TRUE(authority->stats().ready);
+    EXPECT_FALSE(authority->stats().failed);
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchivedStartupWithoutSharedStoreFailsBeforePublishingAnySnapshot
+)
+{
+    archiveHistory();
+    close();
+    config.archiveStore.reset();
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    ASSERT_TRUE(until([&] { return authority->stats().initialized; })
+    );
+    EXPECT_FALSE(authority->stats().ready);
+    EXPECT_TRUE(authority->stats().failed);
+    EXPECT_FALSE(authority->snapshot());
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+}
+TEST_F(
+    LobbyAuthorityTest,
+    MissingArchivedFileFailsStartupDespiteValidWalAndHead
+)
+{
+    auto history = archiveHistory();
+    close();
+    ASSERT_TRUE(std::filesystem::remove(
+        directory / "archives" /
+        (history.receipt->pack().digest + ".pack")
+    ));
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    ASSERT_TRUE(until([&] { return authority->stats().initialized; })
+    );
+    EXPECT_FALSE(authority->stats().ready);
+    EXPECT_TRUE(authority->stats().failed);
+    EXPECT_FALSE(authority->snapshot());
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+}
+TEST_F(
+    LobbyAuthorityTest,
+    CorruptArchivedFileFailsStartupDespiteValidWalAndHead
+)
+{
+    auto history = archiveHistory();
+    close();
+    std::fstream file(
+        directory / "archives" /
+            (history.receipt->pack().digest + ".pack"),
+        std::ios::in | std::ios::out | std::ios::binary
+    );
+    ASSERT_TRUE(file);
+    char first = 0;
+    file.read(&first, 1);
+    first ^= 1;
+    file.seekp(0);
+    file.write(&first, 1);
+    file.close();
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    ASSERT_TRUE(until([&] { return authority->stats().initialized; })
+    );
+    EXPECT_FALSE(authority->stats().ready);
+    EXPECT_TRUE(authority->stats().failed);
+    EXPECT_FALSE(authority->snapshot());
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+}
+TEST_F(
+    LobbyAuthorityTest,
+    StopDuringArchivedStartupRetainsTheRealReadLoanAndUnpublishedState
+)
+{
+    auto history = archiveHistory();
+    close();
+    ArchiveReadBarrier barrier(
+        directory / "archives" /
+        (history.receipt->pack().digest + ".pack")
+    );
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    ASSERT_TRUE(until([] { return archiveReadEntered.load(); }));
+    EXPECT_FALSE(authority->stats().initialized);
+    EXPECT_FALSE(authority->stats().ready);
+    EXPECT_FALSE(authority->snapshot());
+    EXPECT_GT(archives->stats().pendingBytes, 0);
+    authority->stop();
+    context.restart();
+    context.poll();
+    EXPECT_FALSE(authority->stats().stopped);
+    EXPECT_FALSE(authority->snapshot());
+    EXPECT_GT(archives->stats().pendingBytes, 0);
+    barrier.release();
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_FALSE(authority->stats().failed);
+    EXPECT_FALSE(authority->snapshot());
+    EXPECT_EQ(archives->stats().pending, 0);
+    EXPECT_EQ(archives->stats().pendingBytes, 0);
+    EXPECT_TRUE(archives->stats().accepting);
+    EXPECT_TRUE(authority->stats().journal.closed);
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchiveSelectionRequiresReadyAckPublishedAuthorityAndHonorsStop
+)
+{
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    const auto recovering = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_FALSE(recovering);
+    EXPECT_EQ(recovering.error(), RoomDirectoryError::NotDurable);
+    ASSERT_TRUE(until([&] { return authority->stats().initialized; })
+    );
+    ASSERT_TRUE(authority->stats().ready);
+    close();
+    auto history = archiveHistory();
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    EXPECT_TRUE(selected->groups.empty());
+    authority->stop();
+    const auto stopped = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_FALSE(stopped);
+    EXPECT_EQ(stopped.error(), RoomDirectoryError::NotDurable);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    AutomaticArchiverPublishesRealStoreWalAndPreservesExportBytes
+)
+{
+    const auto id = archiveSource();
+    auto before = offlineArchives();
+    ASSERT_EQ(before.size(), 1);
+    open();
+    startArchiver(archiverConfig());
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->snapshot()->directory->archive(id) !=
+                       nullptr &&
+                   archiver->stats().publishedGroups > 0 &&
+                   archiver->stats().pending == 0;
+        }
+    ));
+    EXPECT_GT(archiver->stats().publishedGroups, 0);
+    EXPECT_EQ(archives->stats().written, 1);
+    closeArchiver();
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    EXPECT_TRUE(selected->groups.empty());
+    auto after = offlineArchives();
+    ASSERT_EQ(after.size(), 1);
+    const auto beforeFile = directory / "before.arena",
+               afterFile = directory / "after.arena";
+    ASSERT_TRUE(
+        service::room::writeReplayFile(beforeFile, before[0].log)
+    );
+    ASSERT_TRUE(
+        service::room::writeReplayFile(afterFile, after[0].log)
+    );
+    EXPECT_EQ(bytes(beforeFile), bytes(afterFile));
+    EXPECT_EQ(before[0].finalSnapshot, after[0].finalSnapshot);
+    open();
+    EXPECT_TRUE(authority->stats().ready);
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchiverStopDuringPackSyncKeepsCanonicalKeysAndPhysicalCredit
+)
+{
+    const auto id = archiveSource();
+    const auto before = authority->snapshot();
+    ArchiveSyncBarrier barrier(directory / "archives");
+    startArchiver(archiverConfig());
+    ASSERT_TRUE(until([] { return archiveSyncEntered.load(); }));
+    ASSERT_NE(archiveSyncInode.load(), 0);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(before->directory->archive(id));
+    EXPECT_GT(archiver->stats().pendingBytes, 0);
+    EXPECT_GT(archives->stats().pendingBytes, 0);
+    archiver->stop();
+    context.restart();
+    context.poll();
+    EXPECT_FALSE(archiver->stats().stopped);
+    EXPECT_EQ(authority->snapshot(), before);
+    barrier.release();
+    ASSERT_TRUE(until([&] { return archiver->stats().stopped; }));
+    EXPECT_EQ(archiver->stats().pending, 0);
+    EXPECT_EQ(archiver->stats().pendingBytes, 0);
+    EXPECT_EQ(authority->snapshot(), before);
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    EXPECT_FALSE(selected->groups.empty());
+    EXPECT_GT(archives->stats().fileBytes, 0);
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchiverStopAfterCanonicalAdmissionWaitsForRealWalAck
+)
+{
+    const auto id = archiveSource();
+    const auto before = authority->snapshot();
+    holdWal();
+    startArchiver(archiverConfig());
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(before->directory->archive(id));
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_GT(archiver->stats().pendingBytes, 0);
+    archiver->stop();
+    context.restart();
+    context.poll();
+    EXPECT_FALSE(archiver->stats().stopped);
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    EXPECT_FALSE(selected->groups.empty());
+    unblockSync();
+    ASSERT_TRUE(until([&] { return archiver->stats().stopped; }));
+    EXPECT_TRUE(authority->snapshot()->directory->archive(id));
+    EXPECT_EQ(archiver->stats().pending, 0);
+    EXPECT_EQ(archiver->stats().pendingBytes, 0);
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchiverCapacityRetriesAreFiniteAndReleaseUnpublishedReceipt
+)
+{
+    config.maxPending = 1;
+    const auto id = archiveSource();
+    const auto before = authority->snapshot();
+    holdWal();
+    auto blocker = submit(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    const auto policy = archiverConfig();
+    startArchiver(policy);
+    ASSERT_TRUE(until([&] { return archiver->stats().failed; }));
+    EXPECT_GT(archiver->stats().rejected, 0);
+    EXPECT_LE(archiver->stats().retries, policy.maxAttempts);
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_EQ(authority->snapshot(), before);
+    closeArchiver();
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    EXPECT_FALSE(selected->groups.empty());
+    EXPECT_FALSE(authority->snapshot()->directory->archive(id));
+    unblockSync();
+    ASSERT_TRUE(await(blocker));
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchiverTransientCapacityReusesOneDurablePackAndEventuallyPublishes
+)
+{
+    config.maxPending = 1;
+    const auto id = archiveSource();
+    holdWal();
+    auto blocker = submit(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    auto policy = archiverConfig();
+    policy.maxAttempts = 8;
+    policy.maxElapsed = 1s;
+    startArchiver(policy);
+    ASSERT_TRUE(until([&] { return archiver->stats().retries > 0; }));
+    unblockSync();
+    ASSERT_TRUE(await(blocker));
+    ASSERT_TRUE(until(
+        [&] {
+            return authority->snapshot()->directory->archive(id) !=
+                   nullptr;
+        }
+    ));
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_FALSE(archiver->stats().failed);
+    closeArchiver();
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchiverUnknownWalOutcomeKeepsTheDurablePackForReconciliation
+)
+{
+    const auto id = archiveSource();
+    const auto before = authority->snapshot();
+    failNextSync = true;
+    startArchiver(archiverConfig());
+    ASSERT_TRUE(until([&] { return archiver->stats().failed; }));
+    closeArchiver();
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(before->directory->archive(id));
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_GT(archives->stats().fileBytes, 0);
+    close();
+    open();
+    EXPECT_TRUE(authority->stats().ready);
+    // Recovery may observe either WAL outcome; every accepted result
+    // retains a complete file chain and the real inner input/checksum
+    // history.
+    auto result = offlineArchives();
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(
+        result[0].finalSnapshot,
+        before->roomImages.at(id)->actor
+    );
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    PureArchivePublicationDoesNotSuppressSameBatchRoomCutoff
+)
+{
+    const auto id = archiveSource();
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->groups.size(), 1);
+    const auto prior = selected->priorHeads[0];
+    auto written = std::make_shared<
+        std::optional<ReplayArchiveStore::WriteResult>>();
+    ASSERT_TRUE(archives->write(
+        std::move(selected->groups),
+        [written](auto value) { written->emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(until([&] { return written->has_value(); }));
+    ASSERT_TRUE(**written);
+    const auto receipt = ***written;
+    const auto before = authority->snapshot();
+    const auto admitted = before->directory->find(id)->admittedTick;
+    auto result = call(
+        [id, prior, receipt](auto& work, auto capture)
+        {
+            work.roomChanges.push_back(
+                RoomArchivePublish{id, prior, receipt, 0}
+            );
+            capture(pong());
+        },
+        true
+    );
+    const auto* route = result.committed->directory->find(id);
+    ASSERT_TRUE(route);
+    EXPECT_TRUE(result.committed->directory->archive(id));
+    EXPECT_EQ(route->admittedTick, admitted + 1);
+    EXPECT_EQ(
+        result.committed->roomImages.at(id),
+        before->roomImages.at(id)
+    );
+    EXPECT_TRUE(std::any_of(
+        route->inbox.begin(),
+        route->inbox.end(),
+        [&](const auto& entry)
+        {
+            return entry.operation.kind == RoomIngressKind::Tick &&
+                   entry.operation.tick == admitted + 1;
+        }
+    ));
+}
+TEST_F(
+    LobbyAuthorityTest,
+    ArchivedStartupHonorsIndependentSourceAndOutputRecoveryBudgets
+)
+{
+    const Authority::Config defaults;
+    EXPECT_EQ(defaults.archiveReplayLimits.maxTotalTicks, 2000000);
+    EXPECT_EQ(
+        defaults.archiveReplayLimits.maxTotalBytes,
+        256ULL * 1024 * 1024
+    );
+    EXPECT_EQ(
+        defaults.archiveReplayLimits.perFile.maxFileBytes,
+        64ULL * 1024 * 1024
+    );
+    archiveHistory();
+    close();
+    const auto sources = config.archiveViewLimits.maxSourceRecords;
+    const auto ticks = config.archiveReplayLimits.maxTotalTicks;
+    config.archiveViewLimits.maxSourceRecords = 1;
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_TRUE(authority->stats().failed);
+    EXPECT_FALSE(authority->stats().ready);
+    EXPECT_FALSE(authority->snapshot());
+    close();
+    config.archiveViewLimits.maxSourceRecords = sources;
+    config.archiveReplayLimits.maxTotalTicks = 1;
+    authority = std::make_unique<Authority>(
+        context.get_executor(),
+        config
+    );
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_TRUE(authority->stats().failed);
+    EXPECT_FALSE(authority->stats().ready);
+    EXPECT_FALSE(authority->snapshot());
+    close();
+    config.archiveReplayLimits.maxTotalTicks = ticks;
+    open();
+    EXPECT_TRUE(authority->stats().ready);
+}
+TEST_F(
+    LobbyAuthorityTest,
+    SparseArchiveSlicesCannotResetSmallPrefixDeferralForever
+)
+{
+    const auto hot = archiveSource();
+    const auto empty = manual(55);
+    ASSERT_EQ(
+        authority->snapshot()->roomImages.at(empty)->actor.tick,
+        0
+    );
+    RoomMigration::ArchiveBudget slice;
+    slice.maxVisitedRooms = 1;
+    auto eligible = authority->selectArchives(slice, empty);
+    auto gap = authority->selectArchives(slice, hot);
+    ASSERT_TRUE(eligible);
+    ASSERT_TRUE(gap);
+    ASSERT_EQ(eligible->visitedRooms, 1);
+    ASSERT_EQ(gap->visitedRooms, 1);
+    ASSERT_EQ(eligible->groups.size(), 1);
+    ASSERT_TRUE(gap->groups.empty());
+    ASSERT_EQ(eligible->groups[0].room, hot.room);
+    const auto expectedThrough = eligible->groups[0].lastTick;
+    const auto expectedRecords = eligible->groups[0].records.size();
+    std::uint64_t expectedBytes = 0;
+    for (const auto& record : eligible->groups[0].records)
+        expectedBytes += record.key.size() + record.value.size();
+    auto controlled = std::make_shared<std::atomic<std::int64_t>>(
+        Authority::Clock::now().time_since_epoch().count()
+    );
+    auto policy = archiverConfig();
+    policy.batch = slice;
+    policy.minRecords = 1024;
+    policy.maxDeferral = 20ms;
+    policy.publishTimeout = 1s;
+    policy.maxElapsed = 2s;
+    policy.maxAttempts = 8;
+    policy.now = [controlled]
+    {
+        return Authority::Clock::time_point{
+            Authority::Clock::duration{controlled->load()}};
+    };
+    ASSERT_LT(expectedRecords, policy.minRecords);
+    startArchiver(policy);
+    // These are real completed selector visits, not a wall-clock
+    // guess that the eligible room has been encountered at least
+    // once.
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return archiver->stats().scans >= 2 &&
+                   archiver->stats().visitedRooms >= 2;
+        }
+    ));
+    EXPECT_EQ(archives->stats().written, 0);
+    EXPECT_FALSE(authority->snapshot()->directory->archive(hot));
+    controlled->store(
+        (Authority::Clock::now() + 100ms).time_since_epoch().count()
+    );
+    for (unsigned visit = 0; visit < 3; ++visit)
+    {
+        const auto scans = archiver->stats().scans;
+        archiver->wake();
+        ASSERT_TRUE(until(
+            [&]
+            {
+                return archiver->stats().scans > scans ||
+                       authority->snapshot()->directory->archive(hot
+                       ) != nullptr;
+            }
+        ));
+        if (authority->snapshot()->directory->archive(hot))
+            break;
+    }
+    ASSERT_TRUE(until(
+        [&] {
+            return authority->snapshot()->directory->archive(hot) !=
+                   nullptr;
+        }
+    ));
+    const auto published = authority->snapshot();
+    const auto* head = published->directory->archive(hot);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->archivedThrough, expectedThrough);
+    EXPECT_EQ(head->recordCount, expectedRecords);
+    EXPECT_EQ(head->sourceBytes, expectedBytes);
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_FALSE(archiver->stats().failed);
+    closeArchiver();
+}
+TEST_F(
+    LobbyAuthorityTest,
+    QueuedWakeCannotConsumeTheSameDurableReceiptBeforeItsPreparedNotification
+)
+{
+    // Separate actual owner queues make the ordering explicit: no
+    // executor advances incidentally while another completion is
+    // being delivered.
+    storeCompletionIo = std::make_unique<boost::asio::io_context>();
+    archiverIo = std::make_unique<boost::asio::io_context>();
+    archives = std::make_shared<ReplayArchiveStore>(
+        storeCompletionIo->get_executor(),
+        ReplayArchiveStore::Config{
+            .directory = directory / "archives"}
+    );
+    config.archiveStore = archives;
+    open();
+    const auto id = match();
+    ready(id);
+    for (unsigned n = 0; n < 4; ++n)
+        workerStep(id);
+    const auto before = authority->snapshot();
+    auto selected = authority->selectArchives(
+        RoomMigration::ArchiveBudget{}
+    );
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected->groups.size(), 1);
+    const auto drive = [](auto& io, auto predicate)
+    {
+        const auto end = Authority::Clock::now() + 4s;
+        while (!predicate() && Authority::Clock::now() < end)
+        {
+            io.restart();
+            io.poll_one();
+            std::this_thread::yield();
+        }
+        return predicate();
+    };
+    archiver = std::make_unique<ReplayArchiver>(
+        archiverIo->get_executor(),
+        *authority,
+        archives,
+        archiverConfig()
+    );
+    // Store completion queue is deliberately untouched. Even a
+    // completed disk sync retains its real accepted write/delivery
+    // loan here.
+    ASSERT_TRUE(drive(
+        *archiverIo,
+        [&]
+        {
+            return archiver->stats().pending == 1 &&
+                   archives->stats().pending == 1;
+        }
+    ));
+    EXPECT_EQ(archiver->stats().writtenPacks, 0);
+    EXPECT_EQ(authority->snapshot(), before);
+    // This invoker is enqueued before the disk callback can cancel
+    // the already-registered owner notification; archiverIo stays
+    // paused.
+    archiver->wake();
+    ASSERT_TRUE(drive(
+        *storeCompletionIo,
+        [&] { return archives->stats().pending == 0; }
+    ));
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_EQ(archiver->stats().writtenPacks, 0);
+    // The wake consumes ready first. Its prepared notification is
+    // still delivered, while Authority's queued publication cannot
+    // yet ACK.
+    ASSERT_TRUE(drive(
+        *archiverIo,
+        [&] { return archiver->stats().writtenPacks == 1; }
+    ));
+    archiverIo->restart();
+    archiverIo->poll();
+    EXPECT_EQ(archiver->stats().writtenPacks, 1);
+    EXPECT_EQ(archiver->stats().pending, 1);
+    EXPECT_GT(archiver->stats().pendingBytes, 0);
+    EXPECT_EQ(authority->stats().pending, 1);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(archiver->stats().failed);
+    // Only now advance the real Authority WAL owner and both delivery
+    // queues, retaining all three executors through physical
+    // shutdown.
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->snapshot()->directory->archive(id) !=
+                       nullptr &&
+                   archiver->stats().pending == 0;
+        }
+    ));
+    EXPECT_EQ(archiver->stats().writtenPacks, 1);
+    EXPECT_EQ(archiver->stats().publishedGroups, 1);
+    EXPECT_EQ(archives->stats().written, 1);
+    EXPECT_FALSE(archiver->stats().failed);
+    closeArchiver();
 }

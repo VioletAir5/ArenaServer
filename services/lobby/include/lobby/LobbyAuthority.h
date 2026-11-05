@@ -19,6 +19,7 @@
 #include "authority_meta.pb.h"
 #include "envelope.pb.h"
 #include "lobby/AuthorityCodec.h"
+#include "lobby/ReplayArchiveView.h"
 #include "lobby/RoomMigration.h"
 #include "persistence/AtomicJournal.h"
 #include "room/RoomRuntime.h"
@@ -55,6 +56,26 @@ public:
         service::match::QueueConfig queue;
         RoomServiceConfig rooms;
         RoomDirectoryLimits directoryLimits;
+        /// Optional shared archive capability. This instance also
+        /// authorizes RoomMigration receipts. Authority retains it
+        /// through recovery and shutdown but never stops this
+        /// externally shared Store. Stop other clients and drain/stop
+        /// the Store after Authority is stopped.
+        std::shared_ptr<ReplayArchiveStore> archiveStore;
+        /// Archived unique pack/group/source/metadata bounds,
+        /// independent of the live journal key count. Startup
+        /// requires the Store to drain.
+        ReplayArchiveViewReader::Limits archiveViewLimits;
+        /// Explicit aggregate replay/file policy for archive-backed
+        /// startup. Actor bounds are additionally restricted by
+        /// rooms.actor; live map cardinality always uses
+        /// journal.maxKeys.
+        /// Recovery aggregate capacity is independent of the live WAL
+        /// budget.
+        ReplayArchiveReadLimits archiveReplayLimits{
+            .perFile = {},
+            .maxTotalTicks = 2000000,
+            .maxTotalBytes = 256ULL * 1024 * 1024};
         /// Control jobs, including undelivered completions.
         std::size_t maxPending{128};
         /// Tick jobs, including physical writes and completion
@@ -233,6 +254,16 @@ public:
      * Active queue occupancy may still cause a transient Capacity
      * rejection. */
     RoomBudget roomBudgetLimits() const noexcept;
+    /** @brief Copies a bounded fair archive pack from one immutable
+     * ACK-published directory. NotDurable rejects recovery, failure
+     * or stop. The result retains raw selected records and prior
+     * heads, never the complete Authority snapshot. This entry
+     * performs no I/O or physics. */
+    std::expected<RoomMigration::ArchiveSelection, RoomDirectoryError>
+    selectArchives(
+        RoomMigration::ArchiveBudget,
+        std::optional<RoomIdentity> after = {}
+    ) const;
     /** @brief Admits bounded room-local work with the same
      * cancellation and physical completion contract as submit(). This
      * entry cannot authorize public inputs or change
