@@ -63,8 +63,7 @@ extern "C" int __wrap_fdatasync(int descriptor)
             std::ifstream journal(link, std::ios::binary);
             const std::string bytes{
                 std::istreambuf_iterator<char>(journal),
-                {}
-            };
+                {}};
             if (bytes.find(lobbySyncMarker) == std::string::npos)
                 return __real_fdatasync(descriptor);
         }
@@ -158,9 +157,8 @@ struct Dependencies
                 const bool parsed = input.ParseFromString(
                     request.payload()
                 );
-                arena::security::eraseSecret(
-                    *request.mutable_payload()
-                );
+                arena::security::eraseSecret(*request.mutable_payload(
+                ));
                 arena::rpc::Response response;
                 std::optional<Claims> prior;
                 std::uint64_t player = 0;
@@ -174,14 +172,9 @@ struct Dependencies
                     if (input.account() == "bob")
                         player = 43;
                 }
-                else if (
-                    parsed &&
-                    input.credential_kind() ==
-                        arena::auth::AuthenticateRequest::JWT
-                )
+                else if (parsed && input.credential_kind() == arena::auth::AuthenticateRequest::JWT)
                 {
-                    const auto found = tokens.find(
-                        input.credential()
+                    const auto found = tokens.find(input.credential()
                     );
                     if (found != tokens.end() &&
                         found->second.expires > civilNow() &&
@@ -211,8 +204,7 @@ struct Dependencies
                         Claims{
                             player,
                             input.proposed_epoch(),
-                            reply.expires_at_unix()
-                        }
+                            reply.expires_at_unix()}
                     );
                     reply.set_session_token(token);
                     reply.set_resumed(prior.has_value());
@@ -223,8 +215,7 @@ struct Dependencies
                             prior->expires
                         );
                     }
-                    reply.SerializeToString(
-                        response.mutable_payload()
+                    reply.SerializeToString(response.mutable_payload()
                     );
                     arena::security::eraseSecret(
                         *reply.mutable_session_token()
@@ -422,10 +413,10 @@ struct Harness
     std::uint64_t requestId{0};
     explicit Harness(bool startNow = true)
     {
-        std::string
-            pattern = (std::filesystem::temp_directory_path() /
-                       "arena-lobby-service-XXXXXX")
-                          .string();
+        std::string pattern = (std::filesystem::temp_directory_path(
+                               ) /
+                               "arena-lobby-service-XXXXXX")
+                                  .string();
         if (!::mkdtemp(pattern.data()))
             throw std::runtime_error(
                 "cannot create private Lobby journal directory"
@@ -445,14 +436,12 @@ struct Harness
         config.authority.registry.grace = 1s;
         config.auth.endpoint = {
             boost::asio::ip::address_v4::loopback(),
-            dependencies.auth->port()
-        };
+            dependencies.auth->port()};
         config.auth.token = std::string(48, 'a');
         config.auth.maxInflight = 16;
         config.storage.endpoint = {
             boost::asio::ip::address_v4::loopback(),
-            dependencies.storage->port()
-        };
+            dependencies.storage->port()};
         config.storage.token = std::string(48, 's');
         config.storage.maxInflight = 16;
         config.maxJobs = 16;
@@ -480,8 +469,7 @@ struct Harness
             );
         }
         if (!until(
-                [&]
-                {
+                [&] {
                     return workers[0]->stats().ready &&
                            workers[1]->stats().ready;
                 }
@@ -499,8 +487,7 @@ struct Harness
         for (auto& worker : workers)
             worker->stop();
         EXPECT_TRUE(until(
-            [&]
-            {
+            [&] {
                 return workers[0]->stats().stopped &&
                        workers[1]->stats().stopped;
             }
@@ -560,8 +547,7 @@ struct Harness
             config
         );
         if (!until(
-                [&]
-                {
+                [&] {
                     return service->stats().initialized ||
                            service->stats().failed;
                 }
@@ -597,8 +583,7 @@ struct Harness
         return {
             Clock::now() + budget,
             "gateway-lobby-fixture",
-            {"gateway", "lobby"}
-        };
+            {"gateway", "lobby"}};
     }
     arena::lobby::ExecuteRequest request(
         std::uint64_t connection,
@@ -640,8 +625,8 @@ struct Harness
     {
         auto value = request(connection);
         value.mutable_message()->set_msg_id(wire::MSG_LOGIN_REQUEST);
-        auto* login = value.mutable_message()
-                          ->mutable_login_request();
+        auto* login = value.mutable_message()->mutable_login_request(
+        );
         login->set_account(std::move(account));
         login->set_credential(std::move(credential));
         login->set_operation_key(std::move(operation));
@@ -791,8 +776,7 @@ struct Harness
             0,
             0,
             std::move(alice),
-            std::move(bob)
-        };
+            std::move(bob)};
         for (const auto& member : status->members())
             (member.player_id() == 42
                  ? result.aliceEpoch
@@ -894,6 +878,237 @@ void businessError(const Execute& result, wire::ErrorCode code)
     EXPECT_GT(result->committed_revision(), 0u);
 }
 
+/** @brief Uses public policy to archive a small real 20 Hz history.
+ */
+void configureArchive(Harness& h)
+{
+    h.config.archive.emplace();
+    h.config.archive->store.directory = h.directory / "lobby" /
+                                        "archives";
+    h.config.archive->archiver.minRecords = 1;
+    h.config.archive->archiver.pollInterval = 5ms;
+    h.config.archive->archiver.maxDeferral = 20ms;
+}
+
+TEST(
+    LobbyServiceTest, SharedArchivePublishesRealRoomHistoryAndReopens
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.start();
+    const auto alice = h.login("alice", 1, "archive-login-0000001");
+    h.joinRoom(1, alice, 7);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.service->stats();
+            return stats.archiver.publishedGroups > 0 &&
+                   stats.archive.files > 0;
+        }
+    ));
+    const auto archived = h.service->stats();
+    EXPECT_TRUE(archived.archiveEnabled);
+    EXPECT_GT(archived.archive.fileBytes, 0);
+    EXPECT_FALSE(archived.archiver.failed);
+    const auto snapshot = [&]
+    {
+        auto query = h.request(1, &alice);
+        query.mutable_message()->mutable_room_snapshot_request();
+        return h.execute(std::move(query));
+    };
+    const auto status = snapshot();
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->message().has_room_snapshot_response());
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto closed = h.service->stats();
+    EXPECT_EQ(closed.active, 0);
+    EXPECT_EQ(closed.archiver.pending, 0);
+    EXPECT_EQ(closed.archiver.pendingBytes, 0);
+    EXPECT_EQ(closed.archive.pending, 0);
+    EXPECT_EQ(closed.archive.pendingBytes, 0);
+    EXPECT_TRUE(closed.archive.closed);
+    EXPECT_TRUE(closed.authority.journal.closed);
+    h.service.reset();
+    h.start();
+    const auto recovered = h.service->stats();
+    EXPECT_FALSE(recovered.failed);
+    EXPECT_GE(recovered.roomTicks, archived.roomTicks);
+    EXPECT_GE(recovered.archive.files, archived.archive.files);
+    const auto current = snapshot();
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->message().has_room_snapshot_response());
+    EXPECT_EQ(
+        current->message().room_snapshot_response().state().room_id(),
+        status->message().room_snapshot_response().state().room_id()
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    StopKeepsAuthorityAliveUntilArchiveManifestSyncCompletes
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.start();
+    struct Release
+    {
+        ~Release()
+        {
+            holdLobbySync = false;
+            unblockLobbySync();
+            std::lock_guard lock(lobbySyncMutex);
+            lobbySyncMarker.clear();
+        }
+    } release;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        // This first archive namespace key is absent from all earlier
+        // WAL frames. Only its actual publication fdatasync can hold.
+        lobbySyncMarker = "room-directory/archive/";
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    const auto alice = h.login("alice", 1, "archive-held-00000001");
+    h.joinRoom(1, alice, 7);
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    const auto held = h.service->stats();
+    ASSERT_GT(held.archive.files, 0);
+    ASSERT_GT(held.archiver.pending, 0);
+    ASSERT_GT(held.authority.journal.pending, 0);
+    EXPECT_EQ(held.archiver.publishedGroups, 0);
+    h.service->stop();
+    h.pump(50ms);
+    const auto stopping = h.service->stats();
+    EXPECT_TRUE(stopping.stopping);
+    EXPECT_FALSE(stopping.stopped);
+    // Authority.stop() synchronously clears ready under its stats
+    // mutex.
+    EXPECT_TRUE(stopping.authority.ready);
+    EXPECT_FALSE(stopping.authority.journal.closed);
+    EXPECT_FALSE(stopping.archive.closed);
+    EXPECT_GT(stopping.archiver.pending, 0);
+    unblockLobbySync();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto drained = h.service->stats();
+    EXPECT_EQ(drained.active, 0);
+    EXPECT_TRUE(drained.archiver.stopped);
+    EXPECT_EQ(drained.archiver.pending, 0);
+    EXPECT_EQ(drained.archive.pending, 0);
+    EXPECT_TRUE(drained.authority.stopped);
+    EXPECT_TRUE(drained.authority.journal.closed);
+    EXPECT_TRUE(drained.archive.closed);
+}
+
+TEST(
+    LobbyServiceTest,
+    MissingPublishedArchiveFailsClosedOnServiceRecovery
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.start();
+    const auto alice = h.login("alice", 1, "archive-missing-00001");
+    h.joinRoom(1, alice, 7);
+    ASSERT_TRUE(h.until(
+        [&]
+        { return h.service->stats().archiver.publishedGroups > 0; }
+    ));
+    h.stop();
+    std::size_t removed = 0;
+    for (const auto& file : std::filesystem::directory_iterator(
+             h.config.archive->store.directory
+         ))
+        if (file.path().extension() == ".pack")
+        {
+            ASSERT_TRUE(std::filesystem::remove(file.path()));
+            ++removed;
+        }
+    ASSERT_GT(removed, 0);
+    h.service = std::make_unique<LobbyService>(
+        h.io.get_executor(),
+        h.config
+    );
+    ASSERT_TRUE(h.until([&] { return h.service->stats().failed; }));
+    EXPECT_FALSE(h.service->stats().ready);
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    EXPECT_TRUE(h.service->stats().archive.closed);
+    EXPECT_TRUE(h.service->stats().authority.journal.closed);
+}
+
+TEST(
+    LobbyServiceTest, InvalidArchivePolicyFailsClosedOnOwnerAndDrains
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.config.archive->archiver.minRecords = 0;
+    // File-store construction succeeds; the deferred controller
+    // policy is rejected asynchronously under the Service State
+    // keep-alive.
+    ASSERT_NO_THROW(
+        h.service = std::make_unique<LobbyService>(
+            h.io.get_executor(),
+            h.config
+        )
+    );
+    EXPECT_FALSE(h.service->stats().ready);
+    ASSERT_TRUE(h.until([&] { return h.service->stats().failed; }));
+    EXPECT_FALSE(h.service->stats().ready);
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    EXPECT_EQ(h.service->stats().active, 0);
+    EXPECT_TRUE(h.service->stats().archive.closed);
+    EXPECT_TRUE(h.service->stats().authority.journal.closed);
+}
+
+TEST(
+    LobbyServiceTest,
+    StopBeforeArchiveConstructionDrainsWithoutBorrowing
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.service = std::make_unique<LobbyService>(
+        h.io.get_executor(),
+        h.config
+    );
+    // No owner callback has run since construction queued start().
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto stopped = h.service->stats();
+    EXPECT_FALSE(stopped.ready);
+    EXPECT_FALSE(stopped.failed);
+    EXPECT_TRUE(stopped.archiver.stopped);
+    EXPECT_EQ(stopped.archiver.pending, 0);
+    EXPECT_EQ(stopped.archiver.writtenPacks, 0);
+    EXPECT_EQ(stopped.active, 0);
+    EXPECT_TRUE(stopped.authority.journal.closed);
+    EXPECT_TRUE(stopped.archive.closed);
+}
+
+TEST(LobbyServiceTest, ServiceRejectsAnExternallyInjectedArchiveStore)
+{
+    Harness h(false);
+    ReplayArchiveStore::Config external;
+    external.directory = h.directory / "external-archives";
+    auto store = std::make_shared<ReplayArchiveStore>(
+        h.io.get_executor(),
+        external
+    );
+    h.config.authority.archiveStore = store;
+    EXPECT_THROW(
+        (void)LobbyService(h.io.get_executor(), h.config),
+        std::invalid_argument
+    );
+    h.config.authority.archiveStore.reset();
+    store->stop();
+    ASSERT_TRUE(h.until([&] { return store->stats().closed; }));
+}
+
 TEST(
     LobbyServiceTest,
     ConcurrentLoginsReserveDifferentEpochsAndCommitExactSessionProjection
@@ -961,8 +1176,8 @@ TEST(
         7u
     );
     auto snapshotRequest = h.request(1, &alice);
-    snapshotRequest.mutable_message()
-        ->mutable_room_snapshot_request();
+    snapshotRequest.mutable_message()->mutable_room_snapshot_request(
+    );
     auto snapshot = h.execute(snapshotRequest);
     ASSERT_TRUE(snapshot);
     ASSERT_TRUE(snapshot->message().has_room_snapshot_response());
@@ -1339,8 +1554,8 @@ TEST(
     const auto alice = h.login("alice", 1, "cancel-room-command-01");
     h.joinRoom(1, alice, 71);
     auto snapshotRequest = h.request(1, &alice);
-    snapshotRequest.mutable_message()
-        ->mutable_room_snapshot_request();
+    snapshotRequest.mutable_message()->mutable_room_snapshot_request(
+    );
     const auto snapshot = h.execute(snapshotRequest);
     ASSERT_TRUE(snapshot);
     ASSERT_TRUE(snapshot->message().has_room_snapshot_response());
@@ -1355,8 +1570,7 @@ TEST(
          first.players(0).member_epoch()},
         alice.session().epoch(),
         1,
-        true
-    };
+        true};
     command.incarnation = first.incarnation();
     command.sequence = 1;
     command.dx = 1;
@@ -1436,8 +1650,7 @@ TEST(
     Harness h;
     const std::array identities{
         h.workers[0]->stats().workerId,
-        h.workers[1]->stats().workerId
-    };
+        h.workers[1]->stats().workerId};
     const auto alice = h.login("alice", 1, "worker-owner-restart-01");
     h.joinRoom(1, alice, 72);
     auto query = h.request(1, &alice);
@@ -1970,8 +2183,8 @@ TEST(
         [&](auto r) { old.emplace(std::move(r)); }
     );
     ASSERT_TRUE(accepted);
-    ASSERT_TRUE(h.until([&]
-                        { return h.dependencies.authCalls == 1; }));
+    ASSERT_TRUE(h.until([&] { return h.dependencies.authCalls == 1; })
+    );
     h.dependencies.holdAuth = false;
     auto latest = h.login("alice", 2, "new-login-operation-01");
     h.dependencies.release();
@@ -2106,8 +2319,8 @@ TEST(
         {
             auto response = h.roomStatus(1, match.alice);
             finished = response &&
-                       response->message()
-                           .has_room_status_response() &&
+                       response->message().has_room_status_response(
+                       ) &&
                        response->message()
                                .room_status_response()
                                .state()
@@ -2231,8 +2444,8 @@ TEST(
         }
     );
     ASSERT_TRUE(accepted);
-    ASSERT_TRUE(h.until([&]
-                        { return h.dependencies.authCalls == 1; }));
+    ASSERT_TRUE(h.until([&] { return h.dependencies.authCalls == 1; })
+    );
     bool called = false;
     auto overload = h.service->execute(
         h.loginRequest("bob", 2, "overload-operation-001"),
@@ -2421,8 +2634,7 @@ TEST(
                        ",\"ready\":true},"
                        "{\"service\":\"storage\",\"nodeId\":\"" +
                        name + "\",\"host\":\"127.0.0.1\",\"port\":" +
-                       std::to_string(
-                           h.dependencies.storage->port()
+                       std::to_string(h.dependencies.storage->port()
                        ) +
                        ",\"ready\":true}]}";
         auto parsed = arena::runtime::ConfigSnapshot::parse(document);
@@ -2438,11 +2650,10 @@ TEST(
     h.start();
     ASSERT_TRUE(h.service->stats().ready);
     h.dependencies.holdAuthHealth = true;
-    ASSERT_TRUE(h.until([&]
-                        { return !h.dependencies.held.empty(); }));
+    ASSERT_TRUE(h.until([&] { return !h.dependencies.held.empty(); })
+    );
     ASSERT_TRUE(store->publish(snapshot(2)));
-    EXPECT_FALSE(
-        h.service->stats().ready
+    EXPECT_FALSE(h.service->stats().ready
     ) << "new route identity has no successful readiness observation";
     h.dependencies.holdAuthHealth = false;
     h.dependencies.release();

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -84,8 +85,7 @@ bool gateway(std::string_view value)
            std::all_of(
                value.begin(),
                value.end(),
-               [](char c)
-               {
+               [](char c) {
                    return (c >= '0' && c <= '9') ||
                           (c >= 'a' && c <= 'f');
                }
@@ -231,8 +231,8 @@ bool executeShape(const arena::lobby::ExecuteRequest& request)
 
 LobbyService::Config validated(LobbyService::Config config)
 {
-    if (!config.maxJobs || config.maxJobs > 4096 ||
-        config.transportLease < 100ms ||
+    if (config.authority.archiveStore || !config.maxJobs ||
+        config.maxJobs > 4096 || config.transportLease < 100ms ||
         config.transportLease > 30s || config.receiptRetention < 1s ||
         config.receiptRetention > 1h ||
         !config.settlementMaxAttempts ||
@@ -249,6 +249,44 @@ LobbyService::Config validated(LobbyService::Config config)
         );
     }
     return config;
+}
+
+/** @brief Constructs the unique archive before Authority queues
+ * recovery. */
+std::shared_ptr<ReplayArchiveStore> openArchive(
+    boost::asio::any_io_executor executor,
+    LobbyService::Config& config
+)
+{
+    if (!config.archive)
+        return {};
+    if (config.authority.journal.directory.empty())
+        throw std::invalid_argument(
+            "archive requires a Lobby journal directory"
+        );
+    auto options = config.archive->store;
+    if (options.directory.empty())
+        options.directory = config.authority.journal.directory /
+                            "archives";
+    // Store itself creates and validates its private 0700 leaf and
+    // lock. Only the parent must exist before its openat-based
+    // constructor.
+    std::filesystem::create_directories(
+        std::filesystem::absolute(options.directory).parent_path()
+    );
+    auto store = std::make_shared<ReplayArchiveStore>(
+        executor,
+        std::move(options)
+    );
+    config.authority.archiveStore = store;
+    return store;
+}
+ReplayArchiver::Config
+archivePolicy(const LobbyService::Config& config)
+{
+    auto result = config.archive->archiver;
+    result.now = config.authority.now;
+    return result;
 }
 
 std::expected<arena::lobby::MigrationReply, rpc::Status>
@@ -423,8 +461,7 @@ service::room::RuntimeAuthorization queryAuthorization(
          entry.snapshot.roomEpoch},
         entry.snapshot.epoch,
         online ? entry.snapshot.connectionId : 0,
-        online
-    };
+        online};
 }
 service::room::RuntimeCutoff queryContext(
     const Snapshot& snapshot,
@@ -539,22 +576,16 @@ std::expected<std::uint64_t, wire::ErrorCode> acceptRoomCommand(
     RoomIngressKind kind = RoomIngressKind::Input;
     if (command.kind == service::room::RuntimeCommandKind::Ready)
         kind = RoomIngressKind::Ready;
-    else if (
-        command.kind ==
-        service::room::RuntimeCommandKind::SettlementAck
-    )
+    else if (command.kind == service::room::RuntimeCommandKind::SettlementAck)
         kind = RoomIngressKind::Settlement;
-    work.roomChanges.emplace_back(
-        RoomAccept{
-            route.identity,
-            route.ownerEpoch,
-            {stableKey.empty() ? std::to_string(sequence)
-                               : std::move(stableKey),
-             kind,
-             0,
-             std::move(*bytes)}
-        }
-    );
+    work.roomChanges.emplace_back(RoomAccept{
+        route.identity,
+        route.ownerEpoch,
+        {stableKey.empty() ? std::to_string(sequence)
+                           : std::move(stableKey),
+         kind,
+         0,
+         std::move(*bytes)}});
     return sequence;
 }
 
@@ -675,6 +706,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         , config(validated(std::move(options)))
         , auth(strand, config.auth)
         , storage(strand, config.storage)
+        , archive(openArchive(strand, config))
         , authority(strand, config.authority)
         , coordinator(strand, authority, coordinatorConfig(config))
         , timer(strand)
@@ -693,11 +725,43 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         {
             boost::asio::post(
                 strand,
-                [self = shared_from_this()] { self->poll(); }
+                [self = shared_from_this()]
+                {
+                    try
+                    {
+                        // No borrowed Authority exists until this
+                        // posted owner has a strong Service State
+                        // lifetime.
+                        if (self->archive && !self->stopping.load())
+                        {
+                            self->archiver = std::make_unique<
+                                ReplayArchiver>(
+                                self->strand,
+                                self->authority,
+                                self->archive,
+                                archivePolicy(self->config)
+                            );
+                            self->archiveObserver.store(
+                                self->archiver.get(),
+                                std::memory_order_release
+                            );
+                        }
+                    }
+                    catch (...)
+                    {
+                        self->fatal = true;
+                        self->stopping = true;
+                        self->stopOwners();
+                    }
+                    self->poll();
+                }
             );
         }
         catch (...)
         {
+            // The initial post accepted nothing; Archiver has not
+            // been constructed and cannot retain a borrowed
+            // Authority.
             keepAlive.reset();
             throw;
         }
@@ -756,13 +820,13 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             job->notified = true;
             try
             {
-                if constexpr (
-                    std::is_same_v<Reply, arena::lobby::ExecuteReply>
-                )
+                if constexpr (std::is_same_v<
+                                  Reply,
+                                  arena::lobby::ExecuteReply>)
                     job->executeComplete(std::move(reply));
-                else if constexpr (
-                    std::is_same_v<Reply, arena::lobby::DetachReply>
-                )
+                else if constexpr (std::is_same_v<
+                                       Reply,
+                                       arena::lobby::DetachReply>)
                     job->detachComplete(std::move(reply));
                 else
                     job->heartbeatComplete(std::move(reply));
@@ -778,8 +842,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     {
         return [self = shared_from_this(),
                 job,
-                function = std::move(function)](
-                   auto result
+                function = std::move(function)](auto result
                ) mutable noexcept
         {
             try
@@ -795,8 +858,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     template <class Function> auto backgroundGuard(Function function)
     {
         return [self = shared_from_this(),
-                function = std::move(function)](
-                   auto result
+                function = std::move(function)](auto result
                ) mutable noexcept
         {
             try
@@ -813,8 +875,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                 }
                 catch (...)
                 {
-                    self->authority.stop();
                 }
+                self->stopOwners();
             }
         };
     }
@@ -853,8 +915,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                             return;
                         }
                         if (job->kind == Job::Kind::Execute &&
-                            job->execute.message()
-                                .has_login_request())
+                            job->execute.message().has_login_request(
+                            ))
                             self->reserveLogin(job);
                         else if (
                             job->kind == Job::Kind::Execute &&
@@ -929,10 +991,9 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             retire(job, status);
             return;
         }
-        auto checked = [job, mutation = std::move(mutation)](
-                           Work& work,
-                           Capture capture
-                       ) mutable
+        auto checked = [job,
+                        mutation = std::move(mutation
+                        )](Work& work, Capture capture) mutable
         {
             if (job->cancelled.load() ||
                 work.now >= job->context.deadline)
@@ -1043,6 +1104,39 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     void recordSettlement(
         std::uint64_t, rpc::Status, bool acknowledged = false
     );
+    /** @brief Advances a monotonic drain barrier on the owner strand.
+     */
+    void drainArchive() noexcept
+    {
+        if (archiver)
+            archiver->stop();
+        // A physical manifest completion still borrows Authority.
+        if (!archiver || archiver->stats().stopped)
+            authority.stop();
+        if (archive && authority.stats().stopped)
+            archive->stop();
+    }
+    /** @brief Stops children without bypassing physical archive
+     * publication. */
+    void stopOwners() noexcept
+    {
+        try
+        {
+            auth.stop();
+        }
+        catch (...)
+        {
+        }
+        try
+        {
+            storage.stop();
+        }
+        catch (...)
+        {
+        }
+        coordinator.stop();
+        drainArchive();
+    }
     void beginStop()
     {
         if (stopApplied)
@@ -1077,22 +1171,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             {
             }
         }
-        try
-        {
-            auth.stop();
-        }
-        catch (...)
-        {
-        }
-        try
-        {
-            storage.stop();
-        }
-        catch (...)
-        {
-        }
-        coordinator.stop();
-        authority.stop();
+        stopOwners();
     }
     void stop()
     {
@@ -1102,7 +1181,18 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         {
             boost::asio::post(
                 strand,
-                [self = shared_from_this()] { self->beginStop(); }
+                [self = shared_from_this()]
+                {
+                    try
+                    {
+                        self->beginStop();
+                    }
+                    catch (...)
+                    {
+                        self->fatal = true;
+                        self->stopOwners();
+                    }
+                }
             );
         }
         catch (...)
@@ -1115,8 +1205,17 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     Config config;
     AuthClient auth;
     StorageClient storage;
+    /// Constructed before Authority, destroyed after it; shared by
+    /// all archive users.
+    std::shared_ptr<ReplayArchiveStore> archive;
     LobbyAuthority authority;
     RoomCoordinator coordinator;
+    /// Borrows the value member Authority until its physical pipeline
+    /// stops.
+    std::unique_ptr<ReplayArchiver> archiver;
+    /// Published once after construction. Stats acquires this pointer
+    /// while retaining State; the owner never resets Archiver early.
+    std::atomic<const ReplayArchiver*> archiveObserver{nullptr};
     boost::asio::steady_timer timer;
     std::shared_ptr<State> keepAlive;
     std::mutex mutex;
@@ -1134,8 +1233,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     Clock::time_point nextAuth{}, nextStorage{}, nextIds{};
     std::uint32_t idFailures{0};
 };
-void LobbyService::State::reserveLogin(
-    const std::shared_ptr<Job>& job
+void LobbyService::State::reserveLogin(const std::shared_ptr<Job>& job
 )
 {
     transact(
@@ -1151,8 +1249,7 @@ void LobbyService::State::reserveLogin(
                 work.meta.reserved_epoch() + 1
             );
             auto reply = internalReply();
-            reply.mutable_pong()->set_nonce(
-                work.meta.reserved_epoch()
+            reply.mutable_pong()->set_nonce(work.meta.reserved_epoch()
             );
             capture(std::move(reply));
         },
@@ -1367,9 +1464,8 @@ void LobbyService::State::afterIdentity(
                         saved.session_id() ||
                     original.login_response().session_epoch() !=
                         saved.epoch() ||
-                    original.login_response()
-                        .session_token()
-                        .empty() ||
+                    original.login_response().session_token().empty(
+                    ) ||
                     original.login_response().session_token().size() >
                         4096)
                 {
@@ -1394,8 +1490,7 @@ void LobbyService::State::afterIdentity(
     }
     job->child = std::move(*accepted);
 }
-void LobbyService::State::installLogin(
-    const std::shared_ptr<Job>& job
+void LobbyService::State::installLogin(const std::shared_ptr<Job>& job
 )
 {
     const auto lease = config.transportLease;
@@ -1405,8 +1500,8 @@ void LobbyService::State::installLogin(
         job,
         [job, lease, retention, capacity](Work& work, Capture capture)
         {
-            const auto& login = job->execute.message()
-                                    .login_request();
+            const auto& login = job->execute.message().login_request(
+            );
             const auto id = job->authenticated.player_id();
             const auto savedIndex = receipt(
                 work.meta,
@@ -1420,8 +1515,7 @@ void LobbyService::State::installLogin(
                 const auto& saved = work.meta.receipts(savedIndex);
                 if (saved.expires_nanos() <= nanos(work.now))
                 {
-                    capture(
-                        std::unexpected(wire::ERR_UNAUTHENTICATED)
+                    capture(std::unexpected(wire::ERR_UNAUTHENTICATED)
                     );
                     return;
                 }
@@ -1437,8 +1531,7 @@ void LobbyService::State::installLogin(
                     !current || current->epoch != saved.epoch() ||
                     current->sessionId.value() != saved.session_id())
                 {
-                    capture(
-                        std::unexpected(wire::ERR_UNAUTHENTICATED)
+                    capture(std::unexpected(wire::ERR_UNAUTHENTICATED)
                     );
                     return;
                 }
@@ -1482,8 +1575,7 @@ void LobbyService::State::installLogin(
                     job->authenticated.previous_epoch() !=
                         current->epoch)
                 {
-                    capture(
-                        std::unexpected(wire::ERR_UNAUTHENTICATED)
+                    capture(std::unexpected(wire::ERR_UNAUTHENTICATED)
                     );
                     return;
                 }
@@ -1493,10 +1585,7 @@ void LobbyService::State::installLogin(
                 capture(std::unexpected(wire::ERR_UNAUTHENTICATED));
                 return;
             }
-            else if (
-                static_cast<std::size_t>(work.meta.receipts_size()) >=
-                capacity
-            )
+            else if (static_cast<std::size_t>(work.meta.receipts_size()) >= capacity)
             {
                 capture(std::unexpected(wire::ERR_TOO_MANY_REQUESTS));
                 return;
@@ -1513,14 +1602,12 @@ void LobbyService::State::installLogin(
                 resume = service::auth::TokenClaims{
                     arena::domain::PlayerId{id},
                     job->authenticated.previous_epoch(),
-                    job->authenticated.previous_expires_at_unix()
-                };
+                    job->authenticated.previous_expires_at_unix()};
             service::auth::IssuedToken signedCandidate{
                 job->authenticated.session_token(),
                 {arena::domain::PlayerId{id},
                  job->authenticated.epoch(),
-                 job->authenticated.expires_at_unix()}
-            };
+                 job->authenticated.expires_at_unix()}};
             auto installed = work.online->installVerified(
                 std::move(signedCandidate),
                 handle,
@@ -1529,19 +1616,16 @@ void LobbyService::State::installLogin(
                 work.kickFactory()(SessionBinding{
                     arena::domain::PlayerId{id},
                     handle,
-                    job->authenticated.epoch()
-                })
+                    job->authenticated.epoch()})
             );
             if (!installed)
             {
-                capture(
-                    std::unexpected(
-                        installed.error() ==
-                                service::auth::AuthError::Unavailable
-                            ? wire::ERR_UNAVAILABLE
-                            : wire::ERR_UNAUTHENTICATED
-                    )
-                );
+                capture(std::unexpected(
+                    installed.error() ==
+                            service::auth::AuthError::Unavailable
+                        ? wire::ERR_UNAVAILABLE
+                        : wire::ERR_UNAUTHENTICATED
+                ));
                 return;
             }
             work.meta.set_transport_high_water(handle);
@@ -1558,8 +1642,7 @@ void LobbyService::State::installLogin(
                     if (physical && previous.player_id() != id)
                         work.online->detach(
                             {arena::domain::PlayerId{
-                                 previous.player_id()
-                             },
+                                 previous.player_id()},
                              previous.handle(),
                              previous.epoch()}
                         );
@@ -1580,8 +1663,7 @@ void LobbyService::State::installLogin(
             binding->set_token_expires_at_unix(
                 job->authenticated.expires_at_unix()
             );
-            binding->set_lease_deadline_nanos(
-                expiry(work.now, lease)
+            binding->set_lease_deadline_nanos(expiry(work.now, lease)
             );
             Envelope reply;
             reply.set_request_id(job->execute.message().request_id());
@@ -1610,9 +1692,8 @@ void LobbyService::State::installLogin(
             saved->set_method(wire::MSG_LOGIN_REQUEST);
             saved->set_request_fingerprint("login-v1");
             saved->set_player_id(id);
-            saved->set_session_id(
-                installed->snapshot.sessionId.value()
-            );
+            saved->set_session_id(installed->snapshot.sessionId.value(
+            ));
             saved->set_epoch(installed->snapshot.epoch);
             saved->set_prior_epoch(job->proofEpoch);
             saved->set_prior_expires_at_unix(job->proofExpiry);
@@ -1627,8 +1708,7 @@ void LobbyService::State::installLogin(
         { self->executeReply(job, std::move(committed)); }
     );
 }
-void LobbyService::State::prepareMatch(
-    const std::shared_ptr<Job>& job
+void LobbyService::State::prepareMatch(const std::shared_ptr<Job>& job
 )
 {
     const auto snapshot = authority.snapshot();
@@ -1658,8 +1738,8 @@ void LobbyService::State::prepareMatch(
         reject(job, wire::ERR_UNAUTHENTICATED);
         return;
     }
-    const auto
-        key = request.message().match_join_request().join_key();
+    const auto key = request.message().match_join_request().join_key(
+    );
     const auto& tickets = snapshot->core.queue.entries;
     const bool replay = std::any_of(
         tickets.begin(),
@@ -1811,14 +1891,12 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             const SessionBinding session{
                 arena::domain::PlayerId{binding.player_id()},
                 binding.handle(),
-                binding.epoch()
-            };
+                binding.epoch()};
             auto authorized = work.online->state(session);
             if (!authorized)
             {
-                capture(
-                    std::unexpected(routeError(authorized.error()))
-                );
+                capture(std::unexpected(routeError(authorized.error())
+                ));
                 return;
             }
             work.meta.mutable_transports(index)
@@ -1831,8 +1909,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             {
             case Envelope::kPing:
                 reply.set_msg_id(wire::MSG_PONG);
-                reply.mutable_pong()->set_nonce(
-                    message.ping().nonce()
+                reply.mutable_pong()->set_nonce(message.ping().nonce()
                 );
                 capture(std::move(reply));
                 return;
@@ -1848,8 +1925,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             {
                 if (!message.room_join_request().room_id())
                 {
-                    capture(
-                        std::unexpected(wire::ERR_INVALID_REQUEST)
+                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
                     );
                     return;
                 }
@@ -1863,9 +1939,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                          *authorized->session.roomId
                      )))
                 {
-                    capture(
-                        std::unexpected(wire::ERR_BUSINESS_FAILURE)
-                    );
+                    capture(std::unexpected(wire::ERR_BUSINESS_FAILURE
+                    ));
                     return;
                 }
                 const RoomRouteRecord* current = nullptr;
@@ -1874,8 +1949,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                     (void)image;
                     if (id.room != roomId)
                         continue;
-                    const auto* route = work.base->directory->find(
-                        id
+                    const auto* route = work.base->directory->find(id
                     );
                     if (route && route->lifecycle ==
                                      RoomRouteLifecycle::Active)
@@ -1938,8 +2012,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                 if (pending >= 0 &&
                     (work.meta.pending_rooms(pending).match_id() !=
                          0 ||
-                     work.meta.pending_rooms(pending)
-                             .deadline_nanos() <= nanos(work.now)))
+                     work.meta.pending_rooms(pending).deadline_nanos(
+                     ) <= nanos(work.now)))
                 {
                     capture(std::unexpected(wire::ERR_UNAVAILABLE));
                     return;
@@ -1950,9 +2024,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                 );
                 if (!result)
                 {
-                    capture(
-                        std::unexpected(routeError(result.error()))
-                    );
+                    capture(std::unexpected(routeError(result.error())
+                    ));
                     return;
                 }
                 if (pending >= 0)
@@ -1974,9 +2047,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                 auto result = work.online->leaveRoom(session);
                 if (!result)
                 {
-                    capture(
-                        std::unexpected(routeError(result.error()))
-                    );
+                    capture(std::unexpected(routeError(result.error())
+                    ));
                     return;
                 }
                 reply.set_msg_id(wire::MSG_ROOM_LEAVE_RESPONSE);
@@ -1994,8 +2066,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                                      .join_key();
                 if (!key)
                 {
-                    capture(
-                        std::unexpected(wire::ERR_INVALID_REQUEST)
+                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
                     );
                     return;
                 }
@@ -2018,11 +2089,9 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                             capture(internalReply());
                         }
                         else
-                            capture(
-                                std::unexpected(
-                                    wire::ERR_BUSINESS_FAILURE
-                                )
-                            );
+                            capture(std::unexpected(
+                                wire::ERR_BUSINESS_FAILURE
+                            ));
                         return;
                     }
                     encodeTicket(
@@ -2047,9 +2116,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                 );
                 if (!result)
                 {
-                    capture(
-                        std::unexpected(queueError(result.error()))
-                    );
+                    capture(std::unexpected(queueError(result.error())
+                    ));
                     return;
                 }
                 reply.set_msg_id(wire::MSG_MATCH_JOIN_RESPONSE);
@@ -2063,11 +2131,9 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                         capture(internalReply());
                     }
                     else
-                        capture(
-                            std::unexpected(
-                                wire::ERR_BUSINESS_FAILURE
-                            )
-                        );
+                        capture(std::unexpected(
+                            wire::ERR_BUSINESS_FAILURE
+                        ));
                     return;
                 }
                 encodeTicket(
@@ -2081,8 +2147,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             case Envelope::kMatchCancelRequest:
             case Envelope::kMatchStatusRequest:
             {
-                const bool cancel = message
-                                        .has_match_cancel_request();
+                const bool cancel = message.has_match_cancel_request(
+                );
                 const auto id = cancel
                                     ? message.match_cancel_request()
                                           .ticket_id()
@@ -2090,8 +2156,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                                           .ticket_id();
                 if (!id)
                 {
-                    capture(
-                        std::unexpected(wire::ERR_INVALID_REQUEST)
+                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
                     );
                     return;
                 }
@@ -2110,9 +2175,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                                     );
                 if (!result)
                 {
-                    capture(
-                        std::unexpected(queueError(result.error()))
-                    );
+                    capture(std::unexpected(queueError(result.error())
+                    ));
                     return;
                 }
                 reply.set_msg_id(
@@ -2129,11 +2193,9 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                         capture(internalReply());
                     }
                     else
-                        capture(
-                            std::unexpected(
-                                wire::ERR_BUSINESS_FAILURE
-                            )
-                        );
+                        capture(std::unexpected(
+                            wire::ERR_BUSINESS_FAILURE
+                        ));
                     return;
                 }
                 encodeTicket(
@@ -2157,23 +2219,21 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                  authorized->session.roomEpoch},
                 session.epoch,
                 session.connectionId,
-                true
-            };
+                true};
             if (message.has_room_ready_request())
             {
                 const auto& value = message.room_ready_request();
                 if (!value.actor_incarnation() ||
                     !value.membership_epoch())
                 {
-                    capture(
-                        std::unexpected(wire::ERR_INVALID_REQUEST)
+                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
                     );
                     return;
                 }
                 command.kind = CommandKind::Ready;
                 command.incarnation = value.actor_incarnation();
-                command.caller->member
-                    .epoch = value.membership_epoch();
+                command.caller->member.epoch = value.membership_epoch(
+                );
                 command.ready = value.ready();
             }
             else if (message.has_room_input_request())
@@ -2184,15 +2244,14 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                     value.dx() < -1 || value.dx() > 1 ||
                     value.dy() < -1 || value.dy() > 1)
                 {
-                    capture(
-                        std::unexpected(wire::ERR_INVALID_REQUEST)
+                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
                     );
                     return;
                 }
                 command.kind = CommandKind::Input;
                 command.incarnation = value.actor_incarnation();
-                command.caller->member
-                    .epoch = value.membership_epoch();
+                command.caller->member.epoch = value.membership_epoch(
+                );
                 command.sequence = value.seq();
                 command.dx = value.dx();
                 command.dy = value.dy();
@@ -2214,26 +2273,28 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                 {
                     const auto room = authorized->session.roomId
                                           ->value();
-                    recovering =
-                        std::any_of(
-                            work.meta.pending_rooms().begin(),
-                            work.meta.pending_rooms().end(),
-                            [room](const auto& pending)
-                            { return pending.room_id() == room; }
-                        ) ||
-                        std::any_of(
-                            work.legacyRooms.actors.begin(),
-                            work.legacyRooms.actors.end(),
-                            [room](const auto& actor)
-                            { return actor.roomId.value() == room; }
-                        );
+                    recovering = std::any_of(
+                                     work.meta.pending_rooms().begin(
+                                     ),
+                                     work.meta.pending_rooms().end(),
+                                     [room](const auto& pending) {
+                                         return pending.room_id() ==
+                                                room;
+                                     }
+                                 ) ||
+                                 std::any_of(
+                                     work.legacyRooms.actors.begin(),
+                                     work.legacyRooms.actors.end(),
+                                     [room](const auto& actor) {
+                                         return actor.roomId.value(
+                                                ) == room;
+                                     }
+                                 );
                 }
-                capture(
-                    std::unexpected(
-                        recovering ? wire::ERR_UNAVAILABLE
-                                   : wire::ERR_BUSINESS_FAILURE
-                    )
-                );
+                capture(std::unexpected(
+                    recovering ? wire::ERR_UNAVAILABLE
+                               : wire::ERR_BUSINESS_FAILURE
+                ));
                 return;
             }
             const auto sequence = acceptRoomCommand(
@@ -2364,29 +2425,29 @@ void LobbyService::State::readRoom(const std::shared_ptr<Job>& job)
     );
     if (!route)
     {
-        const bool recovering =
-            caller->snapshot.roomId &&
-            (std::any_of(
-                 snapshot->meta.pending_rooms().begin(),
-                 snapshot->meta.pending_rooms().end(),
-                 [&](const auto& value)
-                 {
-                     return value.room_id() ==
-                            caller->snapshot.roomId->value();
-                 }
-             ) ||
-             std::any_of(
-                 snapshot->core.rooms.actors.begin(),
-                 snapshot->core.rooms.actors.end(),
-                 [&](const auto& value)
-                 { return value.roomId == caller->snapshot.roomId; }
-             ));
-        finish(
-            std::unexpected(
-                recovering ? wire::ERR_UNAVAILABLE
-                           : wire::ERR_BUSINESS_FAILURE
-            )
-        );
+        const bool
+            recovering = caller->snapshot.roomId &&
+                         (std::any_of(
+                              snapshot->meta.pending_rooms().begin(),
+                              snapshot->meta.pending_rooms().end(),
+                              [&](const auto& value) {
+                                  return value.room_id() ==
+                                         caller->snapshot.roomId
+                                             ->value();
+                              }
+                          ) ||
+                          std::any_of(
+                              snapshot->core.rooms.actors.begin(),
+                              snapshot->core.rooms.actors.end(),
+                              [&](const auto& value) {
+                                  return value.roomId ==
+                                         caller->snapshot.roomId;
+                              }
+                          ));
+        finish(std::unexpected(
+            recovering ? wire::ERR_UNAVAILABLE
+                       : wire::ERR_BUSINESS_FAILURE
+        ));
         return;
     }
     const auto image = snapshot->roomImages.find(route->identity);
@@ -2523,8 +2584,17 @@ void LobbyService::State::poll()
 {
     try
     {
+        if ((archiver && archiver->stats().failed) ||
+            (archive && archive->stats().poisoned))
+        {
+            fatal = true;
+            stopping = true;
+        }
         if (stopping.load())
+        {
             beginStop();
+            drainArchive();
+        }
         std::vector<std::shared_ptr<Job>> pending;
         {
             std::lock_guard lock(mutex);
@@ -2562,7 +2632,9 @@ void LobbyService::State::poll()
         }
         else if (
             !auth.inflight() && !storage.inflight() &&
-            coordinator.stats().stopped && authority.stats().stopped
+            coordinator.stats().stopped && authority.stats().stopped &&
+            (!archiver || archiver->stats().stopped) &&
+            (!archive || archive->stats().closed)
         )
         {
             if (fatal.load())
@@ -2592,8 +2664,8 @@ void LobbyService::State::poll()
         }
         catch (...)
         {
-            authority.stop();
         }
+        stopOwners();
     }
     timer.expires_after(25ms);
     timer.async_wait(
@@ -2731,11 +2803,9 @@ void LobbyService::State::reserveIds()
                         );
                         if (first <= highWater)
                         {
-                            capture(
-                                std::unexpected(
-                                    wire::ERR_BUSINESS_FAILURE
-                                )
-                            );
+                            capture(std::unexpected(
+                                wire::ERR_BUSINESS_FAILURE
+                            ));
                             return;
                         }
                         work.meta.set_ticket_next(first);
@@ -2743,8 +2813,7 @@ void LobbyService::State::reserveIds()
                         capture(internalReply());
                     },
                     Clock::now() + 1000ms,
-                    [finish](auto committed)
-                    {
+                    [finish](auto committed) {
                         finish(
                             committed && committed->reply.has_value()
                         );
@@ -2803,11 +2872,9 @@ void LobbyService::State::settlements()
                         found->second->managed->phase !=
                             service::room::RuntimePhase::Settling)
                     {
-                        capture(
-                            std::unexpected(
-                                wire::ERR_BUSINESS_FAILURE
-                            )
-                        );
+                        capture(std::unexpected(
+                            wire::ERR_BUSINESS_FAILURE
+                        ));
                         return;
                     }
                     auto* intent = work.meta.add_settlements();
@@ -2891,9 +2958,8 @@ void LobbyService::State::settlements()
                 const auto index = delivery(work.meta, id);
                 if (index < 0)
                 {
-                    capture(
-                        std::unexpected(wire::ERR_BUSINESS_FAILURE)
-                    );
+                    capture(std::unexpected(wire::ERR_BUSINESS_FAILURE
+                    ));
                     return;
                 }
                 auto* current = work.meta.mutable_settlements(index);
@@ -2908,8 +2974,7 @@ void LobbyService::State::settlements()
                     return;
                 }
                 current->set_attempts(current->attempts() + 1);
-                current->set_phase(
-                    meta::SettlementDelivery::IN_FLIGHT
+                current->set_phase(meta::SettlementDelivery::IN_FLIGHT
                 );
                 capture(internalReply());
             },
@@ -2955,15 +3020,14 @@ void LobbyService::State::sendSettlement(
     const auto context = Context{
         Clock::now() + 1000ms,
         "lobby-settlement",
-        {"lobby"}
-    };
+        {"lobby"}};
     if (!reconcile)
     {
         auto accepted = storage.saveResult(
             std::move(request),
             context,
-            snapshot->meta.settlements(index)
-                .stable_idempotency_key(),
+            snapshot->meta.settlements(index).stable_idempotency_key(
+            ),
             backgroundGuard(
                 [self = shared_from_this(), id](auto result)
                 {
@@ -3021,8 +3085,8 @@ void LobbyService::State::sendSettlement(
                             self->recordSettlement(
                                 id,
                                 result
-                                    ? (result->settlement()
-                                                   .match_id() == id
+                                    ? (result->settlement().match_id(
+                                       ) == id
                                            ? rpc::OK
                                            : rpc::CONFLICT)
                                     : result.error(),
@@ -3066,8 +3130,7 @@ void LobbyService::State::recordSettlement(
                 return;
             }
             auto* intent = work.meta.mutable_settlements(index);
-            intent->set_last_status(
-                static_cast<std::uint32_t>(status)
+            intent->set_last_status(static_cast<std::uint32_t>(status)
             );
             const auto acknowledge = [&](bool committed)
             {
@@ -3177,11 +3240,9 @@ void LobbyService::State::recordSettlement(
 LobbyService::LobbyService(
     boost::asio::any_io_executor executor, Config config
 )
-    : m_state(
-          std::make_shared<State>(
-              std::move(executor), std::move(config)
-          )
-      )
+    : m_state(std::make_shared<State>(
+          std::move(executor), std::move(config)
+      ))
 {
     m_state->start();
 }
@@ -3199,11 +3260,10 @@ LobbyService::Admission LobbyService::execute(
     {
         if (request.has_message() &&
             request.message().has_login_request())
-            arena::security::eraseSecret(
-                *request.mutable_message()
-                     ->mutable_login_request()
-                     ->mutable_credential()
-            );
+            arena::security::eraseSecret(*request.mutable_message()
+                                              ->mutable_login_request(
+                                              )
+                                              ->mutable_credential());
         return std::unexpected(rpc::INVALID_ARGUMENT);
     }
     auto job = std::make_shared<State::Job>();
@@ -3319,36 +3379,53 @@ void LobbyService::stop() noexcept
 }
 LobbyService::Stats LobbyService::stats() const noexcept
 {
-    const auto authVersion = runtimeVersion(
-        m_state->config.auth.runtime
+    const auto state = m_state;
+    const auto observedArchiver = state->archiveObserver.load(
+        std::memory_order_acquire
+    );
+    const auto authVersion = runtimeVersion(state->config.auth.runtime
     );
     const auto storageVersion = runtimeVersion(
-        m_state->config.storage.runtime
+        state->config.storage.runtime
     );
     const auto roomVersion = runtimeVersion(
-        m_state->config.rooms.runtime
+        state->config.rooms.runtime
     );
     Stats result;
-    result.authority = m_state->authority.stats();
+    result.authority = state->authority.stats();
     result.initialized = result.authority.initialized;
-    result.failed = result.authority.failed || m_state->fatal.load();
-    result.stopping = m_state->stopping.load();
-    result.stopped = m_state->stopped.load();
-    result.authInflight = m_state->auth.inflight();
-    result.storageInflight = m_state->storage.inflight();
-    const auto rooms = m_state->coordinator.stats();
+    result.archiveEnabled = bool(state->archive);
+    if (observedArchiver)
+        result.archiver = observedArchiver->stats();
+    else
+        result.archiver.stopped = !result.archiveEnabled ||
+                                  state->stopped.load();
+    if (state->archive)
+        result.archive = state->archive->stats();
+    else
+    {
+        result.archive.accepting = false;
+        result.archive.writerStopped = result.archive.closed = true;
+    }
+    result.failed = result.authority.failed || state->fatal.load() ||
+                    result.archiver.failed || result.archive.poisoned;
+    result.stopping = state->stopping.load();
+    result.stopped = state->stopped.load();
+    result.authInflight = state->auth.inflight();
+    result.storageInflight = state->storage.inflight();
+    const auto rooms = state->coordinator.stats();
     result.roomInflight = rooms.rpcInflight;
     result.coordinatorPending = rooms.inflight + rooms.walInflight +
                                 rooms.migrations;
-    result.active = m_state->active.load() +
-                    m_state->background.load() +
-                    result.coordinatorPending;
-    const auto snapshot = m_state->authority.snapshot();
+    result.active = state->active.load() + state->background.load() +
+                    result.coordinatorPending +
+                    result.archiver.pending + result.archive.pending;
+    const auto snapshot = state->authority.snapshot();
     if (snapshot)
     {
         result.committedRevision = snapshot->revision;
-        result.onlineRetained = snapshot->core.registry.entries
-                                    .size();
+        result.onlineRetained = snapshot->core.registry.entries.size(
+        );
         for (const auto& entry : snapshot->core.registry.entries)
             if (entry.snapshot.presence == Presence::Online &&
                 entry.leaseValid)
@@ -3382,11 +3459,13 @@ LobbyService::Stats LobbyService::stats() const noexcept
             if (image->managed && image->managed->persistenceBlocked)
                 ++result.settlementsBlocked;
         }
-        result.ready = !result.stopping && result.authority.ready &&
-                       m_state->authReadyVersion.load(
+        result.ready = (!result.archiveEnabled || observedArchiver) &&
+                       !result.failed && !result.stopping &&
+                       result.authority.ready &&
+                       state->authReadyVersion.load(
                            std::memory_order_acquire
                        ) == authVersion &&
-                       m_state->storageReadyVersion.load(
+                       state->storageReadyVersion.load(
                            std::memory_order_acquire
                        ) == storageVersion &&
                        rooms.ready && snapshot->meta.ticket_next() &&
@@ -3398,13 +3477,12 @@ LobbyService::Stats LobbyService::stats() const noexcept
     // belonging to different views.
     result.ready = result.ready &&
                    authVersion ==
-                       runtimeVersion(m_state->config.auth.runtime) &&
+                       runtimeVersion(state->config.auth.runtime) &&
                    storageVersion ==
-                       runtimeVersion(
-                           m_state->config.storage.runtime
+                       runtimeVersion(state->config.storage.runtime
                        ) &&
                    roomVersion ==
-                       runtimeVersion(m_state->config.rooms.runtime);
+                       runtimeVersion(state->config.rooms.runtime);
     return result;
 }
 } // namespace service::lobby

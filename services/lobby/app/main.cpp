@@ -175,8 +175,7 @@ try
             throw std::invalid_argument(
                 "invalid Lobby runtime configuration"
             );
-        store = std::make_shared<arena::runtime::ConfigStore>(
-            *loaded
+        store = std::make_shared<arena::runtime::ConfigStore>(*loaded
         );
     }
     const std::string nodeId = std::getenv("ARENA_NODE_ID")
@@ -186,6 +185,9 @@ try
     config.authority.journal.directory = required(
         "ARENA_LOBBY_STATE_DIR"
     );
+    config.archive.emplace();
+    config.archive->store
+        .directory = config.authority.journal.directory / "archives";
     config.authority.bootId = bootIdentity();
     config.authority.wallNow = []
     {
@@ -222,14 +224,12 @@ try
     );
     config.auth.endpoint = {
         boost::asio::ip::address_v4::loopback(),
-        static_cast<std::uint16_t>(authPort)
-    };
+        static_cast<std::uint16_t>(authPort)};
     config.auth.token = required("ARENA_AUTH_TOKEN", true);
     config.auth.runtime = store;
     config.storage.endpoint = {
         boost::asio::ip::address_v4::loopback(),
-        static_cast<std::uint16_t>(storagePort)
-    };
+        static_cast<std::uint16_t>(storagePort)};
     config.storage.token = required(
         "ARENA_STORAGE_LOBBY_TOKEN",
         true
@@ -246,8 +246,7 @@ try
         config.auth.token,
         config.storage.token,
         config.rooms.token,
-        gatewayToken
-    };
+        gatewayToken};
     if (distinct.size() != 4 || (!operationsToken.empty() &&
                                  distinct.contains(operationsToken)))
         throw std::invalid_argument(
@@ -301,8 +300,7 @@ try
     rpcConfig.service = "lobby";
     rpcConfig.endpoint = {
         boost::asio::ip::address_v4::loopback(),
-        static_cast<std::uint16_t>(port)
-    };
+        static_cast<std::uint16_t>(port)};
     rpcConfig.callerTokens.emplace(
         "gateway",
         std::move(gatewayToken)
@@ -348,9 +346,8 @@ try
         {
             if (request.caller_service() != "gateway")
             {
-                arena::security::eraseSecret(
-                    *request.mutable_payload()
-                );
+                arena::security::eraseSecret(*request.mutable_payload(
+                ));
                 arena::rpc::Response denied;
                 denied.set_status(arena::rpc::UNAUTHENTICATED);
                 complete(std::move(denied));
@@ -422,9 +419,8 @@ try
         {
             if (request.caller_service() != "gateway")
             {
-                arena::security::eraseSecret(
-                    *request.mutable_payload()
-                );
+                arena::security::eraseSecret(*request.mutable_payload(
+                ));
                 arena::rpc::Response denied;
                 denied.set_status(arena::rpc::UNAUTHENTICATED);
                 complete(std::move(denied));
@@ -490,9 +486,8 @@ try
         {
             if (request.caller_service() != "gateway")
             {
-                arena::security::eraseSecret(
-                    *request.mutable_payload()
-                );
+                arena::security::eraseSecret(*request.mutable_payload(
+                ));
                 arena::rpc::Response denied;
                 denied.set_status(arena::rpc::UNAUTHENTICATED);
                 complete(std::move(denied));
@@ -749,7 +744,20 @@ try
         << ",\"room_ticks\":" << stats.roomTicks
         << ",\"settlements_committed\":" << stats.settlementsCommitted
         << ",\"settlements_blocked\":" << stats.settlementsBlocked
-        << "}" << std::endl;
+        << ",\"archive_enabled\":"
+        << (stats.archiveEnabled ? "true" : "false")
+        << ",\"archive_controller_pending\":"
+        << stats.archiver.pending << ",\"archive_controller_bytes\":"
+        << stats.archiver.pendingBytes
+        << ",\"archive_published_groups\":"
+        << stats.archiver.publishedGroups
+        << ",\"archive_store_pending\":" << stats.archive.pending
+        << ",\"archive_store_bytes\":" << stats.archive.pendingBytes
+        << ",\"archive_files\":" << stats.archive.files
+        << ",\"archive_file_bytes\":" << stats.archive.fileBytes
+        << ",\"archive_closed\":"
+        << (stats.archive.closed ? "true" : "false") << "}"
+        << std::endl;
     return 0;
 }
 catch (...)

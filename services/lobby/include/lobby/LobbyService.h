@@ -9,12 +9,14 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <boost/asio/any_io_executor.hpp>
 
 #include "lobby.pb.h"
 #include "lobby/AuthClient.h"
 #include "lobby/LobbyAuthority.h"
+#include "lobby/ReplayArchiver.h"
 #include "lobby/RoomClient.h"
 #include "lobby/StorageClient.h"
 
@@ -29,10 +31,23 @@ namespace service::lobby
 class LobbyService final
 {
 public:
+    struct ArchiveConfig
+    {
+        /// Private bounded file store, owned by this Service
+        /// instance.
+        ReplayArchiveStore::Config store;
+        /// Fair bounded publication policy; Authority supplies its
+        /// clock.
+        ReplayArchiver::Config archiver;
+    };
     struct Config
     {
         /// Complete durable business policy and journal bindings.
         LobbyAuthority::Config authority;
+        /// Absent preserves programmatic callers without an archive
+        /// store. Service is the sole archive owner; do not inject
+        /// authority.archiveStore.
+        std::optional<ArchiveConfig> archive;
         /// Independent role-bound remote dependencies.
         AuthClient::Config auth;
         StorageClient::Config storage;
@@ -76,41 +91,35 @@ public:
             settlementsCommitted{0}, settlementsBlocked{0};
         std::uint64_t committedRevision{0};
         LobbyAuthority::Stats authority;
+        /// Controller retention and Store disk loans are distinct
+        /// gauges.
+        bool archiveEnabled{false};
+        ReplayArchiver::Stats archiver;
+        ReplayArchiveStore::Stats archive;
     };
     /** @brief Starts asynchronous recovery and real dependency
-     * probes. */
+     * probes. Invalid archive controller policy reports failed on the
+     * owner; Store construction and base configuration may throw. */
     LobbyService(boost::asio::any_io_executor, Config);
     ~LobbyService() noexcept;
     LobbyService(const LobbyService&) = delete;
     LobbyService& operator=(const LobbyService&) = delete;
     /** @brief Executes one unchanged public request under a trusted
      * physical identity. */
-    Admission execute(
-        arena::lobby::ExecuteRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::lobby::ExecuteReply>
-    );
+    Admission
+        execute(arena::lobby::ExecuteRequest, arena::internal_rpc::Context, Completion<arena::lobby::ExecuteReply>);
     /** @brief Detaches only the exact retained physical and authority
      * generation. */
-    Admission detach(
-        arena::lobby::DetachRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::lobby::DetachReply>
-    );
+    Admission
+        detach(arena::lobby::DetachRequest, arena::internal_rpc::Context, Completion<arena::lobby::DetachReply>);
     /** @brief Refreshes current leases and returns unknown or stale
      * physical IDs. */
-    Admission heartbeat(
-        arena::lobby::HeartbeatRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::lobby::HeartbeatReply>
-    );
+    Admission
+        heartbeat(arena::lobby::HeartbeatRequest, arena::internal_rpc::Context, Completion<arena::lobby::HeartbeatReply>);
     /** @brief Starts an operations-authorized handoff and returns
      * durable Prepare. */
-    Admission migrate(
-        arena::lobby::MigrationRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::lobby::MigrationReply>
-    );
+    Admission
+        migrate(arena::lobby::MigrationRequest, arena::internal_rpc::Context, Completion<arena::lobby::MigrationReply>);
     /** @brief Reads immutable migration facts without changing room
      * state. */
     Result<arena::lobby::MigrationReply>
