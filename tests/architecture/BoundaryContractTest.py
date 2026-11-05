@@ -20,7 +20,13 @@ def main():
     parser.add_argument('--linter', type=Path)
     parser.add_argument('--contract', type=Path)
     parser.add_argument('--policy', type=Path)
+    parser.add_argument('--shard-index', type=int, default=0,
+                        help='zero-based full-source mutation shard index')
+    parser.add_argument('--shard-count', type=int, default=1,
+                        help='full-source mutation shard count; default runs every case')
     args = parser.parse_args()
+    if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
+        parser.error('shard count must be positive and index must be within that count')
     root = args.repository_root.resolve()
     linter = args.linter or root/'tools/architecture/boundary_lint.py'
     contract = args.contract or root/'services/storage/contract.json'
@@ -30,6 +36,7 @@ def main():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     cases = []
+    full_case_order = []
     started = time.monotonic()
 
     def check(value, message):
@@ -92,10 +99,83 @@ def main():
     check(changed_compute != original_compute and cache_after.hits > cache_before.hits
           and cache_after.misses > cache_before.misses and cache_after.maxsize == 128,
           'bounded lexical cache must miss when the actual source bytes change')
+    sample = ('int live; /* outside */\n'
+              'auto raw = R"TAG(/* raw */ // raw function())TAG";\n'
+              'const char* quoted = "// literal";')
+    cleaned, masked = module._cpp(sample), module._cpp_code(sample)
+    check(len(cleaned) == len(sample) == len(masked)
+          and 'outside' not in cleaned and '/* raw */' in cleaned
+          and 'function()' not in masked and '// literal' not in masked
+          and [i for i, c in enumerate(sample) if c == '\n'] ==
+              [i for i, c in enumerate(masked) if c == '\n'],
+          'cache routing must preserve raw-string/comment masks and offsets')
+    large = sample + ' ' * (4096 - len(sample))
+    module._cpp(large)
+    module._cpp_code(large)
+    cpp_before, code_before = module._cpp.cache_info(), module._cpp_code.cache_info()
+    for index in range(129):
+        fragment = f'int token_{index}; /* small */'
+        module._cpp(fragment)
+        module._cpp_code(fragment)
+    boundary_small = sample + ' ' * (4095 - len(sample))
+    module._cpp(boundary_small)
+    module._cpp_code(boundary_small)
+    check(module._cpp.cache_info() == cpp_before
+          and module._cpp_code.cache_info() == code_before,
+          'small lexical fragments must bypass the bounded large-source LRU')
+    check(module._cpp(large) == cleaned + ' ' * (4096 - len(sample))
+          and module._cpp_code(large) == masked + ' ' * (4096 - len(sample))
+          and module._cpp.cache_info().hits == cpp_before.hits + 1
+          and module._cpp_code.cache_info().hits == code_before.hits + 1,
+          'small fragment churn evicted the large source or changed its masks')
+    literal_source = 'const char* value = "literal A";'
+    literal_source += ' ' * (4096 - len(literal_source))
+    literal_changed = literal_source.replace('literal A', 'literal B', 1)
+    check(len(literal_changed) == len(literal_source), 'literal identity fixture changed length')
+    literal_eval = module.ast.literal_eval
+    literal_calls = 0
+
+    def observed_literal_eval(value):
+        nonlocal literal_calls
+        literal_calls += 1
+        return literal_eval(value)
+
+    module.ast.literal_eval = observed_literal_eval
+    try:
+        first_literals = module._strings(literal_source)
+        second_literals = module._strings(literal_source)
+        check(next(first_literals) == ('literal A', 1), 'wrong first literal')
+        first_calls = literal_calls
+        check(first_calls == 1 and next(second_literals) == ('literal A', 1)
+              and literal_calls == first_calls,
+              'repeated large-source literal scan must reuse immutable lexical facts')
+        check(tuple(first_literals) == tuple(second_literals) == (),
+              'literal callers must own independent iterators')
+        check(tuple(module._strings(literal_changed)) == (('literal B', 1),)
+              and literal_calls == first_calls + 1,
+              'equal-length changed literal bytes reused stale lexical facts')
+    finally:
+        module.ast.literal_eval = literal_eval
+    check(tuple(module._strings(large)) ==
+          (('/* raw */ // raw function()', 2), ('// literal', 3)),
+          'literal cache changed raw strings, comments or source line evidence')
+    literal_before = module._strings.cache_info()
+    for index in range(129):
+        tuple(module._strings(f'int short_literal_{index};'))
+    check(module._strings.cache_info() == literal_before
+          and module._strings.cache_info().maxsize == 128,
+          'small literal fragments must bypass the bounded large-source cache')
     cases.append(dict(name='lexical_cache_keeps_exact_source_identity', passed=True,
-                      cache_before=cache_before._asdict(), cache_after=cache_after._asdict()))
+                      cache_before=cache_before._asdict(), cache_after=cache_after._asdict(),
+                      source_cache=module._cpp.cache_info()._asdict(),
+                      code_cache=module._cpp_code.cache_info()._asdict()))
 
     def mutation(name, mutate, code):
+        check(name not in full_case_order, f'duplicate full-source mutation name: {name}')
+        ordinal = len(full_case_order)
+        full_case_order.append(name)
+        if ordinal % args.shard_count != args.shard_index:
+            return
         with tempfile.TemporaryDirectory(prefix='arena-boundary-') as directory:
             tree = Path(directory)
             for source in ('services', 'shared', 'domain'):
@@ -194,7 +274,7 @@ def main():
         'contract_registration_dynamic')
     room_shape_mutation('native_cpu_parser_cannot_ignore_its_failure',
         lambda tree: room_function_change(tree, 'compute',
-            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\)\s*\);',
+            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\s*\)\s*\);',
             '(void)wire::parseMessage(job->request.payload(), request);'),
         'contract_registration_dynamic')
     mutation('native_cpu_reply_must_match_the_execute_contract',
@@ -541,16 +621,26 @@ def main():
         lambda tree: native_room_change(tree, 'std::move(handlers)',
             '([&] { return std::move(handlers); })()'), 'contract_registration_dynamic')
 
-    report = dict(passed=True, scope='normal source boundary and executable contract acceptance',
+    assigned = [name for ordinal, name in enumerate(full_case_order)
+                if ordinal % args.shard_count == args.shard_index]
+    executed = [case['name'] for case in cases if case.get('scope') == 'full source analyze']
+    check(executed == assigned, 'executed full-source mutations differ from shard ownership')
+    report = dict(passed=True, scope='normal source boundary and executable contract acceptance'
+                  + (' shard' if args.shard_count != 1 else ''),
+        shard=dict(index=args.shard_index, count=args.shard_count,
+                   full_order=full_case_order, assigned=assigned, executed=executed),
         cases=cases, elapsed_seconds=time.monotonic()-started,
         source_inventory=baseline['inventory'], baseline_cycles=baseline['cycles'],
         coverage=dict(full_source_mutations=sum(c.get('scope') == 'full source analyze' for c in cases),
+                      full_source_mutations_total=len(full_case_order),
                       native_registration_units=sum(c.get('scope') == 'native registration source unit' for c in cases),
                       full_source_baselines=1, lexical_cache_identity=1),
         baseline_contracts=baseline['contracts'], limitations=baseline['limitations'])
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
-    print(f'ArchitectureBoundaryContract: {len(cases)} cases passed')
+    print(f'ArchitectureBoundaryContract: {len(cases)} cases passed '
+          f'(shard {args.shard_index + 1}/{args.shard_count}, '
+          f'{len(executed)}/{len(full_case_order)} full-source mutations)')
 
 
 if __name__ == '__main__':

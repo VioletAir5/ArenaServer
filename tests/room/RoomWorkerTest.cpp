@@ -4,6 +4,7 @@
 #include <execinfo.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -126,19 +127,17 @@ extern "C" int __wrap_fdatasync(int descriptor)
 extern "C" std::expected<
     service::room::RuntimeProposal,
     service::room::RuntimeError>
-realRoomStep(
-    const service::room::RuntimeImage&,
-    const service::room::RuntimeCutoff&
-) asm("__real__ZN7service4room11RoomRuntime4stepERKNS0_"
-      "12RuntimeImageERKNS0_13RuntimeCutoffE");
+realRoomStep(const service::room::RuntimeImage&, const service::room::RuntimeCutoff&) asm(
+    "__real__ZN7service4room11RoomRuntime4stepERKNS0_"
+    "12RuntimeImageERKNS0_13RuntimeCutoffE"
+);
 extern "C" std::expected<
     service::room::RuntimeProposal,
     service::room::RuntimeError>
-wrappedRoomStep(
-    const service::room::RuntimeImage&,
-    const service::room::RuntimeCutoff&
-) asm("__wrap__ZN7service4room11RoomRuntime4stepERKNS0_"
-      "12RuntimeImageERKNS0_13RuntimeCutoffE");
+wrappedRoomStep(const service::room::RuntimeImage&, const service::room::RuntimeCutoff&) asm(
+    "__wrap__ZN7service4room11RoomRuntime4stepERKNS0_"
+    "12RuntimeImageERKNS0_13RuntimeCutoffE"
+);
 extern "C" std::expected<
     service::room::RuntimeProposal,
     service::room::RuntimeError>
@@ -185,8 +184,7 @@ RuntimeAuthorization auth(std::uint64_t player = 1)
         {PlayerId{player}, SessionId{player + 10}, player + 20},
         player + 30,
         player + 40,
-        true
-    };
+        true};
 }
 RuntimeCutoff cutoff(const RuntimeImage& current)
 {
@@ -196,8 +194,7 @@ RuntimeCutoff cutoff(const RuntimeImage& current)
         {},
         static_cast<std::int64_t>(current.logicalCutoff + 1) *
             50000000,
-        100 + current.logicalCutoff
-    };
+        100 + current.logicalCutoff};
 }
 template <class T> T unwrap(std::expected<T, wire::CodecError> value)
 {
@@ -219,10 +216,10 @@ struct Harness
     )
         : node(std::move(name))
     {
-        std::string
-            pattern = (std::filesystem::temp_directory_path() /
-                       "arena-room-worker-XXXXXX")
-                          .string();
+        std::string pattern = (std::filesystem::temp_directory_path(
+                               ) /
+                               "arena-room-worker-XXXXXX")
+                                  .string();
         std::vector<char> text(pattern.begin(), pattern.end());
         text.push_back(0);
         auto* created = ::mkdtemp(text.data());
@@ -257,8 +254,7 @@ struct Harness
             io.get_executor(),
             boost::asio::ip::tcp::endpoint{
                 boost::asio::ip::address_v4::loopback(),
-                worker->port()
-            },
+                worker->port()},
             32
         );
         if (waitReady)
@@ -349,8 +345,7 @@ struct Harness
             return r;
         }
         if (!until([&] { return result->has_value(); }))
-            throw std::runtime_error(
-                "real Room RPC fixture timed out"
+            throw std::runtime_error("real Room RPC fixture timed out"
             );
         return std::move(**result);
     }
@@ -392,8 +387,7 @@ struct Harness
         r.set_worker_id(worker->stats().workerId);
         r.set_room_id(room);
         r.set_incarnation(incarnation);
-        *r.mutable_policy() = unwrap(
-            wire::packPolicy(RuntimePolicy{})
+        *r.mutable_policy() = unwrap(wire::packPolicy(RuntimePolicy{})
         );
         return reply<pb::CreateReply>(call("room.create", r)).image();
     }
@@ -782,8 +776,7 @@ TEST(
     ReplayLog log{
         initialValue.policy.actor,
         initialValue.actor,
-        {unwrap(wire::decodeTick(next.replay()))}
-    };
+        {unwrap(wire::decodeTick(next.replay()))}};
     auto stage = h.staging(next.image(), 2);
     stage.set_legacy_replay(unwrap(wire::encodeReplayLog(log)));
     EXPECT_EQ(h.call("room.stage", stage).status(), arena::rpc::OK);
@@ -837,6 +830,84 @@ TEST(
     EXPECT_EQ(h.worker->stats().activeJobs, 0);
     EXPECT_EQ(h.worker->stats().journalPending, 0);
     EXPECT_EQ(h.worker->stats().stages, 1);
+}
+TEST(
+    RoomWorker, HealthRpcExposesPhysicalQueueAndDropsWhileCpuIsPaused
+)
+{
+    Harness h;
+    h.close();
+    h.start(8, 16, true, [](auto& c) { c.maxRoomJobs = 2; });
+    const auto image = h.create(7);
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image)).status(),
+        arena::rpc::OK
+    );
+    struct PauseRelease
+    {
+        ~PauseRelease()
+        {
+            pausedRoom.store(0);
+            pausedRoom.notify_all();
+        }
+    } release;
+    pauseEntered = false;
+    pausedRoom = 7;
+    auto replies = std::make_shared<
+        std::array<std::optional<arena::rpc::Response>, 3>>();
+    const auto submit = [&](std::size_t index)
+    {
+        return h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(h.execution(image)))
+            ),
+            {},
+            [replies, index](auto value)
+            { (*replies)[index] = std::move(value); }
+        );
+    };
+    auto first = submit(0);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(h.until([] { return pauseEntered.load(); }));
+    auto second = submit(1);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(
+        h.until([&] { return h.worker->stats().activeJobs == 2; })
+    );
+    auto third = submit(2);
+    ASSERT_TRUE(third);
+    ASSERT_TRUE(h.until([&] { return (*replies)[2].has_value(); }));
+    ASSERT_EQ((*replies)[2]->status(), arena::rpc::OVERLOADED);
+    const auto health = h.reply<pb::HealthReply>(
+        h.call("health.ready", std::string{})
+    );
+    const auto stats = h.worker->stats();
+    EXPECT_TRUE(health.ready());
+    EXPECT_EQ(health.stats().pending_operations(), 2);
+    EXPECT_EQ(health.stats().pending_bytes(), stats.pendingBytes);
+    EXPECT_GT(health.stats().pending_bytes(), 0);
+    EXPECT_EQ(health.stats().computing(), 1);
+    EXPECT_EQ(health.stats().dropped(), stats.dropped);
+    EXPECT_EQ(health.stats().dropped(), 1);
+    EXPECT_EQ(health.stats().max_round_operations(), 1);
+    EXPECT_FALSE(health.stats().completion_failed());
+    EXPECT_FALSE((*replies)[0]);
+    EXPECT_FALSE((*replies)[1]);
+    pausedRoom = 0;
+    pausedRoom.notify_all();
+    ASSERT_TRUE(h.until([&] { return (*replies)[0] && (*replies)[1]; }
+    ));
+    EXPECT_EQ((*replies)[0]->status(), arena::rpc::OK);
+    EXPECT_EQ((*replies)[1]->status(), arena::rpc::OK);
+    const auto drained = h.reply<pb::HealthReply>(
+        h.call("health.ready", std::string{})
+    );
+    EXPECT_EQ(drained.stats().pending_operations(), 0);
+    EXPECT_EQ(drained.stats().pending_bytes(), 0);
+    EXPECT_EQ(drained.stats().computing(), 0);
+    EXPECT_EQ(drained.stats().dropped(), 1);
+    EXPECT_EQ(drained.stats().max_round_operations(), 1);
 }
 TEST(RoomWorker, HealthReportsRealCacheAndStopReleasesDescriptors)
 {
@@ -1140,9 +1211,8 @@ TEST(
                  request.set_worker_id(h.worker->stats().workerId);
                  request.set_room_id(8);
                  request.set_incarnation(10);
-                 *request.mutable_policy() = unwrap(
-                     wire::packPolicy(RuntimePolicy{})
-                 );
+                 *request.mutable_policy(
+                 ) = unwrap(wire::packPolicy(RuntimePolicy{}));
                  return request;
              }()
         )
@@ -1698,8 +1768,7 @@ TEST(
         h.io.get_executor(),
         boost::asio::ip::tcp::endpoint{
             boost::asio::ip::address_v4::loopback(),
-            h.worker->port()
-        },
+            h.worker->port()},
         256
     );
     const auto image = h.create();

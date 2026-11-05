@@ -33,8 +33,10 @@ def _owner(path):
     return bits[1] if bits and bits[0] == "services" and len(bits)>1 else (bits[0] if bits else '')
 
 
-@lru_cache(maxsize=128)
-def _cpp(text):
+_CPP_CACHE_THRESHOLD = 4096
+
+
+def _cpp_uncached(text):
     """Blank comments while preserving source positions and string contents."""
     def replace(match):
         value = match.group()
@@ -43,12 +45,40 @@ def _cpp(text):
 
 
 @lru_cache(maxsize=128)
-def _cpp_code(text):
-    """Mask literals for code-position discovery while retaining exact offsets."""
+def _cpp_cached(text):
+    return _cpp_uncached(text)
+
+
+def _cpp(text):
+    """Keep small lexical fragments from evicting full source strings."""
+    return (_cpp_cached(text) if len(text) >= _CPP_CACHE_THRESHOLD
+            else _cpp_uncached(text))
+
+
+def _cpp_code_uncached(text):
     return CPP_TOKEN.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), _cpp(text))
 
 
-def _strings(text):
+@lru_cache(maxsize=128)
+def _cpp_code_cached(text):
+    return _cpp_code_uncached(text)
+
+
+def _cpp_code(text):
+    """Mask literals with the same bounded, source-sized cache policy."""
+    return (_cpp_code_cached(text) if len(text) >= _CPP_CACHE_THRESHOLD
+            else _cpp_code_uncached(text))
+
+
+# Preserve the existing cache-observation seam; cached values are immutable
+# strings keyed by their full text, never files, paths or analyzer results.
+for _front, _cached in ((_cpp, _cpp_cached), (_cpp_code, _cpp_code_cached)):
+    _front.cache_info = _cached.cache_info
+    _front.cache_clear = _cached.cache_clear
+    _front.cache_parameters = _cached.cache_parameters
+
+
+def _strings_uncached(text):
     clean=_cpp(text)
     previous_end=None
     accumulated=''
@@ -76,6 +106,25 @@ def _strings(text):
             accumulated=value
             start_line=line
         previous_end=match.end()
+
+
+@lru_cache(maxsize=128)
+def _strings_cached(text):
+    """Retain only immutable literal values and their source line numbers."""
+    return tuple(_strings_uncached(text))
+
+
+def _strings(text):
+    """Return an independent iterator over pure, exact-text lexical facts."""
+    if len(text) >= _CPP_CACHE_THRESHOLD:
+        yield from _strings_cached(text)
+    else:
+        yield from _strings_uncached(text)
+
+
+_strings.cache_info = _strings_cached.cache_info
+_strings.cache_clear = _strings_cached.cache_clear
+_strings.cache_parameters = _strings_cached.cache_parameters
 
 
 def _constant_string(node):

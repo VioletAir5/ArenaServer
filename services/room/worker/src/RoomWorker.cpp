@@ -65,8 +65,7 @@ bool hexProof(std::string_view proof, std::size_t size = 64)
            std::all_of(
                proof.begin(),
                proof.end(),
-               [](unsigned char c)
-               {
+               [](unsigned char c) {
                    return (c >= '0' && c <= '9') ||
                           (c >= 'a' && c <= 'f');
                }
@@ -284,8 +283,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             );
             if (record.has_image())
             {
-                auto image = decoded(
-                    wire::unpackImage(record.image())
+                auto image = decoded(wire::unpackImage(record.image())
                 );
                 validated(image);
                 check(
@@ -331,8 +329,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
      * leaves valid fences and remaining old images; the next instance
      * validates and resumes normalization.
      */
-    void
-    writeRecovery(const std::shared_ptr<Recovery>& recovery) noexcept
+    void writeRecovery(const std::shared_ptr<Recovery>& recovery
+    ) noexcept
     {
         try
         {
@@ -403,8 +401,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                     continue;
                 record.clear_image();
                 record.set_active(false);
-                auto encoded = decoded(
-                    wire::serializeMessage(record)
+                auto encoded = decoded(wire::serializeMessage(record)
                 );
                 recovery->values.at(name) = encoded;
                 recovery->mutations.push_back(
@@ -569,8 +566,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         r.set_status(status);
         finish(job, std::move(r), running);
     }
-    Numbers
-    planned(const std::vector<Journal::Mutation>& mutations) const
+    Numbers planned(const std::vector<Journal::Mutation>& mutations
+    ) const
     {
         Numbers next;
         {
@@ -692,9 +689,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             request.room_id() && request.incarnation() &&
             request.has_policy()
         );
-        const auto policy = decoded(
-            wire::unpackPolicy(request.policy())
-        );
+        const auto policy = decoded(wire::unpackPolicy(request.policy(
+        )));
         std::optional<RuntimeAllocation> allocation;
         if (request.has_allocation())
             allocation = decoded(
@@ -722,8 +718,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             request.owner_epoch() &&
             transferName(request.transfer_id()) && request.has_image()
         );
-        const auto image = decoded(
-            wire::unpackImage(request.image())
+        const auto image = decoded(wire::unpackImage(request.image())
         );
         validated(image);
         if (request.has_legacy_replay())
@@ -819,8 +814,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             request.owner_epoch() && request.directory_revision() &&
             request.has_image()
         );
-        const auto image = decoded(
-            wire::unpackImage(request.image())
+        const auto image = decoded(wire::unpackImage(request.image())
         );
         validated(image);
         const auto room = image.actor.roomId.value();
@@ -899,8 +893,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                      staged->worker_id() == workerId &&
                      staged->transfer_id() ==
                          "initial-" + std::to_string(room) + "-" +
-                             std::to_string(
-                                 image.actor.incarnation
+                             std::to_string(image.actor.incarnation
                              ) &&
                      staged->image().SerializeAsString() ==
                          request.image().SerializeAsString()),
@@ -916,8 +909,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         );
         std::vector<Journal::Mutation> changes{
             {key(false, room, image.actor.incarnation),
-             decoded(wire::serializeMessage(desired))}
-        };
+             decoded(wire::serializeMessage(desired))}};
         if (staged)
             changes.push_back(
                 {key(true, room, image.actor.incarnation),
@@ -973,9 +965,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     )
     {
         pb::ExecuteRequest request;
-        check(
-            bool(wire::parseMessage(job->request.payload(), request))
-        );
+        check(bool(wire::parseMessage(job->request.payload(), request)
+        ));
         check(
             request.version() == 1 && request.worker_id() == workerId,
             request.version() == 1 ? arena::rpc::CONFLICT
@@ -1041,9 +1032,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         reply.set_version(1);
         reply.set_worker_id(workerId);
         reply.set_owner_epoch(request.owner_epoch());
-        *reply.mutable_image() = decoded(
-            wire::packImage(proposal->image, cursor)
-        );
+        *reply.mutable_image(
+        ) = decoded(wire::packImage(proposal->image, cursor));
         for (const auto& result : proposal->results)
         {
             auto& value = *reply.add_results();
@@ -1111,8 +1101,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         route->clear_image();
         std::vector<Journal::Mutation> changes{
             {key(false, request.room_id(), request.incarnation()),
-             decoded(wire::serializeMessage(*route))}
-        };
+             decoded(wire::serializeMessage(*route))}};
         if (staged && staged->worker_id() == workerId &&
             staged->owner_epoch() <= request.owner_epoch())
             changes.push_back(
@@ -1228,10 +1217,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                 finish(job, arena::rpc::CANCELLED, false);
             else if (stopping.load())
                 finish(job, arena::rpc::UNAVAILABLE, false);
-            else if (
-                std::chrono::steady_clock::now() >=
-                job->context.deadline
-            )
+            else if (std::chrono::steady_clock::now() >= job->context.deadline)
                 finish(job, arena::rpc::DEADLINE_EXCEEDED, false);
             else
                 finish(
@@ -1454,12 +1440,11 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     )
     {
         auto cancelled = std::make_shared<std::atomic<bool>>(false);
-        auto job = std::make_shared<Job>(
-            Job{std::move(request),
-                std::move(context),
-                std::move(completion),
-                cancelled}
-        );
+        auto job = std::make_shared<Job>(Job{
+            std::move(request),
+            std::move(context),
+            std::move(completion),
+            cancelled});
         Status rejected = arena::rpc::OK;
         if (job->request.method() == "room.execute")
         {
@@ -1474,8 +1459,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             {
                 job->room = {
                     request.base().room_id(),
-                    request.base().incarnation()
-                };
+                    request.base().incarnation()};
                 job->operations = static_cast<std::size_t>(
                     request.operations_size()
                 );
@@ -1632,6 +1616,12 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         s.set_physical_descriptors(descriptorCount());
         s.set_journal_closed(state.journalClosed);
         s.set_stopping(state.stopping);
+        s.set_pending_operations(state.pendingOperations);
+        s.set_pending_bytes(state.pendingBytes);
+        s.set_computing(state.computing);
+        s.set_dropped(state.dropped);
+        s.set_max_round_operations(state.maxRoundOperations);
+        s.set_completion_failed(state.completionFailed);
         Job job{request, {}, {}, {}};
         auto result = response(job, p);
         if (!state.ready)
