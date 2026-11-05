@@ -65,6 +65,13 @@ public:
         std::size_t maxStateBytes{32 * 1024 * 1024};
         /// Maximum live keys in a detached state snapshot.
         std::size_t maxKeys{65536};
+        /// Last-reader snapshots handed to the existing writer,
+        /// including the one currently being destroyed. A full queue
+        /// falls back to inline deletion without rejecting a commit.
+        std::size_t maxReclaimSnapshots{8};
+        /// Conservative retained snapshot/proof charge accepted by
+        /// the reclamation queue; external reader loans are separate.
+        std::size_t maxReclaimBytes{32 * 1024 * 1024};
     };
 
     struct Mutation
@@ -134,6 +141,13 @@ public:
         /// Moved before I/O; retained capacity is bounded by
         /// maxPendingBytes.
         std::vector<Mutation> m_writes;
+        /// Frozen before publication; zero means preparation did not
+        /// finish and deletion must remain inline.
+        std::size_t m_reclaimCharge{0};
+        /// Intrusive handoff is used only after the last strong
+        /// reader has gone. It never retains a shared ownership/proof
+        /// chain.
+        Snapshot* m_reclaimNext{nullptr};
     };
 
     enum class Error
@@ -187,6 +201,16 @@ public:
         /// All physical I/O has ended and accepted completions were
         /// delivered.
         bool closed{false};
+        /// Queue credit includes snapshots currently being deleted.
+        std::size_t reclaimPending{0}, reclaimBytes{0};
+        /// Maximum simultaneously charged reclamation credit.
+        std::size_t reclaimPeakPending{0}, reclaimPeakBytes{0};
+        /// Completed snapshot handoffs on the existing disk writer.
+        std::uint64_t reclaimedSnapshots{0};
+        /// Off-writer final releases deleted inline because handoff
+        /// was full, oversized, unprepared or closed. A snapshot
+        /// outliving the whole journal has no remaining counter sink.
+        std::uint64_t reclaimFallbacks{0};
     };
 
     using Result = std::expected<std::uint64_t, Error>;
@@ -202,6 +226,10 @@ public:
     AtomicJournal& operator=(const AtomicJournal&) = delete;
 
     /** @brief Returns one immutable durable version from any thread.
+     * Readers may outlive this journal. The last release may hand
+     * deletion to its bounded writer queue while running; pressure or
+     * shutdown preserves inline destruction. Weak proof identities
+     * expire at the last strong release, before deferred deletion.
      */
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
     /** @brief Admits one bounded CAS batch without waiting for the

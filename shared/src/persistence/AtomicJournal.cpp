@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include <boost/asio/executor_work_guard.hpp>
@@ -317,7 +318,8 @@ std::optional<std::string> checkpoint(
 bool apply(
     AtomicJournal::Snapshot& snapshot,
     const std::vector<AtomicJournal::Mutation>& mutations,
-    const AtomicJournal::Config& config
+    const AtomicJournal::Config& config,
+    std::size_t* stateBytes = nullptr
 )
 {
     for (const auto& mutation : mutations)
@@ -337,12 +339,143 @@ bool apply(
             return false;
         bytes += charge;
     }
+    if (stateBytes)
+        *stateBytes = bytes;
     return true;
 }
 } // namespace
 
 struct AtomicJournal::State : std::enable_shared_from_this<State>
 {
+    /** @brief Shares only a bounded last-reader deletion queue.
+     * The writer and journal use this gate, but snapshots keep only a
+     * weak reference. No file, State or reader lifetime is extended.
+     */
+    struct Reclamation
+    {
+        explicit Reclamation(std::size_t count, std::size_t bytes)
+            : maxCount(count)
+            , maxBytes(bytes)
+        {
+        }
+        /** @brief Cleans construction/thread-start failure without
+         * requiring an executor or another thread. */
+        ~Reclamation()
+        {
+            while (first)
+            {
+                auto* current = first;
+                first = current->m_reclaimNext;
+                delete current;
+            }
+        }
+        /** @brief Enqueues without allocating, or destroys outside
+         * the gate when the bounded handoff is unavailable. */
+        void dispose(Snapshot* snapshot) noexcept
+        {
+            bool queued = false;
+            {
+                std::lock_guard gate(mutex);
+                const bool onWriter = writer ==
+                                      std::this_thread::get_id();
+                const auto charge = snapshot->m_reclaimCharge;
+                if (!onWriter && accepting && charge &&
+                    pending < maxCount &&
+                    charge <= maxBytes - pendingBytes)
+                {
+                    snapshot->m_reclaimNext = nullptr;
+                    if (last)
+                        last->m_reclaimNext = snapshot;
+                    else
+                        first = snapshot;
+                    last = snapshot;
+                    ++pending;
+                    pendingBytes += charge;
+                    peakPending = std::max(peakPending, pending);
+                    peakBytes = std::max(peakBytes, pendingBytes);
+                    queued = true;
+                }
+                else if (!onWriter)
+                    ++fallbacks;
+            }
+            if (queued)
+                wake.notify_one();
+            else
+                delete snapshot;
+        }
+
+        /// The same gate covers job admission, shutdown and handoff.
+        std::mutex mutex;
+        /// Either a new journal job or a final reader wakes the
+        /// writer.
+        std::condition_variable wake;
+        /// Independent hard bounds never change commit admission.
+        const std::size_t maxCount, maxBytes;
+        /// Raw links exist only after the last strong reader expires.
+        Snapshot* first{nullptr};
+        Snapshot* last{nullptr};
+        /// Includes the detached snapshot currently being destroyed.
+        std::size_t pending{0}, pendingBytes{0};
+        /// Observable high-water marks and completed/fallback totals.
+        std::size_t peakPending{0}, peakBytes{0};
+        std::uint64_t completed{0}, fallbacks{0};
+        /// Closed until the real writer starts, and forever after
+        /// stop.
+        bool accepting{false};
+        /// Only this thread bypasses its own handoff queue.
+        std::thread::id writer;
+    };
+
+    /** @brief Allocates one independently proven snapshot.
+     * Control-block failure invokes the same safe inline fallback.
+     */
+    std::shared_ptr<Snapshot> makeSnapshot(
+        std::uint64_t revision = 0,
+        std::map<std::string, std::string> values = {}
+    )
+    {
+        return std::shared_ptr<Snapshot>(
+            new Snapshot(revision, std::move(values)),
+            [weak = std::weak_ptr<Reclamation>(reclamation
+             )](Snapshot* snapshot) noexcept
+            {
+                if (const auto owner = weak.lock())
+                    owner->dispose(snapshot);
+                else
+                    delete snapshot;
+            }
+        );
+    }
+    /** @brief Freezes the retained charge before physical admission.
+     * apply() already counted the map; no last-reader scan is needed.
+     */
+    static std::size_t reclaimCharge(
+        const Snapshot& snapshot, std::size_t stateBytes
+    ) noexcept
+    {
+        std::size_t charge = sizeof(Snapshot) + 128;
+        const auto add = [&charge](std::size_t amount)
+        {
+            if (amount >
+                std::numeric_limits<std::size_t>::max() - charge)
+                return false;
+            charge += amount;
+            return true;
+        };
+        if (!add(stateBytes) ||
+            snapshot.m_writes.capacity() >
+                std::numeric_limits<std::size_t>::max() /
+                    sizeof(Mutation) ||
+            !add(snapshot.m_writes.capacity() * sizeof(Mutation)))
+            return 0;
+        for (const auto& mutation : snapshot.m_writes)
+            if (!add(mutation.key.capacity()) ||
+                (mutation.value && !add(mutation.value->capacity())
+                ) ||
+                !add(128))
+                return 0;
+        return charge;
+    }
     struct Job
     {
         /// Caller revision checked on the unique writer before any
@@ -358,9 +491,15 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         /// admission.
         std::size_t charge;
     };
+    static_assert(std::is_nothrow_move_constructible_v<Job>);
 
     State(boost::asio::any_io_executor executor, Config value)
         : config(std::move(value))
+        , reclamation(std::make_shared<Reclamation>(
+              config.maxReclaimSnapshots, config.maxReclaimBytes
+          ))
+        , mutex(reclamation->mutex)
+        , wake(reclamation->wake)
         , strand(boost::asio::make_strand(executor))
         , work(boost::asio::make_work_guard(strand.get_inner_executor(
           )))
@@ -376,7 +515,11 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             config.maxPendingBytes > 256 * 1024 * 1024 ||
             config.maxStateBytes < 128 ||
             config.maxStateBytes > 256 * 1024 * 1024 ||
-            !config.maxKeys || config.maxKeys > 1000000)
+            !config.maxKeys || config.maxKeys > 1000000 ||
+            !config.maxReclaimSnapshots ||
+            config.maxReclaimSnapshots > 4096 ||
+            config.maxReclaimBytes < 256 ||
+            config.maxReclaimBytes > 256 * 1024 * 1024)
             throw std::invalid_argument(
                 "invalid atomic journal limits"
             );
@@ -435,7 +578,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         std::string bytes(fileHeaderBytes, '\0');
         if (!readAll(journal.get(), bytes, 0))
             invalidJournal();
-        auto current = std::make_shared<Snapshot>();
+        auto current = makeSnapshot();
+        std::size_t stateBytes = 0;
         std::size_t offset = fileHeaderBytes;
         std::uint32_t checkpointFrames = 0;
         std::set<std::string> checkpointKeys;
@@ -527,7 +671,7 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                         invalidJournal();
                 --checkpointFrames;
             }
-            if (!apply(*current, *mutations, config))
+            if (!apply(*current, *mutations, config, &stateBytes))
                 invalidJournal();
             current->revision = revision;
             offset += frameHeaderBytes + length;
@@ -550,6 +694,10 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         if (!syncFile(journal.get()))
             invalidJournal();
         counts.fileBytes = offset;
+        current->m_reclaimCharge = reclaimCharge(
+            *current,
+            stateBytes
+        );
         published.store(
             std::move(current),
             std::memory_order_release
@@ -602,6 +750,7 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         counts.poisoned = true;
         counts.accepting = false;
         stopping = true;
+        reclamation->accepting = false;
         return std::unexpected(Error::OutcomeUnknown);
     }
 
@@ -625,11 +774,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             return std::unexpected(Error::Capacity);
         // Copy only values: a previous transition proof is not part
         // of state.
-        auto next = std::make_shared<Snapshot>(
-            current->revision,
-            current->values
-        );
-        if (!apply(*next, job.mutations, config))
+        auto next = makeSnapshot(current->revision, current->values);
+        std::size_t stateBytes = 0;
+        if (!apply(*next, job.mutations, config, &stateBytes))
             return std::unexpected(Error::Capacity);
         next->revision = current->revision + 1;
         const auto payload = encode(job.mutations);
@@ -640,6 +787,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         next->m_predecessor = current;
         next->m_identity = next;
         next->m_writes = std::move(job.mutations);
+        next->m_reclaimCharge = reclaimCharge(*next, stateBytes);
+        if (!next->m_reclaimCharge)
+            return std::unexpected(Error::Capacity);
         std::size_t offset;
         {
             std::lock_guard gate(mutex);
@@ -710,24 +860,67 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             counts.poisoned = true;
             counts.accepting = false;
             stopping = true;
+            reclamation->accepting = false;
         }
     }
 
+    /** @brief Fairly drains jobs and bounded final-reader handoffs.
+     * Deletion runs outside the gate and retains its credit until the
+     * actual destructor returns. Stop fences new handoffs, not
+     * readers.
+     */
     void run() noexcept
     {
+        {
+            std::lock_guard gate(mutex);
+            reclamation->writer = std::this_thread::get_id();
+            reclamation->accepting = !stopping;
+        }
+        bool preferReclaim = true;
         for (;;)
         {
             Job job;
+            Snapshot* retired = nullptr;
             {
                 std::unique_lock gate(mutex);
                 wake.wait(
                     gate,
-                    [&] { return stopping || !queue.empty(); }
+                    [&] {
+                        return stopping || !queue.empty() ||
+                               reclamation->first;
+                    }
                 );
-                if (queue.empty())
+                if (stopping)
+                    reclamation->accepting = false;
+                if (reclamation->first &&
+                    (preferReclaim || queue.empty()))
+                {
+                    retired = reclamation->first;
+                    reclamation->first = retired->m_reclaimNext;
+                    if (!reclamation->first)
+                        reclamation->last = nullptr;
+                    preferReclaim = false;
+                }
+                else if (!queue.empty())
+                {
+                    job = std::move(queue.front());
+                    queue.pop_front();
+                    preferReclaim = true;
+                }
+                else
                     break;
-                job = std::move(queue.front());
-                queue.pop_front();
+            }
+            if (retired)
+            {
+                const auto charge = retired->m_reclaimCharge;
+                delete retired;
+                {
+                    std::lock_guard gate(mutex);
+                    --reclamation->pending;
+                    reclamation->pendingBytes -= charge;
+                    ++reclamation->completed;
+                }
+                continue;
             }
             Result result = std::unexpected(Error::Capacity);
             try
@@ -746,6 +939,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         directory = FileDescriptor{};
         {
             std::lock_guard gate(mutex);
+            // Thread ids may be reused after exit; later readers are
+            // always off-writer releases, including after close.
+            reclamation->writer = {};
             counts.writerStopped = true;
         }
         work.reset();
@@ -753,6 +949,13 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
 
     /// Construction fixes every file, state and admission limit.
     const Config config;
+    /// Snapshot deleters borrow this gate without retaining State or
+    /// its file descriptors; it outlives the published snapshot
+    /// field.
+    std::shared_ptr<Reclamation> reclamation;
+    /// One shared gate avoids a lost wake or nested lock on handoff.
+    std::mutex& mutex;
+    std::condition_variable& wake;
     /// User completions share one external-executor strand.
     boost::asio::strand<boost::asio::any_io_executor> strand;
     /// Keeps the external executor alive until all writer deliveries
@@ -764,10 +967,6 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
     FileDescriptor directory, lock, journal;
     /// Only the disk owner publishes complete immutable state copies.
     std::atomic<std::shared_ptr<const Snapshot>> published;
-    /// Protects queue admission, shutdown and observable accounting.
-    mutable std::mutex mutex;
-    /// Accepted jobs and terminal stop wake the unique disk owner.
-    std::condition_variable wake;
     /// Pending counts additionally include active and undelivered
     /// jobs.
     std::deque<Job> queue;
@@ -970,6 +1169,13 @@ bool AtomicJournal::commit(
     {
         valid = false;
     }
+    // An allocation failure must release callback captures only after
+    // the gate: their last snapshot reader may reenter reclamation.
+    State::Job job{
+        expectedRevision,
+        std::move(mutations),
+        std::move(completion),
+        charge};
     std::lock_guard gate(state->mutex);
     if (!valid || !state->counts.accepting || state->stopping ||
         state->counts.pending >= state->config.maxPending ||
@@ -981,11 +1187,7 @@ bool AtomicJournal::commit(
     }
     try
     {
-        state->queue.push_back(State::Job{
-            expectedRevision,
-            std::move(mutations),
-            std::move(completion),
-            charge});
+        state->queue.push_back(std::move(job));
     }
     catch (...)
     {
@@ -1004,6 +1206,7 @@ void AtomicJournal::stop() noexcept
     std::lock_guard gate(state->mutex);
     state->counts.accepting = false;
     state->stopping = true;
+    state->reclamation->accepting = false;
     state->wake.notify_one();
 }
 
@@ -1011,8 +1214,16 @@ AtomicJournal::Stats AtomicJournal::stats() const noexcept
 {
     std::lock_guard gate(m_state->mutex);
     auto result = m_state->counts;
+    const auto& reclaim = *m_state->reclamation;
+    result.reclaimPending = reclaim.pending;
+    result.reclaimBytes = reclaim.pendingBytes;
+    result.reclaimPeakPending = reclaim.peakPending;
+    result.reclaimPeakBytes = reclaim.peakBytes;
+    result.reclaimedSnapshots = reclaim.completed;
+    result.reclaimFallbacks = reclaim.fallbacks;
     result.closed = result.writerStopped && !result.pending &&
-                    !result.deliveryFailures;
+                    !result.deliveryFailures &&
+                    !result.reclaimPending;
     return result;
 }
 } // namespace arena::persistence

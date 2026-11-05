@@ -5,23 +5,28 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <vector>
 
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <gtest/gtest.h>
 
 namespace
@@ -34,6 +39,57 @@ std::atomic<bool> failNextCheckpointSync{false};
 std::atomic<bool> failNextDirectorySync{false};
 std::atomic<int> checkpointPausePhase{0};
 int checkpointSignal = -1;
+
+std::atomic<bool> observeWalWriter{false};
+std::atomic<int> walWriterThread{0};
+
+/** @brief Observes only explicitly watched non-SSO map value buffers.
+ */
+struct DeleteObservation
+{
+    std::atomic<const void*> pointer{nullptr};
+    std::atomic<int> thread{0};
+    std::atomic<unsigned> calls{0};
+    std::atomic<bool> entered{false}, resume{true}, returned{false};
+};
+std::array<DeleteObservation, 16> deleteObservations;
+std::atomic<unsigned> activeDeleteObservations{0};
+
+std::atomic<bool> failQueueAllocation{false};
+std::atomic<int> queueAllocationThread{0};
+std::atomic<unsigned> queueAllocationFailures{0};
+std::atomic<std::size_t> queueAllocationBytes{0};
+
+int currentThread() noexcept
+{
+    const auto saved = errno;
+    const auto result = static_cast<int>(::syscall(SYS_gettid));
+    errno = saved;
+    return result;
+}
+DeleteObservation* beginObservedDelete(void* pointer) noexcept
+{
+    if (!pointer ||
+        !activeDeleteObservations.load(std::memory_order_acquire))
+        return nullptr;
+    for (auto& observed : deleteObservations)
+    {
+        const void* expected = pointer;
+        if (!observed.pointer.compare_exchange_strong(
+                expected,
+                nullptr,
+                std::memory_order_acq_rel
+            ))
+            continue;
+        observed.thread.store(currentThread());
+        observed.calls.fetch_add(1);
+        observed.entered.store(true, std::memory_order_release);
+        while (!observed.resume.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return &observed;
+    }
+    return nullptr;
+}
 
 bool checkpointDescriptor(int descriptor)
 {
@@ -80,7 +136,8 @@ extern "C" int __wrap_fdatasync(int descriptor)
             checkpointPause(1);
         return result;
     }
-    if (failNextWalSync.load() || holdNextWalSync.load())
+    if (failNextWalSync.load() || holdNextWalSync.load() ||
+        observeWalWriter.load())
     {
         std::array<char, 4096> path{};
         const auto link = "/proc/self/fd/" +
@@ -96,6 +153,8 @@ extern "C" int __wrap_fdatasync(int descriptor)
                           )
                               .ends_with("/authority.wal"))
         {
+            if (observeWalWriter.load() || holdNextWalSync.load())
+                walWriterThread.store(currentThread());
             if (holdNextWalSync.exchange(false))
             {
                 walSyncHeld = true;
@@ -140,6 +199,74 @@ __wrap_renameat(int a, const char* b, int c, const char* d)
         std::string_view(d) == "authority.wal")
         checkpointPause(2);
     return result;
+}
+
+// The selected commit call has already constructed all retained
+// inputs. Only a real deque node/map allocation fits this range on
+// this target; smaller validation set nodes cannot consume the
+// one-shot fault.
+extern "C" void* __real__Znwm(std::size_t);
+extern "C" void* __wrap__Znwm(std::size_t size)
+{
+    if (size >= 256 && size <= 8192 && failQueueAllocation.load() &&
+        currentThread() == queueAllocationThread.load() &&
+        failQueueAllocation.exchange(false))
+    {
+        queueAllocationBytes = size;
+        ++queueAllocationFailures;
+        std::array<char, 128> output{};
+        constexpr std::string_view
+            prefix = "[TEST-FAULT] journal queue allocation bytes=";
+        auto* next = std::copy(
+            prefix.begin(),
+            prefix.end(),
+            output.data()
+        );
+        next = std::to_chars(
+                   next,
+                   output.data() + output.size(),
+                   size
+        )
+                   .ptr;
+        constexpr std::string_view middle = " tid=";
+        next = std::copy(middle.begin(), middle.end(), next);
+        next = std::to_chars(
+                   next,
+                   output.data() + output.size(),
+                   currentThread()
+        )
+                   .ptr;
+        *next++ = '\n';
+        const auto ignored = ::write(
+            STDERR_FILENO,
+            output.data(),
+            next - output.data()
+        );
+        (void)ignored;
+        throw std::bad_alloc();
+    }
+    return __real__Znwm(size);
+}
+
+// libstdc++ allocator deallocation can use either global delete form.
+// Matching a real string allocation avoids observing unrelated test
+// frees.
+extern "C" void __real__ZdlPv(void*) noexcept;
+extern "C" void __real__ZdlPvm(void*, std::size_t) noexcept;
+extern "C" void __wrap__ZdlPv(void* pointer) noexcept
+{
+    auto* observed = beginObservedDelete(pointer);
+    __real__ZdlPv(pointer);
+    if (observed)
+        observed->returned.store(true, std::memory_order_release);
+}
+extern "C" void
+__wrap__ZdlPvm(void* pointer, std::size_t size) noexcept
+{
+    auto* observed = beginObservedDelete(pointer);
+    __real__ZdlPvm(pointer, size);
+    if (observed)
+        observed->returned.store(true, std::memory_order_release);
 }
 
 namespace arena::persistence
@@ -1578,5 +1705,575 @@ TEST(
     );
     EXPECT_FALSE(owner.store->snapshot()->values.contains("next"));
 }
+
+/** @brief Captures the real WAL writer without changing its sync
+ * result. */
+struct ObserveWalWriter
+{
+    ObserveWalWriter()
+    {
+        walWriterThread = 0;
+        observeWalWriter = true;
+    }
+    ~ObserveWalWriter()
+    {
+        observeWalWriter = false;
+    }
+};
+
+/** @brief Releases a delete barrier even when a test assertion
+ * returns. */
+struct ValueDeletionWatch
+{
+    ValueDeletionWatch(
+        std::size_t slot,
+        const Store::Snapshot& snapshot,
+        bool pause = false
+    )
+        : observed(deleteObservations.at(slot))
+    {
+        const auto& value = snapshot.values.at("reclaim-value");
+        if (value.size() <= 128 || observed.pointer.load())
+            throw std::runtime_error("invalid deletion watch");
+        observed.thread = 0;
+        observed.calls = 0;
+        observed.entered = false;
+        observed.returned = false;
+        observed.resume = !pause;
+        observed.pointer.store(
+            value.data(),
+            std::memory_order_release
+        );
+        activeDeleteObservations.fetch_add(
+            1,
+            std::memory_order_release
+        );
+    }
+    ~ValueDeletionWatch()
+    {
+        release();
+        if (observed.entered.load())
+            until([&] { return observed.returned.load(); });
+        observed.pointer.store(nullptr, std::memory_order_release);
+        activeDeleteObservations.fetch_sub(
+            1,
+            std::memory_order_release
+        );
+    }
+    ValueDeletionWatch(const ValueDeletionWatch&) = delete;
+    ValueDeletionWatch& operator=(const ValueDeletionWatch&) = delete;
+    void release()
+    {
+        observed.resume.store(true, std::memory_order_release);
+    }
+    DeleteObservation& observed;
+};
+
+std::shared_ptr<const Store::Snapshot> appendReclaimValue(
+    Harness& owner, std::uint64_t& revision, char value
+)
+{
+    const auto result = owner.commit(
+        revision,
+        {{"reclaim-value", std::string(8192, value)}}
+    );
+    if (!result)
+        throw std::runtime_error("reclamation seed commit failed");
+    revision = *result;
+    return owner.store->snapshot();
+}
+
+std::future<std::pair<std::size_t, int>> releaseOnOwner(
+    Harness& owner, std::shared_ptr<const Store::Snapshot> reader
+)
+{
+    auto result = std::make_shared<
+        std::promise<std::pair<std::size_t, int>>>();
+    auto future = result->get_future();
+    boost::asio::post(
+        owner.io,
+        [reader = std::move(reader), result]() mutable
+        {
+            const auto owners = reader.use_count();
+            const auto thread = currentThread();
+            reader.reset();
+            result->set_value({owners, thread});
+        }
+    );
+    return future;
+}
+
+std::future<Store::Result>
+beginHeldCommit(Harness& owner, std::uint64_t revision)
+{
+    auto result = std::make_shared<std::promise<Store::Result>>();
+    auto future = result->get_future();
+    if (!owner.store->commit(
+            revision,
+            {{"writer-held", "real WAL bytes"}},
+            [result](auto value) { result->set_value(value); }
+        ))
+        throw std::runtime_error("held WAL commit admission failed");
+    return future;
+}
+
+TEST(
+    AtomicJournalTest, LastOwnerReaderDeletesItsDetachedMapOnTheWriter
+)
+{
+    Directory directory;
+    Harness owner({directory.root});
+    ObserveWalWriter observe;
+    std::uint64_t revision = 0;
+    auto reader = appendReclaimValue(owner, revision, 'a');
+    std::weak_ptr<const Store::Snapshot> weak = reader;
+    appendReclaimValue(owner, revision, 'b');
+    ASSERT_TRUE(
+        until([&] { return !owner.store->stats().reclaimPending; })
+    );
+    ValueDeletionWatch watched(0, *reader);
+    HeldWalSync held;
+    auto committed = beginHeldCommit(owner, revision);
+    ASSERT_TRUE(until([&] { return walSyncHeld.load(); }));
+    const auto writer = walWriterThread.load();
+    ASSERT_GT(writer, 0);
+    auto released = releaseOnOwner(owner, std::move(reader));
+    ASSERT_EQ(released.wait_for(3s), std::future_status::ready);
+    const auto [owners, ownerThread] = released.get();
+    EXPECT_EQ(owners, 1);
+    EXPECT_TRUE(weak.expired());
+    // Weak provenance must expire before physical map reclamation.
+    EXPECT_EQ(watched.observed.calls.load(), 0);
+    EXPECT_EQ(owner.store->stats().reclaimPending, 1);
+    releaseWalSync = true;
+    ASSERT_EQ(committed.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(committed.get());
+    ASSERT_TRUE(until([&] { return watched.observed.returned.load(); }
+    ));
+    EXPECT_EQ(watched.observed.calls.load(), 1);
+    EXPECT_EQ(watched.observed.thread.load(), writer);
+    EXPECT_NE(watched.observed.thread.load(), ownerThread);
+    EXPECT_TRUE(
+        until([&] { return !owner.store->stats().reclaimPending; })
+    );
+}
+
+TEST(
+    AtomicJournalTest,
+    ReclaimCountBoundFallsBackInlineWithoutChangingWal
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.maxReclaimSnapshots = 1;
+    config.maxReclaimBytes = 1024 * 1024;
+    Harness owner(config);
+    ObserveWalWriter observe;
+    std::uint64_t revision = 0;
+    auto first = appendReclaimValue(owner, revision, 'a');
+    auto second = appendReclaimValue(owner, revision, 'b');
+    appendReclaimValue(owner, revision, 'c');
+    ASSERT_TRUE(
+        until([&] { return !owner.store->stats().reclaimPending; })
+    );
+    const auto baseline = owner.store->stats();
+    ValueDeletionWatch queued(0, *first), fallback(1, *second);
+    HeldWalSync held;
+    auto committed = beginHeldCommit(owner, revision);
+    ASSERT_TRUE(until([&] { return walSyncHeld.load(); }));
+    auto releaseFirst = releaseOnOwner(owner, std::move(first));
+    ASSERT_EQ(releaseFirst.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(releaseFirst.get().first, 1);
+    EXPECT_EQ(owner.store->stats().reclaimPending, 1);
+    EXPECT_LE(
+        owner.store->stats().reclaimBytes,
+        config.maxReclaimBytes
+    );
+    EXPECT_EQ(queued.observed.calls.load(), 0);
+    auto releaseSecond = releaseOnOwner(owner, std::move(second));
+    ASSERT_EQ(releaseSecond.wait_for(3s), std::future_status::ready);
+    const auto [owners, ownerThread] = releaseSecond.get();
+    EXPECT_EQ(owners, 1);
+    EXPECT_EQ(fallback.observed.calls.load(), 1);
+    EXPECT_TRUE(fallback.observed.returned.load());
+    EXPECT_EQ(fallback.observed.thread.load(), ownerThread);
+    EXPECT_EQ(
+        owner.store->stats().reclaimFallbacks,
+        baseline.reclaimFallbacks + 1
+    );
+    EXPECT_EQ(owner.store->stats().reclaimPending, 1);
+    releaseWalSync = true;
+    ASSERT_EQ(committed.wait_for(3s), std::future_status::ready);
+    const auto result = committed.get();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, revision + 1);
+    ASSERT_TRUE(until([&] { return queued.observed.returned.load(); })
+    );
+    EXPECT_EQ(queued.observed.thread.load(), walWriterThread.load());
+    EXPECT_EQ(queued.observed.calls.load(), 1);
+    ASSERT_TRUE(
+        until([&] { return !owner.store->stats().reclaimPending; })
+    );
+    EXPECT_EQ(owner.store->stats().reclaimBytes, 0);
+    EXPECT_EQ(
+        owner.store->stats().reclaimedSnapshots,
+        baseline.reclaimedSnapshots + 1
+    );
+}
+
+TEST(AtomicJournalTest, ReclaimByteBoundFallsBackBeforeTheCountBound)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.maxReclaimSnapshots = 16;
+    config.maxReclaimBytes = 32 * 1024;
+    Harness owner(config);
+    ObserveWalWriter observe;
+    std::uint64_t revision = 0;
+    std::array<std::shared_ptr<const Store::Snapshot>, 8> readers;
+    for (std::size_t i = 0; i < readers.size(); ++i)
+        readers[i] = appendReclaimValue(
+            owner,
+            revision,
+            static_cast<char>('a' + i)
+        );
+    appendReclaimValue(owner, revision, 'z');
+    ASSERT_TRUE(
+        until([&] { return !owner.store->stats().reclaimPending; })
+    );
+    const auto baseline = owner.store->stats();
+    std::array<std::optional<ValueDeletionWatch>, 8> watched;
+    for (std::size_t i = 0; i < readers.size(); ++i)
+        watched[i].emplace(i, *readers[i]);
+    HeldWalSync held;
+    auto committed = beginHeldCommit(owner, revision);
+    ASSERT_TRUE(until([&] { return walSyncHeld.load(); }));
+    int ownerThread = 0;
+    for (auto& reader : readers)
+    {
+        auto released = releaseOnOwner(owner, std::move(reader));
+        ASSERT_EQ(released.wait_for(3s), std::future_status::ready);
+        const auto result = released.get();
+        EXPECT_EQ(result.first, 1);
+        ownerThread = result.second;
+        const auto stats = owner.store->stats();
+        EXPECT_LE(stats.reclaimPending, readers.size());
+        EXPECT_LT(stats.reclaimPending, config.maxReclaimSnapshots);
+        EXPECT_LE(stats.reclaimBytes, config.maxReclaimBytes);
+    }
+    const auto queued = owner.store->stats().reclaimPending;
+    EXPECT_GT(queued, 0);
+    EXPECT_LT(queued, readers.size());
+    EXPECT_EQ(
+        owner.store->stats().reclaimFallbacks -
+            baseline.reclaimFallbacks,
+        readers.size() - queued
+    );
+    std::size_t observedInline = 0;
+    for (auto& watch : watched)
+        if (watch->observed.returned.load())
+        {
+            ++observedInline;
+            EXPECT_EQ(watch->observed.calls.load(), 1);
+            EXPECT_EQ(watch->observed.thread.load(), ownerThread);
+        }
+    EXPECT_EQ(observedInline, readers.size() - queued);
+    releaseWalSync = true;
+    ASSERT_EQ(committed.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(committed.get());
+    for (auto& watch : watched)
+    {
+        ASSERT_TRUE(
+            until([&] { return watch->observed.returned.load(); })
+        );
+        EXPECT_EQ(watch->observed.calls.load(), 1);
+        EXPECT_TRUE(
+            watch->observed.thread.load() == ownerThread ||
+            watch->observed.thread.load() == walWriterThread.load()
+        );
+    }
+    ASSERT_TRUE(
+        until([&] { return !owner.store->stats().reclaimPending; })
+    );
+    EXPECT_EQ(owner.store->stats().reclaimBytes, 0);
+    EXPECT_EQ(
+        owner.store->stats().reclaimedSnapshots -
+            baseline.reclaimedSnapshots,
+        queued
+    );
+}
+
+TEST(
+    AtomicJournalTest,
+    StoppedReclamationAllowsReadersToOutliveTheJournal
+)
+{
+    Directory directory;
+    std::shared_ptr<const Store::Snapshot> outside;
+    std::weak_ptr<const Store::Snapshot> weak;
+    std::optional<ValueDeletionWatch> afterDestruction;
+    {
+        Harness owner({directory.root});
+        // closed may end the journal's own executor work guard. Keep
+        // this test owner running for the post-stop reader release.
+        auto ownerWork = boost::asio::make_work_guard(owner.io);
+        ObserveWalWriter observe;
+        std::uint64_t revision = 0;
+        outside = appendReclaimValue(owner, revision, 'a');
+        weak = outside;
+        auto stoppedReader = appendReclaimValue(owner, revision, 'b');
+        appendReclaimValue(owner, revision, 'c');
+        ASSERT_TRUE(until(
+            [&] { return !owner.store->stats().reclaimPending; }
+        ));
+        afterDestruction.emplace(0, *outside);
+        ValueDeletionWatch afterStop(1, *stoppedReader);
+        owner.store->stop();
+        ASSERT_TRUE(until([&] { return owner.store->stats().closed; })
+        );
+        const auto baseline = owner.store->stats();
+        auto released = releaseOnOwner(
+            owner,
+            std::move(stoppedReader)
+        );
+        ASSERT_EQ(released.wait_for(3s), std::future_status::ready);
+        const auto [owners, ownerThread] = released.get();
+        EXPECT_EQ(owners, 1);
+        EXPECT_EQ(afterStop.observed.calls.load(), 1);
+        EXPECT_EQ(afterStop.observed.thread.load(), ownerThread);
+        EXPECT_EQ(
+            owner.store->stats().reclaimFallbacks,
+            baseline.reclaimFallbacks + 1
+        );
+        EXPECT_EQ(owner.store->stats().reclaimPending, 0);
+        EXPECT_EQ(owner.store->stats().reclaimBytes, 0);
+        EXPECT_FALSE(weak.expired());
+    }
+    ASSERT_TRUE(outside);
+    EXPECT_EQ(
+        outside->values.at("reclaim-value"),
+        std::string(8192, 'a')
+    );
+    const auto readerThread = currentThread();
+    outside.reset();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(afterDestruction->observed.calls.load(), 1);
+    EXPECT_TRUE(afterDestruction->observed.returned.load());
+    EXPECT_EQ(afterDestruction->observed.thread.load(), readerThread);
+}
+
+TEST(
+    AtomicJournalTest,
+    ReclaimCreditsAndStopWaitForTheActualValueDelete
+)
+{
+    Directory directory;
+    Harness owner({directory.root});
+    ObserveWalWriter observe;
+    std::uint64_t revision = 0;
+    auto reader = appendReclaimValue(owner, revision, 'a');
+    std::weak_ptr<const Store::Snapshot> weak = reader;
+    appendReclaimValue(owner, revision, 'b');
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto stats = owner.store->stats();
+            return !stats.pending && !stats.reclaimPending;
+        }
+    ));
+    const auto baseline = owner.store->stats();
+    const auto writer = walWriterThread.load();
+    ASSERT_GT(writer, 0);
+    ValueDeletionWatch paused(0, *reader, true);
+    auto released = releaseOnOwner(owner, std::move(reader));
+    ASSERT_TRUE(until([&] { return paused.observed.entered.load(); })
+    );
+    ASSERT_EQ(released.wait_for(3s), std::future_status::ready);
+    const auto [owners, ownerThread] = released.get();
+    EXPECT_EQ(owners, 1);
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(paused.observed.thread.load(), writer);
+    EXPECT_NE(paused.observed.thread.load(), ownerThread);
+    EXPECT_FALSE(paused.observed.returned.load());
+    const auto deleting = owner.store->stats();
+    EXPECT_EQ(deleting.reclaimPending, 1);
+    EXPECT_GT(deleting.reclaimBytes, 0);
+    EXPECT_EQ(
+        deleting.reclaimedSnapshots,
+        baseline.reclaimedSnapshots
+    );
+    owner.store->stop();
+    EXPECT_FALSE(owner.store->stats().writerStopped);
+    EXPECT_FALSE(owner.store->stats().closed);
+    auto heartbeat = std::make_shared<std::promise<void>>();
+    auto alive = heartbeat->get_future();
+    boost::asio::post(
+        owner.io,
+        [heartbeat] { heartbeat->set_value(); }
+    );
+    EXPECT_EQ(alive.wait_for(3s), std::future_status::ready);
+    // There are no undelivered WAL jobs. Retiring an already accepted
+    // map must not need the callback executor to remain available.
+    EXPECT_EQ(owner.store->stats().pending, 0);
+    owner.io.stop();
+    paused.release();
+    ASSERT_TRUE(until([&] { return paused.observed.returned.load(); })
+    );
+    ASSERT_TRUE(until([&] { return owner.store->stats().closed; }));
+    EXPECT_EQ(paused.observed.calls.load(), 1);
+    EXPECT_EQ(owner.store->stats().reclaimPending, 0);
+    EXPECT_EQ(owner.store->stats().reclaimBytes, 0);
+    EXPECT_EQ(
+        owner.store->stats().reclaimedSnapshots,
+        baseline.reclaimedSnapshots + 1
+    );
+}
+
+/** @brief Never leaves the global allocation fault armed during
+ * cleanup. */
+struct QueueAllocationFailure
+{
+    QueueAllocationFailure()
+    {
+        queueAllocationFailures = 0;
+        queueAllocationBytes = 0;
+        queueAllocationThread = currentThread();
+        failQueueAllocation = true;
+    }
+    ~QueueAllocationFailure()
+    {
+        failQueueAllocation = false;
+    }
+    void disarm()
+    {
+        failQueueAllocation = false;
+    }
+};
+
+/** @brief Runs only in a child created before any journal threads
+ * exist. */
+int runQueueAllocationReentrancy(
+    const std::filesystem::path& directory
+)
+{
+    Store::Config config{directory};
+    config.maxPending = 64;
+    Harness owner(config);
+    std::uint64_t revision = 0;
+    constexpr std::size_t attempts = 32;
+    std::array<std::shared_ptr<const Store::Snapshot>, attempts>
+        readers;
+    std::array<std::weak_ptr<const Store::Snapshot>, attempts> weak;
+    for (std::size_t i = 0; i < attempts; ++i)
+    {
+        readers[i] = appendReclaimValue(
+            owner,
+            revision,
+            static_cast<char>('a' + i % 26)
+        );
+        weak[i] = readers[i];
+    }
+    appendReclaimValue(owner, revision, 'z');
+    if (!until([&] { return !owner.store->stats().reclaimPending; }))
+        return 61;
+    auto callbacks = std::make_shared<
+        std::array<std::atomic<bool>, attempts>>();
+    std::array<std::vector<Store::Mutation>, attempts> mutations;
+    std::array<Store::Completion, attempts> completions;
+    std::array<bool, attempts> admitted{};
+    for (std::size_t i = 0; i < attempts; ++i)
+    {
+        mutations[i].push_back(
+            {"queued-oom-" + std::to_string(i), "prepared"}
+        );
+        completions[i] =
+            [reader = std::move(readers[i]), callbacks, i](auto)
+        {
+            (void)reader;
+            (*callbacks)[i] = true;
+        };
+        if (weak[i].use_count() != 1)
+            return 62;
+    }
+    HeldWalSync held;
+    auto committed = beginHeldCommit(owner, revision);
+    if (!until([&] { return walSyncHeld.load(); }))
+        return 63;
+    std::size_t rejected = attempts;
+    QueueAllocationFailure fault;
+    for (std::size_t i = 0; i < attempts; ++i)
+    {
+        // Do not allocate assertions or diagnostics inside this gate.
+        admitted[i] = owner.store->commit(
+            revision + 1,
+            std::move(mutations[i]),
+            std::move(completions[i])
+        );
+        if (queueAllocationFailures.load())
+        {
+            fault.disarm();
+            rejected = i;
+            if (admitted[i] || queueAllocationFailures.load() != 1 ||
+                queueAllocationBytes.load() < 256 ||
+                queueAllocationBytes.load() > 8192 ||
+                !weak[i].expired() || (*callbacks)[i].load())
+                return 64;
+            break;
+        }
+        if (!admitted[i])
+            return 65; // Ordinary capacity rejection is not this
+                       // fault.
+    }
+    fault.disarm();
+    if (rejected == attempts || queueAllocationFailures.load() != 1)
+        return 66;
+    releaseWalSync = true;
+    if (committed.wait_for(3s) != std::future_status::ready ||
+        !committed.get())
+        return 67;
+    owner.store->stop();
+    if (!until([&] { return owner.store->stats().closed; }))
+        return 68;
+    for (std::size_t i = 0; i < attempts; ++i)
+        if ((*callbacks)[i].load() != admitted[i])
+            return 69;
+    if (!weak[rejected].expired() ||
+        owner.store->stats().reclaimPending ||
+        owner.store->stats().reclaimBytes)
+        return 70;
+    return 0;
+}
+
+TEST(
+    AtomicJournalTest,
+    QueueAllocationFailureReleasesItsLastReaderOutsideTheGate
+)
+{
+    Directory directory;
+    // This fork precedes constructing Harness or any journal thread.
+    const auto child = ::fork();
+    ASSERT_GE(child, 0);
+    if (!child)
+    {
+        ::alarm(4);
+        try
+        {
+            const auto result = runQueueAllocationReentrancy(
+                directory.root
+            );
+            ::alarm(0);
+            ::_exit(result);
+        }
+        catch (...)
+        {
+            ::_exit(71);
+        }
+    }
+    int status{};
+    ASSERT_TRUE(reapChild(child, status));
+    ASSERT_TRUE(WIFEXITED(status)) << "child status=" << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 } // namespace
 } // namespace arena::persistence
