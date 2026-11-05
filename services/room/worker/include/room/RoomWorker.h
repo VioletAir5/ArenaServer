@@ -43,8 +43,7 @@ public:
         /// Exact loopback listener; zero is useful for isolated
         /// tests.
         boost::asio::ip::tcp::endpoint endpoint{
-            boost::asio::ip::address_v4::loopback(), 0
-        };
+            boost::asio::ip::address_v4::loopback(), 0};
         /// Includes queued, computing and physically pending disk
         /// work.
         std::size_t maxInflight{32};
@@ -75,6 +74,17 @@ public:
         /// Short thread-safe operator intent predicate, without RPC
         /// or SQL.
         std::function<bool()> configuredReady;
+    };
+    /** @brief Measures physical Execute loans for one exact room
+     * lifetime. */
+    struct MailboxPressure
+    {
+        /// Queued, computing, and owner-delivery Execute jobs.
+        std::size_t jobs{0};
+        /// Ordered operations, including each final Tick.
+        std::size_t operations{0};
+        /// Encoded request bytes retained by these physical jobs.
+        std::size_t bytes{0};
     };
     struct Stats
     {
@@ -135,6 +145,17 @@ public:
     std::uint16_t port() const noexcept;
     /** @brief Returns passive bounded accounting from any thread. */
     Stats stats() const;
+    /** @brief Reads charged Execute loans without creating room
+     * state. Cancelled and old-epoch jobs remain charged until actual
+     * completion.
+     * @param[in] room Exact room identifier.
+     * @param[in] incarnation Exact room lifetime.
+     * @return Zero when no Execute loan is charged; this does not
+     * establish route existence.
+     */
+    MailboxPressure mailboxPressure(
+        std::uint64_t room, std::uint64_t incarnation
+    ) const;
     /** @brief Fences admission and drains existing physical work. */
     void stop(
         std::chrono::milliseconds grace =

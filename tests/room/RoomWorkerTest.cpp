@@ -30,7 +30,7 @@ std::atomic<bool> holdSync{false}, syncEntered{false},
 std::atomic<unsigned> failScheduling{0}, failedScheduling{0};
 std::atomic<std::uint64_t> slowRoom{0};
 std::atomic<bool> cpuEntered{false};
-// Test-only pause applies exclusively to the ready-ring fault setup.
+// Test-only pause gates real RoomStep calls during lifecycle setups.
 std::atomic<std::uint64_t> pausedRoom{0};
 std::atomic<bool> pauseEntered{false};
 } // namespace
@@ -1844,4 +1844,269 @@ TEST(
     EXPECT_EQ(h.worker->stats().pendingBytes, 0);
     EXPECT_EQ(h.worker->stats().computing, 0);
     EXPECT_TRUE(h.worker->stats().journalClosed);
+}
+
+namespace
+{
+/** @brief Releases the existing CPU pause on every assertion exit. */
+struct MailboxCpuPause
+{
+    explicit MailboxCpuPause(std::uint64_t room)
+    {
+        pauseEntered.store(false);
+        pausedRoom.store(room);
+    }
+    ~MailboxCpuPause()
+    {
+        release();
+    }
+    void release()
+    {
+        pausedRoom.store(0);
+        pausedRoom.notify_all();
+    }
+};
+} // namespace
+
+TEST(RoomWorker, MailboxPressureSeparatesRoomsAndIncarnations)
+{
+    Harness h;
+    const auto hot = h.create(7, 9), other = h.create(8, 9),
+               nextLifetime = h.create(7, 10);
+    for (const auto* image : {&hot, &other, &nextLifetime})
+        ASSERT_EQ(
+            h.call("room.activate", h.activation(*image)).status(),
+            arena::rpc::OK
+        );
+    EXPECT_EQ(h.worker->mailboxPressure(7, 9).jobs, 0);
+    EXPECT_EQ(h.worker->mailboxPressure(999, 9).jobs, 0);
+    EXPECT_EQ(h.worker->stats().activeJobs, 0);
+    auto replies = std::make_shared<
+        std::array<std::optional<arena::rpc::Response>, 3>>();
+    const auto first = h.execution(hot);
+    const auto queued = h.execution(hot, 1, {input(1)});
+    const auto hotOperations = static_cast<std::size_t>(
+        first.operations_size() + queued.operations_size()
+    );
+    MailboxCpuPause paused(7);
+    auto submit = [&](const auto& request, std::size_t index)
+    {
+        return h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(request))
+            ),
+            {},
+            [replies, index](auto response)
+            { (*replies)[index] = std::move(response); }
+        );
+    };
+    auto a = submit(first, 0);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(h.until([] { return pauseEntered.load(); }));
+    auto b = submit(queued, 1);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.worker->stats();
+            return stats.activeJobs == 2 &&
+                   stats.pendingOperations == hotOperations &&
+                   stats.computing == 1;
+        }
+    ));
+    const auto hotPressure = h.worker->mailboxPressure(7, 9);
+    RecordProperty(
+        "global_hot_jobs",
+        static_cast<int>(h.worker->stats().activeJobs)
+    );
+    RecordProperty(
+        "reported_hot_jobs",
+        static_cast<int>(hotPressure.jobs)
+    );
+    EXPECT_EQ(hotPressure.jobs, 2);
+    EXPECT_EQ(
+        hotPressure.operations,
+        static_cast<std::size_t>(
+            first.operations_size() + queued.operations_size()
+        )
+    );
+    EXPECT_GT(hotPressure.bytes, 0);
+    EXPECT_EQ(h.worker->stats().computing, 1);
+    EXPECT_EQ(h.worker->mailboxPressure(8, 9).jobs, 0);
+    EXPECT_EQ(h.worker->mailboxPressure(7, 10).jobs, 0);
+    ASSERT_EQ(
+        h.call("room.execute", h.execution(other)).status(),
+        arena::rpc::OK
+    );
+    EXPECT_EQ(h.worker->mailboxPressure(8, 9).jobs, 0);
+    auto c = submit(h.execution(nextLifetime), 2);
+    ASSERT_TRUE(c);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.worker->stats();
+            return stats.activeJobs == 3 &&
+                   stats.pendingOperations == hotOperations + 1 &&
+                   stats.computing == 2;
+        }
+    ));
+    const auto nextPressure = h.worker->mailboxPressure(7, 10);
+    RecordProperty(
+        "global_jobs_after_new_incarnation",
+        static_cast<int>(h.worker->stats().activeJobs)
+    );
+    RecordProperty(
+        "reported_new_incarnation_jobs",
+        static_cast<int>(nextPressure.jobs)
+    );
+    EXPECT_EQ(nextPressure.jobs, 1);
+    EXPECT_EQ(nextPressure.operations, 1);
+    EXPECT_GT(nextPressure.bytes, 0);
+    for (const auto& [room, incarnation] :
+         {std::pair{0ULL, 0ULL},
+          std::pair{7ULL, 11ULL},
+          std::pair{999ULL, 9ULL}})
+    {
+        const auto unknown = h.worker->mailboxPressure(
+            room,
+            incarnation
+        );
+        EXPECT_EQ(unknown.jobs, 0);
+        EXPECT_EQ(unknown.operations, 0);
+        EXPECT_EQ(unknown.bytes, 0);
+    }
+    const auto stillHot = h.worker->mailboxPressure(7, 9);
+    EXPECT_EQ(stillHot.jobs, hotPressure.jobs);
+    EXPECT_EQ(stillHot.operations, hotPressure.operations);
+    EXPECT_EQ(stillHot.bytes, hotPressure.bytes);
+    EXPECT_EQ(h.worker->mailboxPressure(7, 10).jobs, 1);
+    EXPECT_EQ(h.worker->stats().activeRoutes, 3);
+    paused.release();
+    ASSERT_TRUE(h.until(
+        [&]
+        { return (*replies)[0] && (*replies)[1] && (*replies)[2]; }
+    ));
+    for (const auto& response : *replies)
+        EXPECT_EQ(response->status(), arena::rpc::OK);
+    for (const auto* image : {&hot, &other, &nextLifetime})
+    {
+        const auto empty = h.worker->mailboxPressure(
+            image->room_id(),
+            image->incarnation()
+        );
+        EXPECT_EQ(empty.jobs, 0);
+        EXPECT_EQ(empty.operations, 0);
+        EXPECT_EQ(empty.bytes, 0);
+    }
+}
+
+TEST(
+    RoomWorker,
+    CancelledMailboxPressureStaysUntilPhysicalCpuCompletion
+)
+{
+    Harness h;
+    const auto image = h.create();
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image)).status(),
+        arena::rpc::OK
+    );
+    auto replies = std::make_shared<
+        std::array<std::optional<arena::rpc::Response>, 2>>();
+    const auto first = h.execution(image);
+    const auto queued = h.execution(image, 1, {input(1)});
+    const auto hotOperations = static_cast<std::size_t>(
+        first.operations_size() + queued.operations_size()
+    );
+    MailboxCpuPause paused(7);
+    auto submit = [&](const auto& request, std::size_t index)
+    {
+        return h.client->call(
+            h.request(
+                "room.execute",
+                unwrap(wire::serializeMessage(request))
+            ),
+            {},
+            [replies, index](auto response)
+            { (*replies)[index] = std::move(response); }
+        );
+    };
+    auto a = submit(first, 0);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(h.until([] { return pauseEntered.load(); }));
+    auto b = submit(queued, 1);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.worker->stats();
+            return stats.activeJobs == 2 &&
+                   stats.pendingOperations == hotOperations &&
+                   stats.computing == 1;
+        }
+    ));
+    const auto beforeCancel = h.worker->mailboxPressure(7, 9);
+    RecordProperty(
+        "global_hot_jobs",
+        static_cast<int>(h.worker->stats().activeJobs)
+    );
+    RecordProperty(
+        "reported_hot_jobs",
+        static_cast<int>(beforeCancel.jobs)
+    );
+    EXPECT_EQ(beforeCancel.jobs, 2);
+    EXPECT_EQ(beforeCancel.operations, 3);
+    EXPECT_GT(beforeCancel.bytes, 0);
+    a->cancel();
+    b->cancel();
+    ASSERT_TRUE(h.until([&] { return (*replies)[0] && (*replies)[1]; }
+    ));
+    EXPECT_EQ((*replies)[0]->status(), arena::rpc::CANCELLED);
+    EXPECT_EQ((*replies)[1]->status(), arena::rpc::CANCELLED);
+    auto retained = h.worker->mailboxPressure(7, 9);
+    EXPECT_EQ(retained.jobs, beforeCancel.jobs);
+    EXPECT_EQ(retained.operations, beforeCancel.operations);
+    EXPECT_EQ(retained.bytes, beforeCancel.bytes);
+    // A new epoch does not erase the old CPU and queued physical
+    // loans.
+    ASSERT_EQ(
+        h.call("room.activate", h.activation(image, 2, 2)).status(),
+        arena::rpc::OK
+    );
+    EXPECT_EQ(h.worker->mailboxPressure(7, 9).jobs, 2);
+    h.worker->stop();
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.worker->stats();
+            return stats.activeJobs == 1 &&
+                   stats.pendingOperations == 1 &&
+                   stats.computing == 1;
+        }
+    ));
+    retained = h.worker->mailboxPressure(7, 9);
+    RecordProperty(
+        "global_jobs_after_stop",
+        static_cast<int>(h.worker->stats().activeJobs)
+    );
+    RecordProperty(
+        "reported_jobs_after_stop",
+        static_cast<int>(retained.jobs)
+    );
+    EXPECT_EQ(retained.jobs, 1);
+    EXPECT_EQ(retained.operations, 1);
+    EXPECT_GT(retained.bytes, 0);
+    EXPECT_LT(retained.bytes, beforeCancel.bytes);
+    EXPECT_FALSE(h.worker->stats().stopped);
+    EXPECT_EQ(h.worker->mailboxPressure(7, 10).jobs, 0);
+    paused.release();
+    ASSERT_TRUE(h.until([&] { return h.worker->stats().stopped; }));
+    const auto finished = h.worker->mailboxPressure(7, 9);
+    EXPECT_EQ(finished.jobs, 0);
+    EXPECT_EQ(finished.operations, 0);
+    EXPECT_EQ(finished.bytes, 0);
+    EXPECT_EQ(h.worker->mailboxPressure(999, 9).jobs, 0);
+    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
 }
