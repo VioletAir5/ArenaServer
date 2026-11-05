@@ -150,6 +150,30 @@ class RoomMigration final
 {
 public:
     using Error = RoomDirectoryError;
+    struct ArchiveBudget
+    {
+        /// Pack-format bounds; selection visits a finite room slice.
+        std::size_t maxGroups{64}, maxRecords{4096};
+        std::size_t maxWireBytes{1024 * 1024};
+        /// One backlogged room cannot consume the full record budget.
+        std::size_t maxRecordsPerRoom{64}, maxVisitedRooms{128};
+    };
+    struct ArchiveSelection
+    {
+        /// Exact ACK-committed bytes, ready for Store::write.
+        std::vector<ReplayArchiveStore::Group> groups;
+        /// Exact prior heads at the corresponding group indices.
+        std::vector<std::optional<RoomArchiveHead>> priorHeads;
+        /// Last completed room visit; a room deferred by pack space
+        /// starts next.
+        std::optional<RoomIdentity> after;
+        /// Exact pack framing and digest size; zero for an empty
+        /// pack.
+        std::size_t wireBytes{0}, records{0}, sourceBytes{0};
+        /// Wide extents and individually oversized records stay in
+        /// WAL.
+        std::size_t visitedRooms{0}, blockedRooms{0};
+    };
     class Candidate final
     {
     public:
@@ -184,6 +208,20 @@ public:
      * mismatch fails closed. */
     std::expected<std::shared_ptr<const RoomDirectory>, Error>
     load(const AtomicJournal&) const;
+    /** @brief Copies a fair, bounded pack from an ACK-published view.
+     *
+     * No I/O, simulation or publication occurs. The latest physical
+     * replay record stays in WAL. Resume after the returned identity;
+     * each room contributes at most maxRecordsPerRoom singletons.
+     * Multi-tick legacy extents cannot enter this pack format and are
+     * reported as blocked, without dropping them or blocking other
+     * rooms. A candidate awaiting WAL ACK is not a committed source.
+     */
+    std::expected<ArchiveSelection, Error> selectArchives(
+        const RoomDirectory&,
+        ArchiveBudget,
+        std::optional<RoomIdentity> after = {}
+    ) const;
     /** @brief Produces a disposable bounded candidate without
      * publishing side effects. */
     std::expected<Candidate, Error> plan(

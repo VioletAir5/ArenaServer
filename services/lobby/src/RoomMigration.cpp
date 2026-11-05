@@ -46,8 +46,7 @@ bool validImageProof(std::string_view value)
            std::all_of(
                value.begin(),
                value.end(),
-               [](char c)
-               {
+               [](char c) {
                    return (c >= '0' && c <= '9') ||
                           (c >= 'a' && c <= 'f');
                }
@@ -138,8 +137,7 @@ RoomWorkerImage decodeImage(const wire::DirectoryImage& image)
         image.checksum(),
         image.cursor(),
         image.checkpoint(),
-        image.logical_tick()
-    };
+        image.logical_tick()};
 }
 void encodeOperation(
     const RoomOperation& op, wire::DirectoryOperation* out
@@ -156,8 +154,7 @@ RoomOperation decodeOperation(const wire::DirectoryOperation& op)
         op.id(),
         static_cast<RoomIngressKind>(op.kind()),
         op.tick(),
-        op.payload()
-    };
+        op.payload()};
 }
 std::string operationFingerprint(const RoomOperation& operation)
 {
@@ -256,8 +253,7 @@ bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
                          row.fingerprint(),
                          row.expires_at(),
                          row.applied(),
-                         row.response()
-                     }
+                         row.response()}
                  )
                  .second)
             return false;
@@ -277,8 +273,7 @@ bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
             h.cutoff(),
             h.deadline(),
             static_cast<RoomMigrationPhase>(h.phase()),
-            h.frozen_fingerprint()
-        };
+            h.frozen_fingerprint()};
     }
     return encodeRoom(room) == bytes;
 }
@@ -448,8 +443,7 @@ bool decodeArchiveHead(std::string_view bytes, RoomArchiveHead& head)
         in.initial_tick(),
         in.archived_through(),
         in.record_count(),
-        in.source_bytes()
-    };
+        in.source_bytes()};
     return validArchiveHead(head);
 }
 std::string metadata(std::string_view boot)
@@ -516,8 +510,8 @@ RoomMigration::load(const AtomicJournal& store) const
     try
     {
         auto out = std::shared_ptr<RoomDirectory>(new RoomDirectory);
-        auto archives = std::make_shared<
-            RoomDirectory::ArchiveHeads>();
+        auto archives = std::make_shared<RoomDirectory::ArchiveHeads>(
+        );
         if (store.stats().poisoned)
             return std::unexpected(Error::NotDurable);
         out->m_boot = m_boot;
@@ -653,6 +647,160 @@ RoomMigration::load(const AtomicJournal& store) const
     }
 }
 
+std::expected<RoomMigration::ArchiveSelection, RoomMigration::Error>
+RoomMigration::selectArchives(
+    const RoomDirectory& base,
+    ArchiveBudget budget,
+    std::optional<RoomIdentity> after
+) const
+{
+    if (base.m_boot != m_boot || base.m_limits != m_limits ||
+        !base.m_durable)
+        return std::unexpected(Error::Invalid);
+    if (base.m_revision != base.m_durable->revision)
+        return std::unexpected(Error::NotDurable);
+    if (!budget.maxGroups || budget.maxGroups > 64 ||
+        !budget.maxRecords || budget.maxRecords > 4096 ||
+        budget.maxWireBytes < 48 ||
+        budget.maxWireBytes > 1024 * 1024 ||
+        !budget.maxRecordsPerRoom ||
+        budget.maxRecordsPerRoom > 4096 || !budget.maxVisitedRooms ||
+        budget.maxVisitedRooms > itemLimit)
+        return std::unexpected(Error::Invalid);
+    if (after && !identity(*after))
+        return std::unexpected(Error::Invalid);
+    try
+    {
+        ArchiveSelection result;
+        result.after = after;
+        if (base.m_rooms.empty())
+            return result;
+        const auto visitLimit = std::min(
+            budget.maxVisitedRooms,
+            base.m_rooms.size()
+        );
+        auto position = after ? base.m_rooms.upper_bound(*after)
+                              : base.m_rooms.begin();
+        if (position == base.m_rooms.end())
+            position = base.m_rooms.begin();
+        for (std::size_t visited = 0; visited < visitLimit; ++visited)
+        {
+            if (result.groups.size() == budget.maxGroups ||
+                result.records == budget.maxRecords)
+                break;
+            const auto id = position->first;
+            const auto& route = *position->second;
+            if (++position == base.m_rooms.end())
+                position = base.m_rooms.begin();
+            const auto previousAfter = result.after;
+            result.after = id;
+            ++result.visitedRooms;
+            const auto* prior = base.archive(id);
+            const auto through = prior ? prior->archivedThrough
+                                       : route.initialTick;
+            if (through > route.image.tick)
+                return std::unexpected(Error::Invalid);
+            if (route.image.tick - through <= 1)
+                continue;
+            ReplayArchiveStore::Group group{
+                id.room,
+                id.incarnation,
+                through + 1,
+                through,
+                prior ? std::optional(prior->reference)
+                      : std::nullopt,
+                {}};
+            // ARRPACK1 has a 16-byte header, 32-byte digest, 40-byte
+            // group frame, optional 68-byte predecessor and 16 bytes
+            // of framing per original record. No payload is recoded.
+            const auto headerBytes = std::size_t{40} +
+                                     (prior ? 68 : 0);
+            const auto packBytes = result.groups.empty()
+                                       ? std::size_t{48}
+                                       : result.wireBytes;
+            auto groupBytes = headerBytes;
+            std::size_t sourceBytes = 0;
+            bool packFull = false;
+            const auto endTick = route.image.tick - 1;
+            for (auto tick = through + 1;
+                 tick <= endTick &&
+                 group.records.size() < budget.maxRecordsPerRoom &&
+                 group.records.size() <
+                     budget.maxRecords - result.records;
+                 ++tick)
+            {
+                const auto key = replayKey(id, tick);
+                const auto found = base.m_durable->values.find(key);
+                if (found == base.m_durable->values.end())
+                    return std::unexpected(Error::NotDurable);
+                wire::DirectoryReplay extent;
+                if (!parse(found->second, extent) ||
+                    extent.version() != 2 ||
+                    extent.room_id() != id.room ||
+                    extent.incarnation() != id.incarnation ||
+                    extent.first_tick() != tick ||
+                    extent.last_tick() < tick ||
+                    extent.last_tick() > route.image.tick ||
+                    extent.payload().empty() ||
+                    extent.payload().size() > m_limits.maxReplayBytes)
+                    return std::unexpected(Error::Invalid);
+                if (extent.last_tick() != tick)
+                {
+                    ++result.blockedRooms;
+                    break;
+                }
+                const auto recordBytes = std::size_t{16} +
+                                         key.size() +
+                                         found->second.size();
+                if (headerBytes + recordBytes >
+                    budget.maxWireBytes - 48)
+                {
+                    ++result.blockedRooms;
+                    break;
+                }
+                if (groupBytes > budget.maxWireBytes - packBytes ||
+                    recordBytes >
+                        budget.maxWireBytes - packBytes - groupBytes)
+                {
+                    // An eligible room deferred only by this pack's
+                    // remaining bytes must start the next selection.
+                    if (group.records.empty())
+                    {
+                        result.after = previousAfter;
+                        return result;
+                    }
+                    packFull = true;
+                    break;
+                }
+                group.records.push_back({tick, key, found->second});
+                group.lastTick = tick;
+                groupBytes += recordBytes;
+                sourceBytes += key.size() + found->second.size();
+            }
+            if (group.records.empty())
+                continue;
+            result.records += group.records.size();
+            result.sourceBytes += sourceBytes;
+            result.wireBytes = packBytes + groupBytes;
+            result.priorHeads.emplace_back(
+                prior ? std::optional(*prior) : std::nullopt
+            );
+            result.groups.push_back(std::move(group));
+            if (packFull)
+                return result;
+        }
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error::Capacity);
+    }
+    catch (...)
+    {
+        return std::unexpected(Error::Invalid);
+    }
+}
+
 std::expected<RoomMigration::Candidate, RoomMigration::Error>
 RoomMigration::plan(
     const RoomDirectory& base,
@@ -675,8 +823,8 @@ RoomMigration::plan(
         // Detach at most once, only after a real archive mutation
         // passes all gates.
         std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
-        const auto reject =
-            [](Error error) -> std::expected<void, Error>
+        const auto reject = [](Error error
+                            ) -> std::expected<void, Error>
         { return std::unexpected(error); };
         for (const auto& command : commands)
         {
@@ -733,9 +881,9 @@ RoomMigration::plan(
                         room->admittedTick = c.image.logicalTick;
                         return {};
                     }
-                    else if constexpr (
-                        std::is_same_v<T, RoomArchivePublish>
-                    )
+                    else if constexpr (std::is_same_v<
+                                           T,
+                                           RoomArchivePublish>)
                     {
                         if (!m_archiveStore || !c.receipt ||
                             !m_archiveStore->owns(*c.receipt))
@@ -801,15 +949,13 @@ RoomMigration::plan(
                             room->initialTick,
                             group.lastTick,
                             count,
-                            bytes
-                        };
+                            bytes};
                         if (!validArchiveHead(head))
                             return reject(Error::Invalid);
                         const auto* current = next->archive(id);
                         if (archiveChanges)
                         {
-                            const auto found = archiveChanges->find(
-                                id
+                            const auto found = archiveChanges->find(id
                             );
                             current = found == archiveChanges->end()
                                           ? nullptr
@@ -969,14 +1115,13 @@ RoomMigration::plan(
                                     now + m_limits
                                               .receiptRetentionNanos,
                                     false,
-                                    {}
-                                }
+                                    {}}
                             );
                             return {};
                         }
-                        else if constexpr (
-                            std::is_same_v<T, RoomApply>
-                        )
+                        else if constexpr (std::is_same_v<
+                                               T,
+                                               RoomApply>)
                         {
                             if (c.epoch != room->ownerEpoch ||
                                 c.owner != room->owner)
@@ -996,8 +1141,7 @@ RoomMigration::plan(
                                     const auto r = std::find_if(
                                         room->receipts.begin(),
                                         room->receipts.end(),
-                                        [&](const auto& pair)
-                                        {
+                                        [&](const auto& pair) {
                                             return pair.second
                                                        .sequence ==
                                                    reply.sequence;
@@ -1007,8 +1151,7 @@ RoomMigration::plan(
                                         !r->second.applied ||
                                         r->second.response !=
                                             reply.response)
-                                        return reject(
-                                            Error::Conflict
+                                        return reject(Error::Conflict
                                         );
                                 }
                                 if (c.replay)
@@ -1017,8 +1160,7 @@ RoomMigration::plan(
                                         id,
                                         c.replay->firstTick
                                     );
-                                    const auto prior = writes.find(
-                                        key
+                                    const auto prior = writes.find(key
                                     );
                                     const auto
                                         durable = base.m_durable
@@ -1043,8 +1185,7 @@ RoomMigration::plan(
                                                 .end() ||
                                         durable->second != bytes
                                     )
-                                        return reject(
-                                            Error::Conflict
+                                        return reject(Error::Conflict
                                         );
                                 }
                                 return {};
@@ -1129,9 +1270,9 @@ RoomMigration::plan(
                             room->image = c.image;
                             return {};
                         }
-                        else if constexpr (
-                            std::is_same_v<T, RoomPrepare>
-                        )
+                        else if constexpr (std::is_same_v<
+                                               T,
+                                               RoomPrepare>)
                         {
                             if (room->lifecycle !=
                                 RoomRouteLifecycle::Active)
@@ -1178,13 +1319,12 @@ RoomMigration::plan(
                                 0,
                                 c.deadline,
                                 RoomMigrationPhase::Preparing,
-                                {}
-                            };
+                                {}};
                             return {};
                         }
-                        else if constexpr (
-                            std::is_same_v<T, RoomRetire>
-                        )
+                        else if constexpr (std::is_same_v<
+                                               T,
+                                               RoomRetire>)
                         {
                             if (c.owner != room->owner ||
                                 c.epoch != room->ownerEpoch)
@@ -1204,14 +1344,13 @@ RoomMigration::plan(
                                     : RoomRouteLifecycle::Closing;
                             return {};
                         }
-                        else if constexpr (
-                            std::is_same_v<T, RoomPruneReceipts>
-                        )
+                        else if constexpr (std::is_same_v<
+                                               T,
+                                               RoomPruneReceipts>)
                         {
                             std::erase_if(
                                 room->receipts,
-                                [&](const auto& row)
-                                {
+                                [&](const auto& row) {
                                     return row.second.applied &&
                                            row.second.expiresAt <=
                                                now;
@@ -1228,9 +1367,9 @@ RoomMigration::plan(
                                 c.migration != room->handoff->id)
                                 return reject(Error::Conflict);
                             auto& h = *room->handoff;
-                            if constexpr (
-                                std::is_same_v<T, RoomFreeze>
-                            )
+                            if constexpr (std::is_same_v<
+                                              T,
+                                              RoomFreeze>)
                             {
                                 if (terminal(h.phase))
                                     return {};
@@ -1260,9 +1399,9 @@ RoomMigration::plan(
                                         );
                                 return {};
                             }
-                            else if constexpr (
-                                std::is_same_v<T, RoomFrozen>
-                            )
+                            else if constexpr (std::is_same_v<
+                                                   T,
+                                                   RoomFrozen>)
                             {
                                 if (h.phase ==
                                         RoomMigrationPhase::Frozen ||
@@ -1292,9 +1431,9 @@ RoomMigration::plan(
                                 h.phase = RoomMigrationPhase::Frozen;
                                 return {};
                             }
-                            else if constexpr (
-                                std::is_same_v<T, RoomTransferred>
-                            )
+                            else if constexpr (std::is_same_v<
+                                                   T,
+                                                   RoomTransferred>)
                             {
                                 if (c.target != h.target ||
                                     c.epoch != h.targetEpoch ||
@@ -1313,9 +1452,9 @@ RoomMigration::plan(
                                     Transferred;
                                 return {};
                             }
-                            else if constexpr (
-                                std::is_same_v<T, RoomCommit>
-                            )
+                            else if constexpr (std::is_same_v<
+                                                   T,
+                                                   RoomCommit>)
                             {
                                 if (h.phase ==
                                     RoomMigrationPhase::Committed)
@@ -1329,9 +1468,9 @@ RoomMigration::plan(
                                     Committed;
                                 return {};
                             }
-                            else if constexpr (
-                                std::is_same_v<T, RoomAbort>
-                            )
+                            else if constexpr (std::is_same_v<
+                                                   T,
+                                                   RoomAbort>)
                             {
                                 if (h.phase ==
                                     RoomMigrationPhase::Aborted)
