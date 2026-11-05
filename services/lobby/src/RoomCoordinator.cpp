@@ -279,6 +279,80 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// images.
         std::uint64_t epoch{0};
     };
+    /** @brief Retains one ready discovery node's exact probe
+     * qualification. */
+    struct QualifiedNode
+    {
+        /// Ready discovery node in its original configured order.
+        std::string node;
+        /// Exact positive-probe process identity, when qualified.
+        std::optional<std::string> worker;
+        /// Ready node awaiting a probe for the current runtime
+        /// version.
+        bool unknown{false};
+        bool operator==(const QualifiedNode&) const = default;
+    };
+    /** @brief Captures one coherent ready-node view for this owner
+     * pass. */
+    struct QualifiedWorkers
+    {
+        /// Runtime snapshot version shared by every ready-node row.
+        std::uint64_t version{0};
+        /// Probe qualification captured once on this owner pass.
+        std::vector<QualifiedNode> nodes;
+        bool operator==(const QualifiedWorkers&) const = default;
+        /** @brief Borrows one captured ready-node row without
+         * allocating. */
+        const QualifiedNode* find(std::string_view node
+        ) const noexcept
+        {
+            const auto found = std::find_if(
+                nodes.begin(),
+                nodes.end(),
+                [&](const auto& value) { return value.node == node; }
+            );
+            return found == nodes.end() ? nullptr : &*found;
+        }
+    };
+    /** @brief Preserves the existing per-route control-before-data
+     * priority. */
+    enum class WorkKind
+    {
+        Progress, ///< Continue the current durable handoff.
+        Recover,  ///< Recover a missing or replaced owner.
+        Prune, ///< Remove applied receipts whose retention elapsed.
+        Data   ///< Execute an already canonical cutoff.
+    };
+    /** @brief Owns a semantic scheduling choice without a route
+     * borrow. */
+    struct WorkItem
+    {
+        /// Exact room lifetime, without borrowing its directory
+        /// record.
+        RoomIdentity room;
+        /// Existing per-route scheduling priority.
+        WorkKind kind;
+        /// Owned replacement worker only for a recovery action.
+        std::string target;
+    };
+    /** @brief Bounds derived candidates by snapshot, qualification
+     * and time. */
+    struct WorkView
+    {
+        /// Coherent Authority snapshot used to classify the work.
+        std::uint64_t revision{0};
+        /// Discovery and health facts determining owner
+        /// qualification.
+        QualifiedWorkers qualified;
+        /// Lower time bound; clock rollback requires
+        /// reclassification.
+        Clock::time_point builtAt;
+        /// Earliest strictly future applied receipt expiry, if any.
+        std::optional<std::int64_t> nextReceipt;
+        /// Sorted semantic candidates; admission and retry remain
+        /// live.
+        std::vector<WorkItem> items;
+    };
     struct Action
     {
         RoomIdentity room;
@@ -389,6 +463,152 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 }
             }
         return selected;
+    }
+    /** @brief Captures ready discovery and current probe
+     * qualification once. Configuration order remains the rendezvous
+     * tie-break order.
+     */
+    QualifiedWorkers qualifiedWorkers() const
+    {
+        QualifiedWorkers result;
+        const auto runtime = config.client.runtime
+                                 ? config.client.runtime->snapshot()
+                                 : nullptr;
+        result.version = runtime ? runtime->version() : 1;
+        const auto append = [&](const std::string& node)
+        {
+            const auto observed = health.find(node);
+            const bool unknown = observed == health.end() ||
+                                 observed->second.version !=
+                                     result.version;
+            QualifiedNode item{node, std::nullopt, unknown};
+            if (!unknown && observed->second.ready)
+                item.worker = observed->second.worker;
+            result.nodes.push_back(std::move(item));
+        };
+        if (runtime)
+        {
+            for (const auto& node : runtime->nodes())
+                if (node.service == "room" && node.ready)
+                    append(node.id);
+        }
+        else
+            for (const auto& node : config.client.nodes)
+                append(node.id);
+        return result;
+    }
+    /** @brief Bounds a derived plan by real discovery and receipt
+     * time. */
+    bool
+    currentWorkView(const WorkView& view, Clock::time_point now) const
+    {
+        return workView.get() == &view &&
+               view.qualified.version == runtimeVersion() &&
+               now >= view.builtAt &&
+               (!view.nextReceipt || nanos(now) < *view.nextReceipt);
+    }
+    /** @brief Reuses semantic work only; physical quotas/retries stay
+     * live. */
+    std::shared_ptr<const WorkView> schedulingWork(
+        const std::shared_ptr<const Authority::Snapshot>& snapshot
+    )
+    {
+        const auto now = config.now();
+        auto qualified = qualifiedWorkers();
+        if (qualified.version != runtimeVersion())
+        {
+            requestPass();
+            return {};
+        }
+        if (workView && workView->revision == snapshot->revision &&
+            workView->qualified == qualified &&
+            currentWorkView(*workView, now))
+            return workView;
+        auto next = std::make_shared<WorkView>();
+        next->revision = snapshot->revision;
+        next->qualified = std::move(qualified);
+        next->builtAt = now;
+        next->items.reserve(snapshot->roomImages.size());
+        const auto nowNanos = nanos(now);
+        for (const auto& [id, image] : snapshot->roomImages)
+        {
+            (void)image;
+            const auto* route = snapshot->directory->find(id);
+            if (!route ||
+                route->lifecycle == RoomRouteLifecycle::Retired ||
+                manualPending(*snapshot, id))
+                continue;
+            if (route->handoff && !terminal(route->handoff->phase))
+            {
+                next->items.push_back({id, WorkKind::Progress, {}});
+                continue;
+            }
+            const auto node = RoomClient::nodeOf(route->owner);
+            const auto* observed = node ? next->qualified.find(*node)
+                                        : nullptr;
+            if (!observed || !observed->worker)
+            {
+                // Ready discovery with no current probe is unknown,
+                // not dead.
+                if (observed && observed->unknown)
+                    continue;
+                std::optional<std::string> target;
+                std::uint64_t best = 0;
+                for (const auto& candidate : next->qualified.nodes)
+                    if (candidate.worker &&
+                        *candidate.worker != route->owner)
+                    {
+                        const auto weight = score(id, candidate.node);
+                        if (!target || weight > best)
+                        {
+                            target = candidate.worker;
+                            best = weight;
+                        }
+                    }
+                if (target)
+                    next->items.push_back(
+                        {id, WorkKind::Recover, std::move(*target)}
+                    );
+                continue;
+            }
+            if (*observed->worker != route->owner)
+            {
+                next->items.push_back(
+                    {id, WorkKind::Recover, *observed->worker}
+                );
+                continue;
+            }
+            bool expired = false;
+            for (const auto& [key, receipt] : route->receipts)
+            {
+                (void)key;
+                if (!receipt.applied)
+                    continue;
+                if (receipt.expiresAt <= nowNanos)
+                    expired = true;
+                else if (!next->nextReceipt || receipt.expiresAt < *next->nextReceipt)
+                    next->nextReceipt = receipt.expiresAt;
+            }
+            if (expired)
+            {
+                next->items.push_back({id, WorkKind::Prune, {}});
+                continue;
+            }
+            if (std::any_of(
+                    route->inbox.begin(),
+                    route->inbox.end(),
+                    [](const auto& input) {
+                        return input.operation.kind ==
+                               RoomIngressKind::Tick;
+                    }
+                ))
+                next->items.push_back({id, WorkKind::Data, {}});
+        }
+        // Publish only a complete plan. A pass retains its own
+        // immutable view across the existing synchronous
+        // post-allocation fallback.
+        workView = std::move(next);
+        return workView;
     }
     arena::internal_rpc::Context context() const
     {
@@ -1808,121 +2028,105 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         adopt(image, std::move(*owner));
                 }
         }
-        std::erase_if(
-            installed,
-            [&](const auto& entry)
-            {
-                const auto* route = snapshot->directory->find(
-                    entry.first
-                );
-                return !route || route->lifecycle ==
-                                     RoomRouteLifecycle::Retired;
-            }
-        );
-        // The coherent authority view indexes Active and Closing
-        // routes only. Values still come from this pass's directory
-        // and live worker probes.
-        const auto& ids = snapshot->roomImages;
-        auto start = routeAfter ? ids.upper_bound(*routeAfter)
-                                : ids.begin();
-        if (start == ids.end())
-            start = ids.begin();
-        if (ids.empty())
-            return;
-        auto current = start;
-        do
+        const auto controlRevision = snapshot->directory
+                                         ->controlRevision();
+        if (!installedRevision ||
+            *installedRevision != controlRevision)
         {
-            const auto id = current->first;
-            if (++current == ids.end())
-                current = ids.begin();
-            const auto* route = snapshot->directory->find(id);
-            if (!route ||
-                route->lifecycle == RoomRouteLifecycle::Retired ||
-                manualPending(*snapshot, id))
-                continue;
-            if (route->handoff && !terminal(route->handoff->phase))
-            {
-                if (eligible(id))
-                    progress(*route);
-                continue;
-            }
-            const auto node = RoomClient::nodeOf(route->owner);
-            const auto live = node ? worker(*node) : std::nullopt;
-            if (!live)
-            {
-                const auto nodes = client.nodes();
-                if (node &&
-                    std::find(nodes.begin(), nodes.end(), *node) !=
-                        nodes.end())
+            std::erase_if(
+                installed,
+                [&](const auto& entry)
                 {
-                    const auto observed = health.find(*node);
-                    // A changed view is unknown until its bounded
-                    // probe returns. Only a fresh negative or
-                    // explicit removal starts recovery.
-                    if (observed == health.end() ||
-                        observed->second.version != runtimeVersion())
-                        continue;
+                    const auto* route = snapshot->directory->find(
+                        entry.first
+                    );
+                    return !route || route->lifecycle ==
+                                         RoomRouteLifecycle::Retired;
                 }
-                std::optional<std::string> target;
-                std::uint64_t best = 0;
-                for (const auto& nodeName : nodes)
-                    if (const auto candidate = worker(nodeName);
-                        candidate && *candidate != route->owner)
+            );
+            installedRevision = controlRevision;
+        }
+        const auto view = schedulingWork(snapshot);
+        if (!view)
+            return;
+        const auto invalidate = [&]
+        {
+            // A nested fallback may already have published a fresher
+            // view.
+            if (workView == view)
+                workView.reset();
+            requestPass();
+        };
+        const auto& items = view->items;
+        if (!items.empty())
+        {
+            auto start = routeAfter ? std::upper_bound(
+                                          items.begin(),
+                                          items.end(),
+                                          *routeAfter,
+                                          [](RoomIdentity id,
+                                             const WorkItem& item)
+                                          { return id < item.room; }
+                                      )
+                                    : items.begin();
+            if (start == items.end())
+                start = items.begin();
+            auto current = start;
+            do
+            {
+                const auto& item = *current;
+                if (++current == items.end())
+                    current = items.begin();
+                if (item.kind == WorkKind::Data &&
+                    running.size(Lane::Data) >=
+                        2 * config.maxInflight)
+                    continue;
+                // An expiry or runtime change can invalidate a long
+                // pass. Admission still uses this pass's coherent
+                // Authority view.
+                if (!currentWorkView(*view, config.now()))
+                {
+                    invalidate();
+                    return;
+                }
+                const auto* route = snapshot->directory->find(
+                    item.room
+                );
+                if (!route)
+                    continue;
+                switch (item.kind)
+                {
+                case WorkKind::Progress:
+                    if (eligible(item.room))
+                        progress(*route);
+                    break;
+                case WorkKind::Recover:
+                    if (eligible(item.room))
+                        recoverOwner(*route, item.target);
+                    break;
+                case WorkKind::Prune:
+                    if (eligible(item.room))
+                        change(*route, RoomPruneReceipts{item.room});
+                    break;
+                case WorkKind::Data:
+                    if (eligible(
+                            item.room,
+                            Lane::Data,
+                            route->owner,
+                            route->ownerEpoch
+                        ))
                     {
-                        const auto weight = score(id, nodeName);
-                        if (!target || weight > best)
-                        {
-                            target = candidate;
-                            best = weight;
-                        }
+                        routeAfter = item.room;
+                        run(*route, snapshot->revision);
                     }
-                // This is a new durable epoch handoff, never an RPC
-                // route fallback.
-                if (target && eligible(id))
-                    recoverOwner(*route, *target);
-                continue;
-            }
-            if (*live != route->owner)
-            {
-                if (eligible(id))
-                    recoverOwner(*route, *live);
-                continue;
-            }
-            const bool expired = std::any_of(
-                route->receipts.begin(),
-                route->receipts.end(),
-                [&](const auto& row)
-                {
-                    return row.second.applied &&
-                           row.second.expiresAt <=
-                               nanos(config.now());
+                    break;
                 }
-            );
-            if (expired)
-            {
-                if (eligible(id))
-                    change(*route, RoomPruneReceipts{id});
-                continue;
-            }
-            const bool hasTick = std::any_of(
-                route->inbox.begin(),
-                route->inbox.end(),
-                [](const auto& input) {
-                    return input.operation.kind ==
-                           RoomIngressKind::Tick;
-                }
-            );
-            if (hasTick && eligible(
-                               id,
-                               Lane::Data,
-                               route->owner,
-                               route->ownerEpoch
-                           ))
-            {
-                routeAfter = id;
-                run(*route, snapshot->revision);
-            }
-        } while (current != start);
+            } while (current != start);
+        }
+        // Full Data lanes must not hide newly due Control pruning
+        // work.
+        if (!currentWorkView(*view, config.now()))
+            invalidate();
     }
     using HintKey = std::pair<RoomIdentity, std::string>;
     struct Hint
@@ -2181,6 +2385,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     RoomClient client, controlClient, hintClient;
     std::map<std::string, Health> health;
     std::map<RoomIdentity, Installed> installed;
+    /// Pruning grants depends only on durable directory control
+    /// facts.
+    std::optional<std::uint64_t> installedRevision;
+    /// Derived semantic work; it owns no route pointer or physical
+    /// loan.
+    std::shared_ptr<const WorkView> workView;
     std::map<JobKey, Mono::time_point> retry;
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};

@@ -366,6 +366,7 @@ struct Stack
     const Authority::Clock::time_point origin = Authority::Clock::now(
     );
     std::atomic<std::int64_t> elapsed{0};
+    std::atomic<bool> readyA{true}, readyB{true};
     std::unique_ptr<service::room::RoomWorker> a, b;
     std::shared_ptr<arena::runtime::ConfigStore> discovery;
     std::unique_ptr<Authority> authority;
@@ -423,6 +424,8 @@ struct Stack
         config.nodeId = node;
         config.token = std::string(48, 'R');
         config.directory = directory / node;
+        config.configuredReady = [this, node]
+        { return node == "room-a" ? readyA.load() : readyB.load(); };
         return std::make_unique<service::room::RoomWorker>(
             io.get_executor(),
             std::move(config)
@@ -2414,4 +2417,178 @@ TEST(
     s.b = s.openWorker("room-b");
     EXPECT_EQ(s.a->stats().stages + s.b->stats().stages, 0);
     EXPECT_EQ(s.a->stats().cacheBytes + s.b->stats().cacheBytes, 0);
+}
+
+TEST(
+    RoomCoordinator,
+    CachedWorkPrunesReceiptWithoutAnotherAuthorityRevision
+)
+{
+    Stack s;
+    const auto id = s.manual();
+    const auto key = s.input(id, 1);
+    s.tick(id);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.walInflight;
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    const auto receipt = before->directory->find(id)->receipts.at(key
+    );
+    ASSERT_TRUE(receipt.applied);
+    const auto control = before->directory->controlRevision();
+    s.coordinator->wake();
+    s.until([] { return false; }, 10ms);
+    ASSERT_EQ(s.authority->snapshot()->revision, before->revision);
+    const auto expires = Authority::Clock::time_point(
+        std::chrono::nanoseconds(receipt.expiresAt)
+    );
+    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    expires - s.origin
+                )
+                    .count() +
+                1;
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return !s.authority->snapshot()
+                        ->directory->find(id)
+                        ->receipts.contains(key);
+        }
+    ));
+    EXPECT_GT(s.authority->snapshot()->revision, before->revision);
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->controlRevision(),
+        control
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->image,
+        before->directory->find(id)->image
+    );
+    s.stopCoordinator();
+}
+TEST(
+    RoomCoordinator, CachedWorkRefreshesAProbeWithoutAnExternalCommit
+)
+{
+    Stack s;
+    const auto id = s.manual();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.walInflight;
+        }
+    ));
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    const auto configVersion = s.discovery->snapshot()->version();
+    const bool sourceA = *RoomClient::nodeOf(before.owner) ==
+                         "room-a";
+    (sourceA ? s.readyA : s.readyB).store(false);
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto view = s.authority->snapshot();
+            const auto* current = view->directory->find(id);
+            return current->ownerEpoch > before.ownerEpoch &&
+                   RoomClient::nodeOf(current->owner) !=
+                       RoomClient::nodeOf(before.owner);
+        }
+    ));
+    EXPECT_EQ(s.discovery->snapshot()->version(), configVersion);
+    const auto recovered = *s.authority->snapshot()->directory->find(
+        id
+    );
+    (sourceA ? s.readyA : s.readyB).store(true);
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&] { return s.coordinator->stats().healthyWorkers == 2; }
+    ));
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->owner,
+        recovered.owner
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->ownerEpoch,
+        recovered.ownerEpoch
+    );
+    s.stopCoordinator();
+}
+
+TEST(RoomCoordinator, CachedEmptyWorkRunsWhenOnlyItsOwnerBecomesReady)
+{
+    Stack s;
+    const auto id = s.manual();
+    s.stopCoordinator();
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.readyA.store(false);
+    s.readyB.store(false);
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return a.probes && b.probes && !stats.healthyWorkers &&
+                   !stats.rpcInflight;
+        }
+    ));
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto view = s.authority->snapshot();
+            const auto* route = view->directory->find(id);
+            return std::any_of(
+                route->inbox.begin(),
+                route->inbox.end(),
+                [](const auto& item) {
+                    return item.operation.kind ==
+                           RoomIngressKind::Tick;
+                }
+            );
+        }
+    ));
+    s.coordinator->wake();
+    s.until([] { return false; }, 20ms);
+    const auto queued = s.authority->snapshot();
+    ASSERT_EQ(queued->directory->find(id)->image, before.image);
+    ASSERT_FALSE(s.coordinator->stats().healthyWorkers);
+    const auto version = s.discovery->snapshot()->version();
+    const auto revision = queued->revision;
+    const bool sourceA = *RoomClient::nodeOf(before.owner) ==
+                         "room-a";
+    (sourceA ? s.readyA : s.readyB).store(true);
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto view = s.authority->snapshot();
+            const auto* route = view->directory->find(id);
+            return route->image.logicalTick >
+                   before.image.logicalTick;
+        }
+    ));
+    const auto applied = s.authority->snapshot();
+    EXPECT_GT(applied->revision, revision);
+    EXPECT_EQ(applied->directory->find(id)->owner, before.owner);
+    EXPECT_EQ(
+        applied->directory->find(id)->ownerEpoch,
+        before.ownerEpoch
+    );
+    EXPECT_EQ(s.discovery->snapshot()->version(), version);
+    s.readyA.store(true);
+    s.readyB.store(true);
+    s.stopCoordinator();
 }
