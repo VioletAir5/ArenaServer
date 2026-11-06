@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <google/protobuf/message.h>
+#include <google/protobuf/wire_format_lite.h>
 #include <openssl/sha.h>
 
 #include "lobby_state.pb.h"
@@ -169,6 +170,143 @@ std::string operationFingerprint(const RoomOperation& operation)
         ))
         throw std::runtime_error("operation fingerprint unavailable");
     return hash;
+}
+/** @brief Adds one-byte-tag proto3 fields with bounded size
+ * arithmetic. Zero scalars are omitted; saturation preserves the
+ * exact wire gate.
+ */
+class RoomWireSize
+{
+public:
+    /// Counts a nonzero uint32 field.
+    void uint32Field(std::uint32_t value)
+    {
+        if (value)
+        {
+            add(1);
+            add(Wire::UInt32Size(value));
+        }
+    }
+    /// Counts a nonzero uint64 field.
+    void uint64Field(std::uint64_t value)
+    {
+        if (value)
+        {
+            add(1);
+            add(Wire::UInt64Size(value));
+        }
+    }
+    /// Counts a nonzero ZigZag signed field.
+    void sint64Field(std::int64_t value)
+    {
+        if (value)
+        {
+            add(1);
+            add(Wire::SInt64Size(value));
+        }
+    }
+    /// Counts a nonempty string or bytes field.
+    void bytesField(std::string_view value)
+    {
+        if (!value.empty())
+            messageField(value.size());
+    }
+    /// Counts a present nested message and its length prefix.
+    void messageField(std::size_t bytes)
+    {
+        add(1);
+        if (bytes > wireLimit)
+        {
+            m_size = wireLimit + 1;
+            return;
+        }
+        add(Wire::UInt64Size(static_cast<std::uint64_t>(bytes)));
+        add(bytes);
+    }
+    /// Returns the exact size or the over-limit sentinel.
+    std::size_t size() const
+    {
+        return m_size;
+    }
+
+private:
+    using Wire = google::protobuf::internal::WireFormatLite;
+    void add(std::size_t bytes)
+    {
+        if (m_size > wireLimit || bytes > wireLimit - m_size)
+            m_size = wireLimit + 1;
+        else
+            m_size += bytes;
+    }
+    /// Saturates at wireLimit + 1 before any addition can overflow.
+    std::size_t m_size{0};
+};
+
+/** @brief Counts the canonical room encoding, saturated at
+ * wireLimit+1. */
+std::size_t roomWireSize(const RoomRouteRecord& room)
+{
+    RoomWireSize image;
+    image.uint64Field(room.image.tick);
+    image.uint64Field(room.image.checksum);
+    image.uint64Field(room.image.cursor);
+    image.bytesField(room.image.checkpoint);
+    image.uint64Field(room.image.logicalTick);
+    RoomWireSize size;
+    size.uint32Field(2);
+    size.uint64Field(room.identity.room);
+    size.uint64Field(room.identity.incarnation);
+    size.bytesField(room.owner);
+    size.uint64Field(room.ownerEpoch);
+    size.messageField(image.size()); // Image is always present.
+    size.uint64Field(room.nextSequence);
+    size.uint64Field(room.admittedTick);
+    size.uint64Field(room.initialTick);
+    size.uint64Field(room.migrationWatermark);
+    size.uint32Field(static_cast<std::uint32_t>(room.lifecycle));
+    for (const auto& input : room.inbox)
+    {
+        RoomWireSize operation;
+        operation.bytesField(input.operation.id);
+        operation.uint32Field(
+            static_cast<std::uint32_t>(input.operation.kind)
+        );
+        operation.uint64Field(input.operation.tick);
+        operation.bytesField(input.operation.payload);
+        RoomWireSize row;
+        row.uint64Field(input.sequence);
+        // Operation is always present.
+        row.messageField(operation.size());
+        size.messageField(row.size());
+    }
+    for (const auto& [id, receipt] : room.receipts)
+    {
+        RoomWireSize row;
+        row.bytesField(id);
+        row.uint64Field(receipt.sequence);
+        row.bytesField(receipt.fingerprint);
+        row.sint64Field(receipt.expiresAt);
+        row.uint32Field(receipt.applied ? 1 : 0);
+        row.bytesField(receipt.response);
+        size.messageField(row.size());
+    }
+    if (room.handoff)
+    {
+        const auto& handoff = *room.handoff;
+        RoomWireSize row;
+        row.uint64Field(handoff.id);
+        row.bytesField(handoff.source);
+        row.bytesField(handoff.target);
+        row.uint64Field(handoff.sourceEpoch);
+        row.uint64Field(handoff.targetEpoch);
+        row.uint64Field(handoff.abortEpoch);
+        row.uint64Field(handoff.cutoff);
+        row.sint64Field(handoff.deadline);
+        row.uint32Field(static_cast<std::uint32_t>(handoff.phase));
+        row.bytesField(handoff.frozenFingerprint);
+        size.messageField(row.size());
+    }
+    return size.size();
 }
 std::string
 encodeRoom(const RoomRouteRecord& room, wire::DirectoryRoom& out)
@@ -1532,9 +1670,22 @@ RoomMigration::plan(
             if (!room ||
                 !validRoom(*room, m_limits, receiptSequences))
                 return std::unexpected(Error::Invalid);
+            if (roomWireSize(*room) > wireLimit)
+                return std::unexpected(Error::Capacity);
+            mutableRooms.insert_or_assign(id, room);
+            next->m_rooms[id] = std::move(room);
+        }
+        // No command reads room-key wire from writes; replay overlays
+        // remain immediate. Every intermediate room already passed
+        // its exact size gate, including states later pruned back
+        // down.
+        for (const auto& [id, room] : mutableRooms)
+        {
             const auto bytes = encodeRoom(*room, encodingScratch);
             if (bytes.size() > wireLimit)
                 return std::unexpected(Error::Capacity);
+            if (bytes.size() != roomWireSize(*room))
+                return std::unexpected(Error::Invalid);
             // Clear retains repeated-message/string capacities. Bound
             // that retained high-water state across different rooms
             // and receipt orderings, after the original wire gate.
@@ -1549,8 +1700,6 @@ RoomMigration::plan(
                 writes[roomKey(id)] = bytes;
             else
                 writes.erase(roomKey(id));
-            mutableRooms.insert_or_assign(id, room);
-            next->m_rooms[id] = std::move(room);
         }
         if (archiveChanges)
             next->m_archives = std::move(archiveChanges);

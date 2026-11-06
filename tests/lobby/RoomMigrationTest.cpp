@@ -2525,3 +2525,255 @@ TEST_F(
         EXPECT_EQ(room(), saved);
     }
 }
+
+TEST_F(
+    RoomMigrationTest,
+    IntermediateWireLimitIsExactAndCannotBeRepairedByLaterPruning
+)
+{
+    close();
+    limits.receiptRetentionNanos = 10;
+    migration = std::make_unique<RoomMigration>(limits, "same-boot");
+    open();
+    create();
+    std::vector<RoomDirectoryCommand> accepts;
+    std::vector<RoomAppliedReply> replies;
+    for (std::uint64_t n = 1; n <= 128; ++n)
+    {
+        accepts.emplace_back(RoomAccept{
+            key,
+            1,
+            input("input/" + std::to_string(1000 + n))});
+        replies.push_back({n, std::string(32 * 1024, 'r')});
+    }
+    commit(std::move(accepts), 1);
+    const auto base = committed;
+    const auto before = room();
+    const auto durable = store->snapshot();
+    auto sibling = plan({RoomPruneReceipts{key}}, 100);
+    const auto siblingBefore = *sibling.planned().find(key);
+    const auto appliedImage = image(0, 128);
+    arena::lobby_state::DirectoryRoom oracle;
+    ASSERT_TRUE(
+        oracle.ParseFromString(durable->values.at(roomStorageKey()))
+    );
+    oracle.clear_inbox();
+    oracle.mutable_image()->set_cursor(appliedImage.cursor);
+    oracle.mutable_image()->set_checkpoint(appliedImage.checkpoint);
+    for (auto& receipt : *oracle.mutable_receipts())
+    {
+        receipt.set_applied(true);
+        receipt.set_response(std::string(32 * 1024, 'r'));
+    }
+    constexpr std::size_t boundary = 4 * 1024 * 1024;
+    // Let the actual generated protobuf oracle tune the last
+    // response; this does not duplicate the production wire-size
+    // calculation.
+    for (unsigned attempt = 0; attempt < 8; ++attempt)
+    {
+        const auto size = oracle.ByteSizeLong();
+        if (size == boundary)
+            break;
+        auto* last = oracle.mutable_receipts(127);
+        const auto length = last->response().size();
+        if (size > boundary)
+        {
+            ASSERT_LE(size - boundary, length);
+            last->set_response(
+                std::string(length - (size - boundary), 'r')
+            );
+        }
+        else
+        {
+            ASSERT_LE(
+                length + (boundary - size),
+                limits.maxOperationBytes
+            );
+            last->set_response(
+                std::string(length + (boundary - size), 'r')
+            );
+        }
+    }
+    ASSERT_EQ(oracle.ByteSizeLong(), boundary);
+    ASSERT_EQ(oracle.SerializeAsString().size(), boundary);
+    replies.back().response = oracle.receipts(127).response();
+    const RoomApply
+        exact{key, "source", 1, appliedImage, replies, {}};
+    auto over = exact;
+    over.replies.back().response.push_back('x');
+    auto overOracle = oracle;
+    overOracle.mutable_receipts(127)->mutable_response()->push_back(
+        'x'
+    );
+    ASSERT_EQ(overOracle.SerializeAsString().size(), boundary + 1);
+    const auto rejected = migration->plan(
+        *base,
+        {over,
+         RoomPruneReceipts{key},
+         RoomAccept{key, 0, input("later-invalid")}},
+        100
+    );
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Error::Capacity);
+    EXPECT_EQ(room(), before);
+    EXPECT_EQ(*sibling.planned().find(key), siblingBefore);
+    EXPECT_EQ(store->snapshot(), durable);
+    // Exactly four MiB passes the room gate, but alone cannot fit the
+    // final transaction once its storage key and framing are
+    // included.
+    const auto aggregate = migration->plan(*base, {exact}, 100);
+    ASSERT_FALSE(aggregate);
+    EXPECT_EQ(aggregate.error(), Error::Capacity);
+    commit({exact, RoomPruneReceipts{key}}, 100);
+    EXPECT_EQ(committed->revision(), base->revision() + 1);
+    EXPECT_EQ(room().image, appliedImage);
+    EXPECT_TRUE(room().inbox.empty());
+    EXPECT_TRUE(room().receipts.empty());
+    EXPECT_EQ(*base->find(key), before);
+    EXPECT_EQ(*sibling.planned().find(key), siblingBefore);
+    oracle.clear_receipts();
+    EXPECT_EQ(
+        store->snapshot()->values.at(roomStorageKey()),
+        oracle.SerializeAsString()
+    );
+    const auto saved = room();
+    reopen();
+    EXPECT_EQ(room(), saved);
+    EXPECT_EQ(
+        store->snapshot()->values.at(roomStorageKey()),
+        oracle.SerializeAsString()
+    );
+}
+
+TEST_F(
+    RoomEncodingScratchTest,
+    WireBoundariesMatchBatchedAndSequentialCanonicalDurability
+)
+{
+    close();
+    limits.receiptRetentionNanos = 63;
+    migration = std::make_unique<RoomMigration>(limits, "same-boot");
+    open();
+    const RoomIdentity other{128, 16384};
+    const auto ownerA = std::string(127, 'a');
+    const auto ownerB = std::string(128, 'b');
+    auto imageA = image(), imageB = image();
+    imageA.checksum = 127;
+    imageB.checksum = 128;
+    imageA.checkpoint = std::string(127, 'i');
+    imageB.checkpoint = std::string(128, 'j');
+    commit(
+        {RoomCreate{key, ownerA, imageA},
+         RoomCreate{other, ownerB, imageB}},
+        0
+    );
+    const auto oldA = std::string(127, 'o'),
+               oldB = std::string(128, 'p');
+    commit(
+        {RoomAccept{
+             key,
+             1,
+             {oldA,
+              RoomIngressKind::Input,
+              0,
+              std::string(127, 'x')}},
+         RoomAccept{
+             other,
+             1,
+             {oldB,
+              RoomIngressKind::Input,
+              0,
+              std::string(128, 'y')}}},
+        0
+    );
+    imageA.cursor = imageB.cursor = 1;
+    commit(
+        {RoomApply{
+             key,
+             ownerA,
+             1,
+             imageA,
+             {{1, std::string(127, 'r')}},
+             {}},
+         RoomApply{
+             other,
+             ownerB,
+             1,
+             imageB,
+             {{1, std::string(128, 's')}},
+             {}}},
+        0
+    );
+    // Sparse applied history is legal after pruning. Seed exact
+    // canonical cursors so new inputs cross both uint64 varint
+    // boundaries.
+    std::vector<AtomicJournal::Mutation> seeded;
+    for (const auto id : {key, other})
+    {
+        const auto name = "room-directory/room/" +
+                          std::to_string(id.room) + "/" +
+                          std::to_string(id.incarnation);
+        arena::lobby_state::DirectoryRoom row;
+        ASSERT_TRUE(
+            row.ParseFromString(store->snapshot()->values.at(name))
+        );
+        const auto next = id == key ? 16383U : 127U;
+        row.mutable_image()->set_cursor(next - 1);
+        row.set_next_sequence(next);
+        seeded.push_back({name, row.SerializeAsString()});
+    }
+    ASSERT_TRUE(write(store->snapshot()->revision, std::move(seeded))
+    );
+    reopen();
+    const auto base = committed;
+    const auto before = room();
+    const auto newA = std::string(128, 'q'),
+               newB = std::string(127, 'r');
+    compareBatchAndSequential(
+        {RoomAccept{
+             key,
+             1,
+             {newA,
+              RoomIngressKind::Input,
+              0,
+              std::string(128, 'u')}},
+         RoomAccept{
+             other,
+             1,
+             {newB,
+              RoomIngressKind::Input,
+              0,
+              std::string(127, 'v')}},
+         RoomAccept{
+             key,
+             1,
+             {"tail-a",
+              RoomIngressKind::Input,
+              0,
+              std::string(16383, 'x')}},
+         RoomAccept{
+             other,
+             1,
+             {"tail-b",
+              RoomIngressKind::Input,
+              0,
+              std::string(16384, 'y')}},
+         RoomPrepare{key, 1, 1, std::string(127, 't'), 63},
+         RoomPrepare{other, 1, 1, std::string(128, 'z'), 64},
+         RoomPruneReceipts{key}},
+        1
+    );
+    EXPECT_EQ(*base->find(key), before);
+    EXPECT_EQ(room().receipts.at(oldA).expiresAt, 63);
+    EXPECT_EQ(room().receipts.at(newA).expiresAt, 64);
+    EXPECT_EQ(room().receipts.at(newA).sequence, 16383U);
+    EXPECT_EQ(room().receipts.at("tail-a").sequence, 16384U);
+    const auto* second = committed->find(other);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->receipts.at(newB).sequence, 127U);
+    EXPECT_EQ(second->receipts.at("tail-b").sequence, 128U);
+    ASSERT_TRUE(room().handoff);
+    ASSERT_TRUE(second->handoff);
+    EXPECT_EQ(room().handoff->deadline, 63);
+    EXPECT_EQ(second->handoff->deadline, 64);
+}
