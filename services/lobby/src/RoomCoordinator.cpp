@@ -1021,7 +1021,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                  )](const Authority::Snapshot& snapshot,
                     std::vector<RoomDirectoryCommand>& changes)
             {
-                if (!sameHandoff(
+                // Prune evaluates current receipts at transaction
+                // time; unrelated image progress must not invalidate
+                // this intent.
+                if (!samePrepareBase(
                         snapshot.directory->find(route.identity),
                         route
                     ))

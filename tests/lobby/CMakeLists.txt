@@ -226,6 +226,7 @@ target_link_libraries(arena_lobby_room_coordinator_tests PRIVATE arena_lobby_roo
 target_compile_options(arena_lobby_room_coordinator_tests PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 target_link_options(arena_lobby_room_coordinator_tests PRIVATE
+    -Wl,--wrap=fdatasync
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_lobby_room_coordinator_tests)
 
