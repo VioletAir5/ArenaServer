@@ -1250,13 +1250,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             bytes > job.roomBudget.bytes)
             throw std::bad_alloc();
     }
+    /** @brief Checks whether a candidate can retain immutable Core.
+     * @param[in] allowPendingMaintenance Preserves maintenance debt
+     * for the next tick while admitting a pure control batch.
+     */
     bool canUseRoomOnly(
         const Snapshot& current,
         Clock::time_point now,
-        std::int64_t wall
+        std::int64_t wall,
+        bool allowPendingMaintenance = false
     ) const
     {
-        if (maintenanceRequested != maintenanceCommitted ||
+        if ((!allowPendingMaintenance &&
+             maintenanceRequested != maintenanceCommitted) ||
             !current.m_domain || !current.core.distributedRooms ||
             !current.core.rooms.actors.empty() ||
             !current.core.rooms.matches.empty() ||
@@ -2856,7 +2862,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                           canUseRoomOnly(
                                               *source,
                                               frozen.now,
-                                              frozen.wall
+                                              frozen.wall,
+                                              !tick && !jobs.empty()
                                           );
             const bool ingressBatch = !jobs.empty() &&
                                       std::all_of(
