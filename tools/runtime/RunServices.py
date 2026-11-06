@@ -5,6 +5,7 @@ No database, migration, account, credential, or runtime manifest is generated.
 Only the supervisor lifecycle is written to stdout; child output stays private.
 """
 import argparse
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import errno
@@ -29,6 +30,8 @@ TOKENS = ("ARENA_STORAGE_AUTH_TOKEN", "ARENA_STORAGE_LOBBY_TOKEN",
 MAX_HEALTH_HEADER = 4096
 MAX_HEALTH_BODY = 16384
 MAX_PATH = 4096
+RESTART_LIMIT = 5
+RESTART_WINDOW_SECONDS = 60.0
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
                 "ARENA_MAX_CONNECTIONS_PER_IP": 65536,
@@ -176,7 +179,7 @@ def arguments(argv=None):
     parser.add_argument("--kill-timeout", type=float, default=2.0,
                         help="per-child post-SIGKILL join budget, at most five seconds")
     parser.add_argument("--restart-attempts", default="3",
-                        help="lifetime restart budget per role after stack readiness, 0..10")
+                        help="lifetime restart budget per role after stack readiness, 0..1000")
     parser.add_argument("--restart-backoff-base", type=float, default=.1)
     parser.add_argument("--restart-backoff-max", type=float, default=2.0,
                         help="full-jitter exponential backoff ceiling, at most 30 seconds")
@@ -223,7 +226,7 @@ def configuration(args, environment):
         value = getattr(args, name)
         if not math.isfinite(value) or not .05 <= value <= maximum:
             raise ConfigurationError("invalid " + name)
-    attempts = bounded_int(args.restart_attempts, 10, "restart attempts", minimum=0)
+    attempts = bounded_int(args.restart_attempts, 1000, "restart attempts", minimum=0)
     if not math.isfinite(args.restart_backoff_base) or \
             not math.isfinite(args.restart_backoff_max) or \
             not .01 <= args.restart_backoff_base <= 5 or \
@@ -531,6 +534,21 @@ class RoleState:
             self.probe = None
 
 
+class RestartBudget:
+    """Single-owner rolling admission history, bounded to five restart attempts."""
+    def __init__(self):
+        self.admissions = deque()
+
+    def admit(self, now):
+        """Consume one slot or return its next monotonic deadline; (now-60, now]."""
+        while self.admissions and now >= self.admissions[0] + RESTART_WINDOW_SECONDS:
+            self.admissions.popleft()
+        if len(self.admissions) >= RESTART_LIMIT:
+            return self.admissions[0] + RESTART_WINDOW_SECONDS
+        self.admissions.append(now)
+        return None
+
+
 class Supervisor:
     """One owner supervises independent role budgets, probes, signals, and joins."""
     def __init__(self, settings):
@@ -546,13 +564,15 @@ class Supervisor:
         self.events = None
         self.stdout_open = True
         self.jitter = random.SystemRandom()
+        self.restart_budget = RestartBudget()
         self.run_id = str(os.getpid()) + "-" + str(time.time_ns())
 
     def emit(self, event, **fields):
         if fields.get("role") in self.roles:
             spec = self.roles[fields["role"]].spec
             fields.update(service=spec.service, node_id=spec.node_id)
-        row = json.dumps(dict(component="supervisor", event=event, **fields),
+        row = json.dumps(dict(component="supervisor", event=event,
+                              monotonic_seconds=time.monotonic(), **fields),
                          separators=(",", ":"), allow_nan=False)
         if self.events is not None:
             self.events.write(row + "\n")
@@ -666,14 +686,29 @@ class Supervisor:
                               pid=role.child.process.pid, exit_code=code)
                     self.schedule_restart(role, now)
             if role.phase == "backoff" and now >= role.due:
+                # All roles, including Storage, share this gate. Count before
+                # spawn so failed opens/execs also consume a restart attempt.
+                admitted_at = time.monotonic()
+                deferred_until = self.restart_budget.admit(admitted_at)
+                if deferred_until is not None:
+                    role.due = deferred_until
+                    self.emit("restart_budget_deferred", role=role.spec.role,
+                              attempt=role.attempts + 1, window_used=RESTART_LIMIT,
+                              window_limit=RESTART_LIMIT, window_seconds=RESTART_WINDOW_SECONDS,
+                              retry_at_monotonic_seconds=deferred_until,
+                              retry_after_ms=round((deferred_until - admitted_at) * 1000, 3))
+                    continue
                 role.attempts += 1
+                self.emit("restart_budget_admitted", role=role.spec.role, attempt=role.attempts,
+                          window_used=len(self.restart_budget.admissions),
+                          window_limit=RESTART_LIMIT, window_seconds=RESTART_WINDOW_SECONDS)
                 try:
                     self.spawn(role.spec, role.attempts)
                 except OSError:
                     self.emit("restart_spawn_failed", role=role.spec.role, attempt=role.attempts)
-                    self.schedule_restart(role, now)
+                    self.schedule_restart(role, time.monotonic())
                     continue
-                role.phase, role.deadline = "starting", now + self.settings.startup_timeout
+                role.phase, role.deadline = "starting", time.monotonic() + self.settings.startup_timeout
                 role.next_probe = now
             if role.phase == "starting":
                 if now >= role.deadline:
