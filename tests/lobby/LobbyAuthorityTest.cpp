@@ -4627,3 +4627,254 @@ TEST_F(
     EXPECT_EQ(gate->calls.load(), 2);
     (*next)();
 }
+
+namespace
+{
+class MetadataRoomIndexTest : public LobbyAuthorityTest
+{
+protected:
+    /** @brief Expands one real managed allocation into canonical WAL
+     * values. */
+    RoomIdentity seedThousand()
+    {
+        constexpr std::uint64_t count = 1000;
+        config.rooms.maxRooms = config.registry.maxRooms = count;
+        config.registry.maxPlayers = count * 2;
+        config.directoryLimits.maxRooms = count;
+        open();
+        const auto first = match();
+        const auto saved = authority->snapshot();
+        auto core = saved->core;
+        auto meta = saved->meta;
+        const auto original = core.registry.rooms.front();
+        const auto entries = core.registry.entries;
+        const auto originalMeta = meta;
+        close();
+        AtomicJournal journal(context.get_executor(), config.journal);
+        arena::lobby_state::DirectoryRoom originalRoom;
+        const auto key = [](RoomIdentity id)
+        {
+            return "room-directory/room/" + std::to_string(id.room) +
+                   "/" + std::to_string(id.incarnation);
+        };
+        if (!originalRoom.ParseFromString(
+                journal.snapshot()->values.at(key(first))
+            ))
+            throw std::runtime_error(
+                "real managed seed record missing"
+            );
+        std::vector<AtomicJournal::Mutation> mutations;
+        RoomIdentity last = first;
+        for (std::uint64_t index = 1; index < count; ++index)
+        {
+            auto allocation = original;
+            allocation.managed->matchId += index;
+            allocation.roomId = RoomId{
+                (std::uint64_t{1} << 63) |
+                allocation.managed->matchId};
+            allocation.managed->roomId = allocation.roomId;
+            for (std::size_t member = 0; member < 2; ++member)
+            {
+                const auto offset = 2 * index;
+                auto entry = entries[member];
+                entry.snapshot.playerId = PlayerId{
+                    entry.snapshot.playerId.value() + offset};
+                entry.snapshot.sessionId = arena::domain::SessionId{
+                    entry.snapshot.sessionId.value() + offset};
+                entry.snapshot.epoch += offset;
+                entry.snapshot.connectionId += offset;
+                entry.snapshot.roomId = allocation.roomId;
+                entry.binding.playerId = entry.snapshot.playerId;
+                entry.binding.epoch = entry.snapshot.epoch;
+                entry.binding.connectionId = entry.snapshot
+                                                 .connectionId;
+                core.registry.entries.push_back(entry);
+                allocation.players[member] = entry.snapshot.playerId;
+                auto& cohort = allocation.managed->members[member];
+                cohort.playerId = entry.snapshot.playerId;
+                cohort.sessionId = entry.snapshot.sessionId;
+                auto* transport = meta.add_transports();
+                *transport = originalMeta.transports(
+                    static_cast<int>(member)
+                );
+                transport->set_player_id(
+                    entry.snapshot.playerId.value()
+                );
+                transport->set_epoch(entry.snapshot.epoch);
+                transport->set_handle(entry.snapshot.connectionId);
+                transport->set_connection_id(
+                    transport->connection_id() + offset
+                );
+            }
+            core.registry.rooms.push_back(allocation);
+            const auto& a = allocation.managed->members[0];
+            const auto& b = allocation.managed->members[1];
+            const service::room::RuntimeAllocation cohort{
+                allocation.managed->matchId,
+                {{{a.playerId, a.sessionId, a.roomEpoch},
+                  {b.playerId, b.sessionId, b.roomEpoch}}},
+                {a.initialMmr, b.initialMmr}};
+            last = {
+                allocation.roomId.value(),
+                first.incarnation + index};
+            const auto image = service::room::RoomRuntime::create(
+                allocation.roomId,
+                last.incarnation,
+                workerPolicy(),
+                cohort,
+                static_cast<std::uint64_t>(wall.load()) * 1000
+            );
+            if (!image)
+                throw std::runtime_error(
+                    "managed expansion image invalid"
+                );
+            const auto value = workerImage(*image, 0);
+            auto record = originalRoom;
+            record.set_room_id(last.room);
+            record.set_incarnation(last.incarnation);
+            auto* encoded = record.mutable_image();
+            encoded->set_tick(value.tick);
+            encoded->set_checksum(value.checksum);
+            encoded->set_cursor(value.cursor);
+            encoded->set_checkpoint(value.checkpoint);
+            encoded->set_logical_tick(value.logicalTick);
+            mutations.push_back(
+                {key(last), record.SerializeAsString()}
+            );
+        }
+        const auto offset = 2 * (count - 1);
+        core.registry.epochWatermark += offset;
+        core.registry.sessionWatermark += offset;
+        meta.set_reserved_epoch(meta.reserved_epoch() + offset);
+        meta.set_transport_high_water(
+            meta.transport_high_water() + offset
+        );
+        meta.set_incarnation_high_water(last.incarnation);
+        core.rooms.incarnationHighWater = last.incarnation;
+        if (!OnlineRegistry::validateCheckpoint(
+                core.registry,
+                config.registry
+            ))
+            throw std::runtime_error(
+                "expanded registry violates recovery contract"
+            );
+        const auto encoded = encodeCoreCheckpoint(core);
+        if (!encoded)
+            throw std::runtime_error("expanded core encoding failed");
+        mutations.push_back({"authority/core", *encoded});
+        mutations.push_back(
+            {"authority/meta", meta.SerializeAsString()}
+        );
+        std::optional<AtomicJournal::Result> result;
+        if (!journal.commit(
+                journal.snapshot()->revision,
+                std::move(mutations),
+                [&](auto value) { result.emplace(value); }
+            ) ||
+            !until([&] { return result.has_value(); }) || !*result)
+            throw std::runtime_error("expanded seed WAL ACK missing");
+        journal.stop();
+        if (!until([&] { return journal.stats().closed; }))
+            throw std::runtime_error("expanded seed WAL did not close"
+            );
+        open();
+        return last;
+    }
+};
+} // namespace
+
+TEST_F(
+    MetadataRoomIndexTest,
+    ThousandManagedAllocationsWaitForSyncAndRecover
+)
+{
+    const auto last = seedThousand();
+    const auto before = authority->snapshot();
+    ASSERT_EQ(before->roomImages.size(), 1000U);
+    ASSERT_EQ(before->core.registry.rooms.size(), 1000U);
+    ASSERT_EQ(before->meta.transports_size(), 2000);
+    {
+        std::lock_guard lock(syncMutex);
+        releaseSync = false;
+        syncHeld = false;
+        holdNextSync = true;
+    }
+    auto pending = submit([](auto&, auto capture) { capture(pong()); }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(pending.result->has_value());
+    unblockSync();
+    const auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(committed->committed->revision, before->revision + 1);
+    const auto core = encodeCoreCheckpoint(committed->committed->core
+    );
+    const auto metadata = committed->committed->meta
+                              .SerializeAsString();
+    const auto image = committed->committed->directory->find(last)
+                           ->image;
+    close();
+    open();
+    EXPECT_EQ(
+        encodeCoreCheckpoint(authority->snapshot()->core),
+        core
+    );
+    EXPECT_EQ(
+        authority->snapshot()->meta.SerializeAsString(),
+        metadata
+    );
+    ASSERT_EQ(authority->snapshot()->roomImages.size(), 1000U);
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(last)->image,
+        image
+    );
+}
+
+TEST_F(
+    MetadataRoomIndexTest, LastAllocationAndTransportErrorsPreserveWal
+)
+{
+    const auto last = seedThousand();
+    const auto before = authority->snapshot();
+    const auto original = bytes(directory / "authority.wal");
+    const auto matchId = before->core.registry.rooms.back()
+                             .managed->matchId;
+    auto missing = submit(
+        [last, matchId](auto& work, auto capture)
+        {
+            if (!work.online->finishMatch(RoomId{last.room}, matchId))
+                throw std::runtime_error(
+                    "last real allocation was not removed"
+                );
+            capture(pong());
+        }
+    );
+    const auto absent = await(missing);
+    ASSERT_FALSE(absent);
+    EXPECT_EQ(absent.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(bytes(directory / "authority.wal"), original);
+    auto wrong = submit(
+        [](auto& work, auto capture)
+        {
+            auto* transport = work.meta.mutable_transports(
+                work.meta.transports_size() - 1
+            );
+            // Keep the field itself valid while breaking its registry
+            // association.
+            transport->set_epoch(transport->epoch() - 1);
+            capture(pong());
+        }
+    );
+    const auto invalid = await(wrong);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(bytes(directory / "authority.wal"), original);
+    close();
+    open();
+    EXPECT_EQ(authority->snapshot()->revision, before->revision);
+    EXPECT_EQ(authority->snapshot()->roomImages.size(), 1000U);
+    EXPECT_EQ(bytes(directory / "authority.wal"), original);
+}

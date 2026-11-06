@@ -137,6 +137,11 @@ bool validMetadata(
     std::map<std::uint64_t, const RegistryEntryCheckpoint*> entries;
     for (const auto& entry : saved.core.registry.entries)
         entries.emplace(entry.snapshot.playerId.value(), &entry);
+    std::map<std::uint64_t, const RegistryRoomCheckpoint*>
+        allocations;
+    for (const auto& room : saved.core.registry.rooms)
+        // Keep the first match even for malformed duplicate room IDs.
+        allocations.try_emplace(room.roomId.value(), &room);
     if (saved.core.distributedRooms &&
         (!saved.core.rooms.actors.empty() ||
          !saved.core.rooms.matches.empty() ||
@@ -153,19 +158,19 @@ bool validMetadata(
     {
         if (!matchIds.insert(match.allocation.matchId).second)
             return false;
-        const auto allocation = std::find_if(
-            saved.core.registry.rooms.begin(),
-            saved.core.registry.rooms.end(),
-            [&](const auto& room)
-            { return room.roomId == match.allocation.roomId; }
+        const auto found = allocations.find(
+            match.allocation.roomId.value()
         );
+        const auto* allocation = found == allocations.end()
+                                     ? nullptr
+                                     : found->second;
         if (match.phase == RoomPhase::Finished)
         {
-            if (allocation != saved.core.registry.rooms.end())
+            if (allocation != nullptr)
                 return false;
         }
         else if (
-            allocation == saved.core.registry.rooms.end() ||
+            allocation == nullptr ||
             !allocation->managed ||
             allocation->managed->matchId !=
                 match.allocation.matchId ||
@@ -202,21 +207,18 @@ bool validMetadata(
         const auto& managed = *image->managed;
         if (!matchIds.insert(managed.allocation.matchId).second)
             return false;
-        const auto allocation = std::find_if(
-            saved.core.registry.rooms.begin(),
-            saved.core.registry.rooms.end(),
-            [&](const auto& room)
-            { return room.roomId.value() == id.room; }
-        );
+        const auto found = allocations.find(id.room);
+        const auto* allocation = found == allocations.end()
+                                     ? nullptr
+                                     : found->second;
         if (managed.phase == service::room::RuntimePhase::Finished)
         {
-            if (allocation != saved.core.registry.rooms.end())
+            if (allocation != nullptr)
                 return false;
         }
         else
         {
-            if (allocation == saved.core.registry.rooms.end() ||
-                !allocation->managed ||
+            if (allocation == nullptr || !allocation->managed ||
                 allocation->managed->matchId !=
                     managed.allocation.matchId)
                 return false;
@@ -273,14 +275,11 @@ bool validMetadata(
                     (idCeiling | pending.match_id()) ||
                 !matchIds.insert(pending.match_id()).second)
                 return false;
-            const auto allocation = std::find_if(
-                saved.core.registry.rooms.begin(),
-                saved.core.registry.rooms.end(),
-                [&](const auto& room)
-                { return room.roomId.value() == pending.room_id(); }
-            );
-            if (allocation == saved.core.registry.rooms.end() ||
-                !allocation->managed ||
+            const auto found = allocations.find(pending.room_id());
+            const auto* allocation = found == allocations.end()
+                                         ? nullptr
+                                         : found->second;
+            if (allocation == nullptr || !allocation->managed ||
                 allocation->managed->matchId != pending.match_id())
                 return false;
             const auto pins = std::count_if(
