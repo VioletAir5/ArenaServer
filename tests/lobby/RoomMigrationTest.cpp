@@ -2128,3 +2128,260 @@ TEST_F(
     EXPECT_FALSE(newTouched.owner_before(publishedTouched));
     EXPECT_FALSE(publishedTouched.owner_before(newTouched));
 }
+
+class RoomEncodingScratchTest : public RoomMigrationTest
+{
+protected:
+    void compareBatchAndSequential(
+        const std::vector<RoomDirectoryCommand>& commands,
+        std::int64_t now
+    )
+    {
+        const auto initial = store->snapshot();
+        const auto batchStart = initial->revision;
+        auto candidate = plan(commands, now);
+        const bool batchWrites = !candidate.mutations().empty();
+        std::uint64_t ack = candidate.expectedRevision();
+        if (batchWrites)
+        {
+            const auto written = write(ack, candidate.mutations());
+            ASSERT_TRUE(written);
+            ack = *written;
+        }
+        const auto published = migration->publish(
+            std::move(candidate),
+            *store,
+            ack
+        );
+        ASSERT_TRUE(published);
+        committed = *published;
+        const auto batchDirectory = committed;
+        const auto batchDurable = store->snapshot();
+        EXPECT_EQ(
+            batchDurable->revision,
+            batchStart + (batchWrites ? 1U : 0U)
+        );
+        reopen();
+        EXPECT_EQ(store->snapshot()->values, batchDurable->values);
+        for (const auto id : batchDirectory->ids())
+            EXPECT_EQ(
+                *committed->find(id),
+                *batchDirectory->find(id)
+            );
+
+        close();
+        struct RestoreDirectory
+        {
+            std::filesystem::path& current;
+            std::filesystem::path original;
+            ~RestoreDirectory()
+            {
+                current = original;
+            }
+        } restore{config.directory, config.directory};
+        config.directory /= "sequential";
+        std::filesystem::create_directories(config.directory);
+        open();
+        // Seed complete durable values without requiring the
+        // aggregate initial state to fit one four-MiB WAL
+        // transaction.
+        for (const auto& [name, value] : initial->values)
+            ASSERT_TRUE(
+                write(store->snapshot()->revision, {{name, value}})
+            );
+        reopen();
+        EXPECT_EQ(store->snapshot()->values, initial->values);
+        const auto sequentialStart = store->snapshot()->revision;
+        std::uint64_t sequentialWrites = 0;
+        for (const auto& command : commands)
+        {
+            const auto before = store->snapshot()->revision;
+            commit({command}, now);
+            const auto after = store->snapshot()->revision;
+            EXPECT_TRUE(after == before || after == before + 1);
+            sequentialWrites += after - before;
+        }
+        EXPECT_EQ(
+            store->snapshot()->revision,
+            sequentialStart + sequentialWrites
+        );
+        // DirectoryMeta contains version/boot, not a transaction
+        // revision. Compare complete stored bytes; journal revision
+        // counts are above.
+        EXPECT_EQ(store->snapshot()->values, batchDurable->values);
+        for (const auto id : batchDirectory->ids())
+            EXPECT_EQ(
+                *committed->find(id),
+                *batchDirectory->find(id)
+            );
+        reopen();
+        EXPECT_EQ(store->snapshot()->values, batchDurable->values);
+        for (const auto id : batchDirectory->ids())
+            EXPECT_EQ(
+                *committed->find(id),
+                *batchDirectory->find(id)
+            );
+    }
+};
+
+TEST_F(
+    RoomEncodingScratchTest,
+    CrossRoomCapacityHighWaterKeepsCanonicalBytesAndClearsOptionalFields
+)
+{
+    close();
+    limits.maxInbox = 512;
+    migration = std::make_unique<RoomMigration>(limits, "same-boot");
+    open();
+    const std::vector<RoomIdentity> largeRooms{
+        key,
+        RoomIdentity{8, 20},
+        RoomIdentity{9, 21}};
+    const RoomIdentity small{10, 22}, empty{11, 23};
+    std::vector<RoomDirectoryCommand> creates;
+    for (std::size_t n = 0; n < largeRooms.size(); ++n)
+    {
+        auto value = image();
+        value.checkpoint = std::string((n + 1) * 1024, 'i');
+        creates.emplace_back(RoomCreate{
+            largeRooms[n],
+            std::string(n + 1, 's'),
+            std::move(value)});
+    }
+    auto tiny = image();
+    tiny.checkpoint = "z";
+    creates.emplace_back(RoomCreate{small, "s", tiny});
+    creates.emplace_back(RoomCreate{empty, "e", tiny});
+    commit(std::move(creates));
+    for (std::size_t roomIndex = 0; roomIndex < largeRooms.size();
+         ++roomIndex)
+    {
+        std::vector<RoomAppliedReply> replies;
+        for (unsigned block = 0; block < 3; ++block)
+        {
+            std::vector<RoomDirectoryCommand> accepts;
+            for (unsigned n = block * 100; n < (block + 1) * 100; ++n)
+            {
+                const auto id = "receipt/" + std::to_string(1000 + n);
+                accepts.emplace_back(
+                    RoomAccept{largeRooms[roomIndex], 1, input(id)}
+                );
+                replies.push_back(
+                    {n + 1,
+                     n / 100 == roomIndex
+                         ? std::string(28 * 1024, 'r')
+                         : std::string{}}
+                );
+            }
+            commit(std::move(accepts));
+        }
+        auto value = image(0, 300);
+        value.checkpoint = std::string((roomIndex + 1) * 1024, 'i');
+        commit({RoomApply{
+            largeRooms[roomIndex],
+            std::string(roomIndex + 1, 's'),
+            1,
+            std::move(value),
+            std::move(replies),
+            {}}});
+    }
+    commit({RoomPrepare{key, 1, 1, std::string(80, 't'), 1000}});
+    const auto base = committed;
+    const auto original = *base->find(key);
+    auto sibling = plan({RoomPruneReceipts{key}}, 2);
+    const auto siblingOriginal = *sibling.planned().find(key);
+    const auto smallInput = RoomOperation{
+        "pending",
+        RoomIngressKind::Input,
+        0,
+        "x"};
+    // Distinct rows retain their response capacities after Clear.
+    // These three valid records put large responses at disjoint
+    // receipt indices; no-op encoding must not grow the retained
+    // scratch without a bound.
+    compareBatchAndSequential(
+        {RoomPruneReceipts{largeRooms[0]},
+         RoomPruneReceipts{largeRooms[1]},
+         RoomPruneReceipts{largeRooms[2]},
+         RoomAccept{small, 1, smallInput},
+         RoomPruneReceipts{empty}},
+        2
+    );
+    EXPECT_EQ(*base->find(key), original);
+    EXPECT_EQ(*sibling.planned().find(key), siblingOriginal);
+    const auto durable = store->snapshot();
+    const auto stored = [&](RoomIdentity id) -> const std::string&
+    {
+        return durable->values.at(
+            "room-directory/room/" + std::to_string(id.room) + "/" +
+            std::to_string(id.incarnation)
+        );
+    };
+    arena::lobby_state::DirectoryRoom first, second, pending, vacant;
+    ASSERT_TRUE(first.ParseFromString(stored(largeRooms[0])));
+    ASSERT_TRUE(second.ParseFromString(stored(largeRooms[1])));
+    ASSERT_TRUE(pending.ParseFromString(stored(small)));
+    ASSERT_TRUE(vacant.ParseFromString(stored(empty)));
+    EXPECT_TRUE(first.has_handoff());
+    EXPECT_FALSE(second.has_handoff());
+    EXPECT_FALSE(pending.has_handoff());
+    ASSERT_EQ(pending.receipts_size(), 1);
+    EXPECT_FALSE(pending.receipts(0).applied());
+    EXPECT_TRUE(pending.receipts(0).response().empty());
+    EXPECT_EQ(pending.inbox_size(), 1);
+    EXPECT_FALSE(vacant.has_handoff());
+    EXPECT_EQ(vacant.receipts_size(), 0);
+    EXPECT_EQ(vacant.inbox_size(), 0);
+    EXPECT_EQ(vacant.image().checkpoint(), "z");
+}
+
+TEST_F(
+    RoomEncodingScratchTest,
+    ShrinkingReceiptsImagesAndResponsesMatchSequentialDurability
+)
+{
+    close();
+    limits.receiptRetentionNanos = 10;
+    migration = std::make_unique<RoomMigration>(limits, "same-boot");
+    open();
+    create();
+    std::vector<RoomDirectoryCommand> accepts;
+    std::vector<RoomAppliedReply> replies;
+    for (unsigned n = 1; n <= 16; ++n)
+    {
+        auto operation = input("old/" + std::to_string(n));
+        operation.payload = std::string(1024, 'p');
+        accepts.emplace_back(RoomAccept{key, 1, std::move(operation)}
+        );
+        replies.push_back({n, std::string(2048, 'r')});
+    }
+    commit(std::move(accepts));
+    auto large = image(0, 16);
+    large.checkpoint = std::string(48 * 1024, 'i');
+    commit(
+        {RoomApply{key, "source", 1, large, std::move(replies), {}}}
+    );
+    const auto base = committed;
+    const auto original = room();
+    auto sibling = plan({RoomAccept{key, 1, input("sibling")}}, 2);
+    const auto siblingOriginal = *sibling.planned().find(key);
+    auto tiny = image(0, 17);
+    tiny.checkpoint = "z";
+    compareBatchAndSequential(
+        {RoomPruneReceipts{key},
+         RoomAccept{key, 1, input("new")},
+         RoomApply{key, "source", 1, tiny, {{17, {}}}, {}},
+         RoomAccept{key, 1, input("tail")}},
+        100
+    );
+    EXPECT_EQ(*base->find(key), original);
+    EXPECT_EQ(*sibling.planned().find(key), siblingOriginal);
+    EXPECT_EQ(room().image, tiny);
+    ASSERT_EQ(room().receipts.size(), 2U);
+    EXPECT_TRUE(room().receipts.at("new").applied);
+    EXPECT_TRUE(room().receipts.at("new").response.empty());
+    EXPECT_FALSE(room().receipts.at("tail").applied);
+    EXPECT_TRUE(room().receipts.at("tail").response.empty());
+    ASSERT_EQ(room().inbox.size(), 1U);
+    EXPECT_EQ(room().inbox.front().operation.id, "tail");
+}

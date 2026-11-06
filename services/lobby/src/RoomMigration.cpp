@@ -170,9 +170,10 @@ std::string operationFingerprint(const RoomOperation& operation)
         throw std::runtime_error("operation fingerprint unavailable");
     return hash;
 }
-std::string encodeRoom(const RoomRouteRecord& room)
+std::string
+encodeRoom(const RoomRouteRecord& room, wire::DirectoryRoom& out)
 {
-    wire::DirectoryRoom out;
+    out.Clear();
     out.set_version(2);
     out.set_room_id(room.identity.room);
     out.set_incarnation(room.identity.incarnation);
@@ -216,6 +217,11 @@ std::string encodeRoom(const RoomRouteRecord& room)
         row->set_frozen_fingerprint(h.frozenFingerprint);
     }
     return out.SerializeAsString();
+}
+std::string encodeRoom(const RoomRouteRecord& room)
+{
+    wire::DirectoryRoom out;
+    return encodeRoom(room, out);
 }
 bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
 {
@@ -826,6 +832,7 @@ RoomMigration::plan(
         // The base and other candidates keep their immutable records.
         std::map<RoomIdentity, std::shared_ptr<RoomRouteRecord>>
             mutableRooms;
+        wire::DirectoryRoom encodingScratch;
         // Detach at most once, only after a real archive mutation
         // passes all gates.
         std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
@@ -1504,9 +1511,17 @@ RoomMigration::plan(
                 return std::unexpected(outcome.error());
             if (!room || !validRoom(*room, m_limits))
                 return std::unexpected(Error::Invalid);
-            const auto bytes = encodeRoom(*room);
+            const auto bytes = encodeRoom(*room, encodingScratch);
             if (bytes.size() > wireLimit)
                 return std::unexpected(Error::Capacity);
+            // Clear retains repeated-message/string capacities. Bound
+            // that retained high-water state across different rooms
+            // and receipt orderings, after the original wire gate.
+            if (encodingScratch.SpaceUsedLong() > 2 * wireLimit)
+            {
+                wire::DirectoryRoom empty;
+                encodingScratch.Swap(&empty);
+            }
             const auto old = base.m_durable->values.find(roomKey(id));
             if (old == base.m_durable->values.end() ||
                 old->second != bytes)
