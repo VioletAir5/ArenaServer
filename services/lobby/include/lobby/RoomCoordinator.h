@@ -75,6 +75,12 @@ public:
         /// Pending physical Authority write/completion owned by this
         /// scheduler.
         std::size_t walInflight{0};
+        /// Data Actions waiting for selection; excludes the submitted
+        /// batch.
+        std::size_t queuedDataActions{0};
+        /// Control/Admin Actions waiting for selection; excludes the
+        /// submitted batch.
+        std::size_t queuedControlActions{0};
         /// Qualified current process instances, never inferred from
         /// endpoints.
         std::size_t healthyWorkers{0};

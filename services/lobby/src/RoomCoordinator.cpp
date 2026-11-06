@@ -698,9 +698,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                        snapshot->core.rooms.actors.empty() &&
                        authority.stats().ready;
         counts.stopped = counts.stopping && !timerPending &&
-                         !writing && actions.empty() &&
-                         running.empty() && !transports &&
-                         !counts.migrations && !wakePosted.load();
+                         !writing && dataActions.empty() &&
+                         controlActions.empty() && running.empty() &&
+                         !transports && !counts.migrations &&
+                         !wakePosted.load();
     }
     void done(RoomIdentity id, bool success = false)
     {
@@ -796,6 +797,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             }
         }
     }
+    /** @brief Publishes only queued Actions, before completion can
+     * reenter. */
+    void refreshQueuedActions()
+    {
+        std::lock_guard lock(mutex);
+        counts.queuedDataActions = dataActions.size();
+        counts.queuedControlActions = controlActions.size();
+    }
     void enqueue(std::shared_ptr<Action> action)
     {
         auto completion = std::move(action->complete);
@@ -813,12 +822,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             action->complete(false, arena::rpc::UNAVAILABLE);
             return;
         }
-        if (actions.size() >= 2 * config.maxInflight)
+        // The restored token owns its original lane, including an old
+        // worker generation. Unindexed migration callers use Control.
+        const auto* job = running.find(currentJob);
+        const bool data = job && job->lane == Lane::Data;
+        auto& actions = data ? dataActions : controlActions;
+        const auto limit = data ? 2 * config.maxInflight
+                                : config.maxInflight;
+        if (actions.size() >= limit)
         {
             action->complete(false, arena::rpc::OVERLOADED);
             return;
         }
         actions.push_back(std::move(action));
+        refreshQueuedActions();
     }
     static std::size_t
     applyBudget(const RoomRouteRecord& before, const RoomApply& apply)
@@ -861,8 +878,19 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
      * Authority WAL. */
     void flush()
     {
-        if (writing || actions.empty())
+        if (writing ||
+            (dataActions.empty() && controlActions.empty()))
             return;
+        auto* selected = nextActionLane == Lane::Data
+                             ? &dataActions
+                             : &controlActions;
+        if (selected->empty())
+            selected = selected == &dataActions ? &controlActions
+                                                : &dataActions;
+        auto& actions = *selected;
+        const auto following = selected == &dataActions
+                                   ? Lane::Control
+                                   : Lane::Data;
         auto batch = std::make_shared<
             std::vector<std::shared_ptr<Action>>>();
         std::size_t cost = 0;
@@ -886,6 +914,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             rooms.insert(actions.front()->room);
             auto item = std::move(actions.front());
             actions.pop_front();
+            nextActionLane = following;
+            refreshQueuedActions();
             cost += item->cost;
             if (roomOnly)
             {
@@ -899,6 +929,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         {
             auto item = std::move(actions.front());
             actions.pop_front();
+            nextActionLane = following;
+            refreshQueuedActions();
             item->complete(false, arena::rpc::OVERLOADED);
             return;
         }
@@ -2467,12 +2499,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         {
             if (stopping.load())
             {
-                while (!actions.empty())
-                {
-                    auto action = std::move(actions.front());
-                    actions.pop_front();
-                    action->complete(false, arena::rpc::UNAVAILABLE);
-                }
+                for (auto* actions : {&dataActions, &controlActions})
+                    while (!actions->empty())
+                    {
+                        auto action = std::move(actions->front());
+                        actions->pop_front();
+                        refreshQueuedActions();
+                        action->complete(
+                            false,
+                            arena::rpc::UNAVAILABLE
+                        );
+                    }
                 refresh();
                 return;
             }
@@ -2520,7 +2557,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
     std::optional<RoomIdentity> routeAfter;
-    std::deque<std::shared_ptr<Action>> actions;
+    /// Pending Data publications retain at most the existing 2I Data
+    /// loans.
+    std::deque<std::shared_ptr<Action>> dataActions;
+    /// Control and independently admitted Admin work share I queued
+    /// slots.
+    std::deque<std::shared_ptr<Action>> controlActions;
+    /// A consumed batch yields its next choice to the other nonempty
+    /// lane.
+    Lane nextActionLane{Lane::Data};
     std::map<HintKey, Hint> hints;
     std::set<HintKey> pendingHints;
     std::optional<std::uint64_t> hintControlRevision;
