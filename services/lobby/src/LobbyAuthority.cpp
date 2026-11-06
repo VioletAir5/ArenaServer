@@ -2900,7 +2900,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         job->deadline,
                         cancelled
                     );
-                    if (outcome.needsFull || !outcome.reply)
+                    if (outcome.needsFull)
                     {
                         // No external callback ran. Replay only these
                         // closed intents through the original full
@@ -2908,6 +2908,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         ingressOnly = false;
                         break;
                     }
+                    // A proven post-authorization business rejection
+                    // is still a durable result of this metadata
+                    // candidate.
                     ingressOutcomes.push_back(std::move(outcome));
                 }
                 if (!ingressOnly)

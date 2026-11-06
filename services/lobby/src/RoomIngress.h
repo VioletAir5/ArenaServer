@@ -22,8 +22,9 @@ struct RoomIngressOutcome
     /// Numeric accepted operation, absent when no RoomAccept was
     /// staged.
     std::optional<Authority::RoomIngressReceipt> receipt;
-    /// The speculative batch must be discarded and rebuilt with full
-    /// models.
+    /// Domain hazards or an unconfirmed authorizer require full
+    /// replay; proven later business errors may retain the metadata
+    /// draft.
     bool needsFull{false};
 };
 /** @brief Finds the exact gateway/connection transport without
@@ -59,10 +60,11 @@ RoomIngressOutcome processRoomIngress(
     Authority::Clock::time_point deadline,
     bool cancelled
 );
-/** @brief Plans an eligible immutable-Core batch and requests full
- * fallback on error. Authority must first prove global maintenance
- * and expiry effects absent. Metadata and commands are private drafts
- * discarded together on fallback. */
+/** @brief Retains proven post-authorization business errors in
+ * eligible drafts. Earlier rejection or domain hazards require full
+ * replay. Authority must first prove global maintenance and expiry
+ * effects absent. Metadata and commands are private drafts discarded
+ * together on fallback. */
 RoomIngressOutcome planRoomIngress(
     const Authority::RoomIngress& ingress,
     const Authority::Snapshot& source,

@@ -344,7 +344,7 @@ RoomIngressOutcome planRoomIngress(
     // Authority has proved global maintenance/expiry effects absent.
     // Recheck exact caller and room members without constructing
     // mutable registry leases.
-    bool needsFull = false;
+    bool needsFull = false, authorizationConfirmed = false;
     auto result = interpret(
         ingress,
         source,
@@ -401,10 +401,15 @@ RoomIngressOutcome planRoomIngress(
                         return std::unexpected(OnlineError::NotCurrent
                         );
                     }
+            authorizationConfirmed = true;
             return found->snapshot;
         }
     );
-    result.needsFull = needsFull || !result.reply;
+    // Under Authority's global proof, errors after exact
+    // authorization retain the lease setter and the same metadata WAL
+    // boundary. Earlier rejection, cancellation and authorizer
+    // failure still replay in full.
+    result.needsFull = needsFull || !authorizationConfirmed;
     return result;
 }
 } // namespace service::lobby::detail
