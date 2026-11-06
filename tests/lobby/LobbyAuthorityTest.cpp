@@ -4878,3 +4878,557 @@ TEST_F(
     EXPECT_EQ(authority->snapshot()->roomImages.size(), 1000U);
     EXPECT_EQ(bytes(directory / "authority.wal"), original);
 }
+
+class TypedRoomIngressTest : public LobbyAuthorityTest
+{
+protected:
+    using IngressResult = std::
+        expected<Authority::IngressCommit, Authority::Error>;
+    struct PendingIngress
+    {
+        std::shared_ptr<std::optional<IngressResult>> result;
+        Authority::Cancellation cancel;
+    };
+    RoomIdentity match()
+    {
+        const auto id = LobbyAuthorityTest::match();
+        call(
+            [](auto& work, auto capture)
+            {
+                for (auto& transport :
+                     *work.meta.mutable_transports())
+                    transport.set_lease_deadline_nanos(
+                        std::chrono::duration_cast<
+                            std::chrono::nanoseconds>(
+                            work.now.time_since_epoch() + 1s
+                        )
+                            .count()
+                    );
+                capture(pong());
+            }
+        );
+        return id;
+    }
+    Authority::RoomIngress
+    ingress(RoomIdentity id, std::uint64_t player = 7)
+    {
+        Authority::RoomIngress value;
+        value.kind = Authority::RoomIngress::Kind::Ready;
+        value.actorIncarnation = id.incarnation;
+        value.ready = true;
+        value.transportLease = 30s;
+        const auto snapshot = authority->snapshot();
+        for (const auto& transport : snapshot->meta.transports())
+            if (transport.player_id() == player)
+            {
+                value.gatewayInstance = transport.gateway_instance();
+                value.externalConnection = transport.connection_id();
+                value.player = player;
+                value.sessionEpoch = transport.epoch();
+            }
+        for (const auto& entry : snapshot->core.registry.entries)
+            if (entry.snapshot.playerId.value() == player)
+                value.membershipEpoch = entry.snapshot.roomEpoch;
+        return value;
+    }
+    PendingIngress enqueue(
+        Authority::RoomIngress value,
+        std::shared_ptr<const std::atomic<int>> external = {}
+    )
+    {
+        PendingIngress pending{
+            std::make_shared<std::optional<IngressResult>>(),
+            {}};
+        auto accepted = authority->submitIngress(
+            std::move(value),
+            Authority::Clock::now() + 3s,
+            [result = pending.result](IngressResult value)
+            { result->emplace(std::move(value)); },
+            std::move(external)
+        );
+        if (!accepted)
+            throw std::runtime_error(
+                "typed ingress fixture admission failed"
+            );
+        pending.cancel = std::move(*accepted);
+        return pending;
+    }
+    IngressResult awaitIngress(PendingIngress& pending)
+    {
+        if (!until([&] { return pending.result->has_value(); }))
+            throw std::runtime_error(
+                "typed ingress completion missing"
+            );
+        return std::move(**pending.result);
+    }
+    std::int64_t lease(
+        const Authority::Snapshot& snapshot, std::uint64_t player = 7
+    )
+    {
+        for (const auto& transport : snapshot.meta.transports())
+            if (transport.player_id() == player)
+                return transport.lease_deadline_nanos();
+        throw std::runtime_error("typed ingress transport missing");
+    }
+};
+
+TEST_F(
+    TypedRoomIngressTest,
+    ReceiptAndLeaseWaitForPhysicalWalDespiteCancelAndStop
+)
+{
+    open();
+    const auto id = match();
+    const auto before = authority->snapshot();
+    const auto originalLease = lease(*before);
+    const auto originalNext = before->directory->find(id)
+                                  ->nextSequence;
+    holdWal();
+    auto pending = enqueue(ingress(id));
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(lease(*authority->snapshot()), originalLease);
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(id)->nextSequence,
+        originalNext
+    );
+    pending.cancel();
+    authority->stop();
+    EXPECT_FALSE(authority->stats().stopped);
+    unblockSync();
+    auto committed = awaitIngress(pending);
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(committed->commit.reply);
+    ASSERT_TRUE(committed->receipt);
+    EXPECT_EQ(committed->receipt->room, id);
+    const auto durable = committed->commit.committed;
+    EXPECT_GT(lease(*durable), originalLease);
+    const auto* route = durable->directory->find(id);
+    ASSERT_TRUE(route);
+    EXPECT_TRUE(route->receipts.contains(
+        std::to_string(committed->receipt->sequence)
+    ));
+    EXPECT_EQ(lease(*before), originalLease);
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_TRUE(authority->stats().journal.closed);
+    EXPECT_EQ(authority->stats().pending, 0u);
+    const auto revision = durable->revision;
+    close();
+    open();
+    EXPECT_EQ(authority->snapshot()->revision, revision);
+    EXPECT_EQ(lease(*authority->snapshot()), lease(*durable));
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(id)->nextSequence,
+        route->nextSequence
+    );
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    OnePulseMaintainsFirstBatchThenSharesOnlyImmutableCore
+)
+{
+    config.directoryLimits.maxCommands = 4;
+    open();
+    const auto id = match();
+    auto before = authority->snapshot();
+    const auto oldCore = encodeCoreCheckpoint(before->core).value();
+    const auto oldMeta = before->meta.SerializeAsString();
+    milliseconds += 1;
+    auto warmA = enqueue(ingress(id, 7));
+    auto warmB = enqueue(ingress(id, 8));
+    auto input = ingress(id);
+    input.kind = Authority::RoomIngress::Kind::Input;
+    input.sequence = 1;
+    input.dx = 1;
+    auto first = enqueue(input);
+    auto second = enqueue(input);
+    authority->requestTick();
+    auto maintained = awaitIngress(warmA);
+    auto sameMaintenance = awaitIngress(warmB);
+    auto a = awaitIngress(first), b = awaitIngress(second);
+    ASSERT_TRUE(maintained);
+    ASSERT_TRUE(sameMaintenance);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(a->receipt);
+    ASSERT_TRUE(b->receipt);
+    EXPECT_EQ(
+        maintained->commit.committed,
+        sameMaintenance->commit.committed
+    );
+    EXPECT_NE(&maintained->commit.committed->core, &before->core);
+    ASSERT_TRUE(maintained->commit.committed->core.queue.lastNow);
+    EXPECT_EQ(
+        *maintained->commit.committed->core.queue.lastNow,
+        config.now()
+    );
+    EXPECT_EQ(
+        &a->commit.committed->core,
+        &maintained->commit.committed->core
+    );
+    EXPECT_EQ(a->commit.committed, b->commit.committed);
+    EXPECT_NE(
+        &a->commit.committed->meta,
+        &maintained->commit.committed->meta
+    );
+    EXPECT_EQ(b->receipt->sequence, a->receipt->sequence + 1);
+    EXPECT_EQ(encodeCoreCheckpoint(before->core).value(), oldCore);
+    EXPECT_EQ(before->meta.SerializeAsString(), oldMeta);
+    const auto latest = b->commit.committed;
+    const auto latestCore = encodeCoreCheckpoint(latest->core)
+                                .value();
+    const auto latestMeta = latest->meta.SerializeAsString();
+    for (const auto sequence :
+         {a->receipt->sequence, b->receipt->sequence})
+    {
+        const auto& inbox = latest->directory->find(id)->inbox;
+        const auto found = std::find_if(
+            inbox.begin(),
+            inbox.end(),
+            [&](const auto& entry)
+            { return entry.sequence == sequence; }
+        );
+        ASSERT_NE(found, inbox.end());
+        const auto command = service::room::wire::decodeCommand(
+            found->operation.payload
+        );
+        ASSERT_TRUE(command);
+        EXPECT_EQ(command->sequence, 1u);
+    }
+    std::weak_ptr<const Authority::Snapshot>
+        obsolete = maintained->commit.committed;
+    maintained = std::unexpected(Authority::Error::Cancelled);
+    sameMaintenance = std::unexpected(Authority::Error::Cancelled);
+    warmA.result->reset();
+    warmB.result->reset();
+    before.reset();
+    EXPECT_TRUE(obsolete.expired());
+    login(9);
+    const auto changed = authority->snapshot();
+    EXPECT_NE(&changed->core, &latest->core);
+    EXPECT_EQ(changed->core.registry.entries.size(), 3u);
+    EXPECT_EQ(latest->core.registry.entries.size(), 2u);
+    EXPECT_EQ(encodeCoreCheckpoint(latest->core).value(), latestCore);
+    EXPECT_EQ(latest->meta.SerializeAsString(), latestMeta);
+    EXPECT_TRUE(latest->directory->find(id)->receipts.contains(
+        std::to_string(b->receipt->sequence)
+    ));
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    SameRoomBatchRetainsDistinctOrderedReceiptsForDuplicateInput
+)
+{
+    config.directoryLimits.maxInbox = 4;
+    open();
+    const auto id = match();
+    ready(id);
+    auto value = ingress(id);
+    value.kind = Authority::RoomIngress::Kind::Input;
+    value.sequence = 1;
+    value.dx = 1;
+    auto first = enqueue(value);
+    auto duplicate = enqueue(value);
+    value.sequence = 2;
+    auto second = enqueue(value);
+    value.sequence = 3;
+    auto noCutoffSpace = enqueue(value);
+    authority->requestTick();
+    auto a = awaitIngress(first),
+         duplicateResult = awaitIngress(duplicate),
+         b = awaitIngress(second);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(duplicateResult);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(a->receipt);
+    ASSERT_TRUE(duplicateResult->receipt);
+    ASSERT_TRUE(b->receipt);
+    EXPECT_EQ(
+        duplicateResult->receipt->sequence,
+        a->receipt->sequence + 1
+    );
+    EXPECT_EQ(b->receipt->sequence, a->receipt->sequence + 2);
+    auto capacity = awaitIngress(noCutoffSpace);
+    ASSERT_TRUE(capacity);
+    ASSERT_FALSE(capacity->commit.reply);
+    EXPECT_EQ(
+        capacity->commit.reply.error(),
+        arena::protocol::ERR_UNAVAILABLE
+    );
+    EXPECT_FALSE(capacity->receipt);
+    const auto snapshot = authority->snapshot();
+    const auto* route = snapshot->directory->find(id);
+    ASSERT_TRUE(route);
+    for (const auto sequence :
+         {a->receipt->sequence,
+          duplicateResult->receipt->sequence,
+          b->receipt->sequence})
+    {
+        const auto found = std::find_if(
+            route->inbox.begin(),
+            route->inbox.end(),
+            [&](const auto& entry)
+            { return entry.sequence == sequence; }
+        );
+        ASSERT_NE(found, route->inbox.end());
+        const auto command = service::room::wire::decodeCommand(
+            found->operation.payload
+        );
+        ASSERT_TRUE(command);
+        EXPECT_EQ(
+            command->sequence,
+            sequence == b->receipt->sequence ? 2u : 1u
+        );
+    }
+    EXPECT_LE(route->inbox.size(), config.directoryLimits.maxInbox);
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    InvalidPayloadRenewsLeaseButWrongEpochDoesNot
+)
+{
+    open();
+    const auto id = match();
+    const auto before = authority->snapshot();
+    auto invalid = ingress(id);
+    invalid.kind = Authority::RoomIngress::Kind::Input;
+    invalid.sequence = 1;
+    invalid.dx = 2;
+    auto first = enqueue(invalid);
+    authority->requestTick();
+    auto result = awaitIngress(first);
+    ASSERT_TRUE(result);
+    ASSERT_FALSE(result->commit.reply);
+    EXPECT_EQ(
+        result->commit.reply.error(),
+        arena::protocol::ERR_INVALID_REQUEST
+    );
+    EXPECT_FALSE(result->receipt);
+    EXPECT_GT(lease(*result->commit.committed), lease(*before));
+    const auto renewed = lease(*result->commit.committed);
+    auto wrongEpoch = ingress(id);
+    ++wrongEpoch.sessionEpoch;
+    wrongEpoch.transportLease = 30s;
+    auto second = enqueue(wrongEpoch);
+    authority->requestTick();
+    auto denied = awaitIngress(second);
+    ASSERT_TRUE(denied);
+    ASSERT_FALSE(denied->commit.reply);
+    EXPECT_EQ(
+        denied->commit.reply.error(),
+        arena::protocol::ERR_UNAUTHENTICATED
+    );
+    EXPECT_FALSE(denied->receipt);
+    EXPECT_EQ(lease(*denied->commit.committed), renewed);
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    QueuedCancellationAndExternalTimeoutDoNotRenewLease
+)
+{
+    open();
+    const auto id = match();
+    const auto before = authority->snapshot();
+    auto cancelled = enqueue(ingress(id));
+    cancelled.cancel();
+    auto token = std::make_shared<std::atomic<int>>(1);
+    auto timedOut = enqueue(ingress(id), token);
+    PendingIngress expired{
+        std::make_shared<std::optional<IngressResult>>(),
+        {}};
+    const auto accepted = authority->submitIngress(
+        ingress(id),
+        Authority::Clock::now() - 1ns,
+        [result = expired.result](IngressResult value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(accepted);
+    authority->requestTick();
+    const auto a = awaitIngress(cancelled),
+               b = awaitIngress(timedOut);
+    ASSERT_FALSE(a);
+    EXPECT_EQ(a.error(), Authority::Error::Cancelled);
+    ASSERT_TRUE(b);
+    ASSERT_FALSE(b->commit.reply);
+    EXPECT_EQ(b->commit.reply.error(), arena::protocol::ERR_TIMEOUT);
+    EXPECT_FALSE(b->receipt);
+    EXPECT_EQ(lease(*b->commit.committed), lease(*before));
+    const auto deadline = awaitIngress(expired);
+    ASSERT_FALSE(deadline);
+    EXPECT_EQ(deadline.error(), Authority::Error::Cancelled);
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    ExpiredTransportCanRenewBeforeFullMaintenancePrunesIt
+)
+{
+    open();
+    const auto id = match();
+    call(
+        [](auto& work, auto capture)
+        {
+            for (auto& transport : *work.meta.mutable_transports())
+                transport.set_lease_deadline_nanos(
+                    std::chrono::duration_cast<
+                        std::chrono::nanoseconds>(
+                        work.now.time_since_epoch()
+                    )
+                        .count() +
+                    1'000'000
+                );
+            capture(pong());
+        }
+    );
+    milliseconds += 2;
+    const auto before = authority->snapshot();
+    auto pending = enqueue(ingress(id));
+    authority->requestTick();
+    auto result = awaitIngress(pending);
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->commit.reply);
+    ASSERT_TRUE(result->receipt);
+    EXPECT_GT(lease(*result->commit.committed), lease(*before));
+    EXPECT_NE(&result->commit.committed->core, &before->core);
+    EXPECT_EQ(
+        result->commit.committed->core.registry.entries.front()
+            .snapshot.presence,
+        Presence::Online
+    );
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    AdmissionRemainsBoundedAndStoppedQueueDoesNotPublish
+)
+{
+    config.maxRoomPending = 2;
+    open();
+    const auto id = match();
+    const auto before = authority->snapshot();
+    const auto originalStats = authority->stats();
+    unsigned invalidCallbacks = 0;
+    for (const auto duration :
+         {-1ms, 99ms, 30001ms, std::chrono::milliseconds::max()})
+    {
+        auto invalid = ingress(id);
+        invalid.transportLease = duration;
+        const auto refused = authority->submitIngress(
+            std::move(invalid),
+            Authority::Clock::now() + 3s,
+            [&](IngressResult) { ++invalidCallbacks; }
+        );
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error(), Authority::Error::InvalidState);
+    }
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(authority->stats().pending, originalStats.pending);
+    EXPECT_EQ(authority->stats().rejected, originalStats.rejected);
+    EXPECT_EQ(invalidCallbacks, 0u);
+    auto first = enqueue(ingress(id));
+    auto second = enqueue(ingress(id, 8));
+    unsigned rejectedCallbacks = 0;
+    auto rejected = authority->submitIngress(
+        ingress(id),
+        Authority::Clock::now() + 3s,
+        [&](IngressResult) { ++rejectedCallbacks; }
+    );
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Authority::Error::Capacity);
+    EXPECT_LE(authority->stats().pending, 2u);
+    authority->stop();
+    auto a = awaitIngress(first), b = awaitIngress(second);
+    ASSERT_FALSE(a);
+    ASSERT_FALSE(b);
+    EXPECT_EQ(a.error(), Authority::Error::Cancelled);
+    EXPECT_EQ(b.error(), Authority::Error::Cancelled);
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(rejectedCallbacks, 0u);
+    EXPECT_EQ(authority->stats().pending, 0u);
+    EXPECT_TRUE(authority->stats().journal.closed);
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    FailedFastBatchDiscardsItsSuccessfulPrefixBeforeFullReplay
+)
+{
+    config.directoryLimits.maxCommands = 4;
+    open();
+    const auto id = match();
+    milliseconds += 1;
+    auto warmA = enqueue(ingress(id, 7));
+    auto warmB = enqueue(ingress(id, 8));
+    auto valid = ingress(id, 7);
+    valid.kind = Authority::RoomIngress::Kind::Input;
+    valid.sequence = 1;
+    valid.dx = 1;
+    valid.transportLease = 25s;
+    auto invalid = ingress(id, 8);
+    invalid.kind = Authority::RoomIngress::Kind::Input;
+    invalid.sequence = 1;
+    invalid.dx = 2;
+    invalid.transportLease = 20s;
+    auto good = enqueue(valid), bad = enqueue(invalid);
+    authority->requestTick();
+    const auto maintained = awaitIngress(warmA),
+               peer = awaitIngress(warmB);
+    const auto accepted = awaitIngress(good),
+               rejected = awaitIngress(bad);
+    ASSERT_TRUE(maintained);
+    ASSERT_TRUE(peer);
+    ASSERT_TRUE(accepted);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(accepted->commit.reply);
+    ASSERT_TRUE(accepted->receipt);
+    ASSERT_FALSE(rejected->commit.reply);
+    EXPECT_EQ(
+        rejected->commit.reply.error(),
+        arena::protocol::ERR_INVALID_REQUEST
+    );
+    EXPECT_FALSE(rejected->receipt);
+    const auto first = maintained->commit.committed;
+    const auto after = accepted->commit.committed;
+    ASSERT_EQ(peer->commit.committed, first);
+    ASSERT_EQ(rejected->commit.committed, after);
+    EXPECT_NE(&after->core, &first->core);
+    EXPECT_EQ(after->revision, first->revision + 1);
+    const auto* original = first->directory->find(id);
+    const auto* route = after->directory->find(id);
+    ASSERT_TRUE(original);
+    ASSERT_TRUE(route);
+    EXPECT_EQ(route->nextSequence, original->nextSequence + 1);
+    EXPECT_EQ(route->receipts.size(), original->receipts.size() + 1);
+    const auto sequence = accepted->receipt->sequence;
+    EXPECT_EQ(sequence, original->nextSequence);
+    EXPECT_EQ(
+        std::count_if(
+            route->inbox.begin(),
+            route->inbox.end(),
+            [&](const auto& entry)
+            { return entry.sequence == sequence; }
+        ),
+        1
+    );
+    const auto deadline = [&](auto duration)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   config.now().time_since_epoch() + duration
+        )
+            .count();
+    };
+    EXPECT_EQ(lease(*after, 7), deadline(25s));
+    EXPECT_EQ(lease(*after, 8), deadline(20s));
+    EXPECT_EQ(lease(*first, 7), deadline(30s));
+    EXPECT_EQ(lease(*first, 8), deadline(30s));
+    EXPECT_EQ(original->nextSequence, sequence);
+    EXPECT_FALSE(original->receipts.contains(std::to_string(sequence))
+    );
+}

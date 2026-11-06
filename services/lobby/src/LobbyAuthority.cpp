@@ -26,6 +26,7 @@
 #include <google/protobuf/unknown_field_set.h>
 #include <spdlog/spdlog.h>
 
+#include "RoomIngress.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
 #include "room/RoomWire.h"
@@ -922,24 +923,38 @@ void logRoomPublications(
 }
 } // namespace
 
+/** @brief Shares validated Core values without retaining a previous
+ * domain. */
+struct LobbyAuthority::Snapshot::CoreBacking
+{
+    /// Full validated registry, queue and passive legacy values.
+    CoreCheckpoint core;
+    /// Exact canonical encoding sealed before publication.
+    std::string encodedCore;
+};
+/** @brief Owns one metadata generation and an immutable Core leaf. */
 struct LobbyAuthority::Snapshot::DomainBacking
 {
-    CoreCheckpoint core;
+    /// Flat immutable leaf; never retains an earlier Snapshot or
+    /// domain.
+    std::shared_ptr<const CoreBacking> core;
+    /// This generation's independent transport and receipt metadata.
     arena::lobby_meta::Metadata meta;
-    std::string encodedCore, encodedMeta;
+    /// Exact metadata bytes sealed before journal admission.
+    std::string encodedMeta;
 };
 LobbyAuthority::Snapshot::Snapshot(
     std::shared_ptr<const DomainBacking> domain
 )
     : m_domain(std::move(domain))
-    , core(m_domain->core)
+    , core(m_domain->core->core)
     , meta(m_domain->meta)
 {
 }
 LobbyAuthority::Snapshot::Snapshot(const Snapshot& other)
     : m_domain(other.m_domain)
     , revision(other.revision)
-    , core(m_domain->core)
+    , core(m_domain->core->core)
     , meta(m_domain->meta)
     , directory(other.directory)
     , roomImages(other.roomImages)
@@ -948,7 +963,7 @@ LobbyAuthority::Snapshot::Snapshot(const Snapshot& other)
 LobbyAuthority::Snapshot::Snapshot(Snapshot&& other) noexcept
     : m_domain(other.m_domain)
     , revision(other.revision)
-    , core(m_domain->core)
+    , core(m_domain->core->core)
     , meta(m_domain->meta)
     , directory(std::move(other.directory))
     , roomImages(std::move(other.roomImages))
@@ -1066,6 +1081,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::uint64_t roomSequence{0};
         RoomBuilder roomBuilder;
         RoomBudget roomBudget;
+        /// Closed ingress owns no arbitrary business mutator.
+        std::optional<RoomIngress> ingress;
+        IngressCompletion ingressComplete;
+        /// Candidate-only selector; delivered only with its physical
+        /// ACK.
+        std::optional<RoomIngressReceipt> ingressReceipt;
+        /// A safe alias retains the caller's cancellation storage.
+        std::shared_ptr<const std::atomic<int>> externalCancellation;
     };
     struct ScheduledAdmission
     {
@@ -1087,6 +1110,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         // before admission.
         std::shared_ptr<Snapshot::DomainBacking> domain;
         std::shared_ptr<Snapshot> snapshot;
+        /// Full freeze alone owns this mutable leaf until encode
+        /// seals it.
+        std::shared_ptr<Snapshot::CoreBacking> core;
     };
     static std::shared_ptr<Snapshot>
     makeSnapshot(std::shared_ptr<const Snapshot::DomainBacking> domain
@@ -1271,7 +1297,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         const std::shared_ptr<const Snapshot>& source,
         const std::vector<RoomDirectoryCommand>& changes,
         Clock::time_point now,
-        std::optional<RoomMigration::Candidate>& directoryCandidate
+        std::optional<RoomMigration::Candidate>& directoryCandidate,
+        std::shared_ptr<const Snapshot::DomainBacking> domain = {}
     )
     {
         auto planned = migration.plan(
@@ -1283,7 +1310,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             throw std::invalid_argument(
                 "room-only directory candidate rejected"
             );
-        auto result = makeSnapshot(source->m_domain);
+        auto result = makeSnapshot(
+            domain ? std::move(domain) : source->m_domain
+        );
         result->revision = source->revision + 1;
         result->directory = source->directory;
         result->roomImages = projectImages(
@@ -1471,7 +1500,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     {
         try
         {
-            job->complete(std::move(result));
+            if (job->ingress)
+            {
+                if (result)
+                    job->ingressComplete(IngressCommit{
+                        std::move(*result),
+                        job->ingressReceipt});
+                else
+                    job->ingressComplete(std::unexpected(result.error(
+                    )));
+            }
+            else
+                job->complete(std::move(result));
         }
         catch (...)
         {
@@ -2212,11 +2252,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         const Snapshot* previous = nullptr
     )
     {
+        auto core = std::make_shared<Snapshot::CoreBacking>();
         auto domain = std::make_shared<Snapshot::DomainBacking>();
+        domain->core = core;
         auto result = makeSnapshot(domain);
         result->revision = revision;
-        domain->core.registry = std::move(registry);
-        domain->core.queue = candidate.queue->checkpoint();
+        core->core.registry = std::move(registry);
+        core->core.queue = candidate.queue->checkpoint();
         candidate.legacyRooms
             .incarnationHighWater = candidate.meta
                                         .incarnation_high_water();
@@ -2225,9 +2267,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             throw std::invalid_argument(
                 "invalid remaining legacy values"
             );
-        domain->core.rooms = candidate.legacyRooms;
-        domain->core.distributedRooms = domain->core.rooms.actors
-                                            .empty();
+        core->core.rooms = candidate.legacyRooms;
+        core->core.distributedRooms = core->core.rooms.actors.empty();
         const auto baseDirectory = candidate.base
                                        ? candidate.base->directory
                                        : initialDirectory;
@@ -2254,8 +2295,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     if (image->managed->phase !=
                             service::room::RuntimePhase::Finished ||
                         std::any_of(
-                            domain->core.registry.rooms.begin(),
-                            domain->core.registry.rooms.end(),
+                            core->core.registry.rooms.begin(),
+                            core->core.registry.rooms.end(),
                             [&](const auto& room)
                             { return room.roomId.value() == id.room; }
                         ))
@@ -2265,8 +2306,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         );
                 }
                 else if (std::any_of(
-                             domain->core.registry.entries.begin(),
-                             domain->core.registry.entries.end(),
+                             core->core.registry.entries.begin(),
+                             core->core.registry.entries.end(),
                              [&](const auto& entry)
                              {
                                  return entry.snapshot.roomId &&
@@ -2284,7 +2325,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
         }
         normalizeLegacy(candidate.legacyRooms);
-        domain->core.rooms = candidate.legacyRooms;
+        core->core.rooms = candidate.legacyRooms;
         result
             ->directory = baseDirectory; // Bound to the actual synced
                                          // directory after ACK.
@@ -2387,8 +2428,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             for (const auto& actor : previous->core.rooms.actors)
                 if (std::none_of(
-                        domain->core.rooms.actors.begin(),
-                        domain->core.rooms.actors.end(),
+                        core->core.rooms.actors.begin(),
+                        core->core.rooms.actors.end(),
                         [&](const auto& retained)
                         { return retained.roomId == actor.roomId; }
                     ) &&
@@ -2419,15 +2460,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     old.incarnation_high_water() ||
                 domain->meta.ticket_last() < old.ticket_last() ||
                 domain->meta.ticket_next() < old.ticket_next() ||
-                domain->core.registry.epochWatermark <
+                core->core.registry.epochWatermark <
                     previous->core.registry.epochWatermark ||
-                domain->core.registry.sessionWatermark <
+                core->core.registry.sessionWatermark <
                     previous->core.registry.sessionWatermark ||
-                domain->core.queue.lastTicketId <
+                core->core.queue.lastTicketId <
                     previous->core.queue.lastTicketId ||
-                domain->core.queue.lastDurableId <
+                core->core.queue.lastDurableId <
                     previous->core.queue.lastDurableId ||
-                domain->core.rooms.incarnationHighWater <
+                core->core.rooms.incarnationHighWater <
                     previous->core.rooms.incarnationHighWater)
                 throw std::invalid_argument(
                     "authority watermarks cannot decrease"
@@ -2501,8 +2542,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         delivery.retention_deadline_nanos() >
                             nanos(candidate.now) ||
                         std::any_of(
-                            domain->core.rooms.matches.begin(),
-                            domain->core.rooms.matches.end(),
+                            core->core.rooms.matches.begin(),
+                            core->core.rooms.matches.end(),
                             [&](const auto& match) {
                                 return match.allocation.matchId ==
                                        delivery.match_id();
@@ -2546,7 +2587,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
         }
         validateFrozen(*result, candidate);
-        return {std::move(domain), std::move(result)};
+        return {
+            std::move(domain),
+            std::move(result),
+            std::move(core)};
     }
     std::vector<AtomicJournal::Mutation>
     encode(FrozenSnapshot& frozen, WorkingState* candidate)
@@ -2557,7 +2601,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (!core || !next.meta.SerializeToString(&metadata) ||
             metadata.size() > authorityCodecMaxBytes)
             throw std::invalid_argument("authority encoding failed");
-        frozen.domain->encodedCore = *core;
+        frozen.core->encodedCore = *core;
         frozen.domain->encodedMeta = metadata;
         std::vector<AtomicJournal::Mutation> mutations;
         const auto& changes = candidate->m_aux->directoryCandidate
@@ -2569,8 +2613,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         );
         mutations
             .insert(mutations.end(), changes.begin(), changes.end());
-        frozen.domain.reset(
-        ); // No mutable backing survives admission.
+        frozen.domain.reset();
+        frozen.core.reset(); // No mutable backing survives admission.
         return mutations;
     }
 
@@ -2800,21 +2844,81 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 throw std::invalid_argument(
                     "invalid authority wall clock"
                 );
-            const bool roomOnly = std::all_of(
-                                      jobs.begin(),
-                                      jobs.end(),
-                                      [](const auto& job) {
-                                          return bool(job->roomBuilder
+            const bool roomBuildersOnly = std::all_of(
+                                              jobs.begin(),
+                                              jobs.end(),
+                                              [](const auto& job) {
+                                                  return bool(
+                                                      job->roomBuilder
+                                                  );
+                                              }
+                                          ) &&
+                                          canUseRoomOnly(
+                                              *source,
+                                              frozen.now,
+                                              frozen.wall
                                           );
-                                      }
-                                  ) &&
-                                  canUseRoomOnly(
-                                      *source,
-                                      frozen.now,
-                                      frozen.wall
-                                  );
-            std::unique_ptr<WorkingState> candidate;
+            const bool ingressBatch = !jobs.empty() &&
+                                      std::all_of(
+                                          jobs.begin(),
+                                          jobs.end(),
+                                          [](const auto& job) {
+                                              return bool(job->ingress
+                                              );
+                                          }
+                                      );
+            bool ingressOnly = ingressBatch && canUseRoomOnly(
+                                                   *source,
+                                                   frozen.now,
+                                                   frozen.wall
+                                               );
+            std::shared_ptr<Snapshot::DomainBacking> ingressDomain;
+            std::vector<detail::RoomIngressOutcome> ingressOutcomes;
             std::vector<RoomDirectoryCommand> roomChanges;
+            if (ingressOnly)
+            {
+                ingressDomain = std::make_shared<
+                    Snapshot::DomainBacking>();
+                ingressDomain->core = source->m_domain->core;
+                ingressDomain->meta = source->meta;
+                ingressOutcomes.reserve(jobs.size());
+                for (const auto& job : jobs)
+                {
+                    const bool
+                        cancelled = job->externalCancellation &&
+                                    job->externalCancellation->load(
+                                        std::memory_order_acquire
+                                    );
+                    auto outcome = detail::planRoomIngress(
+                        *job->ingress,
+                        *source,
+                        ingressDomain->meta,
+                        roomChanges,
+                        frozen.now,
+                        frozen.wall,
+                        config.directoryLimits,
+                        job->deadline,
+                        cancelled
+                    );
+                    if (outcome.needsFull || !outcome.reply)
+                    {
+                        // No external callback ran. Replay only these
+                        // closed intents through the original full
+                        // interpreter.
+                        ingressOnly = false;
+                        break;
+                    }
+                    ingressOutcomes.push_back(std::move(outcome));
+                }
+                if (!ingressOnly)
+                {
+                    ingressOutcomes.clear();
+                    roomChanges.clear();
+                    ingressDomain.reset();
+                }
+            }
+            const bool roomOnly = roomBuildersOnly || ingressOnly;
+            std::unique_ptr<WorkingState> candidate;
             if (!roomOnly)
                 candidate = working(source, &frozen);
             auto& changes = roomOnly ? roomChanges
@@ -2826,7 +2930,35 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 const auto& job = jobs[index];
                 auto slot = std::make_shared<CaptureSlot>();
                 slots.push_back(slot);
-                if (job->roomBuilder)
+                job->ingressReceipt.reset();
+                if (ingressOnly)
+                {
+                    auto& outcome = ingressOutcomes[index];
+                    job->ingressReceipt = std::move(outcome.receipt);
+                    slot->reply.emplace(std::move(outcome.reply));
+                }
+                else if (job->ingress)
+                {
+                    const bool
+                        cancelled = job->externalCancellation &&
+                                    job->externalCancellation->load(
+                                        std::memory_order_acquire
+                                    );
+                    auto outcome = detail::processRoomIngress(
+                        *job->ingress,
+                        *candidate,
+                        config.directoryLimits,
+                        job->deadline,
+                        cancelled
+                    );
+                    if (outcome.needsFull)
+                        throw std::invalid_argument(
+                            "full ingress interpreter deferred"
+                        );
+                    job->ingressReceipt = std::move(outcome.receipt);
+                    slot->reply.emplace(std::move(outcome.reply));
+                }
+                else if (job->roomBuilder)
                 {
                     auto delta = job->roomBuilder(
                         *source,
@@ -2909,7 +3041,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 appendRoomCutoffs(
                     source,
                     registry,
-                    roomOnly ? source->meta : candidate->meta,
+                    ingressOnly
+                        ? ingressDomain->meta
+                        : (roomOnly ? source->meta : candidate->meta),
                     frozen.now,
                     frozen.wall,
                     changes,
@@ -2949,13 +3083,30 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     source,
                     changes,
                     frozen.now,
-                    roomDirectoryCandidate
+                    roomDirectoryCandidate,
+                    ingressDomain
                 );
                 mutations = roomDirectoryCandidate->mutations();
+                if (ingressOnly)
+                {
+                    if (!ingressDomain->meta.SerializeToString(
+                            &ingressDomain->encodedMeta
+                        ) ||
+                        ingressDomain->encodedMeta.size() >
+                            authorityCodecMaxBytes)
+                        throw std::invalid_argument(
+                            "ingress metadata encoding failed"
+                        );
+                    mutations.push_back(
+                        {std::string(metadataKey),
+                         ingressDomain->encodedMeta}
+                    );
+                    ingressDomain.reset();
+                }
                 if (mutations.empty())
                     mutations.push_back(
                         {std::string(coreKey),
-                         source->m_domain->encodedCore}
+                         source->m_domain->core->encodedCore}
                     );
             }
             else
@@ -3632,7 +3783,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     "incomplete authority checkpoint"
                 );
             auto decoded = decodeCoreCheckpoint(core->second);
+            auto
+                coreBacking = std::make_shared<Snapshot::CoreBacking>(
+                );
             auto domain = std::make_shared<Snapshot::DomainBacking>();
+            domain->core = coreBacking;
             auto snapshot = makeSnapshot(domain);
             snapshot->revision = durable->revision;
             if (!decoded ||
@@ -3640,8 +3795,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 throw std::invalid_argument(
                     "authority decoding failed"
                 );
-            domain->core = std::move(*decoded);
-            domain->encodedCore = core->second;
+            coreBacking->core = std::move(*decoded);
+            coreBacking->encodedCore = core->second;
+            coreBacking.reset();
             domain->encodedMeta = metadata->second;
             snapshot->directory = *directory;
             snapshot->roomImages = projectImages(
@@ -3948,6 +4104,68 @@ try
             --state->counts.pending;
             if (atTick)
                 --state->counts.roomPending;
+            return std::unexpected(Error::Capacity);
+        }
+    }
+    return cancel;
+}
+catch (const std::bad_alloc&)
+{
+    return std::unexpected(Error::Capacity);
+}
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::submitIngress(
+    RoomIngress ingress,
+    Clock::time_point deadline,
+    IngressCompletion completion,
+    std::shared_ptr<const std::atomic<int>> externalCancellation
+)
+try
+{
+    if (!completion || ingress.gatewayInstance.size() > 128 ||
+        ingress.transportLease < std::chrono::milliseconds(100) ||
+        ingress.transportLease > std::chrono::seconds(30) ||
+        (ingress.kind != RoomIngress::Kind::Input &&
+         ingress.kind != RoomIngress::Kind::Ready))
+        return std::unexpected(Error::InvalidState);
+    // Do not retain spare capacity supplied by a direct API caller.
+    ingress.gatewayInstance = std::string(ingress.gatewayInstance);
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    auto job = std::make_shared<State::Job>();
+    job->deadline = deadline;
+    job->cancelled = cancelled;
+    job->atTick = true;
+    job->ingress = std::move(ingress);
+    job->ingressComplete = std::move(completion);
+    job->externalCancellation = std::move(externalCancellation);
+    Cancellation cancel = [cancelled]
+    { cancelled->store(true, std::memory_order_release); };
+    const auto state = m_state;
+    {
+        std::lock_guard lock(state->mutex);
+        if (!state->counts.ready || state->stopping.load())
+            return std::unexpected(Error::Unavailable);
+        if (state->counts.roomPending >= state->config.maxRoomPending)
+        {
+            ++state->counts.rejected;
+            return std::unexpected(Error::Capacity);
+        }
+        if (state->lastRoomSequence == UINT64_MAX)
+            return std::unexpected(Error::Capacity);
+        job->roomSequence = state->lastRoomSequence + 1;
+        state->roomJobs.push_back(job);
+        state->lastRoomSequence = job->roomSequence;
+        ++state->counts.pending;
+        ++state->counts.roomPending;
+        try
+        {
+            state->scheduleLocked();
+        }
+        catch (...)
+        {
+            state->roomJobs.pop_back();
+            --state->counts.pending;
+            --state->counts.roomPending;
             return std::unexpected(Error::Capacity);
         }
     }

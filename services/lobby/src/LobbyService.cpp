@@ -20,6 +20,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "RoomIngress.h"
 #include "lobby/Protocol.h"
 #include "lobby/RoomCoordinator.h"
 #include "room/RoomQuery.h"
@@ -40,6 +41,9 @@ using Envelope = wire::Envelope;
 using Capture = LobbyAuthority::Capture;
 using Work = LobbyAuthority::WorkingState;
 using Snapshot = LobbyAuthority::Snapshot;
+using detail::acceptRoomCommand;
+using detail::roomRoute;
+using detail::transport;
 
 /** @brief Gives static endpoints a nonzero identity and discovery
  * probes their captured version. */
@@ -123,18 +127,6 @@ rpc::Status authorityError(LobbyAuthority::Error error)
         return rpc::INTERNAL;
     }
     return rpc::INTERNAL;
-}
-int transport(
-    const meta::Metadata& values,
-    std::string_view instance,
-    std::uint64_t connection
-)
-{
-    for (int i = 0; i != values.transports_size(); ++i)
-        if (values.transports(i).gateway_instance() == instance &&
-            values.transports(i).connection_id() == connection)
-            return i;
-    return -1;
 }
 int receipt(const meta::Metadata& values, std::string_view key)
 {
@@ -359,44 +351,6 @@ coordinatorConfig(const LobbyService::Config& config)
     result.wallNow = config.authority.wallNow;
     return result;
 }
-/** @brief Selects a committed route without constructing a room
- * actor. */
-const RoomRouteRecord* roomRoute(
-    const Snapshot& snapshot,
-    const OnlineSnapshot& caller,
-    const Envelope& message
-)
-{
-    if (!snapshot.directory)
-        return nullptr;
-    const RoomRouteRecord* retained = nullptr;
-    for (const auto& [id, image] : snapshot.roomImages)
-    {
-        const auto* route = snapshot.directory->find(id);
-        if (!route || route->lifecycle != RoomRouteLifecycle::Active)
-            continue;
-        if (message.has_settlement_request())
-        {
-            if (image->managed &&
-                image->managed->allocation.matchId ==
-                    message.settlement_request().match_id())
-                return route;
-            continue;
-        }
-        if (caller.roomId && caller.roomId->value() == id.room)
-            return route;
-        if (message.has_room_status_request() && image->managed)
-            for (const auto& member :
-                 image->managed->allocation.members)
-                if (member.playerId == caller.playerId &&
-                    member.sessionId == caller.sessionId &&
-                    (!retained ||
-                     id.incarnation > retained->identity.incarnation))
-                    retained = route;
-    }
-    return retained;
-}
-
 /** @brief Resolves a live physical caller without pruning the
  * committed view. */
 const RegistryEntryCheckpoint* queryCaller(
@@ -524,69 +478,6 @@ bool queryImageCurrent(
                 return false;
         }
     return true;
-}
-
-/** @brief Reserves a bounded command slot, including a future cutoff
- * slot. The caller publishes the numeric operation key only after
- * Authority WAL ACK.
- */
-std::expected<std::uint64_t, wire::ErrorCode> acceptRoomCommand(
-    Work& work,
-    const RoomRouteRecord& route,
-    const service::room::RuntimeCommand& command,
-    const RoomDirectoryLimits& limits,
-    std::string stableKey = {}
-)
-{
-    const auto image = work.base->roomImages.find(route.identity);
-    if (image == work.base->roomImages.end() ||
-        route.lifecycle != RoomRouteLifecycle::Active ||
-        work.roomChanges.size() >= limits.maxCommands)
-        return std::unexpected(wire::ERR_UNAVAILABLE);
-    if (!stableKey.empty() && route.receipts.contains(stableKey))
-        return route.receipts.at(stableKey).sequence;
-    std::size_t staged = 0, tail = 0;
-    for (const auto& input : route.inbox)
-        if (input.operation.kind == RoomIngressKind::Tick)
-            tail = 0;
-        else
-            ++tail;
-    for (const auto& change : work.roomChanges)
-        if (const auto* accept = std::get_if<RoomAccept>(&change);
-            accept && accept->room == route.identity)
-        {
-            if (!stableKey.empty() &&
-                accept->operation.id == stableKey)
-                return route.nextSequence + staged;
-            ++staged;
-            if (accept->operation.kind == RoomIngressKind::Tick)
-                tail = 0;
-            else
-                ++tail;
-        }
-    if (tail >= image->second->policy.maxCommands ||
-        route.inbox.size() + staged + 1 >= limits.maxInbox ||
-        route.receipts.size() + staged + 1 >= limits.maxReceipts ||
-        staged >= UINT64_MAX - route.nextSequence)
-        return std::unexpected(wire::ERR_UNAVAILABLE);
-    const auto sequence = route.nextSequence + staged;
-    auto bytes = service::room::wire::encodeCommand(command);
-    if (!bytes || bytes->size() > limits.maxOperationBytes)
-        return std::unexpected(wire::ERR_INVALID_REQUEST);
-    RoomIngressKind kind = RoomIngressKind::Input;
-    if (command.kind == service::room::RuntimeCommandKind::Ready)
-        kind = RoomIngressKind::Ready;
-    else if (command.kind == service::room::RuntimeCommandKind::SettlementAck)
-        kind = RoomIngressKind::Settlement;
-    work.roomChanges.emplace_back(RoomAccept{
-        route.identity,
-        route.ownerEpoch,
-        {stableKey.empty() ? std::to_string(sequence)
-                           : std::move(stableKey),
-         kind,
-         0,
-         std::move(*bytes)}});
-    return sequence;
 }
 
 /** @brief Constructs one immutable storage intent from the committed
@@ -1093,6 +984,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     void installLogin(const std::shared_ptr<Job>&);
     void prepareMatch(const std::shared_ptr<Job>&);
     void reject(const std::shared_ptr<Job>&, wire::ErrorCode);
+    void ingress(const std::shared_ptr<Job>&);
     void mutate(const std::shared_ptr<Job>&);
     void poll();
     void pollRoom(const std::shared_ptr<Job>&);
@@ -1802,8 +1694,100 @@ void LobbyService::State::reject(
         { self->executeReply(job, std::move(committed)); }
     );
 }
+void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
+{
+    const auto status = abandoned(job);
+    if (status != rpc::OK)
+    {
+        retire(job, status);
+        return;
+    }
+    const auto& request = job->execute;
+    const auto& message = request.message();
+    LobbyAuthority::RoomIngress intent;
+    intent.gatewayInstance = request.gateway_instance();
+    intent.externalConnection = request.connection_id();
+    intent.player = request.player_id();
+    intent.sessionEpoch = request.session_epoch();
+    intent.transportLease = config.transportLease;
+    if (message.has_room_ready_request())
+    {
+        const auto& value = message.room_ready_request();
+        intent.kind = LobbyAuthority::RoomIngress::Kind::Ready;
+        intent.actorIncarnation = value.actor_incarnation();
+        intent.membershipEpoch = value.membership_epoch();
+        intent.ready = value.ready();
+    }
+    else
+    {
+        const auto& value = message.room_input_request();
+        intent.kind = LobbyAuthority::RoomIngress::Kind::Input;
+        intent.actorIncarnation = value.actor_incarnation();
+        intent.membershipEpoch = value.membership_epoch();
+        intent.sequence = value.seq();
+        intent.dx = value.dx();
+        intent.dy = value.dy();
+    }
+    // The alias keeps the existing immediate cancellation predicate
+    // alive without passing a Service callback or a borrowed Job into
+    // Authority.
+    auto cancelled = std::shared_ptr<const std::atomic<int>>(
+        job,
+        &job->cancelled
+    );
+    auto accepted = authority.submitIngress(
+        std::move(intent),
+        job->context.deadline,
+        guarded(
+            job,
+            [self = shared_from_this(), job](auto result)
+            {
+                job->transaction = {};
+                if (!result)
+                {
+                    self->retire(job, authorityError(result.error()));
+                    return;
+                }
+                const auto status = self->abandoned(job);
+                if (status != rpc::OK)
+                {
+                    self->retire(job, status);
+                    return;
+                }
+                auto committed = std::move(result->commit);
+                if (committed.reply && result->receipt)
+                {
+                    job->roomWait = Job::RoomWait::Command;
+                    job->room = result->receipt->room;
+                    job->operationId = std::to_string(
+                        result->receipt->sequence
+                    );
+                    self->coordinator.wake();
+                    self->pollRoom(job);
+                    return;
+                }
+                self->executeReply(job, std::move(committed));
+            }
+        ),
+        std::move(cancelled)
+    );
+    if (!accepted)
+    {
+        retire(job, authorityError(accepted.error()));
+        return;
+    }
+    job->transaction = std::move(*accepted);
+}
+
 void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
 {
+    if (job->kind == Job::Kind::Execute &&
+        (job->execute.message().has_room_input_request() ||
+         job->execute.message().has_room_ready_request()))
+    {
+        ingress(job);
+        return;
+    }
     const auto lease = config.transportLease;
     const auto limits = config.authority.directoryLimits;
     const auto maxRooms = config.authority.rooms.maxRooms;
@@ -2211,107 +2195,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             default:
                 break;
             }
-            using CommandKind = service::room::RuntimeCommandKind;
-            service::room::RuntimeCommand command;
-            command.caller = service::room::RuntimeAuthorization{
-                {authorized->session.playerId,
-                 logical,
-                 authorized->session.roomEpoch},
-                session.epoch,
-                session.connectionId,
-                true};
-            if (message.has_room_ready_request())
-            {
-                const auto& value = message.room_ready_request();
-                if (!value.actor_incarnation() ||
-                    !value.membership_epoch())
-                {
-                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
-                    );
-                    return;
-                }
-                command.kind = CommandKind::Ready;
-                command.incarnation = value.actor_incarnation();
-                command.caller->member.epoch = value.membership_epoch(
-                );
-                command.ready = value.ready();
-            }
-            else if (message.has_room_input_request())
-            {
-                const auto& value = message.room_input_request();
-                if (!value.actor_incarnation() ||
-                    !value.membership_epoch() || !value.seq() ||
-                    value.dx() < -1 || value.dx() > 1 ||
-                    value.dy() < -1 || value.dy() > 1)
-                {
-                    capture(std::unexpected(wire::ERR_INVALID_REQUEST)
-                    );
-                    return;
-                }
-                command.kind = CommandKind::Input;
-                command.incarnation = value.actor_incarnation();
-                command.caller->member.epoch = value.membership_epoch(
-                );
-                command.sequence = value.seq();
-                command.dx = value.dx();
-                command.dy = value.dy();
-            }
-            else
-            {
-                capture(std::unexpected(wire::ERR_INVALID_REQUEST));
-                return;
-            }
-            const auto* route = roomRoute(
-                *work.base,
-                authorized->session,
-                message
-            );
-            if (!route)
-            {
-                bool recovering = false;
-                if (authorized->session.roomId)
-                {
-                    const auto room = authorized->session.roomId
-                                          ->value();
-                    recovering = std::any_of(
-                                     work.meta.pending_rooms().begin(
-                                     ),
-                                     work.meta.pending_rooms().end(),
-                                     [room](const auto& pending) {
-                                         return pending.room_id() ==
-                                                room;
-                                     }
-                                 ) ||
-                                 std::any_of(
-                                     work.legacyRooms.actors.begin(),
-                                     work.legacyRooms.actors.end(),
-                                     [room](const auto& actor) {
-                                         return actor.roomId.value(
-                                                ) == room;
-                                     }
-                                 );
-                }
-                capture(std::unexpected(
-                    recovering ? wire::ERR_UNAVAILABLE
-                               : wire::ERR_BUSINESS_FAILURE
-                ));
-                return;
-            }
-            const auto sequence = acceptRoomCommand(
-                work,
-                *route,
-                command,
-                limits
-            );
-            if (!sequence)
-            {
-                capture(std::unexpected(sequence.error()));
-                return;
-            }
-            admitted->kind = Job::RoomWait::Command;
-            admitted->room = route->identity;
-            admitted->sequence = *sequence;
-            capture(internalReply());
+            capture(std::unexpected(wire::ERR_INVALID_REQUEST));
         },
         [self = shared_from_this(), job, admitted](auto committed)
         {

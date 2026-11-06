@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -129,6 +131,7 @@ public:
     struct Snapshot
     {
     private:
+        struct CoreBacking;
         struct DomainBacking;
         friend struct State;
         explicit Snapshot(std::shared_ptr<const DomainBacking>);
@@ -244,6 +247,60 @@ public:
     };
     using Completion = std::function<
         void(std::expected<CommitReply, Error>)>;
+    /** @brief Owns one closed public Input or Ready intent, without
+     * transport callbacks or mutable caller borrows. */
+    struct RoomIngress
+    {
+        /// Closed public command family; no generic mutation
+        /// callback.
+        enum class Kind
+        {
+            Input,
+            Ready
+        };
+        /// Owning bounded gateway identity from authenticated
+        /// routing.
+        std::string gatewayInstance;
+        /// Exact transport, logical player and current session
+        /// binding.
+        std::uint64_t externalConnection{0}, player{0},
+            sessionEpoch{0};
+        /// Selects the original Input or Ready business rules.
+        Kind kind{Kind::Input};
+        /// Caller-supplied actor lifetime, membership and Input
+        /// sequence.
+        std::uint64_t actorIncarnation{0}, membershipEpoch{0},
+            sequence{0};
+        /// Original Input axes, validated by the shared interpreter.
+        std::int32_t dx{0}, dy{0};
+        /// Original Ready value.
+        bool ready{false};
+        /// Trusted service policy; never sourced from a public
+        /// payload.
+        std::chrono::milliseconds transportLease{0};
+    };
+    /** @brief Selects the durable receipt awaited by the public
+     * caller. */
+    struct RoomIngressReceipt
+    {
+        /// Exact durable room lifetime.
+        RoomIdentity room;
+        /// Canonical ordered ingress sequence, not the client Input
+        /// sequence.
+        std::uint64_t sequence{0};
+    };
+    /** @brief Publishes one closed intent's reply and receipt after
+     * WAL ACK. */
+    struct IngressCommit
+    {
+        /// Original business reply and its immutable committed view.
+        CommitReply commit;
+        /// Present only when the service must await an applied
+        /// receipt.
+        std::optional<RoomIngressReceipt> receipt;
+    };
+    using IngressCompletion = std::function<
+        void(std::expected<IngressCommit, Error>)>;
     struct Stats
     {
         bool initialized{false}, ready{false}, failed{false},
@@ -300,6 +357,18 @@ public:
         Clock::time_point deadline,
         Completion,
         bool atTick = false
+    );
+    /** @brief Queues closed public ingress in the original tick FIFO.
+     * Results and receipt selectors escape only after canonical WAL
+     * ACK. The optional read-only cancellation token preserves the
+     * caller's business timeout check and does not replace local
+     * cancellation. */
+    std::expected<Cancellation, Error> submitIngress(
+        RoomIngress,
+        Clock::time_point deadline,
+        IngressCompletion,
+        std::shared_ptr<const std::atomic<int>> externalCancellation =
+            {}
     );
     /** @brief Returns immutable per-job typed admission limits.
      * Active queue occupancy may still cause a transient Capacity

@@ -2663,5 +2663,44 @@ TEST(
            "new route";
     EXPECT_TRUE(h.until([&] { return h.service->stats().ready; }));
 }
+
+TEST(
+    LobbyServiceTest,
+    InvalidTypedInputRenewsTransportBeforePayloadFailure
+)
+{
+    auto now = Clock::now();
+    Harness h(false);
+    h.config.authority.now = [&] { return now; };
+    h.config.transportLease = 150ms;
+    h.start();
+    const auto alice = h.login("alice", 1, "typed-renew-alice-0001");
+    h.joinRoom(1, alice, 86);
+    auto query = h.request(1, &alice);
+    query.mutable_message()->mutable_room_snapshot_request();
+    const auto initial = h.execute(query);
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(initial->message().has_room_snapshot_response());
+    now += 100ms;
+    auto malformed = h.request(1, &alice);
+    malformed.mutable_message()->mutable_room_input_request()->set_dx(
+        2
+    );
+    const auto before = h.service->stats().committedRevision;
+    businessError(h.execute(malformed), wire::ERR_INVALID_REQUEST);
+    EXPECT_GT(h.service->stats().committedRevision, before);
+    now += 51ms;
+    const auto renewed = h.execute(query);
+    ASSERT_TRUE(renewed);
+    ASSERT_TRUE(renewed->message().has_room_snapshot_response());
+    EXPECT_EQ(h.dependencies.authCalls, 1u);
+    auto stale = malformed;
+    stale.set_session_epoch(alice.session().epoch() + 1);
+    businessError(h.execute(stale), wire::ERR_UNAUTHENTICATED);
+    now += 100ms;
+    businessError(h.execute(query), wire::ERR_UNAUTHENTICATED);
+    EXPECT_EQ(h.dependencies.authCalls, 1u);
+}
+
 } // namespace
 } // namespace service::lobby

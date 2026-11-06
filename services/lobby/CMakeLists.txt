@@ -53,7 +53,7 @@ target_link_libraries(arena_lobby_replay PUBLIC arena_lobby_codec arena_shared a
 target_compile_options(arena_lobby_replay PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 
-add_library(arena_lobby_authority src/LobbyAuthority.cpp)
+add_library(arena_lobby_authority src/LobbyAuthority.cpp src/RoomIngress.cpp)
 target_link_libraries(arena_lobby_authority PUBLIC arena_lobby_replay arena_lobby_migration arena_lobby_legacy_room_import arena_room_wire)
 target_compile_options(arena_lobby_authority PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
