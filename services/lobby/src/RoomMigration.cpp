@@ -820,6 +820,12 @@ RoomMigration::plan(
             new RoomDirectory(base)
         );
         std::map<std::string, std::optional<std::string>> writes;
+        // Only this disposable plan owns mutable records. Repeated
+        // commands use the preceding command's validated state
+        // without copying its entire inbox and receipt history again.
+        // The base and other candidates keep their immutable records.
+        std::map<RoomIdentity, std::shared_ptr<RoomRouteRecord>>
+            mutableRooms;
         // Detach at most once, only after a real archive mutation
         // passes all gates.
         std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
@@ -835,8 +841,11 @@ RoomMigration::plan(
             if (!identity(id))
                 return std::unexpected(Error::Invalid);
             const auto found = next->m_rooms.find(id);
+            const auto mutableRoom = mutableRooms.find(id);
             std::shared_ptr<RoomRouteRecord> room;
-            if (found != next->m_rooms.end())
+            if (mutableRoom != mutableRooms.end())
+                room = mutableRoom->second;
+            else if (found != next->m_rooms.end())
                 room = std::make_shared<RoomRouteRecord>(
                     *found->second
                 );
@@ -1504,6 +1513,7 @@ RoomMigration::plan(
                 writes[roomKey(id)] = bytes;
             else
                 writes.erase(roomKey(id));
+            mutableRooms.insert_or_assign(id, room);
             next->m_rooms[id] = std::move(room);
         }
         if (archiveChanges)

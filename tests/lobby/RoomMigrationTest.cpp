@@ -1864,3 +1864,267 @@ TEST_F(RoomMigrationTest, RecoveredWeakRecordHasANewOwnershipIdentity)
     EXPECT_TRUE(old.expired());
     EXPECT_FALSE(recovered.expired());
 }
+
+TEST_F(
+    RoomMigrationTest,
+    LargeInterleavedBatchKeepsBaseAndOtherCandidatesIsolated
+)
+{
+    create();
+    const RoomIdentity other{8, 20}, untouched{9, 21};
+    commit(
+        {RoomCreate{other, "other", image()},
+         RoomCreate{untouched, "untouched", image()}}
+    );
+    const auto base = committed;
+    const auto original = *base->find(key);
+    const auto otherOriginal = *base->find(other);
+    const auto untouchedOwner = base->weakRecord(untouched);
+    std::vector<RoomDirectoryCommand> commands;
+    std::vector<RoomAppliedReply> replies;
+    for (std::uint64_t n = 1; n <= 64; ++n)
+    {
+        commands.emplace_back(
+            RoomAccept{key, 1, input("input/" + std::to_string(n))}
+        );
+        replies.push_back({n, "reply/" + std::to_string(n)});
+    }
+    commands.emplace_back(RoomAccept{other, 1, input("other-input")});
+    commands.emplace_back(RoomAccept{key, 1, tick(1)});
+    replies.push_back({65, {}});
+    const auto applied = apply("source", 1, 1, 65, replies);
+    commands.emplace_back(applied);
+    commands.emplace_back(RoomPruneReceipts{key});
+    commands.emplace_back(applied
+    ); // Same-batch exact Apply/replay retry.
+    commands.emplace_back(RoomAccept{key, 1, input("tail")});
+    auto candidate = plan(std::move(commands));
+    const auto final = *candidate.planned().find(key);
+    EXPECT_EQ(final.image, applied.image);
+    ASSERT_EQ(final.inbox.size(), 1U);
+    EXPECT_EQ(final.inbox.front().sequence, 66U);
+    EXPECT_EQ(final.inbox.front().operation.id, "tail");
+    ASSERT_EQ(final.receipts.size(), 66U);
+    EXPECT_TRUE(final.receipts.at("input/1").applied);
+    EXPECT_EQ(final.receipts.at("input/1").response, "reply/1");
+    EXPECT_EQ(final.receipts.at("input/64").response, "reply/64");
+    EXPECT_FALSE(final.receipts.at("tail").applied);
+    EXPECT_EQ(*base->find(key), original);
+    EXPECT_EQ(*base->find(other), otherOriginal);
+    auto sibling = plan({RoomAccept{key, 1, input("sibling")}});
+    EXPECT_EQ(sibling.planned().find(key)->inbox.size(), 1U);
+    EXPECT_EQ(sibling.planned().find(key)->nextSequence, 2U);
+    EXPECT_EQ(*candidate.planned().find(key), final);
+    const auto siblingFinal = *sibling.planned().find(key);
+    const auto ack = write(
+        candidate.expectedRevision(),
+        candidate.mutations()
+    );
+    ASSERT_TRUE(ack);
+    auto published = migration->publish(
+        std::move(candidate),
+        *store,
+        *ack
+    );
+    ASSERT_TRUE(published);
+    committed = *published;
+    EXPECT_EQ(room(), final);
+    EXPECT_EQ(*base->find(key), original);
+    EXPECT_EQ(*sibling.planned().find(key), siblingFinal);
+    const auto currentUntouched = committed->weakRecord(untouched);
+    EXPECT_FALSE(untouchedOwner.owner_before(currentUntouched));
+    EXPECT_FALSE(currentUntouched.owner_before(untouchedOwner));
+    const auto otherFinal = *committed->find(other);
+    reopen();
+    EXPECT_EQ(room(), final);
+    EXPECT_EQ(*committed->find(other), otherFinal);
+}
+
+TEST_F(
+    RoomMigrationTest,
+    CreatedRoomRetainsOrderedOwnerFencesAcrossOneBatch
+)
+{
+    const auto base = committed;
+    const RoomPrepare first{key, 1, 1, "target", 1000};
+    const RoomPrepare second{key, 3, 2, "next-target", 2000};
+    const std::vector<RoomDirectoryCommand> prefix{
+        RoomCreate{key, "source", image()},
+        RoomAccept{key, 1, input("before")},
+        RoomAccept{key, 1, input("before")},
+        first,
+        RoomFreeze{key, 1},
+        RoomAbort{key, 1}};
+    auto staleCommands = prefix;
+    staleCommands.emplace_back(RoomAccept{key, 1, input("stale")});
+    staleCommands.emplace_back(RoomAccept{key, 3, input("after")});
+    const auto stale = migration->plan(*base, staleCommands, 1);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), Error::StaleEpoch);
+    EXPECT_EQ(base->size(), 0U);
+    EXPECT_EQ(store->snapshot()->revision, base->revision());
+    auto commands = prefix;
+    commands.emplace_back(RoomAccept{key, 3, input("after")});
+    commands.emplace_back(second);
+    commit(std::move(commands));
+    EXPECT_EQ(base->size(), 0U);
+    EXPECT_EQ(room().owner, "source");
+    EXPECT_EQ(room().ownerEpoch, 3U);
+    ASSERT_EQ(room().inbox.size(), 2U);
+    EXPECT_EQ(room().inbox[0].operation.id, "before");
+    EXPECT_EQ(room().inbox[1].operation.id, "after");
+    EXPECT_EQ(room().inbox[1].sequence, 2U);
+    EXPECT_EQ(room().migrationWatermark, 2U);
+    ASSERT_TRUE(room().handoff);
+    EXPECT_EQ(room().handoff->phase, RoomMigrationPhase::Preparing);
+    EXPECT_EQ(room().handoff->sourceEpoch, 3U);
+    const auto saved = room();
+    reopen();
+    EXPECT_EQ(room(), saved);
+}
+
+TEST_F(
+    RoomMigrationTest,
+    InvalidIntermediateApplyCannotBeRepairedByALaterCommand
+)
+{
+    create();
+    const RoomIdentity other{8, 20};
+    commit(
+        {RoomCreate{other, "other", image()},
+         RoomAccept{key, 1, input("committed")}}
+    );
+    const auto original = room();
+    const auto otherOriginal = *committed->find(other);
+    const auto durable = store->snapshot();
+    auto sibling = plan({RoomAccept{key, 1, input("sibling")}});
+    const auto siblingOriginal = *sibling.planned().find(key);
+    const RoomApply invalid{
+        key,
+        "source",
+        1,
+        image(0, 2),
+        {{1, "must-not-leak"}, {999, {}}},
+        {}};
+    const RoomApply repaired{
+        key,
+        "source",
+        1,
+        image(0, 2),
+        {{1, "ok"}, {2, "ok"}},
+        {}};
+    const auto rejected = migration->plan(
+        *committed,
+        {RoomAccept{key, 1, input("staged")},
+         RoomAccept{other, 1, input("other-staged")},
+         invalid,
+         repaired},
+        1
+    );
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Error::Invalid);
+    EXPECT_EQ(room(), original);
+    EXPECT_EQ(*committed->find(other), otherOriginal);
+    EXPECT_EQ(*sibling.planned().find(key), siblingOriginal);
+    EXPECT_EQ(store->snapshot(), durable);
+    EXPECT_FALSE(room().receipts.at("committed").applied);
+    EXPECT_TRUE(room().receipts.at("committed").response.empty());
+    // Error priority remains the first command's epoch fence.
+    const auto stale = migration->plan(
+        *committed,
+        {RoomAccept{key, 0, input("stale")}, invalid, repaired},
+        1
+    );
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), Error::StaleEpoch);
+}
+
+TEST_F(
+    RoomMigrationTest,
+    IntermediateReceiptCapacityStillRejectsBeforeLaterPruning
+)
+{
+    close();
+    limits.maxInbox = 2;
+    limits.maxReceipts = 2;
+    limits.receiptRetentionNanos = 10;
+    migration = std::make_unique<RoomMigration>(limits, "same-boot");
+    open();
+    create();
+    commit({RoomAccept{key, 1, input("old")}});
+    commit(
+        {RoomApply{key, "source", 1, image(0, 1), {{1, "done"}}, {}}}
+    );
+    const auto original = room();
+    const auto revision = committed->revision();
+    const auto rejected = migration->plan(
+        *committed,
+        {RoomAccept{key, 1, input("new")},
+         RoomAccept{key, 1, input("overflow")},
+         RoomPruneReceipts{key}},
+        100
+    );
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Error::Capacity);
+    EXPECT_EQ(room(), original);
+    EXPECT_EQ(store->snapshot()->revision, revision);
+    // The same operations in valid order preserve the existing
+    // policy.
+    commit(
+        {RoomPruneReceipts{key},
+         RoomAccept{key, 1, input("new")},
+         RoomAccept{key, 1, input("overflow")}},
+        100
+    );
+    EXPECT_EQ(room().receipts.size(), 2U);
+    EXPECT_FALSE(room().receipts.contains("old"));
+}
+
+TEST_F(
+    RoomMigrationTest,
+    RepeatedNoopsKeepTouchedAndUntouchedWeakOwnershipContracts
+)
+{
+    create();
+    const RoomIdentity untouched{8, 20};
+    commit(
+        {RoomCreate{untouched, "other", image()},
+         RoomAccept{key, 1, input("once")}}
+    );
+    const auto base = committed;
+    const auto oldTouched = base->weakRecord(key);
+    const auto oldUntouched = base->weakRecord(untouched);
+    const auto durable = store->snapshot();
+    auto candidate = plan(
+        {RoomAccept{key, 1, input("once")},
+         RoomPruneReceipts{key},
+         RoomAccept{key, 1, input("once")}}
+    );
+    EXPECT_TRUE(candidate.mutations().empty());
+    EXPECT_EQ(*candidate.planned().find(key), *base->find(key));
+    const auto newTouched = candidate.planned().weakRecord(key);
+    const auto newUntouched = candidate.planned().weakRecord(untouched
+    );
+    // Existing behavior: a touched no-op gets a private record
+    // identity; only rooms absent from the command stream retain the
+    // base identity.
+    EXPECT_TRUE(
+        oldTouched.owner_before(newTouched) ||
+        newTouched.owner_before(oldTouched)
+    );
+    EXPECT_FALSE(oldUntouched.owner_before(newUntouched));
+    EXPECT_FALSE(newUntouched.owner_before(oldUntouched));
+    auto published = migration->publish(
+        std::move(candidate),
+        *store,
+        base->revision()
+    );
+    ASSERT_TRUE(published);
+    committed = *published;
+    EXPECT_EQ(committed->revision(), base->revision());
+    EXPECT_EQ(store->snapshot(), durable);
+    EXPECT_EQ(*committed->find(key), *base->find(key));
+    const auto publishedTouched = committed->weakRecord(key);
+    EXPECT_FALSE(newTouched.owner_before(publishedTouched));
+    EXPECT_FALSE(publishedTouched.owner_before(newTouched));
+}
