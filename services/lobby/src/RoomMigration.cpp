@@ -4,6 +4,7 @@
 #include "lobby/RoomMigration.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -171,6 +172,98 @@ std::string operationFingerprint(const RoomOperation& operation)
         throw std::runtime_error("operation fingerprint unavailable");
     return hash;
 }
+/** @brief Reuses independently computed operation digests within one
+ * plan. */
+class OperationFingerprintCache
+{
+public:
+    /// Bounds retained digests independently of numeric sequence
+    /// values.
+    explicit OperationFingerprintCache(std::size_t limit)
+        : m_limit(limit)
+    {
+    }
+
+    /// Switching lifetimes also clears empty-room validation history.
+    void select(RoomIdentity room)
+    {
+        if (!m_room || *m_room != room)
+        {
+            m_room = room;
+            m_firstSequence = 0;
+            m_digests.clear();
+        }
+    }
+
+    /// Checks the current receipt against an owned, independently
+    /// computed SHA.
+    bool matches(
+        RoomIdentity room,
+        std::uint64_t sequence,
+        const RoomOperation& operation,
+        const std::string& expected
+    )
+    {
+        select(room);
+        if (!m_digests.empty() && sequence >= m_firstSequence)
+        {
+            const auto offset = sequence - m_firstSequence;
+            if (offset < m_digests.size())
+            {
+                const auto&
+                    digest = m_digests[static_cast<std::size_t>(offset
+                    )];
+                return expected.size() == digest.size() &&
+                       std::equal(
+                           digest.begin(),
+                           digest.end(),
+                           expected.begin()
+                       );
+            }
+            if (offset != m_digests.size())
+            {
+                m_digests.clear();
+                m_firstSequence = sequence;
+            }
+        }
+        else
+        {
+            m_digests.clear();
+            m_firstSequence = sequence;
+        }
+        const auto actual = operationFingerprint(operation);
+        if (actual != expected)
+            return false;
+        if (m_digests.size() < m_limit)
+        {
+            // First actual hash allocates the bounded contiguous
+            // storage.
+            if (m_digests.capacity() < m_limit)
+                m_digests.reserve(m_limit);
+            std::array<char, SHA256_DIGEST_LENGTH> digest;
+            std::copy_n(
+                actual.begin(),
+                digest.size(),
+                digest.begin()
+            );
+            m_digests.push_back(digest);
+        }
+        return true;
+    }
+
+private:
+    /// Full room lifetime; public room IDs alone are insufficient.
+    std::optional<RoomIdentity> m_room;
+    /// First cached sequence, never combined with size using
+    /// addition.
+    std::uint64_t m_firstSequence{0};
+    /// Owns fixed-size digests, never operation or receipt
+    /// references.
+    std::vector<std::array<char, SHA256_DIGEST_LENGTH>> m_digests;
+    /// At most initial inbox capacity plus this plan's command count.
+    const std::size_t m_limit;
+};
+
 /** @brief Adds one-byte-tag proto3 fields with bounded size
  * arithmetic. Zero scalars are omitted; saturation preserves the
  * exact wire gate.
@@ -449,7 +542,8 @@ bool terminal(RoomMigrationPhase phase)
 bool validRoom(
     const RoomRouteRecord& room,
     const RoomDirectoryLimits& limits,
-    std::vector<std::uint64_t>& sequences
+    std::vector<std::uint64_t>& sequences,
+    OperationFingerprintCache* fingerprints = nullptr
 )
 {
     if (!identity(room.identity) || !label(room.owner) ||
@@ -488,6 +582,8 @@ bool validRoom(
     if (std::adjacent_find(sequences.begin(), sequences.end()) !=
         sequences.end())
         return false;
+    if (fingerprints)
+        fingerprints->select(room.identity);
     auto cursor = room.image.cursor;
     auto tick = room.image.logicalTick;
     for (const auto& input : room.inbox)
@@ -498,8 +594,15 @@ bool validRoom(
         const auto receipt = room.receipts.find(input.operation.id);
         if (receipt == room.receipts.end() ||
             receipt->second.sequence != input.sequence ||
-            receipt->second.fingerprint !=
-                operationFingerprint(input.operation))
+            !(fingerprints
+                  ? fingerprints->matches(
+                        room.identity,
+                        input.sequence,
+                        input.operation,
+                        receipt->second.fingerprint
+                    )
+                  : receipt->second.fingerprint ==
+                        operationFingerprint(input.operation)))
             return false;
         if (input.operation.kind == RoomIngressKind::Tick)
         {
@@ -991,6 +1094,12 @@ RoomMigration::plan(
             mutableRooms;
         wire::DirectoryRoom encodingScratch;
         std::vector<std::uint64_t> receiptSequences;
+        if (commands.size() > std::numeric_limits<std::size_t>::max(
+                              ) - m_limits.maxInbox)
+            return std::unexpected(Error::Capacity);
+        OperationFingerprintCache fingerprints(
+            m_limits.maxInbox + commands.size()
+        );
         // Detach at most once, only after a real archive mutation
         // passes all gates.
         std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
@@ -1667,8 +1776,12 @@ RoomMigration::plan(
             );
             if (!outcome)
                 return std::unexpected(outcome.error());
-            if (!room ||
-                !validRoom(*room, m_limits, receiptSequences))
+            if (!room || !validRoom(
+                             *room,
+                             m_limits,
+                             receiptSequences,
+                             &fingerprints
+                         ))
                 return std::unexpected(Error::Invalid);
             if (roomWireSize(*room) > wireLimit)
                 return std::unexpected(Error::Capacity);
