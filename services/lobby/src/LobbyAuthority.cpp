@@ -3015,6 +3015,29 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     ingressDomain->core = source->m_domain->core;
                     ingressDomain->meta = source->meta;
                     ingressOutcomes.reserve(jobs.size());
+                    std::optional<detail::RoomIngressLookup>
+                        ingressLookup;
+                    if (!jobs.empty())
+                    {
+                        try
+                        {
+                            std::vector<const RoomIngress*> requests;
+                            requests.reserve(jobs.size());
+                            for (const auto& job : jobs)
+                                requests.push_back(&*job->ingress);
+                            ingressLookup.emplace(
+                                source->core.registry,
+                                ingressDomain->meta,
+                                requests
+                            );
+                        }
+                        catch (...)
+                        {
+                            // An optional index cannot change the
+                            // linear interpreter.
+                            ingressLookup.reset();
+                        }
+                    }
                     for (const auto& job : jobs)
                     {
                         const bool cancelled =
@@ -3031,7 +3054,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             frozen.wall,
                             config.directoryLimits,
                             job->deadline,
-                            cancelled
+                            cancelled,
+                            ingressLookup ? &*ingressLookup : nullptr
                         );
                         if (outcome.needsFull)
                         {
@@ -3047,6 +3071,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         // metadata candidate.
                         ingressOutcomes.push_back(std::move(outcome));
                     }
+                    // Release positions before queue preparation
+                    // moves metadata.
+                    ingressLookup.reset();
                     if (queueLocalMaintenance)
                         prepareQueueMaintenance(
                             *source,

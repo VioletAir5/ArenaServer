@@ -32,6 +32,110 @@ int transport(
             return i;
     return -1;
 }
+std::size_t
+RoomIngressLookup::GatewayHash::operator()(std::string_view gateway
+) const noexcept
+{
+    return std::hash<std::string_view>{}(gateway);
+}
+RoomIngressLookup::RoomIngressLookup(
+    const RegistryCheckpoint& registry,
+    const meta::Metadata& metadata,
+    std::span<const Authority::RoomIngress* const> requests
+)
+{
+    if (requests.empty())
+        return;
+    const auto missing = std::numeric_limits<std::size_t>::max();
+    m_transports.reserve(requests.size());
+    m_players.reserve(requests.size());
+    m_roomPeers.reserve(requests.size());
+    for (const auto* request : requests)
+    {
+        if (!request)
+            throw std::invalid_argument(
+                "missing closed ingress request"
+            );
+        m_transports[request->gatewayInstance].try_emplace(
+            request->externalConnection,
+            -1
+        );
+        m_players.try_emplace(request->player, missing);
+    }
+    for (int index = 0; index != metadata.transports_size(); ++index)
+    {
+        const auto& value = metadata.transports(index);
+        const auto gateway = m_transports.find(value.gateway_instance(
+        ));
+        if (gateway == m_transports.end())
+            continue;
+        const auto connection = gateway->second.find(
+            value.connection_id()
+        );
+        if (connection != gateway->second.end() &&
+            connection->second < 0)
+            connection->second = index;
+    }
+    for (std::size_t index = 0; index != registry.entries.size();
+         ++index)
+    {
+        const auto& value = registry.entries[index].snapshot;
+        const auto player = m_players.find(value.playerId.value());
+        if (player == m_players.end() || player->second != missing)
+            continue;
+        player->second = index;
+        if (value.roomId)
+            m_roomPeers.try_emplace(value.roomId->value());
+    }
+    for (std::size_t index = 0; index != registry.entries.size();
+         ++index)
+    {
+        const auto& value = registry.entries[index].snapshot;
+        if (!value.roomId)
+            continue;
+        if (const auto room = m_roomPeers.find(value.roomId->value());
+            room != m_roomPeers.end())
+            room->second.push_back(index);
+    }
+}
+int RoomIngressLookup::findTransport(
+    const meta::Metadata& metadata,
+    std::string_view instance,
+    std::uint64_t connection
+) const
+{
+    const auto gateway = m_transports.find(instance);
+    if (gateway != m_transports.end())
+        if (const auto found = gateway->second.find(connection);
+            found != gateway->second.end())
+            return found->second;
+    return transport(metadata, instance, connection);
+}
+const RegistryEntryCheckpoint* RoomIngressLookup::findPlayer(
+    const RegistryCheckpoint& registry, std::uint64_t player
+) const
+{
+    if (const auto found = m_players.find(player);
+        found != m_players.end())
+    {
+        if (found->second == std::numeric_limits<std::size_t>::max())
+            return nullptr;
+        return &registry.entries.at(found->second);
+    }
+    const auto found = std::find_if(
+        registry.entries.begin(),
+        registry.entries.end(),
+        [player](const auto& entry)
+        { return entry.snapshot.playerId.value() == player; }
+    );
+    return found == registry.entries.end() ? nullptr : &*found;
+}
+const std::vector<std::size_t>*
+RoomIngressLookup::roomPeers(std::uint64_t room) const
+{
+    const auto found = m_roomPeers.find(room);
+    return found == m_roomPeers.end() ? nullptr : &found->second;
+}
 namespace
 {
 std::int64_t nanos(Clock::time_point value)
@@ -171,16 +275,22 @@ RoomIngressOutcome interpret(
     const RoomDirectoryLimits& limits,
     Clock::time_point deadline,
     bool cancelled,
-    Authorize authorize
+    Authorize authorize,
+    const RoomIngressLookup* lookup
 )
 {
     if (cancelled || now >= deadline)
         return failed(wire::ERR_TIMEOUT);
-    const auto index = transport(
-        metadata,
-        ingress.gatewayInstance,
-        ingress.externalConnection
-    );
+    const auto index = lookup ? lookup->findTransport(
+                                    metadata,
+                                    ingress.gatewayInstance,
+                                    ingress.externalConnection
+                                )
+                              : transport(
+                                    metadata,
+                                    ingress.gatewayInstance,
+                                    ingress.externalConnection
+                                );
     if (index < 0 ||
         metadata.transports(index).player_id() != ingress.player ||
         metadata.transports(index).epoch() != ingress.sessionEpoch)
@@ -326,7 +436,8 @@ RoomIngressOutcome processRoomIngress(
             if (!authorized)
                 return std::unexpected(authorized.error());
             return authorized->session;
-        }
+        },
+        nullptr
     );
 }
 RoomIngressOutcome planRoomIngress(
@@ -338,7 +449,8 @@ RoomIngressOutcome planRoomIngress(
     std::int64_t wall,
     const RoomDirectoryLimits& limits,
     Clock::time_point deadline,
-    bool cancelled
+    bool cancelled,
+    const RoomIngressLookup* lookup
 )
 {
     // Authority has proved global maintenance/expiry effects absent.
@@ -359,16 +471,26 @@ RoomIngressOutcome planRoomIngress(
         ) -> std::expected<OnlineSnapshot, OnlineError>
         {
             const auto& registry = source.core.registry;
-            const auto found = std::find_if(
-                registry.entries.begin(),
-                registry.entries.end(),
-                [&](const auto& entry) {
-                    return entry.snapshot.playerId ==
-                           binding.playerId;
-                }
-            );
-            if (registry.stopped || wall < 0 ||
-                found == registry.entries.end())
+            const RegistryEntryCheckpoint* found = nullptr;
+            if (lookup)
+                found = lookup->findPlayer(
+                    registry,
+                    binding.playerId.value()
+                );
+            else
+            {
+                const auto entry = std::find_if(
+                    registry.entries.begin(),
+                    registry.entries.end(),
+                    [&](const auto& value) {
+                        return value.snapshot.playerId ==
+                               binding.playerId;
+                    }
+                );
+                if (entry != registry.entries.end())
+                    found = &*entry;
+            }
+            if (registry.stopped || wall < 0 || !found)
                 return std::unexpected(OnlineError::NotCurrent);
             const auto current =
                 [&](const RegistryEntryCheckpoint& entry)
@@ -392,18 +514,44 @@ RoomIngressOutcome planRoomIngress(
                 found->snapshot.epoch != binding.epoch)
                 return std::unexpected(OnlineError::NotCurrent);
             if (found->snapshot.roomId)
-                for (const auto& entry : registry.entries)
-                    if (entry.snapshot.roomId ==
-                            found->snapshot.roomId &&
-                        !current(entry))
-                    {
-                        needsFull = true;
-                        return std::unexpected(OnlineError::NotCurrent
-                        );
-                    }
+            {
+                const auto stalePeer = [&](const auto& entry)
+                {
+                    return entry.snapshot.roomId ==
+                               found->snapshot.roomId &&
+                           !current(entry);
+                };
+                const auto* peers = lookup ? lookup->roomPeers(
+                                                 found->snapshot
+                                                     .roomId->value()
+                                             )
+                                           : nullptr;
+                const bool stale = peers
+                                       ? std::any_of(
+                                             peers->begin(),
+                                             peers->end(),
+                                             [&](std::size_t index) {
+                                                 return stalePeer(
+                                                     registry.entries
+                                                         .at(index)
+                                                 );
+                                             }
+                                         )
+                                       : std::any_of(
+                                             registry.entries.begin(),
+                                             registry.entries.end(),
+                                             stalePeer
+                                         );
+                if (stale)
+                {
+                    needsFull = true;
+                    return std::unexpected(OnlineError::NotCurrent);
+                }
+            }
             authorizationConfirmed = true;
             return found->snapshot;
-        }
+        },
+        lookup
     );
     // Under Authority's global proof, errors after exact
     // authorization retain the lease setter and the same metadata WAL
