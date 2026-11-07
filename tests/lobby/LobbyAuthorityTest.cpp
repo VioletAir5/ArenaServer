@@ -5985,3 +5985,567 @@ TEST_F(
 {
     verifyControlBeforeMaintenance(false, true);
 }
+
+class QueueLocalMaintenanceTest : public TypedRoomIngressTest
+{
+protected:
+    void SetUp() override
+    {
+        LobbyAuthorityTest::SetUp();
+        open();
+        const auto initial = authority->snapshot();
+        ASSERT_TRUE(initial);
+        ASSERT_TRUE(initial->core.registry.entries.empty());
+        ASSERT_TRUE(initial->core.registry.rooms.empty());
+        ASSERT_TRUE(initial->core.queue.entries.empty());
+        ASSERT_TRUE(initial->roomImages.empty());
+        ASSERT_EQ(initial->meta.transports_size(), 0);
+        ASSERT_EQ(initial->meta.pending_rooms_size(), 0);
+        ASSERT_EQ(initial->meta.receipts_size(), 0);
+        ASSERT_EQ(initial->meta.settlements_size(), 0);
+        auto core = initial->core;
+        auto metadata = initial->meta;
+        close();
+        // Persist equal logical inputs before either implementation
+        // recovers. Production entropy remains untouched; only this
+        // empty test WAL is seeded.
+        core.registry.epochWatermark = 100;
+        core.registry.sessionWatermark = 1000;
+        metadata.set_reserved_epoch(100);
+        ASSERT_TRUE(OnlineRegistry::validateCheckpoint(
+            core.registry,
+            config.registry
+        ));
+        const auto encoded = encodeCoreCheckpoint(core);
+        ASSERT_TRUE(encoded);
+        AtomicJournal journal(context.get_executor(), config.journal);
+        std::optional<AtomicJournal::Result> result;
+        ASSERT_TRUE(journal.commit(
+            journal.snapshot()->revision,
+            {{"authority/core", *encoded},
+             {"authority/meta", metadata.SerializeAsString()}},
+            [&](auto value) { result.emplace(std::move(value)); }
+        ));
+        ASSERT_TRUE(until([&] { return result.has_value(); }));
+        ASSERT_TRUE(*result);
+        journal.stop();
+        ASSERT_TRUE(until([&] { return journal.stats().closed; }));
+        EXPECT_EQ(journal.stats().pending, 0u);
+    }
+    static std::string hexadecimal(std::string_view bytes)
+    {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string result;
+        result.reserve(bytes.size() * 2);
+        for (const unsigned char value : bytes)
+        {
+            result.push_back(digits[value >> 4]);
+            result.push_back(digits[value & 15]);
+        }
+        return result;
+    }
+    void recordWitnessAndRecover(
+        const std::shared_ptr<const Authority::Snapshot>& saved
+    )
+    {
+        const auto core = encodeCoreCheckpoint(saved->core).value();
+        const auto metadata = saved->meta.SerializeAsString();
+        const auto revision = saved->revision;
+        close();
+        open();
+        EXPECT_EQ(authority->snapshot()->revision, revision);
+        EXPECT_EQ(
+            encodeCoreCheckpoint(authority->snapshot()->core).value(),
+            core
+        );
+        EXPECT_EQ(
+            authority->snapshot()->meta.SerializeAsString(),
+            metadata
+        );
+        close();
+        AtomicJournal journal(context.get_executor(), config.journal);
+        const std::map<std::string, std::string> values(
+            journal.snapshot()->values.begin(),
+            journal.snapshot()->values.end()
+        );
+        std::string framed;
+        for (const auto& [key, value] : values)
+        {
+            framed += std::to_string(key.size()) + ':';
+            framed += key;
+            framed += std::to_string(value.size()) + ':';
+            framed += value;
+        }
+        RecordProperty("canonical_core_hex", hexadecimal(core));
+        RecordProperty("canonical_meta_hex", hexadecimal(metadata));
+        // Compare exact recovered key/value bytes, not the random WAL
+        // container identity.
+        RecordProperty(
+            "canonical_journal_values_hex",
+            hexadecimal(framed)
+        );
+        journal.stop();
+        ASSERT_TRUE(until([&] { return journal.stats().closed; }));
+        EXPECT_EQ(journal.stats().pending, 0u);
+    }
+    service::match::QueueCheckpoint referenceAdvance(
+        const service::match::QueueCheckpoint& source,
+        Authority::Clock::time_point now
+    )
+    {
+        auto policy = config.queue;
+        policy.ticketIdSource = []() -> std::optional<std::uint64_t>
+        { return {}; };
+        bool eligibilityCalled = false;
+        auto queue = service::match::MatchQueue::restore(
+            source,
+            policy,
+            [&](auto, auto)
+            {
+                eligibilityCalled = true;
+                return service::match::Availability::Gone;
+            }
+        );
+        if (!queue)
+            throw std::runtime_error(
+                "real reference queue restore failed"
+            );
+        const auto assignments = (*queue)->advance(now);
+        if (eligibilityCalled || !assignments.empty())
+            throw std::runtime_error(
+                "empty reference queue performed eligibility or "
+                "assignment work"
+            );
+        return (*queue)->checkpoint();
+    }
+    void seedStaleSearch()
+    {
+        call(
+            [this](auto& work, auto capture)
+            {
+                auto image = work.queue->checkpoint();
+                if (image.metrics.queued || image.entries.empty() ||
+                    !image.lastNow)
+                    throw std::runtime_error(
+                        "stale search fixture needs real retained "
+                        "history"
+                    );
+                image.search.anchor = image.entries.front()
+                                          .ticketId.value();
+                image.search.bestCandidate.reset();
+                image.search.bestGap = 0;
+                image.search.candidateAfter = image.lastTicketId;
+                image.search.ceiling = image.lastTicketId;
+                image.search.time = *image.lastNow;
+                auto policy = config.queue;
+                policy.ticketIdSource =
+                    []() -> std::optional<std::uint64_t>
+                { return {}; };
+                auto queue = service::match::MatchQueue::restore(
+                    image,
+                    policy
+                );
+                if (!queue)
+                    throw std::runtime_error(
+                        "canonical stale search fixture rejected by "
+                        "real restore"
+                    );
+                work.queue = std::move(*queue);
+                capture(pong());
+            }
+        );
+    }
+};
+
+TEST_F(
+    QueueLocalMaintenanceTest,
+    EmptyPulseAdvancesRealQueueAndClearsStaleSearchAfterWal
+)
+{
+    open();
+    const auto id = match();
+    ready(id);
+    seedStaleSearch();
+    const auto before = authority->snapshot();
+    ASSERT_EQ(before->core.queue.metrics.queued, 0u);
+    ASSERT_TRUE(before->core.queue.search.anchor);
+    const auto oldCore = encodeCoreCheckpoint(before->core).value();
+    const auto oldMeta = before->meta.SerializeAsString();
+    milliseconds += 50;
+    auto expected = before->core;
+    expected.queue = referenceAdvance(
+        before->core.queue,
+        config.now()
+    );
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(encodeCoreCheckpoint(before->core).value(), oldCore);
+    unblockSync();
+    ASSERT_TRUE(until(
+        [&]
+        { return authority->snapshot()->revision > before->revision; }
+    ));
+    const auto after = authority->snapshot();
+    EXPECT_NE(&after->core, &before->core);
+    EXPECT_EQ(after->core.queue, expected.queue);
+    EXPECT_EQ(
+        encodeCoreCheckpoint(after->core).value(),
+        encodeCoreCheckpoint(expected).value()
+    );
+    EXPECT_EQ(after->meta.SerializeAsString(), oldMeta);
+    EXPECT_FALSE(after->core.queue.search.anchor);
+    EXPECT_EQ(after->core.queue.search.candidateAfter, 0u);
+    EXPECT_EQ(*after->core.queue.lastNow, config.now());
+    EXPECT_TRUE(before->core.queue.search.anchor);
+    const auto keys = lastWalKeys(directory / "authority.wal");
+    EXPECT_TRUE(keys.contains("authority/core"));
+    EXPECT_TRUE(keys.contains("authority/meta"));
+    recordWitnessAndRecover(after);
+}
+
+TEST_F(
+    QueueLocalMaintenanceTest,
+    ClosedIngressPulsePreservesLeaseErrorsAndCancellationAtWal
+)
+{
+    config.directoryLimits.maxCommands = 6;
+    open();
+    const auto id = match();
+    ready(id);
+    const auto before = authority->snapshot();
+    const auto originalMeta = before->meta.SerializeAsString();
+    milliseconds += 50;
+    auto expected = before->core;
+    expected.queue = referenceAdvance(
+        before->core.queue,
+        config.now()
+    );
+    auto input = ingress(id, 7);
+    input.kind = Authority::RoomIngress::Kind::Input;
+    input.sequence = 1;
+    input.dx = 1;
+    input.transportLease = 25s;
+    auto malformed = ingress(id, 8);
+    malformed.kind = Authority::RoomIngress::Kind::Input;
+    malformed.sequence = 1;
+    malformed.dx = 2;
+    malformed.transportLease = 20s;
+    auto valid = enqueue(input), failed = enqueue(malformed),
+         cancelled = enqueue(input);
+    cancelled.cancel();
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(valid.result->has_value());
+    EXPECT_FALSE(failed.result->has_value());
+    EXPECT_EQ(lease(*authority->snapshot(), 7), lease(*before, 7));
+    EXPECT_EQ(lease(*authority->snapshot(), 8), lease(*before, 8));
+    unblockSync();
+    const auto committed = awaitIngress(valid),
+               rejected = awaitIngress(failed),
+               abandoned = awaitIngress(cancelled);
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(rejected);
+    ASSERT_FALSE(abandoned);
+    EXPECT_EQ(abandoned.error(), Authority::Error::Cancelled);
+    ASSERT_TRUE(committed->commit.reply);
+    ASSERT_TRUE(committed->receipt);
+    ASSERT_FALSE(rejected->commit.reply);
+    EXPECT_EQ(
+        rejected->commit.reply.error(),
+        arena::protocol::ERR_INVALID_REQUEST
+    );
+    EXPECT_FALSE(rejected->receipt);
+    const auto after = committed->commit.committed;
+    EXPECT_EQ(after, rejected->commit.committed);
+    EXPECT_NE(&after->core, &before->core);
+    EXPECT_EQ(
+        encodeCoreCheckpoint(after->core).value(),
+        encodeCoreCheckpoint(expected).value()
+    );
+    const auto expiry = [&](auto duration)
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   config.now().time_since_epoch() + duration
+        )
+            .count();
+    };
+    EXPECT_EQ(lease(*after, 7), expiry(25s));
+    EXPECT_EQ(lease(*after, 8), expiry(20s));
+    const auto* route = after->directory->find(id);
+    ASSERT_TRUE(route);
+    EXPECT_EQ(
+        std::count_if(
+            route->inbox.begin(),
+            route->inbox.end(),
+            [&](const auto& entry)
+            { return entry.sequence == committed->receipt->sequence; }
+        ),
+        1
+    );
+    EXPECT_EQ(before->meta.SerializeAsString(), originalMeta);
+    const auto keys = lastWalKeys(directory / "authority.wal");
+    EXPECT_TRUE(keys.contains("authority/core"));
+    EXPECT_TRUE(keys.contains("authority/meta"));
+    recordWitnessAndRecover(after);
+}
+
+TEST_F(
+    QueueLocalMaintenanceTest,
+    QueuedGenericPulseStillRunsExternalMutationOnce
+)
+{
+    open();
+    const auto session = login(7);
+    manual();
+    call(
+        [session](auto& work, auto capture)
+        {
+            work.meta.set_ticket_next(1);
+            work.meta.set_ticket_last(10);
+            if (!work.queue->join(
+                    PlayerId{7},
+                    arena::domain::SessionId{session.session_id()},
+                    17,
+                    1500,
+                    work.now
+                ))
+                throw std::runtime_error(
+                    "real queued fallback admission failed"
+                );
+            capture(pong());
+        }
+    );
+    const auto before = authority->snapshot();
+    ASSERT_EQ(before->core.queue.metrics.queued, 1u);
+    unsigned calls = 0;
+    auto pending = submit(
+        [&calls](auto& work, auto capture)
+        {
+            ++calls;
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        },
+        true
+    );
+    milliseconds += 50;
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(calls, 1u);
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), before);
+    unblockSync();
+    const auto result = await(pending);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(calls, 1u);
+    EXPECT_EQ(
+        result->committed->meta.reserved_epoch(),
+        before->meta.reserved_epoch() + 1
+    );
+    ASSERT_TRUE(result->committed->core.queue.lastNow);
+    EXPECT_EQ(*result->committed->core.queue.lastNow, config.now());
+    EXPECT_EQ(result->committed->core.queue.metrics.queued, 1u);
+    EXPECT_EQ(
+        result->committed->core.queue.metrics.matchedPairs,
+        before->core.queue.metrics.matchedPairs
+    );
+    recordWitnessAndRecover(result->committed);
+}
+
+TEST_F(
+    QueueLocalMaintenanceTest,
+    ExpiredTransportAndReceiptStillRunFullPulseEffects
+)
+{
+    open();
+    const auto session = login(7);
+    manual();
+    call(
+        [session](auto& work, auto capture)
+        {
+            work.meta.mutable_transports(0)->set_lease_deadline_nanos(
+                50'000'000
+            );
+            auto* receipt = work.meta.add_receipts();
+            receipt->set_key("queue-local-expiry");
+            receipt->set_method(arena::protocol::MSG_LOGIN_REQUEST);
+            receipt->set_request_fingerprint(std::string(32, 'f'));
+            receipt->set_player_id(session.player_id());
+            receipt->set_session_id(session.session_id());
+            receipt->set_epoch(session.session_epoch());
+            receipt->set_expires_nanos(50'000'000);
+            receipt->set_reply(pong().SerializeAsString());
+            capture(pong());
+        }
+    );
+    const auto before = authority->snapshot();
+    milliseconds = 50;
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(before->meta.transports_size(), 1);
+    EXPECT_EQ(before->meta.receipts_size(), 1);
+    unblockSync();
+    ASSERT_TRUE(until(
+        [&]
+        { return authority->snapshot()->revision > before->revision; }
+    ));
+    const auto after = authority->snapshot();
+    EXPECT_EQ(after->meta.transports_size(), 0);
+    EXPECT_EQ(after->meta.receipts_size(), 0);
+    ASSERT_EQ(after->core.registry.entries.size(), 1u);
+    EXPECT_EQ(
+        after->core.registry.entries.front().snapshot.presence,
+        Presence::Detached
+    );
+    EXPECT_EQ(
+        after->core.registry.entries.front().snapshot.graceDeadline,
+        Authority::Clock::time_point{} + 150ms
+    );
+    EXPECT_EQ(*after->core.queue.lastNow, config.now());
+    recordWitnessAndRecover(after);
+}
+
+TEST_F(
+    QueueLocalMaintenanceTest,
+    RecoveredLegacyCountersAndUnorderedRegistryNormalizeAtWal
+)
+{
+    open();
+    const auto id = match();
+    ready(id);
+    const auto canonical = authority->snapshot();
+    auto historical = canonical->core;
+    historical.rooms.incarnationHighWater = 0;
+    historical.rooms.counterVersion = 0;
+    historical.rooms.roomCounters.clear();
+    historical.rooms.unattributedCounters = {};
+    std::reverse(
+        historical.registry.entries.begin(),
+        historical.registry.entries.end()
+    );
+    for (auto& room : historical.registry.rooms)
+        std::reverse(room.players.begin(), room.players.end());
+    const auto oldEncoding = encodeCoreCheckpoint(historical);
+    ASSERT_TRUE(oldEncoding);
+    const auto metadata = canonical->meta.SerializeAsString();
+    close();
+    {
+        AtomicJournal journal(context.get_executor(), config.journal);
+        std::optional<AtomicJournal::Result> result;
+        ASSERT_TRUE(journal.commit(
+            journal.snapshot()->revision,
+            {{"authority/core", *oldEncoding}},
+            [&](auto value) { result.emplace(std::move(value)); }
+        ));
+        ASSERT_TRUE(until([&] { return result.has_value(); }));
+        ASSERT_TRUE(*result);
+        journal.stop();
+        ASSERT_TRUE(until([&] { return journal.stats().closed; }));
+    }
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(recovered->core.rooms.counterVersion, 0u);
+    EXPECT_LT(
+        recovered->core.rooms.incarnationHighWater,
+        recovered->meta.incarnation_high_water()
+    );
+    ASSERT_EQ(recovered->core.registry.entries.size(), 2u);
+    EXPECT_GT(
+        recovered->core.registry.entries.front()
+            .snapshot.playerId.value(),
+        recovered->core.registry.entries.back()
+            .snapshot.playerId.value()
+    );
+    EXPECT_EQ(recovered->meta.SerializeAsString(), metadata);
+    ASSERT_TRUE(recovered->roomImages.at(id)->managed);
+    ASSERT_EQ(
+        recovered->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Playing
+    );
+    const auto* recoveredRoute = recovered->directory->find(id);
+    ASSERT_TRUE(recoveredRoute);
+    ASSERT_FALSE(std::any_of(
+        recoveredRoute->inbox.begin(),
+        recoveredRoute->inbox.end(),
+        [](const auto& entry)
+        { return entry.operation.kind == RoomIngressKind::Tick; }
+    ));
+    milliseconds += 50;
+    auto expected = canonical->core;
+    expected.queue = referenceAdvance(
+        recovered->core.queue,
+        config.now()
+    );
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), recovered);
+    EXPECT_EQ(authority->snapshot()->core.rooms.counterVersion, 0u);
+    unblockSync();
+    ASSERT_TRUE(until(
+        [&] {
+            return authority->snapshot()->revision >
+                   recovered->revision;
+        }
+    ));
+    const auto normalized = authority->snapshot();
+    EXPECT_EQ(normalized->core.rooms.counterVersion, 1u);
+    EXPECT_EQ(
+        normalized->core.rooms.incarnationHighWater,
+        normalized->meta.incarnation_high_water()
+    );
+    EXPECT_EQ(
+        encodeCoreCheckpoint(normalized->core).value(),
+        encodeCoreCheckpoint(expected).value()
+    );
+    EXPECT_EQ(normalized->meta.SerializeAsString(), metadata);
+    EXPECT_EQ(recovered->core.rooms.counterVersion, 0u);
+    const auto* route = normalized->directory->find(id);
+    ASSERT_TRUE(route);
+    const auto tick = std::find_if(
+        route->inbox.begin(),
+        route->inbox.end(),
+        [](const auto& entry)
+        { return entry.operation.kind == RoomIngressKind::Tick; }
+    );
+    ASSERT_NE(tick, route->inbox.end());
+    EXPECT_EQ(tick->sequence, recoveredRoute->nextSequence);
+    EXPECT_EQ(route->nextSequence, recoveredRoute->nextSequence + 1);
+    EXPECT_EQ(
+        std::count_if(
+            route->inbox.begin(),
+            route->inbox.end(),
+            [](const auto& entry)
+            { return entry.operation.kind == RoomIngressKind::Tick; }
+        ),
+        1
+    );
+    const auto cutoff = service::room::wire::decodeCutoff(
+        tick->operation.payload
+    );
+    ASSERT_TRUE(cutoff);
+    ASSERT_EQ(cutoff->roster.size(), 2u);
+    EXPECT_EQ(cutoff->roster[0].member.playerId.value(), 7u);
+    EXPECT_EQ(cutoff->roster[1].member.playerId.value(), 8u);
+    ASSERT_EQ(cutoff->currentAuthorizations.size(), 2u);
+    EXPECT_EQ(
+        cutoff->nowNanos,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            config.now().time_since_epoch()
+        )
+            .count()
+    );
+    RecordProperty(
+        "due_cutoff_payload_hex",
+        hexadecimal(tick->operation.payload)
+    );
+    recordWitnessAndRecover(normalized);
+}
