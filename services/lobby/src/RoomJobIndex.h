@@ -9,6 +9,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -34,6 +36,46 @@ struct RoomJobKey
     /// Independent Data or Control admission lane.
     RoomJobLane lane{RoomJobLane::Control};
     auto operator<=>(const RoomJobKey&) const = default;
+};
+/** @brief Borrows one exact key only for a synchronous lookup. */
+struct RoomJobKeyView
+{
+    /// Exact durable room lifetime.
+    RoomIdentity room;
+    /// Borrowed process UUID; never retained by an index.
+    std::string_view owner;
+    /// Canonical ownership epoch.
+    std::uint64_t epoch{0};
+    /// Independent Data or Control lane.
+    RoomJobLane lane{RoomJobLane::Control};
+};
+/** @brief Preserves owned-key field order for borrowed lookups. */
+struct RoomJobKeyLess
+{
+    using is_transparent = void;
+    /** @brief Compares full keys without copying the owner string.
+     * @param[in] left Owned or borrowed left key.
+     * @param[in] right Owned or borrowed right key.
+     */
+    template <class Left, class Right>
+    bool
+    operator()(const Left& left, const Right& right) const noexcept
+    {
+        return fields(left) < fields(right);
+    }
+
+private:
+    /** @brief Borrows only the duration of one comparison.
+     * @param[in] key Owned or borrowed key.
+     */
+    template <class Key> static auto fields(const Key& key) noexcept
+    {
+        return std::tuple{
+            key.room,
+            std::string_view(key.owner),
+            key.epoch,
+            key.lane};
+    }
 };
 /** @brief Keeps token ownership and lane qualification in one owner
  * value.
@@ -62,6 +104,14 @@ public:
 
     /** @brief Tests Data full-key or Control room uniqueness. */
     bool contains(const Key& key) const noexcept
+    {
+        return key.lane == Lane::Data ? data_.contains(key)
+                                      : controls_.contains(key.room);
+    }
+    /** @brief Tests a transient key without retaining its owner view.
+     * @param[in] key Borrow valid throughout this synchronous lookup.
+     */
+    bool contains(RoomJobKeyView key) const noexcept
     {
         return key.lane == Lane::Data ? data_.contains(key)
                                       : controls_.contains(key.room);
@@ -155,6 +205,14 @@ private:
         bool operator()(const Key& a, const Key* b) const noexcept
         {
             return a < *b;
+        }
+        bool operator()(const Key* a, RoomJobKeyView b) const noexcept
+        {
+            return RoomJobKeyLess{}(*a, b);
+        }
+        bool operator()(RoomJobKeyView a, const Key* b) const noexcept
+        {
+            return RoomJobKeyLess{}(a, *b);
         }
     };
     static_assert(std::is_nothrow_move_constructible_v<Key>);

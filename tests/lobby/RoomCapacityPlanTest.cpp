@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -341,4 +342,54 @@ TEST(
     EXPECT_EQ(largest.controlLimit(), 127u);
     EXPECT_THROW(Credits(0), std::invalid_argument);
     EXPECT_THROW(Credits(257), std::invalid_argument);
+}
+
+TEST(
+    RoomCapacityPlan,
+    RefusedMethodDoesNotBorrowJointCapacityOrShortenTheLastTail
+)
+{
+    using Credits = service::lobby::detail::WorkerRpcCredits;
+    using Kind = service::lobby::detail::WorkerRpcClass;
+    auto instance = std::make_unique<Credits>(4);
+    auto control = instance->acquire(Kind::Control);
+    ASSERT_TRUE(control);
+    auto controlTail = control;
+    control.reset();
+    EXPECT_FALSE(instance->acquire(Kind::Control));
+    EXPECT_EQ(instance->jointUsed(), 1u);
+    EXPECT_EQ(instance->controlUsed(), 1u);
+    auto firstData = instance->acquire(Kind::Execute);
+    auto secondData = instance->acquire(Kind::Execute);
+    ASSERT_TRUE(firstData && secondData);
+    EXPECT_FALSE(instance->acquire(Kind::Execute));
+    EXPECT_EQ(instance->jointUsed(), instance->jointLimit());
+    firstData.reset();
+    EXPECT_FALSE(instance->acquire(Kind::Control));
+    EXPECT_EQ(instance->jointUsed(), 2u);
+    EXPECT_EQ(instance->dataUsed(), 1u);
+    auto replacementData = instance->acquire(Kind::Execute);
+    ASSERT_TRUE(replacementData);
+    EXPECT_EQ(instance->jointUsed(), 3u);
+    const auto joint = controlTail->joint->ledger;
+    const auto method = controlTail->method->ledger;
+    secondData.reset();
+    replacementData.reset();
+    EXPECT_EQ(joint->used(), 1u);
+    EXPECT_EQ(method->used(), 1u);
+    // An exact old-instance capture owns the ledgers after its
+    // wrapper dies.
+    instance.reset();
+    Credits replacement(4);
+    auto newControl = replacement.acquire(Kind::Control);
+    ASSERT_TRUE(newControl);
+    EXPECT_EQ(joint->used(), 1u);
+    controlTail.reset();
+    EXPECT_EQ(joint->used(), 0u);
+    EXPECT_EQ(method->used(), 0u);
+    EXPECT_EQ(replacement.jointUsed(), 1u);
+    EXPECT_EQ(replacement.controlUsed(), 1u);
+    newControl.reset();
+    EXPECT_EQ(replacement.jointUsed(), 0u);
+    EXPECT_EQ(replacement.controlUsed(), 0u);
 }

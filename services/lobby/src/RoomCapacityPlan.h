@@ -381,12 +381,18 @@ public:
     {
         if (kind == WorkerRpcClass::Probe)
             return {};
+        const auto& lane = kind == WorkerRpcClass::Execute
+                               ? m_data
+                               : m_control;
+        // Refuse saturated lanes before allocating any temporary
+        // loan. The following CAS reservations remain authoritative.
+        if (m_joint->used() >= m_joint->limit() ||
+            lane->used() >= lane->limit())
+            return {};
         auto joint = m_joint->acquire(1);
         if (!joint)
             return {};
-        auto method = (kind == WorkerRpcClass::Execute ? m_data
-                                                       : m_control)
-                          ->acquire(1);
+        auto method = lane->acquire(1);
         if (!method)
             return {};
         try

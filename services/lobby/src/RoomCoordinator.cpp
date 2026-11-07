@@ -905,12 +905,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         try
         {
-            auto tail = rpcTails->acquire(1);
-            if (!tail)
-                return {};
             if (kind == RpcClass::Probe ||
                 config.client.workerProfiles.empty())
+            {
+                auto tail = rpcTails->acquire(1);
+                if (!tail)
+                    return {};
                 return {std::move(tail), true, {}};
+            }
             auto found = workerRpcCredits.find(owner);
             if (found == workerRpcCredits.end())
             {
@@ -933,7 +935,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                             .first;
             }
             auto permit = found->second->acquire(kind);
-            return {std::move(tail), bool(permit), std::move(permit)};
+            if (!permit)
+                return {};
+            auto tail = rpcTails->acquire(1);
+            if (!tail)
+                return {};
+            return {std::move(tail), true, std::move(permit)};
         }
         catch (...)
         {
@@ -2193,13 +2200,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     void
     run(const RoomRouteRecord& route,
         std::uint64_t revision,
-        RpcAdmission admission)
+        RpcAdmission admission,
+        bool active)
     {
         const auto id = route.identity;
-        auto found = installed.find(id);
-        if (found != installed.end() &&
-            found->second.owner == route.owner &&
-            found->second.epoch == route.ownerEpoch)
+        if (active)
         {
             // Execute carries the current canonical base; advancing
             // an image does not grant ownership again. UUID/epoch
@@ -2642,6 +2647,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 now + migrationBudget}
         );
     }
+    /** @brief Checks physical eligibility without acquiring or
+     * copying a key.
+     * @param[in] key Borrow valid only throughout this synchronous
+     * lookup.
+     */
+    bool available(detail::RoomJobKeyView key) const noexcept
+    {
+        if (running.contains(key))
+            return false;
+        if (running.size(key.lane) >= (key.lane == Lane::Data
+                                           ? 2 * config.maxInflight
+                                           : config.maxInflight))
+            return false;
+        const auto found = retry.find(key);
+        if (found != retry.end() && Mono::now() < found->second)
+            return false;
+        return nextToken != UINT64_MAX;
+    }
     bool eligible(
         RoomIdentity id,
         Lane lane = Lane::Control,
@@ -2662,16 +2685,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             }
         }
         JobKey key{id, std::move(owner), epoch, lane};
-        if (running.contains(key))
-            return false;
-        if (running.size(lane) >= (lane == Lane::Data
-                                       ? 2 * config.maxInflight
-                                       : config.maxInflight))
-            return false;
-        const auto found = retry.find(key);
-        if (found != retry.end() && Mono::now() < found->second)
-            return false;
-        if (nextToken == UINT64_MAX)
+        if (!available({key.room, key.owner, key.epoch, key.lane}))
             return false;
         const auto token = nextToken + 1;
         if (!running.insert(token, std::move(key)))
@@ -2817,6 +2831,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     break;
                 case WorkKind::Data:
                 {
+                    if (!available(
+                            {item.room,
+                             route->owner,
+                             route->ownerEpoch,
+                             Lane::Data}
+                        ))
+                        break;
                     const auto installedOwner = installed.find(
                         item.room
                     );
@@ -2860,7 +2881,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                             routeAfter = item.room;
                             run(*route,
                                 snapshot->revision,
-                                std::move(admission));
+                                std::move(admission),
+                                active);
                         }
                         catch (...)
                         {
@@ -3279,7 +3301,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     /// Derived semantic work; it owns no route pointer or physical
     /// loan.
     std::shared_ptr<const WorkView> workView;
-    std::map<JobKey, Mono::time_point> retry;
+    std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
     std::optional<RoomIdentity> routeAfter;
