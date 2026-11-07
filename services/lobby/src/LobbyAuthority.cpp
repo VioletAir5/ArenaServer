@@ -26,6 +26,7 @@
 #include <google/protobuf/unknown_field_set.h>
 #include <spdlog/spdlog.h>
 
+#include "IngressQos.h"
 #include "RoomIngress.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
@@ -1089,6 +1090,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::optional<RoomIngressReceipt> ingressReceipt;
         /// A safe alias retains the caller's cancellation storage.
         std::shared_ptr<const std::atomic<int>> externalCancellation;
+        /// Exact-generation credit survives the physical callback
+        /// body.
+        std::optional<detail::IngressQos::Loan> ingressQosLoan;
     };
     struct ScheduledAdmission
     {
@@ -1636,6 +1640,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             ++counts.callbackFailures;
         }
         std::lock_guard lock(mutex);
+        if (job->ingressQosLoan)
+            ingressQos.release(*job->ingressQosLoan);
         --counts.pending;
         if (job->roomBuilder)
         {
@@ -4151,6 +4157,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     std::size_t pendingTyped{0};
     std::uint64_t lastRoomSequence{0}, roomDueThrough{0};
     std::atomic<bool> stopping{false}, tickRequested{false};
+    /// Admission-mutex-owned identity quotas and physical Job loans.
+    detail::IngressQos ingressQos;
     bool writing{false}, wakeQueued{false}, lastWasTick{false};
     boost::asio::steady_timer tickTimer, closeTimer;
     /// Only the owner rearms this timer; it never races Store
@@ -4354,15 +4362,43 @@ try
         std::lock_guard lock(state->mutex);
         if (!state->counts.ready || state->stopping.load())
             return std::unexpected(Error::Unavailable);
-        if (state->counts.roomPending >= state->config.maxRoomPending)
+        const bool full = state->counts.roomPending >=
+                          state->config.maxRoomPending;
+        const auto decision = state->ingressQos.admit(
+            state->published.load(std::memory_order_acquire),
+            *job->ingress,
+            full,
+            Clock::now()
+        );
+        if (decision.activated &&
+            state->counts.ingressQosActivated != UINT64_MAX)
+            ++state->counts.ingressQosActivated;
+        if (decision.rejected || full)
         {
+            if (decision.rejected &&
+                state->counts.ingressQosRejected != UINT64_MAX)
+                ++state->counts.ingressQosRejected;
             ++state->counts.rejected;
             return std::unexpected(Error::Capacity);
         }
+        job->ingressQosLoan = decision.loan;
         if (state->lastRoomSequence == UINT64_MAX)
+        {
+            if (job->ingressQosLoan)
+                state->ingressQos.release(*job->ingressQosLoan, true);
             return std::unexpected(Error::Capacity);
+        }
         job->roomSequence = state->lastRoomSequence + 1;
-        state->roomJobs.push_back(job);
+        try
+        {
+            state->roomJobs.push_back(job);
+        }
+        catch (...)
+        {
+            if (job->ingressQosLoan)
+                state->ingressQos.release(*job->ingressQosLoan, true);
+            throw;
+        }
         state->lastRoomSequence = job->roomSequence;
         ++state->counts.pending;
         ++state->counts.roomPending;
@@ -4375,6 +4411,8 @@ try
             state->roomJobs.pop_back();
             --state->counts.pending;
             --state->counts.roomPending;
+            if (job->ingressQosLoan)
+                state->ingressQos.release(*job->ingressQosLoan, true);
             return std::unexpected(Error::Capacity);
         }
     }

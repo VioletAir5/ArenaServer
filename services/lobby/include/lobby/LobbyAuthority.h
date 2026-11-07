@@ -310,6 +310,11 @@ public:
         std::size_t pending{0}, roomPending{0};
         std::uint64_t committed{0}, rejected{0}, cancelled{0},
             callbackFailures{0};
+        /// Pre-admission pressured-member refusals; no callback or
+        /// lease.
+        std::uint64_t ingressQosRejected{0};
+        /// Actual global pressure activated a sustained member quota.
+        std::uint64_t ingressQosActivated{0};
         /// Observer exceptions or missing schedule origin. Saturates
         /// without wrapping; any nonzero value invalidates an
         /// observed benchmark.
