@@ -4347,7 +4347,13 @@ TEST(
     RoomCoordinator, TwoFullB64SubmissionsShareOneAuthorityTransaction
 )
 {
-    Stack s(129);
+    // Provision this 128-request coalescing case for either owner
+    // placement, including concurrent Control and health requests.
+    Stack s(129, authorityCodecMaxBytes, 256);
+    RecordProperty(
+        "fixture_worker_max_inflight",
+        std::to_string(s.workerMaxInflight)
+    );
     s.stopCoordinator();
     s.coordinatorInflight = 128;
     s.coordinatorBatch = 64;
@@ -4626,16 +4632,23 @@ TEST(
     ASSERT_EQ(warmStats.applied, 128u);
     ASSERT_TRUE(a.heldMatching.empty());
     ASSERT_TRUE(b.heldMatching.empty());
-    // Requalify, rather than renew, the original ten-second pending
-    // reservation and all existing expiry/deadline contracts.
-    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    Authority::Clock::now() - s.origin + 3s
-    )
-                    .count();
-    ASSERT_GT(s.now() + 1s, Authority::Clock::now());
+    // Qualify a monotonic local candidate before changing the domain
+    // clock. The original reservation and receipt deadlines never
+    // renew.
+    const auto candidateElapsed = std::max<std::int64_t>(
+        s.elapsed.load(),
+        std::chrono::ceil<std::chrono::milliseconds>(
+            Authority::Clock::now() - s.origin
+        )
+            .count()
+    );
+    const auto candidateNow = s.origin + std::chrono::milliseconds(
+                                             candidateElapsed
+                                         );
+    ASSERT_GT(candidateNow + 1s, Authority::Clock::now());
     domainNanos = std::chrono::duration_cast<
                       std::chrono::nanoseconds>(
-                      s.now().time_since_epoch()
+                      candidateNow.time_since_epoch()
     )
                       .count();
     ASSERT_EQ(warm->meta.pending_rooms_size(), 1);
@@ -4654,6 +4667,7 @@ TEST(
                 ASSERT_GT(receipt.expiresAt, domainNanos)
                     << "expired receipt room=" << id.room
                     << " key=" << key;
+    s.elapsed = candidateElapsed;
     a.holdAllMatching = b.holdAllMatching = true;
     s.authority->requestTick();
     s.coordinator->wake();

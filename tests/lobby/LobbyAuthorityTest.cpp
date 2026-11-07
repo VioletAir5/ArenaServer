@@ -9139,3 +9139,182 @@ TEST_F(
     );
     EXPECT_TRUE(obsolete.expired());
 }
+
+TEST_F(
+    LobbyAuthorityTest,
+    RoomOnlySettlementWitnessSurvivesPruneAndGeneratedTick
+)
+{
+    config.rooms.battleDurationTicks = 1;
+    config.directoryLimits.receiptRetentionNanos = 1'000'000;
+    open();
+    const auto id = match();
+    ready(id);
+    settlementIntent(id);
+    const auto settling = authority->snapshot();
+    ASSERT_EQ(
+        settling->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Settling
+    );
+    ASSERT_TRUE(settling->directory->find(id)->inbox.empty());
+    service::room::RuntimeCommand ack;
+    ack.kind = service::room::RuntimeCommandKind::SettlementAck;
+    ack.matchId = settling->roomImages.at(id)
+                      ->managed->allocation.matchId;
+    ack.committed = true;
+    const auto payload = service::room::wire::encodeCommand(ack);
+    ASSERT_TRUE(payload);
+    const auto epoch = settling->directory->find(id)->ownerEpoch;
+    const auto witnessed =
+        call(
+            [id, epoch, payload = *payload](auto& work, auto capture)
+            {
+                auto* intent = work.meta.mutable_settlements(0);
+                intent->set_attempts(1);
+                intent->set_phase(arena::lobby_meta::
+                                      SettlementDelivery::ACKNOWLEDGED
+                );
+                intent->set_retention_deadline_nanos(
+                    work.now.time_since_epoch().count() +
+                    30'000'000'000LL
+                );
+                work.roomChanges.push_back(RoomAccept{
+                    id,
+                    epoch,
+                    {"inherit-witness",
+                     RoomIngressKind::Settlement,
+                     0,
+                     payload}});
+                capture(pong());
+            }
+        ).committed;
+    ASSERT_EQ(
+        witnessed->meta.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    ASSERT_EQ(witnessed->directory->find(id)->inbox.size(), 1u);
+    // Expire applied Ready/Tick receipts without advancing Queue or
+    // transport retention. The pending witness remains unprunable.
+    milliseconds += 1;
+    const auto expiredAt = std::chrono::duration_cast<
+                               std::chrono::nanoseconds>(
+                               config.now().time_since_epoch()
+    )
+                               .count();
+    const auto* seeded = witnessed->directory->find(id);
+    ASSERT_TRUE(std::any_of(
+        seeded->receipts.begin(),
+        seeded->receipts.end(),
+        [expiredAt](const auto& row) {
+            return row.second.applied &&
+                   row.second.expiresAt <= expiredAt;
+        }
+    ));
+    ASSERT_FALSE(seeded->receipts.at("inherit-witness").applied);
+    EXPECT_LE(
+        seeded->receipts.at("inherit-witness").expiresAt,
+        expiredAt
+    );
+    const auto core = encodeCoreCheckpoint(witnessed->core).value();
+    const auto meta = witnessed->meta.SerializeAsString();
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    holdWal();
+    auto admitted = authority->submitRooms(
+        {1, 1024},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    pending.cancel = std::move(*admitted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), witnessed);
+    unblockSync();
+    const auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    const auto controls = committed->committed;
+    EXPECT_EQ(&controls->core, &witnessed->core);
+    EXPECT_EQ(&controls->meta, &witnessed->meta);
+    EXPECT_EQ(&controls->roomImages, &witnessed->roomImages);
+    EXPECT_EQ(encodeCoreCheckpoint(controls->core).value(), core);
+    EXPECT_EQ(controls->meta.SerializeAsString(), meta);
+    const auto* route = controls->directory->find(id);
+    ASSERT_EQ(route->inbox.size(), 1u);
+    EXPECT_EQ(route->inbox.front().operation.id, "inherit-witness");
+    EXPECT_EQ(route->inbox.front().operation.payload, *payload);
+    EXPECT_TRUE(std::none_of(
+        route->receipts.begin(),
+        route->receipts.end(),
+        [](const auto& row) { return row.second.applied; }
+    ));
+    EXPECT_FALSE(route->receipts.at("inherit-witness").applied);
+    // The public control builder and the generated Tick are distinct
+    // owner transactions; each must wait for its own real WAL ACK.
+    holdWal();
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), controls);
+    unblockSync();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto view = authority->snapshot();
+            const auto* current = view->directory->find(id);
+            return view->revision > controls->revision && current &&
+                   current->inbox.size() == 2 &&
+                   current->inbox.back().operation.kind ==
+                       RoomIngressKind::Tick;
+        }
+    ));
+    const auto final = authority->snapshot();
+    EXPECT_EQ(&final->roomImages, &controls->roomImages);
+    EXPECT_EQ(
+        final->meta.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    EXPECT_EQ(
+        final->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Settling
+    );
+    const auto expectedRoute = *final->directory->find(id);
+    EXPECT_EQ(
+        expectedRoute.inbox.front().operation.id,
+        "inherit-witness"
+    );
+    EXPECT_EQ(
+        expectedRoute.inbox.front().operation.payload,
+        *payload
+    );
+    EXPECT_EQ(
+        expectedRoute.inbox.back().operation.kind,
+        RoomIngressKind::Tick
+    );
+    const auto finalCore = encodeCoreCheckpoint(final->core).value();
+    const auto finalMeta = final->meta.SerializeAsString();
+    const auto image = service::room::wire::encodeImage(
+                           *final->roomImages.at(id)
+    )
+                           .value();
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(*recovered->directory->find(id), expectedRoute);
+    EXPECT_EQ(
+        encodeCoreCheckpoint(recovered->core).value(),
+        finalCore
+    );
+    EXPECT_EQ(recovered->meta.SerializeAsString(), finalMeta);
+    EXPECT_EQ(
+        service::room::wire::encodeImage(*recovered->roomImages.at(id)
+        )
+            .value(),
+        image
+    );
+}

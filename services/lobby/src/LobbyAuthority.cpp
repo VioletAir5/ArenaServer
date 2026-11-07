@@ -1440,10 +1440,29 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         );
         result->revision = source->revision + 1;
         result->directory = source->directory;
-        // Core/meta are the exact validated immutable values. Changed
-        // images still pass the complete cross-domain consistency
-        // check.
-        if (!validMetadata(*result, config, &planned->planned()))
+        // This owner loaded the exact published source for this
+        // transaction. Accept only appends inbox/receipt facts, and
+        // Prune removes applied receipts, never an existing
+        // Settlement witness. With the same immutable domain and
+        // images, all metadata invariants therefore remain true. New
+        // domains and every other command retain the full check.
+        const bool inheritsMetadata =
+            result->m_domain == source->m_domain &&
+            result->m_images == source->m_images &&
+            std::all_of(
+                changes.begin(),
+                changes.end(),
+                [](const auto& command)
+                {
+                    return std::holds_alternative<RoomAccept>(command
+                           ) ||
+                           std::holds_alternative<RoomPruneReceipts>(
+                               command
+                           );
+                }
+            );
+        if (!inheritsMetadata &&
+            !validMetadata(*result, config, &planned->planned()))
             throw std::invalid_argument(
                 "invalid room-only authority metadata"
             );
@@ -3497,12 +3516,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         changes,
                         nanos(frozen.now)
                     );
-                    // Both freeze paths fully validated this exact
-                    // candidate. Generated Tick Accepts only append
-                    // inbox/receipt facts; they preserve directory
-                    // identities/lifecycles and Settlement-kind
-                    // inputs read by validMetadata. No callback or
-                    // candidate mutation occurs between these plans.
+                    // Both freeze paths established metadata
+                    // validity, by full validation or the closed
+                    // inherited proof. Generated Tick Accepts only
+                    // append inbox/receipt facts; they preserve
+                    // directory identities/lifecycles and
+                    // Settlement-kind inputs read by validMetadata.
+                    // No callback or candidate mutation occurs
+                    // between these plans.
                     const bool reuse = next.get() ==
                                            validatedSnapshot &&
                                        next->m_domain.get() ==
