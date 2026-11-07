@@ -372,6 +372,22 @@ public:
           ))
     {
     }
+    /** @brief Observes capacity without reserving or allocating.
+     * @param[in] kind Actual Worker class; probes use a separate
+     * path.
+     * @return Advisory capacity only; acquire still performs both CAS
+     * reservations.
+     */
+    bool canAcquire(WorkerRpcClass kind) const noexcept
+    {
+        if (kind == WorkerRpcClass::Probe)
+            return false;
+        const auto& lane = kind == WorkerRpcClass::Execute
+                               ? m_data
+                               : m_control;
+        return m_joint->used() < m_joint->limit() &&
+               lane->used() < lane->limit();
+    }
     /** @brief Reserves without starting RPC or retaining deferred
      * work.
      * @param[in] kind Actual Worker handler class; probes use a
@@ -379,16 +395,11 @@ public:
      */
     std::shared_ptr<Permit> acquire(WorkerRpcClass kind) noexcept
     {
-        if (kind == WorkerRpcClass::Probe)
+        if (!canAcquire(kind))
             return {};
         const auto& lane = kind == WorkerRpcClass::Execute
                                ? m_data
                                : m_control;
-        // Refuse saturated lanes before allocating any temporary
-        // loan. The following CAS reservations remain authoritative.
-        if (m_joint->used() >= m_joint->limit() ||
-            lane->used() >= lane->limit())
-            return {};
         auto joint = m_joint->acquire(1);
         if (!joint)
             return {};

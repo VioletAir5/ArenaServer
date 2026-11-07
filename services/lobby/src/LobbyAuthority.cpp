@@ -1111,6 +1111,50 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::uint64_t blockedRevision{0};
         std::optional<ScheduledAdmission> pending;
     };
+    /** @brief Borrows one already validated candidate and its
+     * generated Tick suffix until this transaction finishes. */
+    struct GeneratedTickSuffixProof
+    {
+        /// Exact immutable values read by the initial full
+        /// validation.
+        const RegistryCheckpoint* registry{nullptr};
+        const arena::lobby_meta::Metadata* meta{nullptr};
+        /// Actual seeded plan and append-only command container.
+        const RoomDirectory* seeded{nullptr};
+        const std::vector<RoomDirectoryCommand>* commands{nullptr};
+        /// Only this generated suffix may extend the validated
+        /// prefix.
+        std::size_t begin{0}, end{0};
+        /// Same once-frozen time used by both directory plans.
+        std::int64_t now{0};
+        /** @brief Falls back unless every borrowed input and Tick
+         * suffix still belongs to this preparation. */
+        bool covers(
+            const Snapshot& candidate,
+            const RoomDirectory& seed,
+            const std::vector<RoomDirectoryCommand>& changes,
+            std::size_t prefix,
+            std::int64_t frozenNow
+        ) const noexcept
+        {
+            if (registry != &candidate.core.registry ||
+                meta != &candidate.meta || seeded != &seed ||
+                commands != &changes || begin != prefix ||
+                end != changes.size() || begin > end ||
+                now != frozenNow)
+                return false;
+            for (auto index = begin; index != end; ++index)
+            {
+                const auto* accepted = std::get_if<RoomAccept>(
+                    &changes[index]
+                );
+                if (!accepted ||
+                    accepted->operation.kind != RoomIngressKind::Tick)
+                    return false;
+            }
+            return true;
+        }
+    };
     struct FrozenSnapshot
     {
         // Mutable ownership exists only while this unexposed
@@ -2112,7 +2156,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 settlements->DeleteSubrange(index, 1);
         }
     }
-    void appendRoomCutoffs(
+    GeneratedTickSuffixProof appendRoomCutoffs(
         const std::shared_ptr<const Snapshot>& base,
         const RegistryCheckpoint& registry,
         const arena::lobby_meta::Metadata& meta,
@@ -2126,9 +2170,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         detail::CutoffBudget& budget
     )
     {
+        const auto prefix = roomChanges.size();
         if (!base || base->roomImages.empty() ||
             roomChanges.size() >= config.directoryLimits.maxCommands)
-            return;
+            return {};
         std::map<std::uint64_t, const OnlineSnapshot*> current;
         std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
             rosters;
@@ -2335,6 +2380,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 config.directoryLimits.maxCommands)
                 break;
         } while (position != first);
+        return {
+            &registry,
+            &meta,
+            &seeded,
+            &roomChanges,
+            prefix,
+            roomChanges.size(),
+            nanos(now)};
     }
     void advance(WorkingState& candidate)
     {
@@ -3342,7 +3395,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     config.journal.maxRecordBytes
                 );
                 const auto priorChanges = changes.size();
-                appendRoomCutoffs(
+                const auto* validatedSnapshot = next.get();
+                const auto* validatedDomain = next->m_domain.get();
+                const auto* validatedImages = &next->roomImages;
+                const auto generated = appendRoomCutoffs(
                     source,
                     next->core.registry,
                     next->meta,
@@ -3375,12 +3431,32 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         changes,
                         nanos(frozen.now)
                     );
+                    // Both freeze paths fully validated this exact
+                    // candidate. Generated Tick Accepts only append
+                    // inbox/receipt facts; they preserve directory
+                    // identities/lifecycles and Settlement-kind
+                    // inputs read by validMetadata. No callback or
+                    // candidate mutation occurs between these plans.
+                    const bool reuse = next.get() ==
+                                           validatedSnapshot &&
+                                       next->m_domain.get() ==
+                                           validatedDomain &&
+                                       &next->roomImages ==
+                                           validatedImages &&
+                                       generated.covers(
+                                           *next,
+                                           preparedDirectory->planned(
+                                           ),
+                                           changes,
+                                           priorChanges,
+                                           nanos(frozen.now)
+                                       );
                     if (!finalDirectory ||
-                        !validMetadata(
-                            *next,
-                            config,
-                            &finalDirectory->planned()
-                        ))
+                        (!reuse && !validMetadata(
+                                       *next,
+                                       config,
+                                       &finalDirectory->planned()
+                                   )))
                         throw std::invalid_argument(
                             "final cutoff directory rejected"
                         );

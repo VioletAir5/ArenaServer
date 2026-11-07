@@ -8615,3 +8615,204 @@ TEST_F(
     EXPECT_EQ(authority->stats().pending, 0u);
     EXPECT_TRUE(authority->stats().journal.closed);
 }
+
+TEST_F(
+    TypedRoomIngressTest,
+    GeneratedTickAfterInputWaitsForOneWalAndRecoversBothCommands
+)
+{
+    open();
+    const auto id = match();
+    ready(id);
+    const auto before = authority->snapshot();
+    ASSERT_TRUE(before->directory->find(id)->inbox.empty());
+    auto input = ingress(id);
+    input.kind = Authority::RoomIngress::Kind::Input;
+    input.sequence = 1;
+    input.dx = 1;
+    input.transportLease = 20s;
+    auto pending = enqueue(input);
+    milliseconds += 50;
+    syncHeld = false;
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(lease(*before), lease(*authority->snapshot()));
+    unblockSync();
+    const auto committed = awaitIngress(pending);
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(committed->receipt);
+    ASSERT_TRUE(committed->commit.reply);
+    const auto after = committed->commit.committed;
+    const auto* route = after->directory->find(id);
+    ASSERT_TRUE(route);
+    ASSERT_EQ(route->inbox.size(), 2u);
+    EXPECT_EQ(
+        route->inbox.front().operation.kind,
+        RoomIngressKind::Input
+    );
+    EXPECT_EQ(
+        route->inbox.front().sequence,
+        committed->receipt->sequence
+    );
+    EXPECT_EQ(
+        route->inbox.back().operation.kind,
+        RoomIngressKind::Tick
+    );
+    EXPECT_EQ(
+        route->inbox.back().sequence,
+        committed->receipt->sequence + 1
+    );
+    EXPECT_EQ(
+        route->admittedTick,
+        before->directory->find(id)->admittedTick + 1
+    );
+    EXPECT_EQ(after->roomImages.at(id), before->roomImages.at(id));
+    EXPECT_EQ(
+        lease(*after),
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            config.now().time_since_epoch() + 20s
+        )
+            .count()
+    );
+    const auto inputBytes = route->inbox.front().operation.payload;
+    const auto tickBytes = route->inbox.back().operation.payload;
+    const auto coreBytes = encodeCoreCheckpoint(after->core).value();
+    const auto metaBytes = after->meta.SerializeAsString();
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(
+        encodeCoreCheckpoint(recovered->core).value(),
+        coreBytes
+    );
+    EXPECT_EQ(recovered->meta.SerializeAsString(), metaBytes);
+    const auto* durable = recovered->directory->find(id);
+    ASSERT_TRUE(durable);
+    ASSERT_EQ(durable->inbox.size(), 2u);
+    EXPECT_EQ(durable->inbox.front().operation.payload, inputBytes);
+    EXPECT_EQ(durable->inbox.back().operation.payload, tickBytes);
+    EXPECT_EQ(durable->nextSequence, route->nextSequence);
+    auto applied = applyAcceptedCutoff(id);
+    ASSERT_TRUE(await(applied));
+    EXPECT_EQ(
+        authority->snapshot()->roomImages.at(id)->logicalCutoff,
+        before->roomImages.at(id)->logicalCutoff + 1
+    );
+    EXPECT_TRUE(
+        authority->snapshot()->directory->find(id)->inbox.empty()
+    );
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    GeneratedTickPreservesValidatedSettlementAckWhileInvalidPrefixStillRejects
+)
+{
+    config.rooms.battleDurationTicks = 1;
+    open();
+    const auto id = match();
+    ready(id);
+    settlementIntent(id);
+    const auto before = authority->snapshot();
+    ASSERT_TRUE(before->directory->find(id)->inbox.empty());
+    ASSERT_EQ(
+        before->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Settling
+    );
+    auto invalid = submit(
+        [](auto& work, auto capture)
+        {
+            auto* intent = work.meta.mutable_settlements(0);
+            intent->set_attempts(1);
+            intent->set_phase(
+                arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+            );
+            capture(pong());
+        }
+    );
+    const auto rejected = await(invalid);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), before);
+    service::room::RuntimeCommand ack;
+    ack.kind = service::room::RuntimeCommandKind::SettlementAck;
+    ack.matchId = before->roomImages.at(id)
+                      ->managed->allocation.matchId;
+    ack.committed = true;
+    const auto encoded = service::room::wire::encodeCommand(ack);
+    ASSERT_TRUE(encoded);
+    const auto epoch = before->directory->find(id)->ownerEpoch;
+    auto pending = submit(
+        [id, epoch, payload = *encoded](auto& work, auto capture)
+        {
+            auto* intent = work.meta.mutable_settlements(0);
+            intent->set_attempts(1);
+            intent->set_phase(
+                arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+            );
+            intent->set_retention_deadline_nanos(
+                work.now.time_since_epoch().count() + 30'000'000'000LL
+            );
+            work.roomChanges.push_back(RoomAccept{
+                id,
+                epoch,
+                {"ack-proof",
+                 RoomIngressKind::Settlement,
+                 0,
+                 payload}});
+            capture(pong());
+        },
+        true
+    );
+    milliseconds += 50;
+    syncHeld = false;
+    holdWal();
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(pending.result->has_value());
+    unblockSync();
+    const auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    const auto after = committed->committed;
+    const auto* route = after->directory->find(id);
+    ASSERT_TRUE(route);
+    ASSERT_EQ(route->inbox.size(), 2u);
+    EXPECT_EQ(
+        route->inbox.front().operation.kind,
+        RoomIngressKind::Settlement
+    );
+    EXPECT_EQ(route->inbox.front().operation.payload, *encoded);
+    EXPECT_EQ(
+        route->inbox.back().operation.kind,
+        RoomIngressKind::Tick
+    );
+    EXPECT_EQ(
+        after->meta.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    EXPECT_EQ(after->roomImages.at(id), before->roomImages.at(id));
+    const auto coreBytes = encodeCoreCheckpoint(after->core).value();
+    const auto metaBytes = after->meta.SerializeAsString();
+    const auto tickBytes = route->inbox.back().operation.payload;
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(
+        encodeCoreCheckpoint(recovered->core).value(),
+        coreBytes
+    );
+    EXPECT_EQ(recovered->meta.SerializeAsString(), metaBytes);
+    const auto* durable = recovered->directory->find(id);
+    ASSERT_TRUE(durable);
+    ASSERT_EQ(durable->inbox.size(), 2u);
+    EXPECT_EQ(durable->inbox.front().operation.payload, *encoded);
+    EXPECT_EQ(durable->inbox.back().operation.payload, tickBytes);
+    EXPECT_EQ(
+        recovered->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Settling
+    );
+}

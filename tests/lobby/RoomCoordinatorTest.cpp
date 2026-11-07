@@ -5918,3 +5918,159 @@ TEST(
     ASSERT_TRUE(jobs.release(5, room));
     EXPECT_TRUE(jobs.empty());
 }
+
+TEST(
+    RoomCoordinator,
+    FullExecuteMethodKeepsColdDataCutoffUntilActualRepliesDrain
+)
+{
+    Stack s(6, authorityCodecMaxBytes, 4);
+    s.stopCoordinator();
+    configureExactWorkerProfiles(s);
+    s.openCoordinator();
+    std::vector<RoomIdentity> ids;
+    for (std::uint64_t index = 0; index != 3; ++index)
+    {
+        qualifyMethodFixtureClock(s);
+        ids.push_back(s.manual(7 + index, 1 + index));
+    }
+    s.stopCoordinator();
+    std::vector<std::string> inputs;
+    for (std::size_t index = 0; index != ids.size(); ++index)
+    {
+        ASSERT_EQ(
+            *RoomClient::nodeOf(s.authority->snapshot()
+                                    ->directory->find(ids[index])
+                                    ->owner),
+            "room-a"
+        );
+        inputs.push_back(s.input(ids[index], 1, 1 + index));
+    }
+    qualifyMethodFixtureClock(s);
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return std::all_of(
+                ids.begin(),
+                ids.end(),
+                [&](auto id) { return hasDurableTick(s, id); }
+            );
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    ReplyProxy proxy(s.io, s.a->port());
+    ReleaseMethodRepliesAndStop cleanup{s, proxy};
+    s.proxyA = proxy.port();
+    s.reload(true);
+    proxy.holdMethod = "room.execute";
+    proxy.holdAllMatching = true;
+    s.openCoordinator();
+    const auto rejected = s.coordinator->stats().rejected;
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return proxy.heldMatching.size() == 2 &&
+                   proxy.activations.size() == 3 &&
+                   s.coordinator->stats().rpcInflight == 2;
+        }
+    ));
+    std::set<RoomIdentity> heldRooms;
+    for (const auto& peer : proxy.heldMatching)
+    {
+        arena::rpc::Response frame;
+        arena::room::ExecuteReply reply;
+        ASSERT_TRUE(frame.ParseFromString(peer->response));
+        ASSERT_EQ(frame.status(), arena::rpc::OK);
+        ASSERT_TRUE(reply.ParseFromString(frame.payload()));
+        ASSERT_TRUE(heldRooms
+                        .insert(
+                            {reply.image().room_id(),
+                             reply.image().incarnation()}
+                        )
+                        .second);
+    }
+    ASSERT_EQ(heldRooms.size(), 2u);
+    const auto deferred = std::find_if(
+        ids.begin(),
+        ids.end(),
+        [&](auto id) { return !heldRooms.contains(id); }
+    );
+    ASSERT_NE(deferred, ids.end());
+    // Cold Activate is Worker Control even though this work holds a
+    // Co Data token.
+    for (const auto id : ids)
+        EXPECT_EQ(proxy.activationCount(id), 1u);
+    const auto probes = proxy.probes;
+    ASSERT_TRUE(s.until([&] { return proxy.probes > probes; }));
+    EXPECT_EQ(proxy.executeAttempts, 2u);
+    EXPECT_EQ(proxy.heldMatching.size(), 2u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    for (std::size_t index = 0; index != ids.size(); ++index)
+    {
+        const auto* route = s.authority->snapshot()->directory->find(
+            ids[index]
+        );
+        ASSERT_NE(route, nullptr);
+        EXPECT_EQ(
+            route->image,
+            before->directory->find(ids[index])->image
+        );
+        EXPECT_EQ(
+            route->nextSequence,
+            before->directory->find(ids[index])->nextSequence
+        );
+        EXPECT_FALSE(route->receipts.at(inputs[index]).applied);
+        EXPECT_TRUE(hasDurableTick(s, ids[index]));
+    }
+    EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
+    const auto frozen = s.now();
+    proxy.holdAllMatching = false;
+    proxy.releaseAllMatching();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto view = s.authority->snapshot();
+            return std::all_of(
+                       ids.begin(),
+                       ids.end(),
+                       [&](auto id)
+                       {
+                           const auto index = static_cast<
+                               std::size_t>(
+                               std::find(ids.begin(), ids.end(), id) -
+                               ids.begin()
+                           );
+                           return view->directory->find(id)
+                               ->receipts.at(inputs[index])
+                               .applied;
+                       }
+                   ) &&
+                   !s.coordinator->stats().inflight &&
+                   !s.coordinator->stats().rpcInflight &&
+                   !s.coordinator->stats().walInflight;
+        }
+    ));
+    EXPECT_EQ(s.now(), frozen);
+    EXPECT_EQ(proxy.executeAttempts, 3u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    for (std::size_t index = 0; index != ids.size(); ++index)
+    {
+        const auto* route = s.authority->snapshot()->directory->find(
+            ids[index]
+        );
+        EXPECT_EQ(
+            route->image.logicalTick,
+            before->directory->find(ids[index])->image.logicalTick + 1
+        );
+        EXPECT_EQ(
+            route->image.cursor,
+            before->directory->find(ids[index])->inbox.back().sequence
+        );
+        EXPECT_EQ(
+            route->nextSequence,
+            before->directory->find(ids[index])->nextSequence
+        );
+        EXPECT_EQ(proxy.activationCount(ids[index]), 1u);
+    }
+}

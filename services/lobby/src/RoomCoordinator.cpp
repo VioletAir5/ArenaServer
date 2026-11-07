@@ -366,17 +366,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         Prune, ///< Remove applied receipts whose retention elapsed.
         Data   ///< Execute an already canonical cutoff.
     };
-    /** @brief Owns a semantic scheduling choice without a route
-     * borrow. */
+    /** @brief Owns a semantic choice and a non-owning record
+     * identity. */
     struct WorkItem
     {
-        /// Exact room lifetime, without borrowing its directory
-        /// record.
+        /// Exact room lifetime selected by the source snapshot.
         RoomIdentity room;
         /// Existing per-route scheduling priority.
         WorkKind kind;
         /// Owned replacement worker only for a recovery action.
         std::string target;
+        /// Weak identity cannot keep an old route payload alive.
+        std::weak_ptr<const RoomRouteRecord> record;
     };
     /** @brief Summarizes only applied receipts over one time
      * interval. */
@@ -402,6 +403,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         /// Coherent Authority snapshot used to classify the work.
         std::uint64_t revision{0};
+        /// Exact source control block, without retaining its payload.
+        std::weak_ptr<const Authority::Snapshot> source;
         /// Discovery and health facts determining owner
         /// qualification.
         QualifiedWorkers qualified;
@@ -632,12 +635,22 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 append(node.id);
         return result;
     }
-    /** @brief Bounds a derived plan by real discovery and receipt
-     * time. */
-    bool
-    currentWorkView(const WorkView& view, Clock::time_point now) const
+    /** @brief Bounds a derived plan by its exact source, discovery
+     * and time.
+     * @param[in] view Derived semantic work.
+     * @param[in] snapshot Strong source already held by this pass.
+     * @param[in] now Current domain time.
+     */
+    bool currentWorkView(
+        const WorkView& view,
+        const std::shared_ptr<const Authority::Snapshot>& snapshot,
+        Clock::time_point now
+    ) const
     {
-        return workView.get() == &view &&
+        return snapshot && workView.get() == &view &&
+               view.revision == snapshot->revision &&
+               !view.source.owner_before(snapshot) &&
+               !snapshot.owner_before(view.source) &&
                view.qualified.version == runtimeVersion() &&
                now >= view.builtAt &&
                (!view.nextReceipt || nanos(now) < *view.nextReceipt);
@@ -657,11 +670,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         if (workView && workView->revision == snapshot->revision &&
             workView->qualified == qualified &&
-            currentWorkView(*workView, now))
+            currentWorkView(*workView, snapshot, now))
             return workView;
         const auto previous = workView;
         auto next = std::make_shared<WorkView>();
         next->revision = snapshot->revision;
+        next->source = snapshot;
         next->qualified = std::move(qualified);
         next->builtAt = now;
         if (snapshot->roomImages.size() > next->items.max_size() / 2)
@@ -681,7 +695,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 continue;
             if (route->handoff && !terminal(route->handoff->phase))
             {
-                next->items.push_back({id, WorkKind::Progress, {}});
+                next->items.push_back(
+                    {id, WorkKind::Progress, {}, record}
+                );
                 continue;
             }
             const auto node = RoomClient::nodeOf(route->owner);
@@ -708,14 +724,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     }
                 if (target)
                     next->items.push_back(
-                        {id, WorkKind::Recover, std::move(*target)}
+                        {id,
+                         WorkKind::Recover,
+                         std::move(*target),
+                         record}
                     );
                 continue;
             }
             if (*observed->worker != route->owner)
             {
                 next->items.push_back(
-                    {id, WorkKind::Recover, *observed->worker}
+                    {id, WorkKind::Recover, *observed->worker, record}
                 );
                 continue;
             }
@@ -759,7 +778,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             next->receipts.push_back(std::move(memo));
             if (expired)
             {
-                next->items.push_back({id, WorkKind::Prune, {}});
+                next->items.push_back(
+                    {id, WorkKind::Prune, {}, record}
+                );
             }
             // Pruning and Data own independent loans. A busy or
             // cooling Control job must not hide this room's pending
@@ -772,7 +793,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                RoomIngressKind::Tick;
                     }
                 ))
-                next->items.push_back({id, WorkKind::Data, {}});
+                next->items.push_back({id, WorkKind::Data, {}, record}
+                );
         }
         // Publish only a complete plan. A pass retains its own
         // immutable view across the existing synchronous
@@ -893,6 +915,22 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 "Coordinator callback capacity overflow"
             );
         return *total;
+    }
+    /** @brief Peeks at an existing instance without creating a ledger
+     * or loan.
+     * @param[in] owner Exact process instance.
+     * @param[in] kind Actual Worker method selected for this Data
+     * job.
+     */
+    bool rpcAvailable(const std::string& owner, RpcClass kind)
+        const noexcept
+    {
+        if (kind == RpcClass::Probe ||
+            config.client.workerProfiles.empty())
+            return true;
+        const auto found = workerRpcCredits.find(owner);
+        return found == workerRpcCredits.end() ||
+               found->second->canAcquire(kind);
     }
     /** @brief Reserves before copying a source or constructing an RPC
      * payload.
@@ -2798,23 +2836,28 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 const auto& item = *current;
                 if (++current == items.end())
                     current = items.begin();
-                if (item.kind == WorkKind::Data &&
-                    running.size(Lane::Data) >=
-                        2 * config.maxInflight)
+                const auto lane = item.kind == WorkKind::Data
+                                      ? Lane::Data
+                                      : Lane::Control;
+                const auto limit = lane == Lane::Data
+                                       ? 2 * config.maxInflight
+                                       : config.maxInflight;
+                if (running.size(lane) >= limit)
                     continue;
                 // An expiry or runtime change can invalidate a long
                 // pass. Admission still uses this pass's coherent
                 // Authority view.
-                if (!currentWorkView(*view, config.now()))
+                if (!currentWorkView(*view, snapshot, config.now()))
                 {
                     invalidate();
                     return;
                 }
-                const auto* route = snapshot->directory->find(
-                    item.room
-                );
-                if (!route)
-                    continue;
+                const auto route = item.record.lock();
+                if (!route || route->identity != item.room)
+                {
+                    invalidate();
+                    return;
+                }
                 switch (item.kind)
                 {
                 case WorkKind::Progress:
@@ -2831,13 +2874,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     break;
                 case WorkKind::Data:
                 {
-                    if (!available(
-                            {item.room,
-                             route->owner,
-                             route->ownerEpoch,
-                             Lane::Data}
-                        ))
-                        break;
                     const auto installedOwner = installed.find(
                         item.room
                     );
@@ -2847,10 +2883,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                      route->owner &&
                                  installedOwner->second.epoch ==
                                      route->ownerEpoch;
-                    auto admission = reserveRpc(
-                        route->owner,
-                        active ? RpcClass::Execute : RpcClass::Control
-                    );
+                    const auto method = active ? RpcClass::Execute
+                                               : RpcClass::Control;
+                    if (!rpcAvailable(route->owner, method) ||
+                        !available(
+                            {item.room,
+                             route->owner,
+                             route->ownerEpoch,
+                             Lane::Data}
+                        ))
+                        break;
+                    auto admission = reserveRpc(route->owner, method);
                     if (!admission.allowed)
                         break;
                     if (eligible(
@@ -2896,7 +2939,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         // Full Data lanes must not hide newly due Control pruning
         // work.
-        if (!currentWorkView(*view, config.now()))
+        if (!currentWorkView(*view, snapshot, config.now()))
             invalidate();
     }
     using HintKey = std::pair<RoomIdentity, std::string>;
@@ -3298,8 +3341,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     /// Pruning grants depends only on durable directory control
     /// facts.
     std::optional<std::uint64_t> installedRevision;
-    /// Derived semantic work; it owns no route pointer or physical
-    /// loan.
+    /// Derived semantic work; weak identities retain no route payload
+    /// or physical loan.
     std::shared_ptr<const WorkView> workView;
     std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
     detail::RoomJobIndex running;
