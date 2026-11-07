@@ -269,3 +269,76 @@ TEST(
     io.restart();
     io.poll();
 }
+
+TEST(
+    RoomCapacityPlan,
+    WorkerMethodPermitsRetainBothLanesUntilTheLastPhysicalCapture
+)
+{
+    using Credits = service::lobby::detail::WorkerRpcCredits;
+    using Kind = service::lobby::detail::WorkerRpcClass;
+    Credits actualInstance(4), replacementInstance(4);
+    EXPECT_EQ(actualInstance.jointLimit(), 3u);
+    EXPECT_EQ(actualInstance.dataLimit(), 2u);
+    EXPECT_EQ(actualInstance.controlLimit(), 1u);
+    auto first = actualInstance.acquire(Kind::Execute);
+    auto second = actualInstance.acquire(Kind::Execute);
+    auto control = actualInstance.acquire(Kind::Control);
+    ASSERT_TRUE(first && second && control);
+    EXPECT_EQ(actualInstance.jointUsed(), 3u);
+    EXPECT_EQ(actualInstance.dataUsed(), 2u);
+    EXPECT_EQ(actualInstance.controlUsed(), 1u);
+    EXPECT_FALSE(actualInstance.acquire(Kind::Execute));
+    EXPECT_FALSE(actualInstance.acquire(Kind::Control));
+    EXPECT_FALSE(actualInstance.acquire(Kind::Probe));
+    EXPECT_EQ(actualInstance.jointUsed(), 3u);
+    auto callbackCapture = first;
+    std::weak_ptr<Credits::Permit> physical = first;
+    first.reset();
+    EXPECT_FALSE(physical.expired());
+    EXPECT_EQ(actualInstance.dataUsed(), 2u);
+    control.reset();
+    EXPECT_EQ(actualInstance.jointUsed(), 2u);
+    // A method refusal must roll back its tentative joint
+    // reservation.
+    EXPECT_FALSE(actualInstance.acquire(Kind::Execute));
+    EXPECT_EQ(actualInstance.jointUsed(), 2u);
+    control = actualInstance.acquire(Kind::Control);
+    ASSERT_TRUE(control);
+    auto replacement = replacementInstance.acquire(Kind::Control);
+    ASSERT_TRUE(replacement);
+    callbackCapture.reset();
+    EXPECT_TRUE(physical.expired());
+    EXPECT_EQ(actualInstance.dataUsed(), 1u);
+    EXPECT_EQ(actualInstance.jointUsed(), 2u);
+    EXPECT_EQ(replacementInstance.controlUsed(), 1u);
+    EXPECT_EQ(replacementInstance.jointUsed(), 1u);
+    auto another = actualInstance.acquire(Kind::Execute);
+    ASSERT_TRUE(another);
+    EXPECT_EQ(actualInstance.jointUsed(), 3u);
+    second.reset();
+    another.reset();
+    control.reset();
+    EXPECT_EQ(actualInstance.jointUsed(), 0u);
+    EXPECT_EQ(actualInstance.dataUsed(), 0u);
+    EXPECT_EQ(actualInstance.controlUsed(), 0u);
+    EXPECT_EQ(replacementInstance.jointUsed(), 1u);
+    replacement.reset();
+    EXPECT_EQ(replacementInstance.jointUsed(), 0u);
+    Credits tiny(1);
+    auto tinyControl = tiny.acquire(Kind::Control);
+    ASSERT_TRUE(tinyControl);
+    EXPECT_FALSE(tiny.acquire(Kind::Execute));
+    tinyControl.reset();
+    auto tinyData = tiny.acquire(Kind::Execute);
+    ASSERT_TRUE(tinyData);
+    EXPECT_FALSE(tiny.acquire(Kind::Control));
+    tinyData.reset();
+    EXPECT_EQ(tiny.jointUsed(), 0u);
+    Credits largest(256);
+    EXPECT_EQ(largest.jointLimit(), 255u);
+    EXPECT_EQ(largest.dataLimit(), 254u);
+    EXPECT_EQ(largest.controlLimit(), 127u);
+    EXPECT_THROW(Credits(0), std::invalid_argument);
+    EXPECT_THROW(Credits(257), std::invalid_argument);
+}

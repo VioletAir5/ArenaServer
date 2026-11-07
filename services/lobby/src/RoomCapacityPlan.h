@@ -218,7 +218,7 @@ public:
         {
             ledger->m_used.fetch_sub(
                 amount,
-                std::memory_order_relaxed
+                std::memory_order_release
             );
         }
         Loan(const Loan&) = delete;
@@ -253,6 +253,7 @@ public:
             if (m_used.compare_exchange_weak(
                     before,
                     before + bytes,
+                    std::memory_order_acquire,
                     std::memory_order_relaxed
                 ))
                 break;
@@ -298,7 +299,7 @@ public:
     /** @brief Reads currently retained reservation units. */
     std::size_t used() const noexcept
     {
-        return m_used.load(std::memory_order_relaxed);
+        return m_used.load(std::memory_order_acquire);
     }
     /** @brief Reads the maximum reserved units, including rollback
      * attempts. */
@@ -320,5 +321,131 @@ private:
     std::atomic<std::size_t> m_used{0}, m_peak{0};
     /// Fixed-cardinality explicit refusal count.
     std::atomic<std::uint64_t> m_rejected{0};
+};
+
+/** @brief Classifies actual Worker handlers, independently of
+ * Coordinator jobs. */
+enum class WorkerRpcClass
+{
+    Execute,
+    Control,
+    Probe
+};
+/** @brief Bounds exact-instance physical RPC captures jointly and by
+ * Worker method. */
+class WorkerRpcCredits
+{
+public:
+    struct Permit
+    {
+        /// Declared first so the joint reservation is returned last.
+        const std::shared_ptr<CapacityCredits::Loan> joint;
+        /// Execute or Control method reservation; never a WAL Action
+        /// loan.
+        const std::shared_ptr<CapacityCredits::Loan> method;
+        /** @brief Owns both scalar loans as one indivisible capture.
+         * @param[in] all Joint reservation.
+         * @param[in] lane Actual Worker method reservation.
+         */
+        Permit(
+            std::shared_ptr<CapacityCredits::Loan> all,
+            std::shared_ptr<CapacityCredits::Loan> lane
+        ) noexcept
+            : joint(std::move(all))
+            , method(std::move(lane))
+        {
+        }
+    };
+    /** @brief Validates the actual Worker count before constructing
+     * ledgers.
+     * @param[in] jobs Same-deployment Worker maxInflight,
+     * within 1..256.
+     */
+    explicit WorkerRpcCredits(std::size_t jobs)
+        : m_joint(std::make_shared<CapacityCredits>(checkedJoint(jobs)
+          ))
+        , m_data(std::make_shared<CapacityCredits>(
+              jobs > 2 ? jobs - 2 : 1
+          ))
+        , m_control(std::make_shared<CapacityCredits>(
+              jobs / 2 > 1 ? jobs / 2 - 1 : 1
+          ))
+    {
+    }
+    /** @brief Reserves without starting RPC or retaining deferred
+     * work.
+     * @param[in] kind Actual Worker handler class; probes use a
+     * separate bounded path.
+     */
+    std::shared_ptr<Permit> acquire(WorkerRpcClass kind) noexcept
+    {
+        if (kind == WorkerRpcClass::Probe)
+            return {};
+        auto joint = m_joint->acquire(1);
+        if (!joint)
+            return {};
+        auto method = (kind == WorkerRpcClass::Execute ? m_data
+                                                       : m_control)
+                          ->acquire(1);
+        if (!method)
+            return {};
+        try
+        {
+            return std::make_shared<Permit>(
+                std::move(joint),
+                std::move(method)
+            );
+        }
+        catch (...)
+        {
+            return {};
+        }
+    }
+    /** @brief Counts every retained actual-method permit, including
+     * callback tails. */
+    std::size_t jointUsed() const noexcept
+    {
+        return m_joint->used();
+    }
+    /** @brief Counts retained Execute permits. */
+    std::size_t dataUsed() const noexcept
+    {
+        return m_data->used();
+    }
+    /** @brief Counts retained Control permits. */
+    std::size_t controlUsed() const noexcept
+    {
+        return m_control->used();
+    }
+    /** @brief Returns the conservative joint ceiling. */
+    std::size_t jointLimit() const noexcept
+    {
+        return m_joint->limit();
+    }
+    /** @brief Returns the conservative Execute ceiling. */
+    std::size_t dataLimit() const noexcept
+    {
+        return m_data->limit();
+    }
+    /** @brief Returns the conservative Control ceiling. */
+    std::size_t controlLimit() const noexcept
+    {
+        return m_control->limit();
+    }
+
+private:
+    /** @brief Checks the profile before the first allocation.
+     * @param[in] jobs Actual Worker handler capacity.
+     */
+    static std::size_t checkedJoint(std::size_t jobs)
+    {
+        if (!jobs || jobs > 256)
+            throw std::invalid_argument("invalid Worker RPC capacity"
+            );
+        return jobs > 1 ? jobs - 1 : 1;
+    }
+    /// Shared scalar owners contain no Coordinator, callback or
+    /// request.
+    const std::shared_ptr<CapacityCredits> m_joint, m_data, m_control;
 };
 } // namespace service::lobby::detail

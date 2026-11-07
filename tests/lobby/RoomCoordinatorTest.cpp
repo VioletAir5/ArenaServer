@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -20,8 +22,10 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
@@ -192,6 +196,8 @@ class ReplyProxy
                                 return;
                             }
                             self->method = parsed.method();
+                            if (self->method == "room.execute")
+                                ++self->owner.executeAttempts;
                             if (self->method == "room.activate")
                             {
                                 arena::room::ActivateRequest
@@ -398,6 +404,9 @@ public:
     std::vector<std::shared_ptr<Peer>> heldMatching;
     std::string holdMethod{"room.execute"};
     std::size_t executions{0}, hints{0}, probes{0};
+    /// Actual Execute requests before forwarding, including failed
+    /// replies.
+    std::size_t executeAttempts{0};
     /// Requests observed before forwarding, including failed
     /// attempts.
     std::vector<arena::room::ActivateRequest> activations;
@@ -490,6 +499,8 @@ struct Stack
     std::chrono::milliseconds coordinatorProbe{20ms};
     std::size_t coordinatorInflight{32};
     std::size_t coordinatorBatch{32};
+    std::size_t workerMaxInflight{32};
+    std::vector<RoomClient::WorkerProfile> coordinatorProfiles;
     std::filesystem::path directory;
     const Authority::Clock::time_point origin = Authority::Clock::now(
     );
@@ -503,9 +514,11 @@ struct Stack
     std::optional<std::uint16_t> proxyA, proxyB;
     explicit Stack(
         std::size_t maxRooms = 32,
-        std::size_t maxRecordBytes = authorityCodecMaxBytes
+        std::size_t maxRecordBytes = authorityCodecMaxBytes,
+        std::size_t workerJobs = 32
     )
     {
+        workerMaxInflight = workerJobs;
         std::string pattern = "/tmp/arena-room-coordinator-XXXXXX";
         std::vector<char> text(pattern.begin(), pattern.end());
         text.push_back(0);
@@ -550,6 +563,7 @@ struct Stack
     {
         service::room::RoomWorker::Config config;
         config.nodeId = node;
+        config.maxInflight = workerMaxInflight;
         config.token = std::string(48, 'R');
         config.directory = directory / node;
         config.configuredReady = [this, node]
@@ -598,6 +612,7 @@ struct Stack
             {"room-b",
              {boost::asio::ip::address_v4::loopback(), b->port()}}};
         config.client.maxInflight = transportInflight;
+        config.client.workerProfiles = coordinatorProfiles;
         config.maxInflight = coordinatorInflight;
         config.maxBatch = coordinatorBatch;
         config.poll = coordinatorPoll;
@@ -5144,4 +5159,611 @@ TEST(
             ->image.logicalTick,
         before->directory->find(admitted)->image.logicalTick + 1
     );
+}
+
+namespace
+{
+void configureExactWorkerProfiles(Stack& stack)
+{
+    stack.coordinatorProfiles.clear();
+    for (const auto* node : {"room-a", "room-b"})
+    {
+        RoomClient::WorkerProfile profile;
+        profile.nodeId = node;
+        profile.maxInflight = stack.workerMaxInflight;
+        stack.coordinatorProfiles.push_back(profile);
+    }
+    stack.reload(true);
+}
+void qualifyMethodFixtureClock(Stack& stack)
+{
+    stack.elapsed = std::max<std::int64_t>(
+        stack.elapsed.load(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Authority::Clock::now() - stack.origin
+        )
+                .count() +
+            200
+    );
+}
+bool hasDurableTick(const Stack& stack, RoomIdentity id)
+{
+    const auto* route = stack.authority->snapshot()->directory->find(
+        id
+    );
+    return route && std::any_of(
+                        route->inbox.begin(),
+                        route->inbox.end(),
+                        [](const auto& item) {
+                            return item.operation.kind ==
+                                   RoomIngressKind::Tick;
+                        }
+                    );
+}
+struct ReleaseMethodRepliesAndStop
+{
+    Stack& stack;
+    ReplyProxy& proxy;
+    ~ReleaseMethodRepliesAndStop()
+    {
+        proxy.holdAllMatching = proxy.holdNext = proxy.holdNextHint =
+            false;
+        proxy.release();
+        proxy.releaseAllMatching();
+        stack.stopCoordinator();
+    }
+};
+} // namespace
+
+TEST(
+    RoomCoordinator,
+    ProfiledJ4ColdControlAndExecuteShareOnePhysicalWorkerBudget
+)
+{
+    Stack s(4, authorityCodecMaxBytes, 4);
+    s.stopCoordinator();
+    configureExactWorkerProfiles(s);
+    s.openCoordinator();
+    const auto first = s.manual(7, 1), second = s.manual(8, 2);
+    ASSERT_EQ(
+        *RoomClient::nodeOf(
+            s.authority->snapshot()->directory->find(first)->owner
+        ),
+        "room-a"
+    );
+    ASSERT_EQ(
+        *RoomClient::nodeOf(
+            s.authority->snapshot()->directory->find(second)->owner
+        ),
+        "room-a"
+    );
+    s.stopCoordinator();
+    const auto firstInput = s.input(first, 1, 1),
+               secondInput = s.input(second, 1, 2);
+    qualifyMethodFixtureClock(s);
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&] {
+            return hasDurableTick(s, first) &&
+                   hasDurableTick(s, second);
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    ReplyProxy proxy(s.io, s.a->port());
+    ReleaseMethodRepliesAndStop cleanup{s, proxy};
+    s.proxyA = proxy.port();
+    s.reload(true);
+    proxy.holdMethod = "room.activate";
+    proxy.holdAllMatching = true;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return !proxy.heldMatching.empty() &&
+                   s.coordinator->stats().healthyWorkers == 1;
+        }
+    ));
+    const auto rejected = s.coordinator->stats().rejected;
+    const auto probes = proxy.probes;
+    ASSERT_TRUE(s.until([&] { return proxy.probes > probes; }));
+    // Worker J4 permits two Control jobs. Co conservatively admits
+    // only one.
+    EXPECT_EQ(proxy.activations.size(), 1u);
+    ASSERT_EQ(proxy.heldMatching.size(), 1u);
+    EXPECT_EQ(proxy.executeAttempts, 0u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(first)->image,
+        before->directory->find(first)->image
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()
+            ->directory->find(second)
+            ->nextSequence,
+        before->directory->find(second)->nextSequence
+    );
+    proxy.holdMethod = "room.execute";
+    proxy.releaseAllMatching();
+    ASSERT_TRUE(s.until([&] { return proxy.heldMatching.size() == 2; }
+    ));
+    ASSERT_EQ(proxy.executeAttempts, 2u);
+    EXPECT_EQ(proxy.activations.size(), 2u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    const auto createdBefore = s.coordinator->stats().created;
+    qualifyMethodFixtureClock(s);
+    const auto empty = s.reserve(9);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()->directory->find(empty) !=
+                       nullptr &&
+                   s.coordinator->stats().created ==
+                       createdBefore + 1;
+        }
+    ));
+    EXPECT_EQ(s.coordinator->stats().created, createdBefore + 1);
+    // Two retained Execute RPCs leave the third joint slot for actual
+    // Create.
+    EXPECT_EQ(proxy.heldMatching.size(), 2u);
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(first)->image,
+        before->directory->find(first)->image
+    );
+    const auto emptyRoute = *s.authority->snapshot()->directory->find(
+        empty
+    );
+    proxy.holdNextHint = true;
+    s.transact(
+        [&](auto& work, auto complete)
+        {
+            work.roomChanges.push_back(RoomRetire{
+                empty,
+                emptyRoute.owner,
+                emptyRoute.ownerEpoch,
+                emptyRoute.image.cursor,
+                roomImageFingerprint(empty, emptyRoute.image)});
+            auto* pending = work.meta.mutable_pending_rooms();
+            for (int index = pending->size(); index-- > 0;)
+                if (pending->Get(index).room_id() == empty.room)
+                    pending->DeleteSubrange(index, 1);
+            Stack::capture(complete);
+        }
+    );
+    ASSERT_TRUE(s.until([&] { return bool(proxy.held); }));
+    ASSERT_EQ(proxy.held->method, "room.retire");
+    arena::rpc::Response retired;
+    ASSERT_TRUE(retired.ParseFromString(proxy.held->response));
+    // Create returns an image without installing a Worker cache
+    // record. Cleanup of this never-activated empty room must report
+    // NOT_FOUND.
+    ASSERT_EQ(retired.status(), arena::rpc::NOT_FOUND);
+    const auto heldRevision = s.authority->snapshot()->revision;
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    proxy.releaseAllMatching();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return lobbySyncEntered.load() && stats.walInflight > 0 &&
+                   stats.queuedDataActions == 0 &&
+                   stats.queuedControlActions == 0 &&
+                   stats.rpcInflight == 1 && stats.inflight == 3;
+        }
+    ));
+    EXPECT_EQ(s.authority->snapshot()->revision, heldRevision);
+    EXPECT_FALSE(s.authority->snapshot()
+                     ->directory->find(first)
+                     ->receipts.at(firstInput)
+                     .applied);
+    s.coordinator->stop();
+    EXPECT_FALSE(s.coordinator->stats().stopped);
+    // Client stop cancels the local Hint RPC even while its remote
+    // reply is held. The already-submitted Data WAL must still drain.
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return stats.rpcInflight == 0 &&
+                   stats.cacheHintInflight == 0;
+        }
+    ));
+    EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+    EXPECT_GT(s.coordinator->stats().walInflight, 0u);
+    EXPECT_FALSE(s.coordinator->stats().stopped);
+    EXPECT_EQ(s.authority->snapshot()->revision, heldRevision);
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(first)->image,
+        before->directory->find(first)->image
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(second)->image,
+        before->directory->find(second)->image
+    );
+    EXPECT_FALSE(s.authority->snapshot()
+                     ->directory->find(first)
+                     ->receipts.at(firstInput)
+                     .applied);
+    EXPECT_FALSE(s.authority->snapshot()
+                     ->directory->find(second)
+                     ->receipts.at(secondInput)
+                     .applied);
+    pause.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return stats.stopped && stats.dataBytes == 0 &&
+                   stats.walInflight == 0 && stats.inflight == 0 &&
+                   stats.rpcInflight == 0 &&
+                   stats.cacheHintInflight == 0;
+        }
+    ));
+    EXPECT_TRUE(s.authority->snapshot()
+                    ->directory->find(first)
+                    ->receipts.at(firstInput)
+                    .applied);
+    EXPECT_TRUE(s.authority->snapshot()
+                    ->directory->find(second)
+                    ->receipts.at(secondInput)
+                    .applied);
+    // These late proxy bytes are cleanup only; the local RPC already
+    // completed exactly once through cancellation.
+    proxy.release();
+    EXPECT_TRUE(s.coordinator->stats().stopped);
+    EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().cacheHintInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+}
+
+TEST(
+    RoomCoordinator,
+    ProfiledJ1ColdActivationDefersExecuteWithoutBurningTheCutoff
+)
+{
+    Stack s(2, authorityCodecMaxBytes, 1);
+    s.stopCoordinator();
+    configureExactWorkerProfiles(s);
+    s.openCoordinator();
+    const auto id = s.manual(7, 1);
+    s.stopCoordinator();
+    const auto input = s.input(id, 1, 1);
+    qualifyMethodFixtureClock(s);
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until([&] { return hasDurableTick(s, id); }));
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ReplyProxy proxy(s.io, s.a->port());
+    ReleaseMethodRepliesAndStop cleanup{s, proxy};
+    s.proxyA = proxy.port();
+    s.reload(true);
+    proxy.holdMethod = "room.activate";
+    proxy.holdAllMatching = true;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until([&] { return proxy.heldMatching.size() == 1; }
+    ));
+    const auto rejected = s.coordinator->stats().rejected;
+    const auto domain = s.now();
+    EXPECT_EQ(proxy.executeAttempts, 0u);
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(id)->nextSequence,
+        before.nextSequence
+    );
+    proxy.holdMethod = "room.execute";
+    proxy.releaseAllMatching();
+    ASSERT_TRUE(s.until([&] { return proxy.heldMatching.size() == 1; }
+    ));
+    ASSERT_EQ(proxy.heldMatching.front()->method, "room.execute");
+    EXPECT_EQ(s.now(), domain);
+    EXPECT_EQ(proxy.activationCount(id), 1u);
+    EXPECT_EQ(proxy.executeAttempts, 1u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    EXPECT_FALSE(s.authority->snapshot()
+                     ->directory->find(id)
+                     ->receipts.at(input)
+                     .applied);
+    proxy.releaseAllMatching();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                ->directory->find(id)
+                ->receipts.at(input)
+                .applied;
+        }
+    ));
+    const auto* after = s.authority->snapshot()->directory->find(id);
+    EXPECT_EQ(after->nextSequence, before.nextSequence);
+    EXPECT_EQ(after->image.logicalTick, before.image.logicalTick + 1);
+    EXPECT_EQ(
+        s.authority->snapshot()
+            ->roomImages.at(id)
+            ->actor.players.front()
+            .sequence,
+        1u
+    );
+    EXPECT_EQ(proxy.executeAttempts, 1u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator,
+    ConcurrentPublicWakeAndStopSealBeforeAuthorityRelease
+)
+{
+    std::string pattern = "/tmp/arena-co-wake-stop-XXXXXX";
+    std::vector<char> text(pattern.begin(), pattern.end());
+    text.push_back(0);
+    auto* created = ::mkdtemp(text.data());
+    ASSERT_NE(created, nullptr);
+    const std::filesystem::path directory(created);
+    bool removable = true;
+    struct DirectoryCleanup
+    {
+        const std::filesystem::path& path;
+        bool& removable;
+        ~DirectoryCleanup()
+        {
+            if (!removable)
+            {
+                ADD_FAILURE() << "owned wake-stop directory retained "
+                                 "after incomplete drain: "
+                              << path;
+                return;
+            }
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error);
+        }
+    } directoryCleanup{directory, removable};
+    boost::asio::io_context io;
+    auto work = boost::asio::make_work_guard(io);
+    std::unique_ptr<service::room::RoomWorker> worker;
+    std::unique_ptr<Authority> authority;
+    std::unique_ptr<RoomCoordinator> coordinator;
+    const auto drive = [&](const std::function<bool()>& ready)
+    {
+        const auto end = Authority::Clock::now() + 4s;
+        while (!ready() && Authority::Clock::now() < end)
+        {
+            // Only this main thread ever runs or restarts this
+            // executor.
+            io.restart();
+            io.run_for(1ms);
+        }
+        return ready();
+    };
+    struct DrainOwners
+    {
+        boost::asio::io_context& io;
+        const decltype(drive)& runUntil;
+        std::unique_ptr<service::room::RoomWorker>& worker;
+        std::unique_ptr<Authority>& authority;
+        std::unique_ptr<RoomCoordinator>& coordinator;
+        bool& removable;
+        ~DrainOwners() noexcept
+        {
+            bool drained = false;
+            try
+            {
+                if (coordinator)
+                    coordinator->stop();
+                const bool coDone = runUntil(
+                    [&] {
+                        return !coordinator ||
+                               coordinator->stats().stopped;
+                    }
+                );
+                if (worker)
+                    worker->stop();
+                if (authority)
+                    authority->stop();
+                const bool ownedDone = runUntil(
+                    [&]
+                    {
+                        return (!worker ||
+                                (worker->stats().stopped &&
+                                 worker->stats().journalClosed)) &&
+                               (!authority ||
+                                (authority->stats().stopped &&
+                                 authority->stats().journal.closed));
+                    }
+                );
+                drained = coDone && ownedDone;
+                EXPECT_TRUE(drained);
+            }
+            catch (...)
+            {
+                ADD_FAILURE() << "owned wake-stop cleanup raised";
+            }
+            if (!drained)
+                io.stop();
+            coordinator.reset();
+            authority.reset();
+            worker.reset();
+            removable = drained;
+        }
+    } cleanup{io, drive, worker, authority, coordinator, removable};
+    removable = false;
+    const auto wallNow = [] { return std::int64_t{1700000000}; };
+    service::room::RoomWorker::Config workerConfig;
+    workerConfig.nodeId = "wake-room";
+    workerConfig.token = std::string(48, 'R');
+    workerConfig.directory = directory / "worker";
+    workerConfig.computeThreads = 2;
+    worker = std::make_unique<service::room::RoomWorker>(
+        io.get_executor(),
+        workerConfig
+    );
+    Authority::Config authorityConfig;
+    authorityConfig.bootId = "wake-stop-fixture";
+    authorityConfig.autoTicks = false;
+    authorityConfig.wallNow = wallNow;
+    authorityConfig.journal.directory = directory / "authority";
+    authority = std::make_unique<Authority>(
+        io.get_executor(),
+        authorityConfig
+    );
+    ASSERT_TRUE(drive(
+        [&]
+        { return authority->stats().ready && worker->stats().ready; }
+    ));
+    std::atomic<std::size_t> wakeCalls{0}, stopCalls{0};
+    for (unsigned round = 0; round < 4; ++round)
+    {
+        RoomCoordinator::Config config;
+        config.wallNow = wallNow;
+        config.client.token = workerConfig.token;
+        config.client.nodes = {
+            {workerConfig.nodeId,
+             {boost::asio::ip::address_v4::loopback(),
+              worker->port()}}};
+        coordinator = std::make_unique<RoomCoordinator>(
+            io.get_executor(),
+            *authority,
+            config
+        );
+        ASSERT_TRUE(drive([&] { return coordinator->stats().ready; })
+        );
+        std::latch begin{1};
+        std::atomic<bool> callerFailed{false};
+        std::vector<std::thread> callers;
+        bool released = false;
+        struct JoinCallers
+        {
+            std::latch& begin;
+            std::vector<std::thread>& callers;
+            bool& released;
+            void release()
+            {
+                if (!std::exchange(released, true))
+                    begin.count_down();
+            }
+            void join()
+            {
+                release();
+                for (auto& caller : callers)
+                    if (caller.joinable())
+                        caller.join();
+            }
+            ~JoinCallers()
+            {
+                join();
+            }
+        } join{begin, callers, released};
+        auto* current = coordinator.get();
+        callers.emplace_back(
+            [&, current]
+            {
+                begin.wait();
+                try
+                {
+                    for (unsigned index = 0; index < 256; ++index)
+                    {
+                        current->wake();
+                        wakeCalls.fetch_add(
+                            1,
+                            std::memory_order_relaxed
+                        );
+                        if (index % 8 == 0)
+                            std::this_thread::yield();
+                    }
+                }
+                catch (...)
+                {
+                    callerFailed.store(true);
+                }
+            }
+        );
+        callers.emplace_back(
+            [&, current]
+            {
+                begin.wait();
+                try
+                {
+                    for (unsigned index = 0; index < 32; ++index)
+                    {
+                        current->stop();
+                        stopCalls.fetch_add(
+                            1,
+                            std::memory_order_relaxed
+                        );
+                        std::this_thread::yield();
+                    }
+                }
+                catch (...)
+                {
+                    callerFailed.store(true);
+                }
+            }
+        );
+        join.release();
+        const bool stopped = drive(
+            [&] { return coordinator->stats().stopped; }
+        );
+        join.join();
+        ASSERT_FALSE(callerFailed.load());
+        ASSERT_TRUE(stopped);
+        const auto stats = coordinator->stats();
+        EXPECT_TRUE(stats.stopped);
+        EXPECT_EQ(stats.rpcInflight, 0u);
+        EXPECT_EQ(stats.walInflight, 0u);
+        EXPECT_EQ(stats.inflight, 0u);
+        EXPECT_EQ(stats.dataBytes, 0u);
+        if (round != 3)
+            coordinator.reset();
+    }
+    EXPECT_EQ(wakeCalls.load(), 1024u);
+    EXPECT_EQ(stopCalls.load(), 128u);
+    worker->stop();
+    authority->stop();
+    ASSERT_TRUE(drive(
+        [&]
+        {
+            return worker->stats().stopped &&
+                   worker->stats().journalClosed &&
+                   authority->stats().stopped &&
+                   authority->stats().journal.closed;
+        }
+    ));
+    // The public contract permits releasing Authority after Co
+    // stopped. Keep the Co wrapper alive to exercise the
+    // late-public-call boundary.
+    worker.reset();
+    authority.reset();
+    bool quiet = false;
+    io.restart();
+    for (unsigned count = 0; count < 512; ++count)
+        if (io.poll_one() == 0)
+        {
+            quiet = true;
+            break;
+        }
+    ASSERT_TRUE(quiet);
+    for (unsigned index = 0; index < 256; ++index)
+    {
+        coordinator->wake();
+        if (index % 8 == 0)
+            coordinator->stop();
+    }
+    // All other owners are gone: these public calls must add no ready
+    // handler.
+    io.restart();
+    EXPECT_EQ(io.poll_one(), 0u);
+    EXPECT_TRUE(coordinator->stats().stopped);
+    EXPECT_EQ(coordinator->stats().rpcInflight, 0u);
+    EXPECT_EQ(coordinator->stats().walInflight, 0u);
+    EXPECT_EQ(coordinator->stats().inflight, 0u);
+    RecordProperty("wake_stop_rounds", 4);
+    RecordProperty(
+        "foreign_wake_calls",
+        std::to_string(wakeCalls.load())
+    );
+    RecordProperty(
+        "foreign_stop_calls",
+        std::to_string(stopCalls.load())
+    );
+    RecordProperty("io_threads", 1);
+    RecordProperty("foreign_caller_threads", 2);
+    RecordProperty("exact_gap_injection", "not performed");
+    coordinator.reset();
 }
