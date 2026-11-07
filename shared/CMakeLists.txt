@@ -83,7 +83,8 @@ target_compile_definitions(arena_shared PUBLIC BOOST_ERROR_CODE_HEADER_ONLY)
 
 # Typed diagnostics remain opt-in until service boundary integration.
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
-add_library(arena_logging src/logging/StructuredLog.cpp)
+add_library(arena_logging src/logging/StructuredLog.cpp
+    src/logging/SocketLogSink.cpp)
 target_include_directories(arena_logging PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(arena_logging PUBLIC OpenSSL::Crypto Threads::Threads)
