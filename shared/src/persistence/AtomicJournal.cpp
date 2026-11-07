@@ -313,24 +313,77 @@ std::optional<std::string> checkpoint(
     return result;
 }
 
-/** @brief Charges detached data and a conservative map-node overhead.
+/** @brief Applies one complete frame and charges its final retained
+ * data. Includes a conservative 128-byte map-node overhead per stored
+ * row.
+ * @param[in] previousStateBytes Exact prior capacity charge only when
+ * replay mutates the same private map; a copied map must use the full
+ * scan.
  */
 bool apply(
     AtomicJournal::Snapshot& snapshot,
     const std::vector<AtomicJournal::Mutation>& mutations,
     const AtomicJournal::Config& config,
-    std::size_t* stateBytes = nullptr
+    std::size_t* stateBytes = nullptr,
+    std::optional<std::size_t> previousStateBytes = std::nullopt
 )
 {
+    auto tracked = previousStateBytes;
+    const auto capacityCharge = [](const auto& row
+                                ) -> std::optional<std::size_t>
+    {
+        const auto key = row.first.capacity();
+        const auto value = row.second.capacity();
+        const auto maximum = std::numeric_limits<std::size_t>::max();
+        if (key > maximum - 128 || value > maximum - 128 - key)
+            return std::nullopt;
+        return key + value + 128;
+    };
     for (const auto& mutation : mutations)
     {
+        if (tracked)
+        {
+            if (const auto before = snapshot.values.find(mutation.key
+                );
+                before != snapshot.values.end())
+            {
+                const auto bytes = capacityCharge(*before);
+                if (!bytes || *bytes > *tracked)
+                    tracked.reset();
+                else
+                    *tracked -= *bytes;
+            }
+        }
         if (mutation.value)
             snapshot.values[mutation.key] = *mutation.value;
         else
             snapshot.values.erase(mutation.key);
+        if (tracked && mutation.value)
+        {
+            const auto after = snapshot.values.find(mutation.key);
+            const auto bytes = capacityCharge(*after);
+            if (!bytes ||
+                *bytes > std::numeric_limits<std::size_t>::max() -
+                             *tracked)
+                tracked.reset();
+            else
+                *tracked += *bytes;
+        }
     }
     if (snapshot.values.size() > config.maxKeys)
         return false;
+    // Different keys may temporarily exceed the budget before a later
+    // deletion in this frame. Only the complete frame is constrained.
+    if (tracked)
+    {
+        if (*tracked > config.maxStateBytes)
+            return false;
+        if (stateBytes)
+            *stateBytes = *tracked;
+        return true;
+    }
+    // Copying strings can change capacity. Live commits and uncertain
+    // replay arithmetic retain the original complete-map check.
     std::size_t bytes = 0;
     for (const auto& [key, value] : snapshot.values)
     {
@@ -671,7 +724,13 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                         invalidJournal();
                 --checkpointFrames;
             }
-            if (!apply(*current, *mutations, config, &stateBytes))
+            if (!apply(
+                    *current,
+                    *mutations,
+                    config,
+                    &stateBytes,
+                    stateBytes
+                ))
                 invalidJournal();
             current->revision = revision;
             offset += frameHeaderBytes + length;

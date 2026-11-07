@@ -9318,3 +9318,241 @@ TEST_F(
         image
     );
 }
+
+TEST_F(
+    LobbyAuthorityTest,
+    NoResultManagedApplyWaitsForWalAndRecoversWithoutChangingAllocation
+)
+{
+    open();
+    const auto id = match();
+    ready(id);
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto* route = authority->snapshot()
+                                    ->directory->find(id);
+            return route && !route->inbox.empty();
+        }
+    ));
+    const auto before = authority->snapshot();
+    const auto oldImage = before->roomImages.at(id);
+    ASSERT_TRUE(oldImage->managed);
+    ASSERT_FALSE(oldImage->managed->result);
+    ASSERT_EQ(
+        oldImage->managed->phase,
+        service::room::RuntimePhase::Playing
+    );
+    const auto applied = prepareAcceptedCutoff(id);
+    const auto decoded = service::room::wire::decodeImage(
+        applied.image.checkpoint
+    );
+    ASSERT_TRUE(decoded);
+    ASSERT_TRUE(decoded->managed);
+    ASSERT_FALSE(decoded->managed->result);
+    ASSERT_EQ(
+        decoded->managed->phase,
+        service::room::RuntimePhase::Playing
+    );
+    ASSERT_EQ(
+        decoded->managed->allocation,
+        oldImage->managed->allocation
+    );
+
+    // A structurally valid image cannot replace the canonical
+    // allocation.
+    auto changed = *decoded;
+    ++changed.managed->allocation.initialMmr[0];
+    const auto changedBytes = service::room::wire::encodeImage(changed
+    );
+    ASSERT_TRUE(changedBytes);
+    auto forged = applied;
+    forged.image.checkpoint = *changedBytes;
+    Pending forbidden{std::make_shared<std::optional<Result>>(), {}};
+    const auto commits = authority->stats().committed;
+    auto refused = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [forged](const auto&, auto, auto) {
+            return Authority::RoomDelta{{forged}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = forbidden.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(refused);
+    forbidden.cancel = std::move(*refused);
+    const auto rejection = await(forbidden);
+    ASSERT_FALSE(rejection);
+    EXPECT_EQ(rejection.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(authority->stats().committed, commits);
+
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    holdWal();
+    auto admitted = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [applied](const auto&, auto, auto)
+        {
+            return Authority::RoomDelta{
+                {applied},
+                pong(applied.image.checksum)};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    pending.cancel = std::move(*admitted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(before->roomImages.at(id), oldImage);
+    unblockSync();
+    const auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    const auto after = committed->committed;
+    EXPECT_EQ(&after->core, &before->core);
+    EXPECT_EQ(&after->meta, &before->meta);
+    EXPECT_NE(&after->roomImages, &before->roomImages);
+    EXPECT_NE(after->roomImages.at(id), oldImage);
+    EXPECT_EQ(
+        after->roomImages.at(id)->managed->allocation,
+        oldImage->managed->allocation
+    );
+    EXPECT_FALSE(after->roomImages.at(id)->managed->result);
+    EXPECT_EQ(
+        after->roomImages.at(id)->actor.checksum,
+        applied.image.checksum
+    );
+    EXPECT_EQ(
+        after->roomImages.at(id)->logicalCutoff,
+        oldImage->logicalCutoff + 1
+    );
+    EXPECT_TRUE(after->directory->find(id)->inbox.empty());
+    const auto route = *after->directory->find(id);
+    const auto core = encodeCoreCheckpoint(after->core).value();
+    const auto meta = after->meta.SerializeAsString();
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(*recovered->directory->find(id), route);
+    EXPECT_EQ(encodeCoreCheckpoint(recovered->core).value(), core);
+    EXPECT_EQ(recovered->meta.SerializeAsString(), meta);
+    EXPECT_EQ(
+        service::room::wire::encodeImage(*recovered->roomImages.at(id)
+        )
+            .value(),
+        applied.image.checkpoint
+    );
+    EXPECT_EQ(before->roomImages.at(id), oldImage);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    SettlingApplyCannotConsumeTheOnlyAcknowledgedSettlementWitness
+)
+{
+    config.rooms.battleDurationTicks = 1;
+    open();
+    const auto id = match();
+    ready(id);
+    settlementIntent(id);
+    const auto settling = authority->snapshot();
+    ASSERT_TRUE(settling->roomImages.at(id)->managed->result);
+    ASSERT_EQ(
+        settling->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Settling
+    );
+    ASSERT_TRUE(settling->directory->find(id)->inbox.empty());
+    service::room::RuntimeCommand ack;
+    ack.kind = service::room::RuntimeCommandKind::SettlementAck;
+    ack.matchId = settling->roomImages.at(id)
+                      ->managed->allocation.matchId;
+    ack.committed = true;
+    const auto payload = service::room::wire::encodeCommand(ack);
+    ASSERT_TRUE(payload);
+    const auto epoch = settling->directory->find(id)->ownerEpoch;
+    const auto before =
+        call(
+            [id, epoch, payload = *payload](auto& work, auto capture)
+            {
+                auto* intent = work.meta.mutable_settlements(0);
+                intent->set_attempts(1);
+                intent->set_phase(arena::lobby_meta::
+                                      SettlementDelivery::ACKNOWLEDGED
+                );
+                intent->set_retention_deadline_nanos(
+                    work.now.time_since_epoch().count() +
+                    30'000'000'000LL
+                );
+                work.roomChanges.push_back(RoomAccept{
+                    id,
+                    epoch,
+                    {"sole-ack-witness",
+                     RoomIngressKind::Settlement,
+                     0,
+                     payload}});
+                capture(pong());
+            }
+        ).committed;
+    const auto* route = before->directory->find(id);
+    ASSERT_EQ(route->inbox.size(), 1u);
+    ASSERT_EQ(route->inbox.front().operation.id, "sole-ack-witness");
+    auto value = route->image;
+    value.cursor = route->inbox.front().sequence;
+    const RoomApply applied{
+        id,
+        route->owner,
+        route->ownerEpoch,
+        value,
+        {{route->inbox.front().sequence, {}}},
+        {}};
+    // The directory alone permits this cursor advance. Metadata must
+    // still reject removing the ACK witness while retaining Settling.
+    RoomMigration query(config.directoryLimits, config.bootId);
+    const auto plan = query.plan(
+        *before->directory,
+        {applied},
+        config.now().time_since_epoch().count()
+    );
+    ASSERT_TRUE(plan);
+    ASSERT_TRUE(plan->planned().find(id)->inbox.empty());
+    ASSERT_EQ(
+        plan->planned().find(id)->image.checkpoint,
+        route->image.checkpoint
+    );
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    const auto commits = authority->stats().committed;
+    auto admitted = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [applied](const auto&, auto, auto) {
+            return Authority::RoomDelta{{applied}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    pending.cancel = std::move(*admitted);
+    const auto rejected = await(pending);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->stats().committed, commits);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(id)->inbox.size(),
+        1u
+    );
+    const auto durable = *route;
+    const auto meta = before->meta.SerializeAsString();
+    close();
+    open();
+    EXPECT_EQ(*authority->snapshot()->directory->find(id), durable);
+    EXPECT_EQ(authority->snapshot()->meta.SerializeAsString(), meta);
+    EXPECT_EQ(
+        authority->snapshot()->roomImages.at(id)->managed->phase,
+        service::room::RuntimePhase::Settling
+    );
+}
