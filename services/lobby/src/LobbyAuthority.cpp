@@ -27,6 +27,7 @@
 #include <spdlog/spdlog.h>
 
 #include "IngressQos.h"
+#include "MetadataFirstIndex.h"
 #include "RoomIngress.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
@@ -136,14 +137,16 @@ bool validMetadata(
         saved.core.queue.lastDurableId > last ||
         !saved.core.queue.externalIds)
         return false;
-    std::map<std::uint64_t, const RegistryEntryCheckpoint*> entries;
-    for (const auto& entry : saved.core.registry.entries)
-        entries.emplace(entry.snapshot.playerId.value(), &entry);
-    std::map<std::uint64_t, const RegistryRoomCheckpoint*>
-        allocations;
-    for (const auto& room : saved.core.registry.rooms)
-        // Keep the first match even for malformed duplicate room IDs.
-        allocations.try_emplace(room.roomId.value(), &room);
+    const detail::MetadataFirstIndex<RegistryEntryCheckpoint> entries(
+        saved.core.registry.entries,
+        [](const auto& entry)
+        { return entry.snapshot.playerId.value(); }
+    );
+    const detail::MetadataFirstIndex<RegistryRoomCheckpoint>
+        allocations(
+            saved.core.registry.rooms,
+            [](const auto& room) { return room.roomId.value(); }
+        );
     if (saved.core.distributedRooms &&
         (!saved.core.rooms.actors.empty() ||
          !saved.core.rooms.matches.empty() ||
