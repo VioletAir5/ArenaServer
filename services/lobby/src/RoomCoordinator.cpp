@@ -5,6 +5,7 @@
 #include "lobby/RoomCoordinator.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <limits>
@@ -378,6 +379,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         RoomIdentity room;
         bool isolated{false};
+        /// Only ordinary Apply and receipt Prune may overlap another
+        /// batch.
+        bool parallelSafe{false};
         std::size_t cost{1};
         Clock::time_point deadline;
         std::function<bool(Work&)> mutate;
@@ -387,6 +391,52 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             build;
 
         std::function<void(bool, Status)> complete;
+    };
+    /** @brief Retains one ordered submission until owner callbacks
+     * return. */
+    struct Submission
+    {
+        /// Prepared Action captures retain their original physical
+        /// job tokens.
+        std::vector<std::shared_ptr<Action>> actions;
+        /// Authority writes these flags before publishing the result
+        /// state.
+        std::vector<bool> accepted;
+        /// Reservations cover room lifetimes across both submitted
+        /// slots.
+        std::set<RoomIdentity> rooms;
+        /// False only when every producer explicitly permits parallel
+        /// submission.
+        bool exclusive{true};
+        /// 0 pending, 1 publishing scalar result, 2 ready for owner
+        /// delivery.
+        std::atomic<unsigned> resultState{0};
+        /// Published with release/acquire; never changed by the
+        /// owner.
+        bool committed{false};
+        /// Definitive Authority admission or completion status.
+        Status status{arena::rpc::INTERNAL};
+
+        /** @brief Publishes one scalar result without touching owner
+         * containers.
+         * @param[in] ok Whether the Authority committed the
+         * candidate.
+         * @param[in] value Exact mapped completion or admission
+         * status.
+         */
+        void receive(bool ok, Status value) noexcept
+        {
+            unsigned pending = 0;
+            if (!resultState.compare_exchange_strong(
+                    pending,
+                    1,
+                    std::memory_order_relaxed
+                ))
+                return;
+            committed = ok;
+            status = value;
+            resultState.store(2, std::memory_order_release);
+        }
     };
     struct Admin
     {
@@ -688,7 +738,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                              controlClient.inflight() +
                              hintClient.inflight();
         counts.inflight = running.size() + transports;
-        counts.walInflight = writing;
+        counts.walInflight = submissionCount;
         counts.cacheHintPending = pendingHints.size();
         counts.cacheHintInflight = hintTransports;
         counts.healthyWorkers = healthy;
@@ -698,7 +748,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                        snapshot->core.rooms.actors.empty() &&
                        authority.stats().ready;
         counts.stopped = counts.stopping && !timerPending &&
-                         !writing && dataActions.empty() &&
+                         !submissionCount && dataActions.empty() &&
                          controlActions.empty() && running.empty() &&
                          !transports && !counts.migrations &&
                          !wakePosted.load();
@@ -874,11 +924,55 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             add(apply.replay->bytes.capacity());
         return bytes;
     }
-    /** @brief Batches independent, revalidated candidates into one
-     * Authority WAL. */
+    /** @brief Tests room reservations without allocating or borrowing
+     * generations.
+     * @param[in] room Exact room lifetime to protect across
+     * submissions.
+     */
+    bool submittedRoom(RoomIdentity room) const
+    {
+        for (std::size_t index = 0; index < submissionCount; ++index)
+            if (submissions
+                    [(submissionHead + index) % submissions.size()]
+                        ->rooms.contains(room))
+                return true;
+        return false;
+    }
+    /** @brief Delivers only the oldest ready submission on the
+     * Coordinator owner. */
+    void drainSubmissions() noexcept
+    {
+        while (submissionCount)
+        {
+            const auto batch = submissions[submissionHead];
+            if (batch->resultState.load(std::memory_order_acquire) !=
+                2)
+                return;
+            for (std::size_t index = 0; index < batch->actions.size();
+                 ++index)
+                try
+                {
+                    batch->actions[index]->complete(
+                        batch->committed && batch->accepted[index],
+                        batch->status
+                    );
+                }
+                catch (...)
+                {
+                }
+            // All callback bodies have returned. The next owner pass
+            // may now reuse these room reservations.
+            submissions[submissionHead].reset();
+            submissionHead = (submissionHead + 1) %
+                             submissions.size();
+            --submissionCount;
+        }
+    }
+    /** @brief Prepares bounded independent batches before removing
+     * any FIFO item. */
     void flush()
     {
-        if (writing ||
+        if (submissionCount == submissions.size() ||
             (dataActions.empty() && controlActions.empty()))
             return;
         auto* selected = nextActionLane == Lane::Data
@@ -891,42 +985,62 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const auto following = selected == &dataActions
                                    ? Lane::Control
                                    : Lane::Data;
-        auto batch = std::make_shared<
-            std::vector<std::shared_ptr<Action>>>();
+        const auto safe = [](const auto& action)
+        {
+            return action->parallelSafe && action->build &&
+                   !action->isolated;
+        };
+        if (submissionCount &&
+            (submissions[submissionHead]->exclusive ||
+             !safe(actions.front())))
+            return;
+        // A conflicting front is waiting for its earlier ACK, not
+        // overloaded.
+        if (submittedRoom(actions.front()->room))
+            return;
+        auto batch = std::make_shared<Submission>();
+        batch->actions.reserve(
+            std::min(actions.size(), config.maxBatch)
+        );
         std::size_t cost = 0;
         auto deadline = config.now() + std::chrono::seconds(1);
-        std::set<RoomIdentity> rooms;
         const bool isolated = actions.front()->isolated;
         const bool roomOnly = bool(actions.front()->build);
         const auto limits = authority.roomBudgetLimits();
         std::size_t roomCommands = 0, roomBytes = 0;
-        while (!actions.empty() &&
-               cost + actions.front()->cost <= config.maxBatch &&
-               !rooms.contains(actions.front()->room) &&
-               bool(actions.front()->build) == roomOnly &&
-               (!roomOnly || (actions.front()->roomBudget.commands <=
-                                  limits.commands - roomCommands &&
-                              actions.front()->roomBudget.bytes <=
-                                  limits.bytes - roomBytes)) &&
-               (batch->empty() ||
-                (!isolated && !actions.front()->isolated)))
+        bool parallel = true;
+        for (auto it = actions.begin(); it != actions.end(); ++it)
         {
-            rooms.insert(actions.front()->room);
-            auto item = std::move(actions.front());
-            actions.pop_front();
-            nextActionLane = following;
-            refreshQueuedActions();
-            cost += item->cost;
+            const auto& action = *it;
+            if (action->cost > config.maxBatch - cost ||
+                batch->rooms.contains(action->room) ||
+                submittedRoom(action->room) ||
+                bool(action->build) != roomOnly ||
+                (submissionCount && !safe(action)) ||
+                (roomOnly && (action->roomBudget.commands >
+                                  limits.commands - roomCommands ||
+                              action->roomBudget.bytes >
+                                  limits.bytes - roomBytes)) ||
+                (!batch->actions.empty() &&
+                 (isolated || action->isolated)))
+                break;
+            batch->rooms.insert(action->room);
+            batch->actions.push_back(action);
+            parallel = parallel && safe(action);
+            cost += action->cost;
             if (roomOnly)
             {
-                roomCommands += item->roomBudget.commands;
-                roomBytes += item->roomBudget.bytes;
+                roomCommands += action->roomBudget.commands;
+                roomBytes += action->roomBudget.bytes;
             }
-            deadline = std::min(deadline, item->deadline);
-            batch->push_back(std::move(item));
+            deadline = std::min(deadline, action->deadline);
         }
-        if (batch->empty())
+        if (batch->actions.empty())
         {
+            // Preserve the former single-submit rejection order as
+            // well.
+            if (submissionCount)
+                return;
             auto item = std::move(actions.front());
             actions.pop_front();
             nextActionLane = following;
@@ -934,105 +1048,118 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             item->complete(false, arena::rpc::OVERLOADED);
             return;
         }
-        auto accepted = std::make_shared<std::vector<bool>>(
-            batch->size(),
-            false
-        );
-        writing = true;
+        batch->exclusive = !parallel;
+        batch->accepted.resize(batch->actions.size(), false);
         Authority::Completion completion =
-            [self = shared_from_this(), batch, accepted](auto result)
+            [self = shared_from_this(), batch](auto result)
         {
-            boost::asio::post(
-                self->strand,
-                [self, batch, accepted, result = std::move(result)](
-                ) mutable
-                {
-                    self->writing = false;
-                    const auto status = result ? arena::rpc::OK
-                                               : authorityStatus(
-                                                     result.error()
-                                                 );
-                    for (std::size_t index = 0; index < batch->size();
-                         ++index)
-                    {
-                        try
-                        {
-                            (*batch)[index]->complete(
-                                result && (*accepted)[index],
-                                status
-                            );
-                        }
-                        catch (...)
-                        {
-                        }
-                    }
-                    self->requestPass();
-                }
+            // This may run on the Authority strand. Publish only
+            // scalars; the armed owner poll also observes them if
+            // posting a wake fails.
+            batch->receive(
+                bool(result),
+                result ? arena::rpc::OK
+                       : authorityStatus(result.error())
             );
+            self->requestPass();
         };
-        std::expected<Authority::Cancellation, Authority::Error>
-            submitted;
+        Authority::RoomBuilder builder;
+        Authority::Mutation mutation;
         if (roomOnly)
-            submitted = authority.submitRooms(
-                {roomCommands, roomBytes},
-                [batch, accepted](
-                    const Authority::Snapshot& snapshot,
-                    auto,
-                    auto
-                )
-                {
-                    Authority::RoomDelta delta;
-                    std::fill(
-                        accepted->begin(),
-                        accepted->end(),
-                        false
-                    );
-                    for (std::size_t index = 0; index < batch->size();
-                         ++index)
-                        (*accepted)[index] = (*batch)[index]->build(
-                            snapshot,
-                            delta.commands
-                        );
-                    arena::protocol::Envelope reply;
-                    reply.set_msg_id(arena::protocol::MSG_PONG);
-                    reply.mutable_pong();
-                    delta.reply = std::move(reply);
-                    return delta;
-                },
-                deadline,
-                std::move(completion)
-            );
+            builder = [batch](
+                          const Authority::Snapshot& snapshot,
+                          auto,
+                          auto
+                      )
+            {
+                Authority::RoomDelta delta;
+                std::fill(
+                    batch->accepted.begin(),
+                    batch->accepted.end(),
+                    false
+                );
+                for (std::size_t index = 0;
+                     index < batch->actions.size();
+                     ++index)
+                    batch->accepted[index] = batch->actions[index]
+                                                 ->build(
+                                                     snapshot,
+                                                     delta.commands
+                                                 );
+                arena::protocol::Envelope reply;
+                reply.set_msg_id(arena::protocol::MSG_PONG);
+                reply.mutable_pong();
+                delta.reply = std::move(reply);
+                return delta;
+            };
         else
-            submitted = authority.submit(
-                [batch,
-                 accepted](Work& work, Authority::Capture capture)
-                {
-                    std::fill(
-                        accepted->begin(),
-                        accepted->end(),
-                        false
-                    );
-                    for (std::size_t index = 0; index < batch->size();
-                         ++index)
-                        (*accepted
-                        )[index] = (*batch)[index]->mutate(work);
-                    arena::protocol::Envelope reply;
-                    reply.set_msg_id(arena::protocol::MSG_PONG);
-                    reply.mutable_pong();
-                    capture(std::move(reply));
-                },
-                deadline,
-                std::move(completion)
-            );
-        if (!submitted)
+            mutation = [batch](Work& work, Authority::Capture capture)
+            {
+                std::fill(
+                    batch->accepted.begin(),
+                    batch->accepted.end(),
+                    false
+                );
+                for (std::size_t index = 0;
+                     index < batch->actions.size();
+                     ++index)
+                    batch->accepted[index] = batch->actions[index]
+                                                 ->mutate(work);
+                arena::protocol::Envelope reply;
+                reply.set_msg_id(arena::protocol::MSG_PONG);
+                reply.mutable_pong();
+                capture(std::move(reply));
+            };
+        // Timer and all captures/reservations are allocated before
+        // FIFO removal. Its polling fallback remains live until both
+        // submitted slots drain.
+        arm();
+        if (stopping.load())
+            return;
+        submissions
+            [(submissionHead + submissionCount) %
+             submissions.size()] = batch;
+        ++submissionCount;
+        for (std::size_t index = 0; index < batch->actions.size();
+             ++index)
+            actions.pop_front();
+        nextActionLane = following;
+        refreshQueuedActions();
+        bool admissionFailed = false;
+        try
         {
-            writing = false;
-            for (const auto& item : *batch)
-                item->complete(
+            auto submitted = roomOnly ? authority.submitRooms(
+                                            {roomCommands, roomBytes},
+                                            std::move(builder),
+                                            deadline,
+                                            std::move(completion)
+                                        )
+                                      : authority.submit(
+                                            std::move(mutation),
+                                            deadline,
+                                            std::move(completion)
+                                        );
+            if (!submitted)
+            {
+                admissionFailed = true;
+                batch->receive(
                     false,
                     authorityStatus(submitted.error())
                 );
+            }
         }
+        catch (const std::bad_alloc&)
+        {
+            admissionFailed = true;
+            batch->receive(false, arena::rpc::OVERLOADED);
+        }
+        catch (...)
+        {
+            admissionFailed = true;
+            batch->receive(false, arena::rpc::INTERNAL);
+        }
+        if (admissionFailed)
+            requestPass();
     }
     void change(
         RoomRouteRecord route,
@@ -1046,6 +1173,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         action->deadline = config.now() + std::chrono::seconds(1);
         if (std::holds_alternative<RoomPruneReceipts>(command))
         {
+            action->parallelSafe = true;
             action->roomBudget = {1, 64};
             action->build =
                 [route = std::move(route),
@@ -1827,6 +1955,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         if (localApply && limits.commands >= 1 &&
             reservedBytes <= limits.bytes)
         {
+            action->parallelSafe = true;
             action->roomBudget = {1, reservedBytes};
             action->build =
                 [before = std::move(before),
@@ -2387,20 +2516,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     void arm()
     {
-        if (timerPending || stopping.load())
+        if (timerPending || (stopping.load() && !submissionCount))
             return;
-        timerPending = true;
         timer.expires_after(config.poll);
         timer.async_wait(
             [self = shared_from_this()](auto error)
             {
                 self->timerPending = false;
-                if (!error)
+                if (!error || self->stopping.load())
                     self->pass();
                 else
                     self->refresh();
             }
         );
+        timerPending = true;
     }
     /** @brief Posts a publication hint without synchronous owner
      * reentry. */
@@ -2495,8 +2624,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     void pass() noexcept
     {
+        if (passing)
+            return;
+        passing = true;
+        /** @brief Keeps callback-driven fallback from reentering this
+         * pass. */
+        struct PassExit
+        {
+            /// Owner-only pass admission, released after every
+            /// callback body.
+            bool& active;
+            ~PassExit()
+            {
+                active = false;
+            }
+        } passExit{passing};
         try
         {
+            drainSubmissions();
             if (stopping.load())
             {
                 for (auto* actions : {&dataActions, &controlActions})
@@ -2505,11 +2650,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         auto action = std::move(actions->front());
                         actions->pop_front();
                         refreshQueuedActions();
-                        action->complete(
-                            false,
-                            arena::rpc::UNAVAILABLE
-                        );
+                        try
+                        {
+                            action->complete(
+                                false,
+                                arena::rpc::UNAVAILABLE
+                            );
+                        }
+                        catch (...)
+                        {
+                        }
                     }
+                arm();
                 refresh();
                 return;
             }
@@ -2524,6 +2676,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 JobScope scope(*this, 0);
                 cleanup(*snapshot);
             }
+            // At most two business batches may be submitted in one
+            // pass.
+            flush();
             flush();
             arm();
             refresh();
@@ -2570,7 +2725,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::set<HintKey> pendingHints;
     std::optional<std::uint64_t> hintControlRevision;
     std::size_t transports{0}, hintTransports{0};
-    bool writing{false}, timerPending{false};
+    /// Fixed ordered window; no new job, queue or command credits.
+    std::array<std::shared_ptr<Submission>, 2> submissions;
+    /// Owner-only ring indices retain ready results behind earlier
+    /// submissions.
+    std::size_t submissionHead{0}, submissionCount{0};
+    /// Prevents synchronous post-failure reentry during callbacks or
+    /// submission.
+    bool passing{false}, timerPending{false};
     std::atomic<bool> stopping{false}, wakePosted{false};
     mutable std::mutex mutex;
     /// Protected with stop/post admission; the callable owns no

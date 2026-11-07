@@ -43,8 +43,9 @@ public:
         /// loans so a draining old generation cannot block its
         /// successor.
         std::size_t maxInflight{128};
-        /// Maximum independent room changes composed into one
-        /// authority write.
+        /// Maximum independent room changes per submitted Coordinator
+        /// batch. Authority may compose multiple batches into one
+        /// durable write.
         std::size_t maxBatch{128};
         /// Bounded background scheduling interval.
         std::chrono::milliseconds poll{10};
@@ -72,14 +73,14 @@ public:
         /// Room jobs retained through candidate publication or
         /// definitive reject.
         std::size_t inflight{0};
-        /// Pending physical Authority write/completion owned by this
-        /// scheduler.
+        /// At most two retained Authority submissions, including
+        /// ready results waiting for FIFO owner delivery.
         std::size_t walInflight{0};
         /// Data Actions waiting for selection; excludes the submitted
-        /// batch.
+        /// batches.
         std::size_t queuedDataActions{0};
         /// Control/Admin Actions waiting for selection; excludes the
-        /// submitted batch.
+        /// submitted batches.
         std::size_t queuedControlActions{0};
         /// Qualified current process instances, never inferred from
         /// endpoints.

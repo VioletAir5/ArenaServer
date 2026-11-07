@@ -102,8 +102,9 @@ public:
             .maxTotalTicks = 2000000,
             .maxTotalBytes = 256ULL * 1024 * 1024};
         /// Control jobs, including undelivered completions. Within
-        /// this total, min(2, maxPending - 1) slots are reserved from
-        /// generic admission for typed room publication progress.
+        /// this total, min(3, maxPending - 1) slots are reserved from
+        /// generic admission for two active Coordinator submissions
+        /// and one Archiver publication.
         std::size_t maxPending{128};
         /// Tick jobs, including physical writes and completion
         /// delivery.

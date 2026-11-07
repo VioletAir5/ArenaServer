@@ -4270,12 +4270,13 @@ try
             return std::unexpected(Error::Unavailable);
         const auto controls = state->counts.pending -
                               state->counts.roomPending;
-        // Coordinator and Archiver each retain at most one typed
-        // publication. Keep their progress credit inside the existing
-        // control bound; a one-slot configuration retains its policy.
-        // All admitted controls retain the same shared FIFO.
+        // Reserve progress credit for two active Coordinator
+        // submissions and one Archiver publication inside the
+        // existing control bound. A one-slot configuration retains
+        // its policy. All admitted controls retain the same shared
+        // FIFO and callback-return charge.
         const auto reserved = std::min<std::size_t>(
-            2,
+            3,
             state->config.maxPending - 1
         );
         const auto genericLimit = state->config.maxPending - reserved;
