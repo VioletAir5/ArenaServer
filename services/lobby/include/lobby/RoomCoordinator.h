@@ -47,6 +47,10 @@ public:
         /// batch. Authority may compose multiple batches into one
         /// durable write.
         std::size_t maxBatch{128};
+        /// Physical Data captures across RPC, queue, WAL and callback
+        /// return. At most one GiB; this is an application credit,
+        /// not an RSS claim.
+        std::size_t maxDataBytes{512 * 1024 * 1024};
         /// Bounded background scheduling interval.
         std::chrono::milliseconds poll{10};
         /// Qualified per-node worker-instance probe interval.
@@ -82,6 +86,10 @@ public:
         /// Control/Admin Actions waiting for selection; excludes the
         /// submitted batches.
         std::size_t queuedControlActions{0};
+        /// Current and peak reserved Data capture-credit charge.
+        std::size_t dataBytes{0}, dataBytesPeak{0};
+        /// Explicit pre-copy Data byte-credit refusals.
+        std::uint64_t dataByteRejected{0};
         /// Qualified current process instances, never inferred from
         /// endpoints.
         std::size_t healthyWorkers{0};

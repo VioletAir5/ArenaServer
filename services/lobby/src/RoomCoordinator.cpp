@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <boost/asio/post.hpp>
@@ -21,6 +22,7 @@
 #include <boost/asio/strand.hpp>
 #include <openssl/crypto.h>
 
+#include "RoomCapacityPlan.h"
 #include "RoomJobIndex.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/Protocol.h"
@@ -238,6 +240,46 @@ std::string publicReply(
         throw std::invalid_argument("invalid bounded room receipt");
     return bytes;
 }
+/** @brief Qualifies explicit capacities before any client/resource
+ * construction.
+ * @param[in] config Caller policy; empty profiles retain legacy
+ * counts.
+ * @param[in] commands Actual Authority command limit.
+ */
+RoomCoordinator::Config
+capacityConfig(RoomCoordinator::Config config, std::size_t commands)
+{
+    if (!config.maxDataBytes ||
+        config.maxDataBytes > detail::CapacityPlan::maxDataBytes)
+        throw std::invalid_argument(
+            "invalid Coordinator Data byte budget"
+        );
+    if (!config.client.workerProfiles.empty())
+    {
+        const auto plan = detail::CapacityPlan::derive(
+            config.client.workerProfiles,
+            commands,
+            config.maxDataBytes
+        );
+        if (!plan || !detail::CapacityPlan::matches(
+                         config.client.workerProfiles,
+                         config.client.nodes
+                     ))
+            throw std::invalid_argument(
+                "invalid Worker capacity profile"
+            );
+        config.maxInflight = plan->inflight;
+        config.maxBatch = plan->batch;
+        config.client.maxInflight = plan->transports;
+    }
+    if (!config.maxInflight ||
+        config.maxInflight > detail::CapacityPlan::maxInflight ||
+        !config.maxBatch ||
+        config.maxBatch > detail::CapacityPlan::maxBatch)
+        throw std::invalid_argument("invalid Coordinator count budget"
+        );
+    return config;
+}
 } // namespace
 
 struct RoomCoordinator::State : std::enable_shared_from_this<State>
@@ -375,8 +417,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// snapshot owner.
         std::vector<ReceiptMemo> receipts;
     };
+    /** @brief Pre-registers one bounded RPC result for owner
+     * delivery. */
+    struct RpcDelivery
+    {
+        /// 0 pending, 1 producer publishing, 2 fully initialized.
+        std::atomic<unsigned> state{0};
+        /// Only an explicit credits-first payload bundle is captured.
+        std::function<void()> consume;
+    };
     struct Action
     {
+        /// One pre-copy Data reservation shared with its original
+        /// RPC/job.
+        std::shared_ptr<detail::CapacityCredits::Loan> dataLoan;
         RoomIdentity room;
         bool isolated{false};
         /// Only ordinary Apply and receipt Prune may overlap another
@@ -454,16 +508,23 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         Config value
     )
         : authority(owner)
-        , config(std::move(value))
+        , config(capacityConfig(
+              std::move(value), owner.roomBudgetLimits().commands
+          ))
         , strand(boost::asio::make_strand(executor))
         , timer(strand)
+        , dataCredits(std::make_shared<detail::CapacityCredits>(
+              config.maxDataBytes
+          ))
         , client(executor, config.client)
         , controlClient(executor, config.client)
         , hintClient(executor, config.client)
     {
         if (!executor || !config.now || !config.wallNow ||
-            !config.maxInflight || config.maxInflight > 256 ||
-            !config.maxBatch || config.maxBatch > 128 ||
+            !config.maxInflight ||
+            config.maxInflight > detail::CapacityPlan::maxInflight ||
+            !config.maxBatch ||
+            config.maxBatch > detail::CapacityPlan::maxBatch ||
             config.poll < std::chrono::milliseconds(1) ||
             config.poll > std::chrono::milliseconds(100) ||
             config.probe < std::chrono::milliseconds(10) ||
@@ -739,6 +800,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                              hintClient.inflight();
         counts.inflight = running.size() + transports;
         counts.walInflight = submissionCount;
+        counts.dataBytes = dataCredits->used();
+        counts.dataBytesPeak = dataCredits->peak();
+        counts.dataByteRejected = dataCredits->rejected();
         counts.cacheHintPending = pendingHints.size();
         counts.cacheHintInflight = hintTransports;
         counts.healthyWorkers = healthy;
@@ -751,13 +815,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                          !submissionCount && dataActions.empty() &&
                          controlActions.empty() && running.empty() &&
                          !transports && !counts.migrations &&
-                         !wakePosted.load();
+                         !wakePosted.load() && !dataCredits->used() &&
+                         rpcDeliveries.empty();
     }
     void done(RoomIdentity id, bool success = false)
     {
         auto key = running.release(currentJob, id);
         if (!key)
             return;
+        dataLoans.erase(currentJob);
         if (!success)
         {
             try
@@ -776,75 +842,290 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             ++counts.rejected;
         }
     }
+    /** @brief Returns one exact-instance Data transport ledger.
+     * The remote Worker remains authoritative for its joint/lane
+     * guards.
+     * @param[in] owner Exact canonical node:instance identity.
+     */
+    std::shared_ptr<detail::CapacityCredits>
+    workerRpcBudget(const std::string& owner)
+    {
+        if (config.client.workerProfiles.empty())
+            return {};
+        if (const auto found = workerRpcCredits.find(owner);
+            found != workerRpcCredits.end())
+            return found->second;
+        const auto node = RoomClient::nodeOf(owner);
+        if (!node)
+            return {};
+        const auto profile = std::find_if(
+            config.client.workerProfiles.begin(),
+            config.client.workerProfiles.end(),
+            [&](const auto& value) { return value.nodeId == *node; }
+        );
+        if (profile == config.client.workerProfiles.end())
+            return {};
+        // Reserve one remote Data tail and one Worker control slot
+        // where possible. This is scheduling slack, not proof that a
+        // remote callback has ended.
+        const auto slots = std::max<std::size_t>(
+            1,
+            profile->maxInflight > 2 ? profile->maxInflight - 2 : 1
+        );
+        // New generations first collect idle old instances. Cache
+        // hits do not rescan; owner passes also collect after
+        // off-owner releases.
+        pruneWorkerRpcBudgets();
+        auto ledger = std::make_shared<detail::CapacityCredits>(slots
+        );
+        workerRpcCredits.emplace(owner, ledger);
+        return ledger;
+    }
+    /** @brief Leaves continuation room before copying a new Data
+     * source.
+     * @param[in] owner Exact worker instance, independent of owner
+     * epoch.
+     */
+    bool canStartDataRpc(const std::string& owner)
+    {
+        if (config.client.workerProfiles.empty())
+            return true;
+        const auto ledger = workerRpcBudget(owner);
+        if (!ledger)
+            return false;
+        const auto freshLimit = std::max<std::size_t>(
+            1,
+            ledger->limit() - 1
+        );
+        return ledger->used() < freshLimit;
+    }
+    /** @brief Removes idle old instances without invalidating
+     * retained slots. */
+    void pruneWorkerRpcBudgets()
+    {
+        for (auto it = workerRpcCredits.begin();
+             it != workerRpcCredits.end();)
+        {
+            const bool current = std::any_of(
+                health.begin(),
+                health.end(),
+                [&](const auto& value)
+                { return value.second.worker == it->first; }
+            );
+            if (!it->second->used() && (!current || stopping.load()))
+                it = workerRpcCredits.erase(it);
+            else
+                ++it;
+        }
+    }
     RoomClient& jobClient()
     {
         const auto* found = running.find(currentJob);
         return found && found->lane == Lane::Data ? client
                                                   : controlClient;
     }
-    /** @brief Keeps the physical RPC loan until its owner
-     * continuation executes. */
+    /** @brief Keeps credits until the owned RPC payload is destroyed.
+     */
     template <class Reply, class Start, class Completion>
     void rpc(RoomIdentity id, Start start, Completion completion)
     {
-        auto handler = std::make_shared<Completion>(
+        const auto token = currentJob;
+        const auto foundLoan = dataLoans.find(token);
+        const auto loan = foundLoan == dataLoans.end()
+                              ? std::shared_ptr<
+                                    detail::CapacityCredits::Loan>{}
+                              : foundLoan->second;
+        const auto* job = running.find(token);
+        const bool profiledData = job && job->lane == Lane::Data &&
+                                  !config.client.workerProfiles.empty(
+                                  );
+        const auto workerBudget = profiledData
+                                      ? workerRpcBudget(job->owner)
+                                      : nullptr;
+        const auto rpcSlot = workerBudget ? workerBudget->acquire(1)
+                                          : nullptr;
+        /** @brief Reverse member destruction releases credits last.
+         */
+        struct Capture
+        {
+            /// These declarations precede every charged owning
+            /// payload.
+            const std::shared_ptr<detail::CapacityCredits::Loan>
+                dataLoan, rpcSlot;
+            const std::shared_ptr<State> owner;
+            const RoomIdentity room;
+            const Token token;
+            /// Handler and result die before either credit can be
+            /// returned.
+            Completion handler;
+            std::optional<RoomClient::Result<Reply>> result;
+            /** @brief Builds one explicit credit-last callback owner.
+             * @param[in] bytes Existing Data capture reservation.
+             * @param[in] transport Independent Worker RPC slot.
+             * @param[in] state Original Coordinator owner.
+             * @param[in] id Exact room lifetime.
+             * @param[in] job Original nonreused job token.
+             * @param[in] fn Owning continuation, destroyed before
+             * credits.
+             */
+            Capture(
+                std::shared_ptr<detail::CapacityCredits::Loan> bytes,
+                std::shared_ptr<detail::CapacityCredits::Loan>
+                    transport,
+                std::shared_ptr<State> state,
+                RoomIdentity id,
+                Token job,
+                Completion fn
+            )
+                : dataLoan(std::move(bytes))
+                , rpcSlot(std::move(transport))
+                , owner(std::move(state))
+                , room(id)
+                , token(job)
+                , handler(std::move(fn))
+            {
+            }
+        };
+        static_assert(
+            2 * sizeof(Capture) + sizeof(Action) +
+                    2 * sizeof(RpcDelivery) <=
+                4096,
+            "Data fixed capture reservation must be increased"
+        );
+        auto capture = std::make_shared<Capture>(
+            loan,
+            rpcSlot,
+            shared_from_this(),
+            id,
+            token,
             std::move(completion)
         );
-        ++transports;
-        auto self = shared_from_this();
-        const auto token = currentJob;
-        auto received = [self, id, handler, token](
-                            RoomClient::Result<Reply> result
-                        ) mutable
+        if (nextRpcDelivery == UINT64_MAX)
         {
-            boost::asio::post(
-                self->strand,
-                [self,
-                 id,
-                 handler,
-                 token,
-                 result = std::move(result)]() mutable
-                {
-                    JobScope scope(*self, token);
-                    --self->transports;
-                    try
-                    {
-                        (*handler)(std::move(result));
-                    }
-                    catch (...)
-                    {
-                        self->done(id);
-                    }
-                    self->requestPass();
-                }
-            );
-        };
-        RoomClient::Admission admitted = std::unexpected(
-            arena::rpc::INTERNAL
-        );
-        try
-        {
-            admitted = start(received);
-        }
-        catch (...)
-        {
-            // Match an admission rejection so private completion
-            // accounting drains.
-            admitted = std::unexpected(arena::rpc::INTERNAL);
-        }
-        if (!admitted)
-        {
-            --transports;
+            JobScope scope(*this, token);
             try
             {
-                (*handler)(RoomClient::Result<Reply>(
-                    std::unexpected(admitted.error())
+                capture->handler(RoomClient::Result<Reply>(
+                    std::unexpected(arena::rpc::INTERNAL)
                 ));
             }
             catch (...)
             {
                 done(id);
             }
+            return;
+        }
+        auto delivery = std::make_shared<RpcDelivery>();
+        delivery->consume = [capture]() noexcept
+        {
+            auto self = capture->owner;
+            JobScope scope(*self, capture->token);
+            --self->transports;
+            try
+            {
+                capture->handler(std::move(*capture->result));
+            }
+            catch (...)
+            {
+                try
+                {
+                    self->done(capture->room);
+                }
+                catch (...)
+                {
+                }
+            }
+            self->requestPass();
+        };
+        const auto serial = ++nextRpcDelivery;
+        rpcDeliveries.emplace(serial, delivery);
+        ++transports;
+        auto received =
+            [capture, delivery](RoomClient::Result<Reply> result
+            ) mutable noexcept
+        {
+            unsigned expected = 0;
+            if (!delivery->state.compare_exchange_strong(
+                    expected,
+                    1,
+                    std::memory_order_acq_rel
+                ))
+                return;
+            try
+            {
+                capture->result.emplace(std::move(result));
+            }
+            catch (...)
+            {
+                static_assert(std::is_nothrow_constructible_v<
+                              RoomClient::Result<Reply>,
+                              std::unexpected<Status>>);
+                capture->result.emplace(
+                    std::unexpected(arena::rpc::INTERNAL)
+                );
+            }
+            delivery->state.store(2, std::memory_order_release);
+            // Failed posting leaves a complete registered result for
+            // the poll.
+            capture->owner->requestPass();
+        };
+        RoomClient::Admission admitted = std::unexpected(
+            arena::rpc::INTERNAL
+        );
+        try
+        {
+            admitted = profiledData && !rpcSlot
+                           ? RoomClient::Admission(std::unexpected(
+                                 arena::rpc::OVERLOADED
+                             ))
+                           : start(received);
+        }
+        catch (...)
+        {
+            admitted = std::unexpected(arena::rpc::INTERNAL);
+        }
+        if (!admitted)
+        {
+            // Synthetic and real results use the same
+            // claim-before-write gate.
+            received(RoomClient::Result<Reply>(
+                std::unexpected(admitted.error())
+            ));
+            consumeRpcDelivery(serial);
+        }
+    }
+    /** @brief Runs a published result on owner exactly once.
+     * @param[in] serial Nonreused private RPC completion identity.
+     */
+    void consumeRpcDelivery(std::uint64_t serial) noexcept
+    {
+        const auto found = rpcDeliveries.find(serial);
+        if (found == rpcDeliveries.end() ||
+            found->second->state.load(std::memory_order_acquire) != 2)
+            return;
+        const auto delivery = found->second;
+        rpcDeliveries.erase(found);
+        try
+        {
+            delivery->consume();
+        }
+        catch (...)
+        {
+        }
+        // The local delivery keeps its bundle alive through the
+        // callback.
+    }
+    /** @brief Skips unrelated pending RPCs while delivering ready
+     * results. */
+    void drainRpcDeliveries() noexcept
+    {
+        for (auto it = rpcDeliveries.begin();
+             it != rpcDeliveries.end();)
+        {
+            const auto current = it++;
+            if (current->second->state.load(std::memory_order_acquire
+                ) == 2)
+                consumeRpcDelivery(current->first);
         }
     }
     /** @brief Publishes only queued Actions, before completion can
@@ -857,6 +1138,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     void enqueue(std::shared_ptr<Action> action)
     {
+        if (const auto loan = dataLoans.find(currentJob);
+            loan != dataLoans.end())
+            action->dataLoan = loan->second;
         auto completion = std::move(action->complete);
         action->complete = [self = shared_from_this(),
                             token = currentJob,
@@ -887,6 +1171,87 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         actions.push_back(std::move(action));
         refreshQueuedActions();
     }
+    /** @brief Charges immutable source capacities before its first
+     * Data copy.
+     * @param[in] route Exact committed source record, borrowed for
+     * this call.
+     */
+    static std::optional<std::size_t>
+    dataCharge(const RoomRouteRecord& route) noexcept
+    {
+        using Plan = detail::CapacityPlan;
+        // Future raw request/response and bounded
+        // Apply/replay/receipt captures.
+        auto total = Plan::add(
+            sizeof(RoomRouteRecord) + 4096,
+            4 * arena::internal_rpc::Client::maxFrame
+        );
+        const auto add = [&](std::size_t amount)
+        { total = total ? Plan::add(*total, amount) : std::nullopt; };
+        const auto text = [&](const std::string& value)
+        {
+            const auto capacity = Plan::add(value.capacity(), 1);
+            if (!capacity)
+                total.reset();
+            else
+                add(*capacity);
+        };
+        std::size_t replies = 0;
+        for (const auto& input : route.inbox)
+        {
+            if (input.operation.kind == RoomIngressKind::Tick)
+                break;
+            ++replies;
+        }
+        // publicReply already rejects above 16KiB. Reserve capacity
+        // growth and result-vector slots before any response is
+        // built.
+        const auto responses = Plan::multiply(replies, 2 * 16 * 1024);
+        const auto replyCount = Plan::add(replies, 1);
+        const auto
+            replySlots = replyCount
+                             ? Plan::multiply(
+                                   *replyCount,
+                                   2 * sizeof(
+                                           decltype(RoomApply::replies
+                                           )::value_type
+                                       )
+                               )
+                             : std::nullopt;
+        if (!responses || !replySlots)
+            return {};
+        add(*responses);
+        add(*replySlots);
+        text(route.owner);
+        text(route.image.checkpoint);
+        const auto inbox = Plan::multiply(
+            route.inbox.capacity(),
+            sizeof(RoomOrderedInput)
+        );
+        if (!inbox)
+            return {};
+        add(*inbox);
+        for (const auto& input : route.inbox)
+        {
+            text(input.operation.id);
+            text(input.operation.payload);
+        }
+        for (const auto& [key, receipt] : route.receipts)
+        {
+            add(sizeof(decltype(route.receipts)::value_type) +
+                4 * sizeof(void*));
+            text(key);
+            text(receipt.fingerprint);
+            text(receipt.response);
+        }
+        if (route.handoff)
+        {
+            text(route.handoff->source);
+            text(route.handoff->target);
+            text(route.handoff->frozenFingerprint);
+        }
+        return total;
+    }
     static std::size_t
     applyBudget(const RoomRouteRecord& before, const RoomApply& apply)
     {
@@ -903,7 +1268,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         // introspection of an arbitrary builder's external captures.
         add(before.owner.capacity());
         add(before.image.checkpoint.capacity());
-        add(before.inbox.capacity() * sizeof(RoomOrderedInput));
+        const auto inboxBytes = detail::CapacityPlan::multiply(
+            before.inbox.capacity(),
+            sizeof(RoomOrderedInput)
+        );
+        if (!inboxBytes)
+            throw std::bad_alloc();
+        add(*inboxBytes);
         for (const auto& input : before.inbox)
         {
             add(input.operation.id.capacity());
@@ -1944,9 +2315,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                          ) &&
                          (image->managed ||
                           apply.image.tick > before.image.tick);
-        const auto reservedBytes = localApply
-                                       ? applyBudget(before, apply)
-                                       : 0;
+        const auto captureBytes = applyBudget(before, apply);
+        if (const auto loan = dataLoans.find(currentJob);
+            loan != dataLoans.end() &&
+            captureBytes > loan->second->amount)
+        {
+            // Decode expansion is separate. No oversized retained
+            // Action escapes this pre-copy application reservation.
+            dataCredits->reject();
+            done(id);
+            return;
+        }
+        const auto reservedBytes = localApply ? captureBytes : 0;
         // Retained receipts may over-reserve a valid encoded Apply.
         // Preserve the bounded full path instead of rejecting the
         // room on every retry; its journal framing limit still
@@ -2329,6 +2709,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         change(*route, RoomPruneReceipts{item.room});
                     break;
                 case WorkKind::Data:
+                    if (!canStartDataRpc(route->owner))
+                        break;
                     if (eligible(
                             item.room,
                             Lane::Data,
@@ -2336,8 +2718,31 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                             route->ownerEpoch
                         ))
                     {
-                        routeAfter = item.room;
-                        run(*route, snapshot->revision);
+                        const auto charge = dataCharge(*route);
+                        auto loan = charge
+                                        ? dataCredits->acquire(*charge
+                                          )
+                                        : nullptr;
+                        if (!charge)
+                            dataCredits->reject();
+                        if (!loan)
+                        {
+                            done(item.room);
+                            break;
+                        }
+                        try
+                        {
+                            dataLoans.emplace(
+                                currentJob,
+                                std::move(loan)
+                            );
+                            routeAfter = item.room;
+                            run(*route, snapshot->revision);
+                        }
+                        catch (...)
+                        {
+                            done(item.room);
+                        }
                     }
                     break;
                 }
@@ -2516,7 +2921,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     void arm()
     {
-        if (timerPending || (stopping.load() && !submissionCount))
+        if (timerPending ||
+            (stopping.load() && !submissionCount &&
+             !dataCredits->used() && rpcDeliveries.empty()))
             return;
         timer.expires_after(config.poll);
         timer.async_wait(
@@ -2641,7 +3048,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         } passExit{passing};
         try
         {
+            drainRpcDeliveries();
             drainSubmissions();
+            pruneWorkerRpcBudgets();
             if (stopping.load())
             {
                 for (auto* actions : {&dataActions, &controlActions})
@@ -2699,6 +3108,23 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     Config config;
     boost::asio::strand<boost::asio::any_io_executor> strand;
     boost::asio::steady_timer timer;
+    /// Scalar accounting may outlive owner callbacks without
+    /// retaining State.
+    const std::shared_ptr<detail::CapacityCredits> dataCredits;
+    /// Owner-only exact-token anchors; RPC/Action copies retain final
+    /// callbacks.
+    std::map<Token, std::shared_ptr<detail::CapacityCredits::Loan>>
+        dataLoans;
+    /// Owner-only registry; producers publish no container mutations.
+    std::map<std::uint64_t, std::shared_ptr<RpcDelivery>>
+        rpcDeliveries;
+    /// Private completion serial, never a client or protocol request
+    /// identity.
+    std::uint64_t nextRpcDelivery{0};
+    /// Separate per-instance RPC slot ledgers, retained only through
+    /// RPC callbacks.
+    std::map<std::string, std::shared_ptr<detail::CapacityCredits>>
+        workerRpcCredits;
     RoomClient client, controlClient, hintClient;
     std::map<std::string, Health> health;
     std::map<RoomIdentity, Installed> installed;
@@ -2842,6 +3268,12 @@ RoomCoordinator::Stats RoomCoordinator::stats() const
     auto state = m_state;
     std::lock_guard lock(state->mutex);
     auto stats = state->counts;
+    stats.dataBytes = state->dataCredits->used();
+    stats.dataBytesPeak = std::max(
+        stats.dataBytes,
+        state->dataCredits->peak()
+    );
+    stats.dataByteRejected = state->dataCredits->rejected();
     stats.rpcInflight = state->client.inflight() +
                         state->controlClient.inflight() +
                         state->hintClient.inflight();

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "RoomCapacityPlan.h"
 #include "room/RoomWire.h"
 #include "security/SecureErase.h"
 
@@ -41,12 +42,27 @@ RoomClient::Config validated(RoomClient::Config c)
     std::set<std::string> names;
     bool valid = !c.nodes.empty() && c.nodes.size() <= 128 &&
                  c.token.size() >= 32 && c.token.size() <= 256 &&
-                 c.maxInflight && c.maxInflight <= 4096 &&
                  c.timeout >= 1ms && c.timeout <= 1000ms;
     for (const auto& n : c.nodes)
         valid = valid && nodeName(n.id) &&
                 names.insert(n.id).second && n.endpoint.port() &&
                 n.endpoint.address().is_loopback();
+    if (!c.workerProfiles.empty())
+    {
+        const auto plan = detail::CapacityPlan::derive(
+            c.workerProfiles,
+            1,
+            detail::CapacityPlan::maxDataBytes
+        );
+        valid = valid && bool(plan) &&
+                detail::CapacityPlan::matches(
+                    c.workerProfiles,
+                    c.nodes
+                );
+        if (plan)
+            c.maxInflight = plan->transports;
+    }
+    valid = valid && c.maxInflight && c.maxInflight <= 4096;
     if (!valid)
     {
         arena::security::eraseSecret(c.token);
@@ -56,6 +72,7 @@ RoomClient::Config validated(RoomClient::Config c)
     }
     return c;
 }
+
 bool image(const proto::Image& x)
 {
     return static_cast<bool>(wire::unpackImage(x));

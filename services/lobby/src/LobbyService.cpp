@@ -20,6 +20,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "RoomCapacityPlan.h"
 #include "RoomIngress.h"
 #include "lobby/Protocol.h"
 #include "lobby/RoomCoordinator.h"
@@ -223,8 +224,24 @@ bool executeShape(const arena::lobby::ExecuteRequest& request)
 
 LobbyService::Config validated(LobbyService::Config config)
 {
-    if (config.authority.archiveStore || !config.maxJobs ||
-        config.maxJobs > 4096 || config.transportLease < 100ms ||
+    const bool profileValid = config.rooms.workerProfiles.empty() ||
+                              (detail::CapacityPlan::derive(
+                                   config.rooms.workerProfiles,
+                                   config.authority.directoryLimits
+                                       .maxCommands,
+                                   config.coordinatorDataBytes
+                               )
+                                   .has_value() &&
+                               detail::CapacityPlan::matches(
+                                   config.rooms.workerProfiles,
+                                   config.rooms.nodes
+                               ));
+    if (!profileValid || config.authority.archiveStore ||
+        !config.coordinatorDataBytes ||
+        config.coordinatorDataBytes >
+            detail::CapacityPlan::maxDataBytes ||
+        !config.maxJobs || config.maxJobs > 4096 ||
+        config.transportLease < 100ms ||
         config.transportLease > 30s || config.receiptRetention < 1s ||
         config.receiptRetention > 1h ||
         !config.settlementMaxAttempts ||
@@ -331,6 +348,7 @@ coordinatorConfig(const LobbyService::Config& config)
 {
     RoomCoordinator::Config result;
     result.client = config.rooms;
+    result.maxDataBytes = config.coordinatorDataBytes;
     result.policy.actor = config.authority.rooms.actor;
     result.policy.maxCommands = config.authority.rooms
                                     .maxPendingPerRoom;
@@ -345,7 +363,10 @@ coordinatorConfig(const LobbyService::Config& config)
             .count();
     result.maxBatch = std::max<std::size_t>(
         1,
-        config.authority.directoryLimits.maxCommands / 2
+        std::min(
+            detail::CapacityPlan::maxBatch,
+            config.authority.directoryLimits.maxCommands / 2
+        )
     );
     result.now = config.authority.now;
     result.wallNow = config.authority.wallNow;

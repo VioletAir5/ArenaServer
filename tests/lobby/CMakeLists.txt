@@ -256,3 +256,12 @@ gtest_discover_tests(arena_lobby_archive_view_tests)
 add_dependencies(arena_lobby_archive_view_tests arena_replay_export)
 target_compile_definitions(arena_lobby_archive_view_tests PRIVATE
     ARENA_REPLAY_EXPORT_PATH="$<TARGET_FILE:arena_replay_export>")
+add_executable(arena_capacity_plan_tests RoomCapacityPlanTest.cpp)
+target_link_libraries(arena_capacity_plan_tests PRIVATE
+    arena_lobby_room_client GTest::gtest_main)
+target_compile_options(arena_capacity_plan_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_capacity_plan_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+add_test(NAME RoomCapacityPlanCpp COMMAND arena_capacity_plan_tests)
+set_tests_properties(RoomCapacityPlanCpp PROPERTIES TIMEOUT 20 LABELS "unit;lobby;capacity")

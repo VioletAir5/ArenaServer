@@ -163,6 +163,28 @@ std::size_t descriptorCount()
     }
     return count;
 }
+/** @brief Rejects direct capacity settings before State and OS
+ * resources.
+ * @param[in] config Caller settings, with the same ceilings as Worker
+ * app.
+ */
+RoomWorker::Config checkedCapacity(RoomWorker::Config config)
+{
+    if (!config.maxInflight || config.maxInflight > 256 ||
+        config.computeThreads < 2 || config.computeThreads > 32 ||
+        !config.maxRoomJobs || config.maxRoomJobs > 256 ||
+        !config.maxPendingBytes ||
+        config.maxPendingBytes > 16 * 1024 * 1024 ||
+        !config.maxRoomPendingBytes ||
+        config.maxRoomPendingBytes > 16 * 1024 * 1024 ||
+        !config.maxPendingOperations ||
+        config.maxPendingOperations > 65536 ||
+        !config.maxRoomPendingOperations ||
+        config.maxRoomPendingOperations > 65536 ||
+        !config.messageBudget || config.messageBudget > 257)
+        throw std::invalid_argument("invalid Room worker capacity");
+    return config;
+}
 } // namespace
 
 struct RoomWorker::State : std::enable_shared_from_this<State>
@@ -223,10 +245,15 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             config.maxRooms > 16384 || !config.maxStages ||
             config.maxStages > 16384 || config.maxCacheBytes < 1024 ||
             config.maxCacheBytes > 16 * 1024 * 1024 ||
-            !config.maxRoomJobs || !config.maxPendingBytes ||
+            !config.maxRoomJobs || config.maxRoomJobs > 256 ||
+            !config.maxPendingBytes ||
+            config.maxPendingBytes > 16 * 1024 * 1024 ||
             !config.maxRoomPendingBytes ||
+            config.maxRoomPendingBytes > 16 * 1024 * 1024 ||
             !config.maxPendingOperations ||
+            config.maxPendingOperations > 65536 ||
             !config.maxRoomPendingOperations ||
+            config.maxRoomPendingOperations > 65536 ||
             !config.messageBudget || config.messageBudget > 257 ||
             config.computeThreads < 2 || config.computeThreads > 32)
             throw std::invalid_argument(
@@ -1778,7 +1805,9 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
 RoomWorker::RoomWorker(
     boost::asio::any_io_executor executor, Config config
 )
-    : m_state(std::make_shared<State>(executor, std::move(config)))
+    : m_state(std::make_shared<State>(
+          executor, checkedCapacity(std::move(config))
+      ))
 {
     m_state->listen(std::move(executor));
 }

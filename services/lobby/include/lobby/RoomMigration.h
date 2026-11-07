@@ -5,6 +5,7 @@
 #pragma once
 
 #include <expected>
+#include <utility>
 #include <variant>
 
 #include "lobby/RoomDirectory.h"
@@ -221,6 +222,30 @@ public:
         const RoomDirectory&,
         ArchiveBudget,
         std::optional<RoomIdentity> after = {}
+    ) const;
+    /** @brief Exact final room-write costs from one locally copied
+     * record. */
+    struct AcceptCost
+    {
+        /// False for duplicate Accepts; preserve every seeded overlay
+        /// charge.
+        bool changesRoom{false};
+        /// Canonical room key, present even for an idempotent Accept.
+        std::string roomKey;
+        /// Final put bytes relative to durable state; absent
+        /// withdraws this key.
+        std::optional<std::size_t> roomValueBytes;
+        /// Canonical directory metadata put, when not yet durable.
+        std::optional<std::pair<std::string, std::size_t>>
+            metadataWrite;
+    };
+    /** @brief Measures an Accept using the planner's interpreter and
+     * encoder. The supplied candidate and its durable base remain
+     * unchanged. A no-op does not replace or erase any pre-existing
+     * candidate mutation.
+     */
+    std::expected<AcceptCost, Error> acceptCost(
+        const RoomDirectory&, const RoomAccept&, std::int64_t nowNanos
     ) const;
     /** @brief Produces a disposable bounded candidate without
      * publishing side effects. */

@@ -8181,3 +8181,437 @@ TEST(
         std::to_string(lookups)
     );
 }
+
+TEST_F(
+    LobbyAuthorityTest,
+    NearFourMiBOverlayDefersLargeCutoffWithoutLosingItsDurableSequence
+)
+{
+    config.directoryLimits.maxCommands = 1024;
+    open();
+    const auto large = manual(55), small = manual(56);
+    login(9, large.room);
+    login(10, small.room);
+    milliseconds += 50;
+    authority->requestTick();
+    const auto hasTick = [](const auto& snapshot, RoomIdentity id)
+    {
+        const auto* room = snapshot->directory->find(id);
+        return std::any_of(
+            room->inbox.begin(),
+            room->inbox.end(),
+            [](const auto& input)
+            { return input.operation.kind == RoomIngressKind::Tick; }
+        );
+    };
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return hasTick(authority->snapshot(), large) &&
+                   hasTick(authority->snapshot(), small);
+        }
+    ));
+    const auto warm = authority->snapshot();
+    const auto tickPayload = [&](RoomIdentity id)
+    {
+        const auto* route = warm->directory->find(id);
+        return std::find_if(
+                   route->inbox.begin(),
+                   route->inbox.end(),
+                   [](const auto& input) {
+                       return input.operation.kind ==
+                              RoomIngressKind::Tick;
+                   }
+        )->operation.payload;
+    };
+    const std::array priorCutoffs{
+        tickPayload(large),
+        tickPayload(small)};
+    auto warmLarge = applyAcceptedCutoff(large);
+    ASSERT_TRUE(await(warmLarge));
+    auto warmSmall = applyAcceptedCutoff(small);
+    ASSERT_TRUE(await(warmSmall));
+    ASSERT_EQ(
+        authority->snapshot()
+            ->roomImages.at(large)
+            ->actor.players.size(),
+        1u
+    );
+    ASSERT_EQ(
+        authority->snapshot()
+            ->roomImages.at(small)
+            ->actor.players.size(),
+        1u
+    );
+    std::vector<RoomDirectoryCommand> commands;
+    const auto epoch = authority->snapshot()
+                           ->directory->find(large)
+                           ->ownerEpoch;
+    for (std::uint64_t seq = 1; seq <= 64; ++seq)
+    {
+        auto input = workerCommand(
+            large,
+            service::room::RuntimeCommandKind::Input,
+            9
+        );
+        input.sequence = seq;
+        input.dx = 1;
+        const auto encoded = service::room::wire::encodeCommand(input
+        );
+        ASSERT_TRUE(encoded);
+        commands.emplace_back(RoomAccept{
+            large,
+            epoch,
+            {"large-budget-input/" + std::to_string(seq),
+             RoomIngressKind::Input,
+             0,
+             *encoded}});
+    }
+    call(
+        [commands](auto& work, auto capture)
+        {
+            work.roomChanges = commands;
+            capture(pong());
+        }
+    );
+    const auto before = authority->snapshot();
+    const auto largeSequence = before->directory->find(large)
+                                   ->nextSequence;
+    ASSERT_EQ(before->directory->find(large)->inbox.size(), 64u);
+    ASSERT_FALSE(hasTick(before, large));
+    ASSERT_FALSE(hasTick(before, small));
+    const auto oldCore = encodeCoreCheckpoint(before->core).value();
+    const auto originalMeta = before->meta.SerializeAsString();
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    const auto lifetime = std::make_shared<int>(0);
+    const auto firstKeys = std::make_shared<std::set<std::string>>();
+    const auto
+        measuredCosts = std::make_shared<std::array<std::size_t, 3>>(
+        );
+    struct ReleaseHeldWal
+    {
+        ~ReleaseHeldWal()
+        {
+            holdNextSync = false;
+            unblockSync();
+        }
+    } releaseHeldWal;
+    holdWal();
+    auto accepted = authority->submit(
+        [limit = config.journal.maxRecordBytes,
+         limits = config.directoryLimits,
+         boot = config.bootId,
+         large,
+         small,
+         priorCutoffs,
+         measuredCosts](auto& work, auto capture)
+        {
+            const auto& member = work.base->core.registry.entries
+                                     .front()
+                                     .snapshot;
+            auto* receipt = work.meta.add_receipts();
+            receipt->set_key("cutoff-byte-budget-padding");
+            receipt->set_method(arena::protocol::MSG_LOGIN_REQUEST);
+            receipt->set_request_fingerprint(std::string(32, 'f'));
+            receipt->set_player_id(member.playerId.value());
+            receipt->set_session_id(member.sessionId.value());
+            receipt->set_epoch(member.epoch);
+            receipt->set_expires_nanos(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    work.now.time_since_epoch() + 60s
+                )
+                    .count()
+            );
+            arena::protocol::Envelope reply;
+            reply.set_msg_id(arena::protocol::MSG_ERROR);
+            reply.mutable_error()->set_code(
+                arena::protocol::ERR_UNAVAILABLE
+            );
+            receipt->set_reply(reply.SerializeAsString());
+            const auto core = encodeCoreCheckpoint(work.base->core)
+                                  .value();
+            const auto
+                seed = 4 + std::string_view("authority/core").size() +
+                       9 + core.size() +
+                       std::string_view("authority/meta").size() + 9 +
+                       work.meta.ByteSizeLong();
+            if (seed + 4096 >= limit)
+                throw std::runtime_error(
+                    "cutoff padding qualification failed"
+                );
+            reply.mutable_error()->set_message(
+                std::string(limit - seed - 4096, 'p')
+            );
+            receipt->set_reply(reply.SerializeAsString());
+            RoomMigration query(limits, boot);
+            const auto measure =
+                [&](RoomIdentity id, std::size_t index)
+            {
+                auto cutoff = service::room::wire::decodeCutoff(
+                    priorCutoffs[index]
+                );
+                if (!cutoff)
+                    throw std::runtime_error(
+                        "cutoff qualification decode failed"
+                    );
+                cutoff->nowNanos = std::chrono::duration_cast<
+                                       std::chrono::nanoseconds>(
+                                       work.now.time_since_epoch()
+                )
+                                       .count();
+                cutoff->wallMillis = static_cast<std::uint64_t>(
+                                         work.wallNow
+                                     ) *
+                                     1000;
+                const auto
+                    payload = service::room::wire::encodeCutoff(
+                        *cutoff
+                    );
+                if (!payload)
+                    throw std::runtime_error(
+                        "cutoff qualification encode failed"
+                    );
+                const auto* route = work.base->directory->find(id);
+                const auto logical = route->admittedTick + 1;
+                const auto cost = query.acceptCost(
+                    *work.base->directory,
+                    RoomAccept{
+                        id,
+                        route->ownerEpoch,
+                        {"tick/" + std::to_string(logical),
+                         RoomIngressKind::Tick,
+                         logical,
+                         *payload}},
+                    cutoff->nowNanos
+                );
+                if (!cost || !cost->roomValueBytes)
+                    throw std::runtime_error(
+                        "cutoff qualification cost failed"
+                    );
+                std::size_t bytes = cost->roomKey.size() +
+                                    *cost->roomValueBytes + 9;
+                if (cost->metadataWrite)
+                    bytes += cost->metadataWrite->first.size() +
+                             cost->metadataWrite->second + 9;
+                return bytes;
+            };
+            const auto actualSeed = 4 +
+                                    std::string_view("authority/core")
+                                        .size() +
+                                    9 + core.size() +
+                                    std::string_view("authority/meta")
+                                        .size() +
+                                    9 + work.meta.ByteSizeLong();
+            if (actualSeed >= limit)
+                throw std::runtime_error(
+                    "cutoff seed qualification exceeded journal"
+                );
+            (*measuredCosts)[0] = limit - actualSeed;
+            (*measuredCosts)[1] = measure(small, 1);
+            (*measuredCosts)[2] = measure(large, 0);
+            if (actualSeed >= limit ||
+                (*measuredCosts)[1] >= (*measuredCosts)[0] ||
+                (*measuredCosts)[2] <= (*measuredCosts)[0])
+                throw std::runtime_error(
+                    "cutoff byte gap not qualified"
+                );
+            capture(pong());
+        },
+        Authority::Clock::now() + 3s,
+        [this,
+         result = pending.result,
+         firstKeys,
+         weak = std::weak_ptr<int>(lifetime)](Result value)
+        {
+            result->emplace(std::move(value));
+            if (**result && !weak.expired())
+            {
+                *firstKeys = lastWalKeys(directory / "authority.wal");
+                // Stop after the first real ACK so its deferred debt
+                // can be reopened.
+                authority->stop();
+            }
+        },
+        true
+    );
+    ASSERT_TRUE(accepted);
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&] { return syncHeld.load() || pending.result->has_value(); }
+    ));
+    ASSERT_TRUE(syncHeld.load())
+        << "remaining=" << (*measuredCosts)[0]
+        << " small=" << (*measuredCosts)[1]
+        << " large=" << (*measuredCosts)[2] << " error="
+        << (pending.result->has_value() && !**pending.result
+                ? static_cast<int>((**pending.result).error())
+                : -1);
+    EXPECT_LT((*measuredCosts)[1], (*measuredCosts)[0]);
+    EXPECT_GT((*measuredCosts)[2], (*measuredCosts)[0]);
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(encodeCoreCheckpoint(before->core).value(), oldCore);
+    EXPECT_EQ(before->meta.SerializeAsString(), originalMeta);
+    unblockSync();
+    ASSERT_TRUE(until(
+        [&] {
+            return pending.result->has_value() &&
+                   authority->stats().stopped;
+        }
+    ));
+    ASSERT_TRUE(**pending.result);
+    const auto first = (**pending.result)->committed;
+    EXPECT_TRUE(hasTick(first, small));
+    EXPECT_FALSE(hasTick(first, large));
+    EXPECT_EQ(
+        first->directory->find(large)->nextSequence,
+        largeSequence
+    );
+    EXPECT_EQ(first->directory->find(large)->inbox.size(), 64u);
+    EXPECT_TRUE(firstKeys->contains(
+        "room-directory/room/" + std::to_string(small.room) + "/" +
+        std::to_string(small.incarnation)
+    ));
+    EXPECT_FALSE(firstKeys->contains(
+        "room-directory/room/" + std::to_string(large.room) + "/" +
+        std::to_string(large.incarnation)
+    ));
+    const auto smallSequence = first->directory->find(small)
+                                   ->nextSequence;
+    close();
+    open();
+    EXPECT_FALSE(hasTick(authority->snapshot(), large));
+    EXPECT_TRUE(hasTick(authority->snapshot(), small));
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(large)->nextSequence,
+        largeSequence
+    );
+    call(
+        [](auto& work, auto capture)
+        {
+            auto* receipts = work.meta.mutable_receipts();
+            for (int i = receipts->size(); i-- > 0;)
+                if (receipts->Get(i).key() ==
+                    "cutoff-byte-budget-padding")
+                    receipts->DeleteSubrange(i, 1);
+            capture(pong());
+        }
+    );
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(
+        until([&] { return hasTick(authority->snapshot(), large); })
+    );
+    const auto final = authority->snapshot();
+    EXPECT_EQ(
+        final->directory->find(large)->nextSequence,
+        largeSequence + 1
+    );
+    EXPECT_EQ(
+        final->directory->find(small)->nextSequence,
+        smallSequence
+    );
+    const auto* room = final->directory->find(large);
+    const auto tick = std::find_if(
+        room->inbox.begin(),
+        room->inbox.end(),
+        [](const auto& input)
+        { return input.operation.kind == RoomIngressKind::Tick; }
+    );
+    ASSERT_NE(tick, room->inbox.end());
+    EXPECT_EQ(tick->sequence, largeSequence);
+    const auto savedCore = encodeCoreCheckpoint(final->core);
+    const auto savedMeta = final->meta.SerializeAsString();
+    close();
+    open();
+    EXPECT_EQ(
+        encodeCoreCheckpoint(authority->snapshot()->core),
+        savedCore
+    );
+    EXPECT_EQ(
+        authority->snapshot()->meta.SerializeAsString(),
+        savedMeta
+    );
+    EXPECT_EQ(
+        authority->snapshot()->directory->find(large)->nextSequence,
+        largeSequence + 1
+    );
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    CancelledOversizedPulseKeepsOriginalCancellationBeforeCapacity
+)
+{
+    config.journal.maxRecordBytes = 4096;
+    open();
+    login(7);
+    const auto before = authority->snapshot();
+    const auto originalWal = bytes(directory / "authority.wal");
+    const auto
+        cancellation = std::make_shared<Authority::Cancellation>();
+    const auto invoked = std::make_shared<unsigned>(0);
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submit(
+        [cancellation, invoked](auto& work, auto capture)
+        {
+            ++*invoked;
+            const auto& member = work.base->core.registry.entries
+                                     .front()
+                                     .snapshot;
+            auto* receipt = work.meta.add_receipts();
+            receipt->set_key("cancelled-oversized-overlay");
+            receipt->set_method(arena::protocol::MSG_LOGIN_REQUEST);
+            receipt->set_request_fingerprint(std::string(32, 'c'));
+            receipt->set_player_id(member.playerId.value());
+            receipt->set_session_id(member.sessionId.value());
+            receipt->set_epoch(member.epoch);
+            receipt->set_expires_nanos(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    work.now.time_since_epoch() + 60s
+                )
+                    .count()
+            );
+            arena::protocol::Envelope reply;
+            reply.set_msg_id(arena::protocol::MSG_ERROR);
+            reply.mutable_error()->set_code(
+                arena::protocol::ERR_UNAVAILABLE
+            );
+            reply.mutable_error()->set_message(std::string(8192, 'c')
+            );
+            receipt->set_reply(reply.SerializeAsString());
+            (*cancellation)();
+            capture(pong());
+        },
+        Authority::Clock::now() + 3s,
+        [this, result = pending.result](Result value)
+        {
+            result->emplace(std::move(value));
+            // Fence only subsequent independent maintenance after
+            // this result.
+            authority->stop();
+        },
+        true
+    );
+    ASSERT_TRUE(admitted);
+    *cancellation = *admitted;
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&] {
+            return pending.result->has_value() &&
+                   authority->stats().stopped;
+        }
+    ));
+    EXPECT_EQ(*invoked, 1u);
+    ASSERT_FALSE(**pending.result);
+    EXPECT_EQ(
+        (**pending.result).error(),
+        Authority::Error::Cancelled
+    );
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(bytes(directory / "authority.wal"), originalWal);
+    EXPECT_EQ(authority->stats().pending, 0u);
+    EXPECT_TRUE(authority->stats().journal.closed);
+}

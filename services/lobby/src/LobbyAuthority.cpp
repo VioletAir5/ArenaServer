@@ -26,6 +26,7 @@
 #include <google/protobuf/unknown_field_set.h>
 #include <spdlog/spdlog.h>
 
+#include "CutoffBudget.h"
 #include "IngressQos.h"
 #include "MetadataFirstIndex.h"
 #include "RoomIngress.h"
@@ -2120,7 +2121,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<RoomDirectoryCommand>& roomChanges,
         std::vector<ScheduledAdmission>& scheduled,
         std::vector<RoomIdentity>& blocked,
-        std::optional<RoomIdentity>& after
+        std::optional<RoomIdentity>& after,
+        const RoomDirectory& seeded,
+        detail::CutoffBudget& budget
     )
     {
         if (!base || base->roomImages.empty() ||
@@ -2293,13 +2296,32 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 config.directoryLimits.maxOperationBytes)
                 continue;
             const auto logical = route->admittedTick + 1;
-            roomChanges.push_back(RoomAccept{
+            RoomAccept accepted{
                 id,
                 route->ownerEpoch,
                 {"tick/" + std::to_string(logical),
                  RoomIngressKind::Tick,
                  logical,
-                 *encoded}});
+                 *encoded}};
+            const auto cost = migration.acceptCost(
+                seeded,
+                accepted,
+                nanos(now)
+            );
+            if (!cost)
+            {
+                if (cost.error() == RoomMigration::Error::Capacity)
+                    continue;
+                throw std::invalid_argument(
+                    "room cutoff cost rejected"
+                );
+            }
+            // No ordinal, pending admission or cursor is consumed
+            // until this exact room-local replacement fits both final
+            // encoders.
+            if (!budget.tryAccept(*cost))
+                continue;
+            roomChanges.push_back(std::move(accepted));
             if (cell.observedDue > cell.admitted)
                 scheduled.push_back(
                     {id,
@@ -3232,32 +3254,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                        : (roomOnly
                                               ? source->core.registry
                                               : *capturedRegistry);
-            if (tick)
-            {
-                appendRoomCutoffs(
-                    source,
-                    registry,
-                    (ingressOnly || queueLocalMaintenance)
-                        ? ingressDomain->meta
-                        : (roomOnly ? source->meta : candidate->meta),
-                    frozen.now,
-                    frozen.wall,
-                    changes,
-                    scheduled,
-                    blocked,
-                    after
-                );
-                if (!maintenance && jobs.empty() && changes.empty())
-                {
-                    for (const auto id : blocked)
-                        if (auto found = schedules.find(id);
-                            found != schedules.end())
-                            found->second
-                                .blockedRevision = source->revision;
-                    resume();
-                    return;
-                }
-            }
             if (!roomOnly)
                 reconcileTransports(*candidate, registry);
             for (const auto& slot : slots)
@@ -3320,11 +3316,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         roomWrites.end()
                     );
                 }
-                if (mutations.empty())
-                    mutations.push_back(
-                        {std::string(coreKey),
-                         source->m_domain->core->encodedCore}
-                    );
             }
             else
             {
@@ -3337,6 +3328,89 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 mutations = encode(frozenView, candidate.get());
                 next = std::move(frozenView.snapshot);
             }
+            if (tick)
+            {
+                // Freeze and encode the existing overlay exactly
+                // once. Tick Accepts alter only directory
+                // inbox/receipt facts, so the prepared Core/Meta and
+                // image projections remain reusable.
+                auto& preparedDirectory =
+                    roomOnly ? roomDirectoryCandidate
+                             : candidate->m_aux->directoryCandidate;
+                detail::CutoffBudget budget(
+                    mutations,
+                    config.journal.maxRecordBytes
+                );
+                const auto priorChanges = changes.size();
+                appendRoomCutoffs(
+                    source,
+                    next->core.registry,
+                    next->meta,
+                    frozen.now,
+                    frozen.wall,
+                    changes,
+                    scheduled,
+                    blocked,
+                    after,
+                    preparedDirectory->planned(),
+                    budget
+                );
+                if (!maintenance && jobs.empty() && changes.empty())
+                {
+                    for (const auto id : blocked)
+                        if (auto found = schedules.find(id);
+                            found != schedules.end())
+                            found->second
+                                .blockedRevision = source->revision;
+                    resume();
+                    return;
+                }
+                if (changes.size() != priorChanges)
+                {
+                    // One final directory plan retains every original
+                    // guard and validates the measured replacements
+                    // together.
+                    auto finalDirectory = migration.plan(
+                        *source->directory,
+                        changes,
+                        nanos(frozen.now)
+                    );
+                    if (!finalDirectory ||
+                        !validMetadata(
+                            *next,
+                            config,
+                            &finalDirectory->planned()
+                        ))
+                        throw std::invalid_argument(
+                            "final cutoff directory rejected"
+                        );
+                    std::erase_if(
+                        mutations,
+                        [](const auto& mutation)
+                        {
+                            return std::string_view(mutation.key)
+                                .starts_with("room-directory/");
+                        }
+                    );
+                    const auto& roomWrites = finalDirectory
+                                                 ->mutations();
+                    mutations.insert(
+                        roomOnly && !queueLocalMaintenance
+                            ? mutations.begin()
+                            : mutations.end(),
+                        roomWrites.begin(),
+                        roomWrites.end()
+                    );
+                    preparedDirectory.emplace(
+                        std::move(*finalDirectory)
+                    );
+                }
+            }
+            if (mutations.empty())
+                mutations.push_back(
+                    {std::string(coreKey),
+                     source->m_domain->core->encodedCore}
+                );
             auto batch = std::make_shared<Batch>();
             batch->snapshot = next;
             batch->scheduled = std::move(scheduled);

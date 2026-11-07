@@ -539,6 +539,58 @@ bool terminal(RoomMigrationPhase phase)
     return phase == RoomMigrationPhase::Committed ||
            phase == RoomMigrationPhase::Aborted;
 }
+/** @brief Applies the shared ordered Accept validation to one private
+ * record. */
+std::expected<void, Error> applyAccept(
+    RoomRouteRecord& room,
+    const RoomAccept& c,
+    const RoomDirectoryLimits& limits,
+    std::int64_t now
+)
+{
+    if (c.epoch != room.ownerEpoch)
+        return std::unexpected(Error::StaleEpoch);
+    if (room.lifecycle == RoomRouteLifecycle::Retired ||
+        (room.lifecycle == RoomRouteLifecycle::Closing &&
+         c.operation.kind != RoomIngressKind::Tick))
+        return std::unexpected(Error::Phase);
+    if (!validOperation(c.operation, limits))
+        return std::unexpected(Error::Invalid);
+    const auto fingerprint = operationFingerprint(c.operation);
+    if (const auto receipt = room.receipts.find(c.operation.id);
+        receipt != room.receipts.end())
+        return receipt->second.fingerprint == fingerprint
+                   ? std::expected<void, Error>{}
+                   : std::unexpected(Error::Conflict);
+    if (room.inbox.size() >= limits.maxInbox ||
+        room.receipts.size() >= limits.maxReceipts)
+        return std::unexpected(Error::Capacity);
+    if (room.nextSequence == maximum)
+        return std::unexpected(Error::Exhausted);
+    if (now > std::numeric_limits<std::int64_t>::max() -
+                  limits.receiptRetentionNanos)
+        return std::unexpected(Error::Exhausted);
+    if (c.operation.kind == RoomIngressKind::Tick)
+    {
+        if (room.admittedTick == maximum ||
+            c.operation.tick != room.admittedTick + 1)
+            return std::unexpected(Error::Invalid);
+        room.admittedTick = c.operation.tick;
+    }
+    const auto sequence = room.nextSequence++;
+    room.inbox.push_back({sequence, c.operation});
+    room.receipts.emplace(
+        c.operation.id,
+        RoomReceipt{
+            sequence,
+            fingerprint,
+            now + limits.receiptRetentionNanos,
+            false,
+            {}}
+    );
+    return {};
+}
+
 bool validRoom(
     const RoomRouteRecord& room,
     const RoomDirectoryLimits& limits,
@@ -1067,6 +1119,72 @@ RoomMigration::selectArchives(
     }
 }
 
+std::expected<RoomMigration::AcceptCost, RoomMigration::Error>
+RoomMigration::acceptCost(
+    const RoomDirectory& seeded,
+    const RoomAccept& command,
+    std::int64_t now
+) const
+{
+    if (seeded.m_boot != m_boot || seeded.m_limits != m_limits ||
+        !seeded.m_durable || now < 0 || !identity(command.room))
+        return std::unexpected(Error::Invalid);
+    try
+    {
+        const auto* original = seeded.find(command.room);
+        if (!original)
+            return std::unexpected(Error::NotFound);
+        auto room = *original;
+        const auto
+            applied = applyAccept(room, command, m_limits, now);
+        if (!applied)
+            return std::unexpected(applied.error());
+        AcceptCost result;
+        result.roomKey = roomKey(command.room);
+        result.changesRoom = room.nextSequence !=
+                             original->nextSequence;
+        if (!result.changesRoom)
+            return result;
+        if (!validRoom(room, m_limits))
+            return std::unexpected(Error::Invalid);
+        if (roomWireSize(room) > wireLimit)
+            return std::unexpected(Error::Capacity);
+        const auto bytes = encodeRoom(room);
+        if (bytes.size() > wireLimit)
+            return std::unexpected(Error::Capacity);
+        if (bytes.size() != roomWireSize(room))
+            return std::unexpected(Error::Invalid);
+        const auto old = seeded.m_durable->values.find(result.roomKey
+        );
+        if (old == seeded.m_durable->values.end() ||
+            old->second != bytes)
+            result.roomValueBytes = bytes.size();
+        if (result.roomValueBytes)
+        {
+            const auto oldMeta = seeded.m_durable->values.find(
+                std::string(metaKey)
+            );
+            const auto meta = metadata(m_boot);
+            if (oldMeta == seeded.m_durable->values.end())
+                result.metadataWrite.emplace(
+                    std::string(metaKey),
+                    meta.size()
+                );
+            else if (oldMeta->second != meta)
+                return std::unexpected(Error::BootMismatch);
+        }
+        return result;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return std::unexpected(Error::Capacity);
+    }
+    catch (...)
+    {
+        return std::unexpected(Error::Invalid);
+    }
+}
+
 std::expected<RoomMigration::Candidate, RoomMigration::Error>
 RoomMigration::plan(
     const RoomDirectory& base,
@@ -1335,72 +1453,12 @@ RoomMigration::plan(
                             return reject(Error::NotFound);
                         if constexpr (std::is_same_v<T, RoomAccept>)
                         {
-                            if (c.epoch != room->ownerEpoch)
-                                return reject(Error::StaleEpoch);
-                            if (room->lifecycle ==
-                                    RoomRouteLifecycle::Retired ||
-                                (room->lifecycle ==
-                                     RoomRouteLifecycle::Closing &&
-                                 c.operation.kind !=
-                                     RoomIngressKind::Tick))
-                                return reject(Error::Phase);
-                            if (!validOperation(
-                                    c.operation,
-                                    m_limits
-                                ))
-                                return reject(Error::Invalid);
-                            const auto
-                                fingerprint = operationFingerprint(
-                                    c.operation
-                                );
-                            if (const auto
-                                    receipt = room->receipts.find(
-                                        c.operation.id
-                                    );
-                                receipt != room->receipts.end())
-                                return receipt->second.fingerprint ==
-                                               fingerprint
-                                           ? std::expected<
-                                                 void,
-                                                 Error>{}
-                                           : reject(Error::Conflict);
-                            if (room->inbox.size() >=
-                                    m_limits.maxInbox ||
-                                room->receipts.size() >=
-                                    m_limits.maxReceipts)
-                                return reject(Error::Capacity);
-                            if (room->nextSequence == maximum)
-                                return reject(Error::Exhausted);
-                            if (now >
-                                std::numeric_limits<
-                                    std::int64_t>::max() -
-                                    m_limits.receiptRetentionNanos)
-                                return reject(Error::Exhausted);
-                            if (c.operation.kind ==
-                                RoomIngressKind::Tick)
-                            {
-                                if (room->admittedTick == maximum ||
-                                    c.operation.tick !=
-                                        room->admittedTick + 1)
-                                    return reject(Error::Invalid);
-                                room->admittedTick = c.operation.tick;
-                            }
-                            const auto
-                                sequence = room->nextSequence++;
-                            room->inbox.push_back(
-                                {sequence, c.operation}
+                            return applyAccept(
+                                *room,
+                                c,
+                                m_limits,
+                                now
                             );
-                            room->receipts.emplace(
-                                c.operation.id,
-                                RoomReceipt{
-                                    sequence,
-                                    fingerprint,
-                                    now + m_limits
-                                              .receiptRetentionNanos,
-                                    false,
-                                    {}}
-                            );
-                            return {};
                         }
                         else if constexpr (std::is_same_v<
                                                T,

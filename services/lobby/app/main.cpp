@@ -118,6 +118,91 @@ std::vector<service::lobby::RoomClient::Node> roomNodes()
     return result;
 }
 
+/** @brief Parses an explicit same-deployment Worker resource profile.
+ * Profiles are operator assertions, not inferred from utilization or
+ * Health.
+ */
+std::vector<service::lobby::RoomClient::WorkerProfile>
+workerProfiles()
+{
+    const auto* configured = std::getenv("ARENA_ROOM_WORKER_PROFILES"
+    );
+    if (!configured)
+        return {};
+    const std::string_view text(configured);
+    google::protobuf::ListValue values;
+    if (text.empty() || text.size() > 65536 ||
+        !google::protobuf::util::JsonStringToMessage(
+             std::string(text),
+             &values
+        )
+             .ok() ||
+        values.values_size() < 1 || values.values_size() > 128)
+        throw std::invalid_argument("invalid Worker capacity profiles"
+        );
+    std::vector<service::lobby::RoomClient::WorkerProfile> result;
+    result.reserve(static_cast<std::size_t>(values.values_size()));
+    for (const auto& value : values.values())
+    {
+        if (value.kind_case() !=
+            google::protobuf::Value::kStructValue)
+            throw std::invalid_argument("invalid Worker capacity row"
+            );
+        const auto& fields = value.struct_value().fields();
+        if (fields.size() != 9 || !fields.contains("nodeId") ||
+            fields.at("nodeId").kind_case() !=
+                google::protobuf::Value::kStringValue)
+            throw std::invalid_argument(
+                "invalid Worker capacity fields"
+            );
+        service::lobby::RoomClient::WorkerProfile profile;
+        profile.nodeId = fields.at("nodeId").string_value();
+        const auto number = [&](const char* key, std::size_t limit)
+        {
+            const auto found = fields.find(key);
+            if (found == fields.end() ||
+                found->second.kind_case() !=
+                    google::protobuf::Value::kNumberValue)
+                throw std::invalid_argument(
+                    "invalid Worker capacity value"
+                );
+            const auto value = found->second.number_value();
+            if (!(value >= 1 && value <= static_cast<double>(limit)))
+                throw std::invalid_argument(
+                    "invalid Worker capacity bound"
+                );
+            const auto integer = static_cast<std::size_t>(value);
+            if (value != static_cast<double>(integer))
+                throw std::invalid_argument(
+                    "fractional Worker capacity"
+                );
+            return integer;
+        };
+        profile.maxInflight = number("maxInflight", 256);
+        profile.computeThreads = number("computeThreads", 32);
+        profile.maxPendingBytes = number(
+            "maxPendingBytes",
+            16 * 1024 * 1024
+        );
+        profile.maxPendingOperations = number(
+            "maxPendingOperations",
+            65536
+        );
+        profile.maxRoomJobs = number("maxRoomJobs", 256);
+        profile.maxRoomPendingBytes = number(
+            "maxRoomPendingBytes",
+            16 * 1024 * 1024
+        );
+        profile.maxRoomPendingOperations = number(
+            "maxRoomPendingOperations",
+            65536
+        );
+        profile.messageBudget = number("messageBudget", 257);
+        result.push_back(std::move(profile));
+    }
+    return result;
+}
+
 /** @brief Fences absolute steady deadlines to the Linux boot that
  * created them. */
 std::string bootIdentity()
@@ -236,6 +321,17 @@ try
     );
     config.storage.runtime = store;
     config.rooms.nodes = roomNodes();
+    config.rooms.workerProfiles = workerProfiles();
+    config.coordinatorDataBytes = setting(
+        "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
+        512 * 1024 * 1024,
+        1024 * 1024 * 1024
+    );
+    config.authority.directoryLimits.maxCommands = setting(
+        "ARENA_LOBBY_ROOM_COMMANDS",
+        128,
+        65536
+    );
     config.rooms.token = required("ARENA_ROOM_TOKEN", true);
     config.rooms.runtime = store;
     auto gatewayToken = required("ARENA_LOBBY_TOKEN", true);

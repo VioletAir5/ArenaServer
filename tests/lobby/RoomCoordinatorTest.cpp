@@ -1823,6 +1823,8 @@ TEST(
         calculated.image().logical_tick(),
         before.image.logicalTick + 1
     );
+    const auto oldDataBytes = s.coordinator->stats().dataBytes;
+    EXPECT_GT(oldDataBytes, 0u);
     auto prepared = std::make_shared<std::optional<
         std::expected<RoomHandoff, arena::rpc::Status>>>();
     ASSERT_TRUE(s.coordinator->startMigration(
@@ -1861,6 +1863,12 @@ TEST(
         EXPECT_TRUE(s.until([&] { return bool(target.held); }, 200ms)
         );
         const auto calls = target.executions;
+        const auto bothDataBytes = s.coordinator->stats().dataBytes;
+        EXPECT_GT(bothDataBytes, oldDataBytes);
+        const auto successorDataBytes = bothDataBytes > oldDataBytes
+                                            ? bothDataBytes -
+                                                  oldDataBytes
+                                            : 0;
         source.release();
         s.until([] { return false; }, 30ms);
         EXPECT_EQ(
@@ -1869,6 +1877,18 @@ TEST(
         );
         EXPECT_EQ(target.executions, calls)
             << "old completion released the new owner's generation";
+        EXPECT_EQ(
+            s.coordinator->stats().dataBytes,
+            successorDataBytes
+        );
+        EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+        source.release();
+        s.io.restart();
+        s.io.poll();
+        EXPECT_EQ(
+            s.coordinator->stats().dataBytes,
+            successorDataBytes
+        );
         target.release();
         EXPECT_TRUE(s.until(
             [&]
@@ -1900,6 +1920,9 @@ TEST(
             ->actor.players.front()
             .sequence,
         1
+    );
+    EXPECT_TRUE(
+        s.until([&] { return s.coordinator->stats().dataBytes == 0; })
     );
     // Destroy the coordinator before the transparent listeners and
     // pending peers.
@@ -4340,9 +4363,16 @@ TEST(
             Stack::capture(complete);
         }
     );
+    // Authority checks real deadlines; keep bootstrap's injected
+    // clock current instead of leaving later Actions in the past.
     ASSERT_TRUE(s.until(
         [&]
         {
+            s.elapsed = std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            Authority::Clock::now() - s.origin
+            )
+                            .count();
             const auto current = s.authority->snapshot();
             return std::all_of(
                 rooms.begin(),
@@ -4352,9 +4382,85 @@ TEST(
             );
         },
         10s
-    ));
+    )) <<
+        [&]
+    {
+        const auto current = s.authority->snapshot();
+        const auto ah = s.authority->stats();
+        const auto co = s.coordinator->stats();
+        const auto domainNow = s.now();
+        const auto realNow = Authority::Clock::now();
+        std::string missing;
+        for (const auto id : rooms)
+        {
+            if (!current->directory->find(id))
+                missing += std::to_string(id.room) + "/" +
+                           std::to_string(id.incarnation) + ",";
+        }
+        const auto nanos = [](const auto value)
+        {
+            return std::chrono::duration_cast<
+                       std::chrono::nanoseconds>(value)
+                .count();
+        };
+        return "directory=" +
+               std::to_string(current->directory->size()) +
+               " missing_ids=" + missing + " pending_meta=" +
+               std::to_string(current->meta.pending_rooms_size()) +
+               " ah_pending=" + std::to_string(ah.pending) +
+               " ah_room_pending=" + std::to_string(ah.roomPending) +
+               " ah_rejected=" + std::to_string(ah.rejected) +
+               " ah_cancelled=" + std::to_string(ah.cancelled) +
+               " ah_failed=" + std::to_string(ah.failed) +
+               " ah_committed=" + std::to_string(ah.committed) +
+               " journal_pending=" +
+               std::to_string(ah.journal.pending) +
+               " journal_committed=" +
+               std::to_string(ah.journal.committed) +
+               " journal_rejected=" +
+               std::to_string(ah.journal.rejected) +
+               " journal_conflicts=" +
+               std::to_string(ah.journal.conflicts) +
+               " journal_io_failures=" +
+               std::to_string(ah.journal.ioFailures) +
+               " journal_delivery_failures=" +
+               std::to_string(ah.journal.deliveryFailures) +
+               " journal_callback_failures=" +
+               std::to_string(ah.journal.callbackFailures) +
+               " journal_poisoned=" +
+               std::to_string(ah.journal.poisoned) +
+               " co_ready=" + std::to_string(co.ready) +
+               " co_healthy_workers=" +
+               std::to_string(co.healthyWorkers) +
+               " co_created=" + std::to_string(co.created) +
+               " co_applied=" + std::to_string(co.applied) +
+               " co_migrated=" + std::to_string(co.migrated) +
+               " co_rpc=" + std::to_string(co.rpcInflight) +
+               " co_inflight=" + std::to_string(co.inflight) +
+               " co_wal=" + std::to_string(co.walInflight) +
+               " co_queued_data=" +
+               std::to_string(co.queuedDataActions) +
+               " co_queued_control=" +
+               std::to_string(co.queuedControlActions) +
+               " co_rejected=" + std::to_string(co.rejected) +
+               " domain_now_ns=" +
+               std::to_string(nanos(domainNow.time_since_epoch())) +
+               " real_now_ns=" +
+               std::to_string(nanos(realNow.time_since_epoch())) +
+               " domain_minus_real_ns=" +
+               std::to_string(nanos(domainNow - realNow)) +
+               " action_deadline_slack_ns=" +
+               std::to_string(nanos(domainNow + 1s - realNow));
+    }();
     for (std::size_t i = 0; i < 128; ++i)
+    {
+        s.elapsed = std::chrono::duration_cast<
+                        std::chrono::milliseconds>(
+                        Authority::Clock::now() - s.origin
+        )
+                        .count();
         s.join(rooms[i], rooms[i].room);
+    }
     // Keep the actual pending reservation for room129. Authority's
     // existing manualPending guard excludes it from the pulse while
     // its already-created Active directory route can migrate.
@@ -4855,4 +4961,187 @@ TEST(
     EXPECT_EQ(s.coordinator->stats().rejected, rejected);
     pause.release();
     s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator,
+    DataByteCreditsSurviveRpcWalAndStopUntilEveryCaptureDrains
+)
+{
+    Stack s;
+    const auto first = s.manual(7, 1), second = s.manual(8, 2);
+    s.stopCoordinator();
+    const auto firstInput = s.input(first, 1, 1),
+               secondInput = s.input(second, 1, 2);
+    s.elapsed = std::max<std::int64_t>(
+        s.elapsed.load() + 50,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Authority::Clock::now() - s.origin
+        )
+                .count() +
+            200
+    );
+    ASSERT_GT(s.now() + 1s, Authority::Clock::now());
+    s.authority->requestTick();
+    const auto hasTick = [](const auto& snapshot, RoomIdentity id)
+    {
+        const auto* room = snapshot->directory->find(id);
+        return std::any_of(
+            room->inbox.begin(),
+            room->inbox.end(),
+            [](const auto& item)
+            { return item.operation.kind == RoomIngressKind::Tick; }
+        );
+    };
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return hasTick(s.authority->snapshot(), first) &&
+                   hasTick(s.authority->snapshot(), second);
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdAllMatching = b.holdAllMatching = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    const auto open = [&](std::size_t bytes)
+    {
+        RoomCoordinator::Config config;
+        config.client.token = std::string(48, 'R');
+        config.client.runtime = s.discovery;
+        config.client.nodes = {
+            {"room-a",
+             {boost::asio::ip::address_v4::loopback(), s.a->port()}},
+            {"room-b",
+             {boost::asio::ip::address_v4::loopback(), s.b->port()}}};
+        config.client.maxInflight = 64;
+        config.maxInflight = 2;
+        config.maxBatch = 1;
+        config.maxDataBytes = bytes;
+        config.poll = s.coordinatorPoll;
+        config.probe = 1000ms;
+        config.now = [&] { return s.now(); };
+        config.wallNow = [] { return std::int64_t{1700000000}; };
+        s.coordinator = std::make_unique<RoomCoordinator>(
+            s.io.get_executor(),
+            *s.authority,
+            config
+        );
+    };
+    constexpr auto frame = arena::internal_rpc::Client::maxFrame;
+    constexpr auto budget = frame * 8;
+    open(budget);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return a.heldMatching.size() + b.heldMatching.size() ==
+                       1 &&
+                   s.coordinator->stats().dataByteRejected > 0;
+        }
+    ));
+    const auto retained = s.coordinator->stats();
+    ASSERT_GT(retained.dataBytes, frame * 4);
+    ASSERT_LE(retained.dataBytes, budget);
+    EXPECT_LE(retained.dataBytesPeak, budget);
+    EXPECT_FALSE(before->directory->find(first)
+                     ->receipts.at(firstInput)
+                     .applied);
+    EXPECT_FALSE(before->directory->find(second)
+                     ->receipts.at(secondInput)
+                     .applied);
+    auto* source = a.heldMatching.empty() ? &b : &a;
+    arena::rpc::Response response;
+    arena::room::ExecuteReply reply;
+    ASSERT_TRUE(response.ParseFromString(
+        source->heldMatching.front()->response
+    ));
+    ASSERT_EQ(response.status(), arena::rpc::OK);
+    ASSERT_TRUE(reply.ParseFromString(response.payload()));
+    const RoomIdentity admitted{
+        reply.image().room_id(),
+        reply.image().incarnation()};
+    ASSERT_TRUE(admitted == first || admitted == second);
+    const auto deferred = admitted == first ? second : first;
+    const auto& acceptedInput = admitted == first ? firstInput
+                                                  : secondInput;
+    const auto& deferredInput = deferred == first ? firstInput
+                                                  : secondInput;
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    auto peer = std::move(source->heldMatching.front());
+    source->heldMatching.erase(source->heldMatching.begin());
+    peer->send();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return lobbySyncEntered.load() &&
+                   s.coordinator->stats().walInflight == 1;
+        }
+    ));
+    EXPECT_EQ(s.coordinator->stats().dataBytes, retained.dataBytes);
+    EXPECT_EQ(a.heldMatching.size() + b.heldMatching.size(), 0u);
+    EXPECT_EQ(s.authority->snapshot(), before);
+    s.coordinator->stop();
+    EXPECT_FALSE(s.coordinator->stats().stopped);
+    EXPECT_EQ(s.coordinator->stats().dataBytes, retained.dataBytes);
+    pause.release();
+    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().stopped; }
+    ));
+    EXPECT_EQ(s.coordinator->stats().dataBytes, 0u);
+    EXPECT_LE(s.coordinator->stats().dataBytesPeak, budget);
+    EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
+    const auto stopped = s.authority->snapshot();
+    EXPECT_TRUE(stopped->directory->find(admitted)
+                    ->receipts.at(acceptedInput)
+                    .applied);
+    EXPECT_FALSE(stopped->directory->find(deferred)
+                     ->receipts.at(deferredInput)
+                     .applied);
+    EXPECT_TRUE(hasTick(stopped, deferred));
+    EXPECT_EQ(
+        stopped->directory->find(deferred)->image,
+        before->directory->find(deferred)->image
+    );
+    s.stopCoordinator();
+    a.holdAllMatching = b.holdAllMatching = false;
+    s.elapsed = std::max<std::int64_t>(
+        s.elapsed.load(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Authority::Clock::now() - s.origin
+        )
+                .count() +
+            200
+    );
+    open(16 * 1024 * 1024);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                ->directory->find(deferred)
+                ->receipts.at(deferredInput)
+                .applied;
+        }
+    ));
+    EXPECT_EQ(
+        s.authority->snapshot()
+            ->directory->find(deferred)
+            ->image.logicalTick,
+        before->directory->find(deferred)->image.logicalTick + 1
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()
+            ->directory->find(admitted)
+            ->image.logicalTick,
+        before->directory->find(admitted)->image.logicalTick + 1
+    );
 }

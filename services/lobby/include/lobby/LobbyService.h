@@ -53,6 +53,8 @@ public:
         StorageClient::Config storage;
         /// Exact Room nodes; private worker journals remain separate.
         RoomClient::Config rooms;
+        /// Explicit Coordinator Data capture budget, at most one GiB.
+        std::size_t coordinatorDataBytes{512 * 1024 * 1024};
         /// Business jobs, including cancelled physical operations
         /// awaiting cleanup.
         std::size_t maxJobs{128};

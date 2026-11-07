@@ -35,6 +35,28 @@ public:
         boost::asio::ip::tcp::endpoint
             endpoint; ///< Exact loopback route.
     };
+    /** @brief Describes the actual same-deployment Worker limits.
+     * This operator profile does not infer capacity from Health
+     * statistics.
+     */
+    struct WorkerProfile
+    {
+        /// Exact configured physical node identity.
+        std::string nodeId;
+        /// Total Worker handler loans and independent CPU slots.
+        std::size_t maxInflight{32}, computeThreads{4};
+        /// Global retained Execute request-byte and operation
+        /// credits.
+        std::size_t maxPendingBytes{4 * 1024 * 1024};
+        std::size_t maxPendingOperations{8192};
+        /// Per-room physical jobs, request bytes and ordered
+        /// operations.
+        std::size_t maxRoomJobs{4};
+        std::size_t maxRoomPendingBytes{256 * 1024};
+        std::size_t maxRoomPendingOperations{1028};
+        /// Maximum complete cutoff operations dispatched per visit.
+        std::size_t messageBudget{257};
+    };
     struct Config
     {
         std::vector<Node>
@@ -50,6 +72,9 @@ public:
         /// Per-call child budget clipped to the inherited parent
         /// deadline.
         std::chrono::milliseconds timeout{1000};
+        /// Explicit actual Worker configuration, one entry per node.
+        /// Empty retains legacy caller-selected limits.
+        std::vector<WorkerProfile> workerProfiles;
     };
     template <class T>
     using Result = std::expected<T, arena::rpc::Status>;

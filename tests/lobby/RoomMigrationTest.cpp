@@ -3047,3 +3047,245 @@ TEST_F(
         EXPECT_EQ(room(), saved);
     }
 }
+
+#include <algorithm>
+
+#include "../../services/lobby/src/CutoffBudget.h"
+
+TEST_F(
+    RoomMigrationTest,
+    AcceptCostMatchesFullPlannerAndNeverChangesItsSeed
+)
+{
+    create();
+    const auto revision = store->snapshot()->revision;
+    const auto charge = [](const auto& mutations, bool directoryOnly)
+    {
+        std::size_t bytes = directoryOnly ? 0 : 4;
+        for (const auto& mutation : mutations)
+            if (!directoryOnly ||
+                mutation.key.starts_with("room-directory/"))
+                bytes += mutation.key.size() +
+                         (mutation.value ? mutation.value->size() : 0
+                         ) +
+                         (directoryOnly ? 32 : 9);
+        return bytes;
+    };
+    for (const std::size_t size :
+         {1u, 127u, 128u, 16383u, 16384u, 32768u})
+    {
+        SCOPED_TRACE(size);
+        const RoomAccept first{key, 1, input("seed")};
+        auto seed = plan({first});
+        const auto original = *seed.planned().find(key);
+        RoomAccept next{key, 1, input("next")};
+        next.operation.payload.assign(size, 'x');
+        const auto measured = migration->acceptCost(
+            seed.planned(),
+            next,
+            1
+        );
+        ASSERT_TRUE(measured);
+        ASSERT_TRUE(measured->changesRoom);
+        EXPECT_EQ(measured->roomKey, roomStorageKey());
+        auto final = migration->plan(*committed, {first, next}, 1);
+        ASSERT_TRUE(final);
+        const auto value = std::find_if(
+            final->mutations().begin(),
+            final->mutations().end(),
+            [&](const auto& mutation)
+            { return mutation.key == measured->roomKey; }
+        );
+        ASSERT_NE(value, final->mutations().end());
+        ASSERT_TRUE(value->value);
+        EXPECT_EQ(measured->roomValueBytes, value->value->size());
+        auto seedWrites = seed.mutations();
+        seedWrites.push_back({"authority/meta", std::string(73, 'm')}
+        );
+        service::lobby::detail::CutoffBudget budget(
+            seedWrites,
+            config.maxRecordBytes
+        );
+        ASSERT_TRUE(budget.tryAccept(*measured));
+        auto finalWrites = final->mutations();
+        finalWrites.push_back({"authority/meta", std::string(73, 'm')}
+        );
+        EXPECT_EQ(budget.journalBytes(), charge(finalWrites, false));
+        EXPECT_EQ(budget.directoryBytes(), charge(finalWrites, true));
+        const auto journal = budget.journalBytes(),
+                   directory = budget.directoryBytes();
+        const auto duplicate = migration->acceptCost(
+            seed.planned(),
+            first,
+            1
+        );
+        ASSERT_TRUE(duplicate);
+        EXPECT_FALSE(duplicate->changesRoom);
+        ASSERT_TRUE(budget.tryAccept(*duplicate));
+        EXPECT_EQ(budget.journalBytes(), journal);
+        EXPECT_EQ(budget.directoryBytes(), directory);
+        EXPECT_EQ(*seed.planned().find(key), original);
+        EXPECT_TRUE(room().inbox.empty());
+        EXPECT_EQ(store->snapshot()->revision, revision);
+        auto conflict = first;
+        conflict.operation.payload = "different";
+        const auto rejected = migration->acceptCost(
+            seed.planned(),
+            conflict,
+            1
+        );
+        const auto reference = migration->plan(
+            *committed,
+            {first, conflict},
+            1
+        );
+        ASSERT_FALSE(rejected);
+        ASSERT_FALSE(reference);
+        EXPECT_EQ(rejected.error(), reference.error());
+    }
+    // Applied sparse history is valid after pruning; recover
+    // canonical rows so the next accepted sequence crosses the actual
+    // uint64 wire boundary.
+    for (const std::uint64_t sequence : {127u, 16383u})
+    {
+        arena::lobby_state::DirectoryRoom row;
+        ASSERT_TRUE(row.ParseFromString(
+            store->snapshot()->values.at(roomStorageKey())
+        ));
+        row.mutable_image()->set_cursor(sequence - 1);
+        row.set_next_sequence(sequence);
+        ASSERT_TRUE(write(
+            store->snapshot()->revision,
+            {{roomStorageKey(), row.SerializeAsString()}}
+        ));
+        reopen();
+        const RoomAccept accepted{
+            key,
+            room().ownerEpoch,
+            input("sequence-boundary")};
+        const auto measured = migration->acceptCost(
+            *committed,
+            accepted,
+            1
+        );
+        const auto reference = migration
+                                   ->plan(*committed, {accepted}, 1);
+        ASSERT_TRUE(measured);
+        ASSERT_TRUE(reference);
+        EXPECT_EQ(
+            reference->planned().find(key)->nextSequence,
+            sequence + 1
+        );
+        const auto value = std::find_if(
+            reference->mutations().begin(),
+            reference->mutations().end(),
+            [&](const auto& mutation)
+            { return mutation.key == measured->roomKey; }
+        );
+        ASSERT_NE(value, reference->mutations().end());
+        ASSERT_TRUE(value->value);
+        EXPECT_EQ(measured->roomValueBytes, value->value->size());
+        EXPECT_EQ(room().nextSequence, sequence);
+        EXPECT_TRUE(room().inbox.empty());
+    }
+    const auto sameFailure = [&](const RoomAccept& operation)
+    {
+        const auto measured = migration->acceptCost(
+            *committed,
+            operation,
+            1
+        );
+        const auto reference = migration
+                                   ->plan(*committed, {operation}, 1);
+        ASSERT_FALSE(measured);
+        ASSERT_FALSE(reference);
+        EXPECT_EQ(measured.error(), reference.error());
+    };
+    sameFailure(RoomAccept{{999, 1000}, 1, input("unknown")});
+    commit({RoomRetire{
+        key,
+        room().owner,
+        room().ownerEpoch,
+        room().image.cursor,
+        roomImageFingerprint(key, room().image)}});
+    sameFailure(RoomAccept{key, room().ownerEpoch, input("retired")});
+}
+
+TEST(
+    CutoffBudget,
+    ExactDualBoundsAreAtomicAndDuplicateOrWithdrawalPreservesOverlay
+)
+{
+    using Budget = service::lobby::detail::CutoffBudget;
+    using Cost = RoomMigration::AcceptCost;
+    const std::string room = "room-directory/room/7/19",
+                      head = "room-directory/head";
+    const std::vector<AtomicJournal::Mutation> seed{
+        {"authority/meta", std::string(73, 'm')},
+        {room, std::string(11, 'r')}};
+    const auto charge = [](const auto& mutations, bool directoryOnly)
+    {
+        std::size_t bytes = directoryOnly ? 0 : 4;
+        for (const auto& mutation : mutations)
+            if (!directoryOnly ||
+                mutation.key.starts_with("room-directory/"))
+                bytes += mutation.key.size() +
+                         (mutation.value ? mutation.value->size() : 0
+                         ) +
+                         (directoryOnly ? 32 : 9);
+        return bytes;
+    };
+    const std::vector<AtomicJournal::Mutation> final{
+        {"authority/meta", std::string(73, 'm')},
+        {room, std::string(129, 'r')},
+        {head, std::string(128, 'h')}};
+    const auto journal = charge(final, false),
+               directory = charge(final, true);
+    Cost growth;
+    growth.changesRoom = true;
+    growth.roomKey = room;
+    growth.roomValueBytes = 129;
+    growth.metadataWrite = std::pair(head, std::size_t{128});
+    Budget exact(seed, journal, directory);
+    ASSERT_TRUE(exact.tryAccept(growth));
+    EXPECT_EQ(exact.journalBytes(), journal);
+    EXPECT_EQ(exact.directoryBytes(), directory);
+    const Cost duplicate;
+    ASSERT_TRUE(exact.tryAccept(duplicate));
+    EXPECT_EQ(exact.journalBytes(), journal);
+    EXPECT_EQ(exact.directoryBytes(), directory);
+    for (const bool constrainJournal : {false, true})
+    {
+        Budget shortOne(
+            seed,
+            journal - (constrainJournal ? 1 : 0),
+            directory - (constrainJournal ? 0 : 1)
+        );
+        const auto oldJournal = shortOne.journalBytes(),
+                   oldDirectory = shortOne.directoryBytes();
+        EXPECT_FALSE(shortOne.tryAccept(growth));
+        EXPECT_EQ(shortOne.journalBytes(), oldJournal);
+        EXPECT_EQ(shortOne.directoryBytes(), oldDirectory);
+        auto overflow = growth;
+        overflow
+            .roomValueBytes = std::numeric_limits<std::size_t>::max();
+        EXPECT_FALSE(shortOne.tryAccept(overflow));
+        EXPECT_EQ(shortOne.journalBytes(), oldJournal);
+        EXPECT_EQ(shortOne.directoryBytes(), oldDirectory);
+    }
+    Cost withdraw;
+    withdraw.changesRoom = true;
+    withdraw.roomKey = room;
+    ASSERT_TRUE(exact.tryAccept(withdraw));
+    const std::vector<AtomicJournal::Mutation> withoutRoom{
+        {"authority/meta", std::string(73, 'm')},
+        {head, std::string(128, 'h')}};
+    EXPECT_EQ(exact.journalBytes(), charge(withoutRoom, false));
+    EXPECT_EQ(exact.directoryBytes(), charge(withoutRoom, true));
+    // Existing over-budget seed still reaches the original
+    // cancellation gate.
+    Budget existingOver(seed, charge(seed, false) - 1);
+    EXPECT_GT(existingOver.journalBytes(), charge(seed, false) - 1);
+    EXPECT_TRUE(existingOver.tryAccept(duplicate));
+    EXPECT_EQ(existingOver.journalBytes(), charge(seed, false));
+}

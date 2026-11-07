@@ -2405,3 +2405,83 @@ TEST(
     for (const auto calls : replies->calls)
         EXPECT_EQ(calls, 1U);
 }
+
+#include <utility>
+
+TEST(
+    RoomWorker,
+    InvalidDirectCapacityConfigurationLeavesNoWorkerResources
+)
+{
+    std::string pattern = "/tmp/arena-worker-capacity-reject-XXXXXX";
+    std::vector<char> text(pattern.begin(), pattern.end());
+    text.push_back(0);
+    const auto* created = ::mkdtemp(text.data());
+    ASSERT_NE(created, nullptr);
+    const std::filesystem::path directory = created;
+    struct RemoveDirectory
+    {
+        std::filesystem::path directory;
+        ~RemoveDirectory()
+        {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{directory};
+    const auto threads = []
+    {
+        std::size_t count = 0;
+        for (const auto& task :
+             std::filesystem::directory_iterator("/proc/self/task"))
+        {
+            (void)task;
+            ++count;
+        }
+        return count;
+    };
+    using Change = std::
+        pair<std::size_t RoomWorker::Config::*, std::size_t>;
+    const std::array invalid{
+        Change{&RoomWorker::Config::maxInflight, 0},
+        Change{&RoomWorker::Config::maxInflight, 257},
+        Change{&RoomWorker::Config::computeThreads, 1},
+        Change{&RoomWorker::Config::computeThreads, 33},
+        Change{&RoomWorker::Config::maxPendingBytes, 0},
+        Change{
+            &RoomWorker::Config::maxPendingBytes,
+            16 * 1024 * 1024 + 1},
+        Change{&RoomWorker::Config::maxPendingOperations, 0},
+        Change{&RoomWorker::Config::maxPendingOperations, 65537},
+        Change{&RoomWorker::Config::maxRoomJobs, 0},
+        Change{&RoomWorker::Config::maxRoomJobs, 257},
+        Change{&RoomWorker::Config::maxRoomPendingBytes, 0},
+        Change{
+            &RoomWorker::Config::maxRoomPendingBytes,
+            16 * 1024 * 1024 + 1},
+        Change{&RoomWorker::Config::maxRoomPendingOperations, 0},
+        Change{&RoomWorker::Config::maxRoomPendingOperations, 65537}};
+    for (std::size_t i = 0; i != invalid.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        const auto fdsBefore = descriptors(),
+                   threadsBefore = threads();
+        {
+            boost::asio::io_context io;
+            RoomWorker::Config config;
+            config.nodeId = "bound-worker";
+            config.token = std::string(48, 'R');
+            config.directory = directory;
+            config.*invalid[i].first = invalid[i].second;
+            EXPECT_THROW(
+                RoomWorker(io.get_executor(), config),
+                std::invalid_argument
+            );
+        }
+        EXPECT_EQ(descriptors(), fdsBefore);
+        EXPECT_EQ(threads(), threadsBefore);
+        EXPECT_TRUE(std::filesystem::is_empty(directory));
+    }
+    // These are post-unwind leak checks; source qualification
+    // establishes that direct capacity validation occurs before State
+    // resources exist.
+}
