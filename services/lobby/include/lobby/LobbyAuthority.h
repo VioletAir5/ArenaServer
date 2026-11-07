@@ -134,11 +134,22 @@ public:
     private:
         struct CoreBacking;
         struct DomainBacking;
+        struct ImageBacking;
         friend struct State;
-        explicit Snapshot(std::shared_ptr<const DomainBacking>);
+        /** @brief Binds views to a retained domain and immutable
+         * images.
+         * @param[in] domain Nonnull retained domain owner.
+         * @param[in] images Nonnull complete image-map owner.
+         */
+        Snapshot(
+            std::shared_ptr<const DomainBacking> domain,
+            std::shared_ptr<const ImageBacking> images
+        );
         /// Declared before the public references that borrow this
         /// owner.
         std::shared_ptr<const DomainBacking> m_domain;
+        /// Standalone immutable map; never retains a parent Snapshot.
+        std::shared_ptr<const ImageBacking> m_images;
 
     public:
         Snapshot(const Snapshot&);
@@ -153,9 +164,11 @@ public:
         /// reference.
         const arena::lobby_meta::Metadata& meta;
         std::shared_ptr<const RoomDirectory> directory;
-        std::map<
+        /// Immutable image-map view retained independently of earlier
+        /// Snapshots, including after copying or moving this view.
+        const std::map<
             RoomIdentity,
-            std::shared_ptr<const service::room::RuntimeImage>>
+            std::shared_ptr<const service::room::RuntimeImage>>&
             roomImages;
     };
     struct WorkingState
