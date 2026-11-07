@@ -77,8 +77,8 @@ public:
         /// Room jobs retained through candidate publication or
         /// definitive reject.
         std::size_t inflight{0};
-        /// At most two retained Authority submissions, including
-        /// ready results waiting for FIFO owner delivery.
+        /// Bounded capacity-derived Authority window; legacy keeps
+        /// two. Ready results retain FIFO owner delivery slots.
         std::size_t walInflight{0};
         /// Data Actions waiting for selection; excludes the submitted
         /// batches.

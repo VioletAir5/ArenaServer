@@ -28,6 +28,8 @@ struct CapacityPlan
     /// Absolute commands per Coordinator submission, before byte
     /// guards.
     static constexpr std::size_t maxBatch = 4096;
+    /// Absolute number of retained ordered Coordinator submissions.
+    static constexpr std::size_t maxSubmissions = 8;
     /// Existing maximum configured physical node count.
     static constexpr std::size_t maxWorkers = 128;
     /// Absolute application Data reservation ceiling, never whole
@@ -46,12 +48,22 @@ struct CapacityPlan
     /// Per-client physical transport limit, not a CPU throughput
     /// claim.
     std::size_t transports{0};
-    /// Command-limited maximum size of one of the two submitted
-    /// batches.
+    /// Command-limited maximum size of one submitted batch.
     std::size_t batch{0};
+    /// Bounded ordered submission window, independent of batch size.
+    std::size_t submissions{0};
     /// Application retained-capture credit, not a portable RSS limit.
     std::size_t dataBytes{0};
 
+    /** @brief Bounds retained submissions without changing job
+     * capacity.
+     * @param[in] inflight Normalized actual Worker handler capacity.
+     */
+    static constexpr std::size_t submissionWindow(std::size_t inflight
+    ) noexcept
+    {
+        return std::clamp(inflight, std::size_t{2}, maxSubmissions);
+    }
     /** @brief Checks addition without exposing a wrapped partial
      * result.
      * @param[in] left First bounded term.
@@ -174,6 +186,7 @@ struct CapacityPlan
             return {};
         plan.data = *twice;
         plan.control = plan.admin = plan.transports = plan.inflight;
+        plan.submissions = submissionWindow(plan.inflight);
         // Preserve the existing degenerate C=1 single-command
         // progress path.
         plan.batch = std::min(

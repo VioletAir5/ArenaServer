@@ -88,14 +88,17 @@ TEST(
     EXPECT_EQ(plan->admin, 40u);
     EXPECT_EQ(plan->transports, 40u);
     EXPECT_EQ(plan->batch, 40u);
+    EXPECT_EQ(plan->submissions, 8u);
     EXPECT_EQ(plan->dataBytes, 512u * 1024 * 1024);
     const auto smallCommands = Plan::derive(profiles, 3, 1);
     ASSERT_TRUE(smallCommands);
     EXPECT_EQ(smallCommands->batch, 1u);
     EXPECT_EQ(smallCommands->inflight, 40u);
+    EXPECT_EQ(smallCommands->submissions, 8u);
     const auto oneCommand = Plan::derive(profiles, 1, 1);
     ASSERT_TRUE(oneCommand);
     EXPECT_EQ(oneCommand->batch, 1u);
+    EXPECT_EQ(oneCommand->submissions, 8u);
     EXPECT_EQ(profiles[0].maxInflight, 32u);
     EXPECT_EQ(profiles[1].maxInflight, 8u);
     EXPECT_EQ(profiles[0].computeThreads, 4u);
@@ -121,6 +124,42 @@ TEST(
     EXPECT_EQ(tiny->control, 1u);
     EXPECT_EQ(tiny->transports, 1u);
     EXPECT_EQ(tiny->batch, 1u);
+    EXPECT_EQ(tiny->submissions, 2u);
+    EXPECT_EQ(tiny->admin, 1u);
+    EXPECT_EQ(tiny->dataBytes, 1u);
+
+    // A smaller command budget does not shrink the independent window
+    // or increase any physical, queue or byte-credit count.
+    struct Deployment
+    {
+        std::size_t first, second, submissions;
+    };
+    const std::array deployments{
+        Deployment{1, 1, 2},
+        Deployment{1, 2, 3},
+        Deployment{1, 3, 4},
+        Deployment{3, 4, 7},
+        Deployment{3, 5, 8},
+        Deployment{4, 5, 8}};
+    for (const auto& deployment : deployments)
+    {
+        const std::array profiles{
+            profile("room-a", deployment.first),
+            profile("room-b", deployment.second)};
+        const auto bounded = Plan::derive(profiles, 3, 1);
+        ASSERT_TRUE(bounded);
+        const auto inflight = deployment.first + deployment.second;
+        EXPECT_EQ(bounded->inflight, inflight);
+        EXPECT_EQ(bounded->submissions, deployment.submissions);
+        EXPECT_EQ(bounded->batch, 1u);
+        EXPECT_EQ(bounded->data, 2 * inflight);
+        EXPECT_EQ(bounded->control, inflight);
+        EXPECT_EQ(bounded->admin, inflight);
+        EXPECT_EQ(bounded->transports, inflight);
+        EXPECT_EQ(bounded->dataBytes, 1u);
+        EXPECT_EQ(profiles[0].maxInflight, deployment.first);
+        EXPECT_EQ(profiles[1].maxInflight, deployment.second);
+    }
     auto maximum = profile("room-max", 256);
     maximum.computeThreads = 32;
     maximum.maxPendingBytes = maximum.maxRoomPendingBytes = 16 *
@@ -149,6 +188,8 @@ TEST(
     EXPECT_EQ(large->admin, 4096u);
     EXPECT_EQ(large->transports, 4096u);
     EXPECT_EQ(large->batch, 4096u);
+    EXPECT_EQ(large->submissions, 8u);
+    EXPECT_EQ(large->dataBytes, 1024u * 1024 * 1024);
     maximum.nodeId = "room-16";
     deployment.push_back(maximum);
     EXPECT_FALSE(Plan::derive(deployment, 65536, 1024u * 1024 * 1024)

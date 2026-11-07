@@ -6074,3 +6074,319 @@ TEST(
         EXPECT_EQ(proxy.activationCount(ids[index]), 1u);
     }
 }
+
+namespace
+{
+enum class ProfiledWindowScenario
+{
+    Drain,
+    Stop,
+    Reject
+};
+void exerciseProfiledSubmissionWindow(ProfiledWindowScenario scenario)
+{
+    Stack s;
+    const bool rejecting = scenario == ProfiledWindowScenario::Reject;
+    const std::size_t roomCount = rejecting ? 3 : 9;
+    std::vector<RoomIdentity> rooms;
+    for (std::size_t index = 0; index < roomCount; ++index)
+    {
+        qualifyMethodFixtureClock(s);
+        rooms.push_back(s.manual(7 + index, 1 + index));
+    }
+    s.stopCoordinator();
+    std::vector<std::string> inputs;
+    for (std::size_t index = 0; index < roomCount; ++index)
+    {
+        qualifyMethodFixtureClock(s);
+        inputs.push_back(s.input(rooms[index], 1, 1 + index));
+    }
+    qualifyMethodFixtureClock(s);
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return std::all_of(
+                       rooms.begin(),
+                       rooms.end(),
+                       [&](auto room)
+                       { return hasDurableTick(s, room); }
+                   ) &&
+                   !s.authority->stats().pending;
+        }
+    ));
+    if (rejecting)
+    {
+        s.authority->stop();
+        ASSERT_TRUE(
+            s.until([&] { return s.authority->stats().stopped; })
+        );
+        ASSERT_TRUE(s.authority->stats().journal.closed);
+        s.authority.reset();
+        Authority::Config config;
+        config.bootId = "same-test-boot";
+        config.journal.directory = s.directory / "lobby";
+        config.autoTicks = false;
+        config.rooms.maxPendingPerRoom = 256;
+        config.rooms.maxRooms = 32;
+        config.maxPending = 1;
+        config.now = [&] { return s.now(); };
+        config.wallNow = [] { return std::int64_t{1700000000}; };
+        s.authority = std::make_unique<Authority>(
+            s.io.get_executor(),
+            std::move(config)
+        );
+        ASSERT_TRUE(s.until([&] { return s.authority->stats().ready; }
+        ));
+    }
+    const auto before = s.authority->snapshot();
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct ReleaseAndStop
+    {
+        Stack& stack;
+        ReplyProxy& a;
+        ReplyProxy& b;
+        ~ReleaseAndStop()
+        {
+            a.holdAllMatching = b.holdAllMatching = false;
+            a.releaseAllMatching();
+            b.releaseAllMatching();
+            stack.stopCoordinator();
+        }
+    } cleanup{s, a, b};
+    a.holdAllMatching = b.holdAllMatching = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    configureExactWorkerProfiles(s);
+    s.reload();
+    s.coordinatorProbe = 1000ms;
+    qualifyMethodFixtureClock(s);
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&] {
+            return a.heldMatching.size() + b.heldMatching.size() ==
+                   roomCount;
+        }
+    ));
+    const auto releaseRoom = [&](RoomIdentity room)
+    {
+        for (auto* proxy : {&a, &b})
+            for (auto it = proxy->heldMatching.begin();
+                 it != proxy->heldMatching.end();
+                 ++it)
+            {
+                arena::rpc::Response response;
+                arena::room::ExecuteReply reply;
+                if (!response.ParseFromString((*it)->response) ||
+                    response.status() != arena::rpc::OK ||
+                    !reply.ParseFromString(response.payload()))
+                    throw std::runtime_error(
+                        "held Execute was not a real success"
+                    );
+                if (reply.image().room_id() == room.room &&
+                    reply.image().incarnation() == room.incarnation)
+                {
+                    auto peer = std::move(*it);
+                    proxy->heldMatching.erase(it);
+                    peer->send();
+                    return true;
+                }
+            }
+        return false;
+    };
+    const auto applied = [&](std::size_t index)
+    {
+        return s.authority->snapshot()
+            ->directory->find(rooms[index])
+            ->receipts.at(inputs[index])
+            .applied;
+    };
+    const auto rejectedBefore = s.coordinator->stats().rejected;
+    const auto retainedBytes = s.coordinator->stats().dataBytes;
+    ASSERT_GT(retainedBytes, 0u);
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    const std::size_t submitted = rejecting ? 3 : 8;
+    for (std::size_t index = 0; index < submitted; ++index)
+    {
+        ASSERT_GT(s.now() + 1s, Authority::Clock::now());
+        ASSERT_TRUE(releaseRoom(rooms[index]));
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return lobbySyncEntered.load() &&
+                       s.coordinator->stats().walInflight ==
+                           index + 1 &&
+                       s.authority->stats().pending ==
+                           (rejecting ? 1 : index + 1);
+            }
+        )) << "submitted index="
+           << index;
+        ASSERT_TRUE(lobbySyncEntered.load());
+        EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
+    }
+    ::testing::Test::RecordProperty(
+        "submissions_before_first_wal_ack",
+        submitted
+    );
+    EXPECT_EQ(s.coordinator->stats().dataBytes, retainedBytes);
+    for (std::size_t index = 0; index < roomCount; ++index)
+    {
+        EXPECT_FALSE(applied(index));
+        EXPECT_EQ(
+            s.authority->snapshot()
+                ->directory->find(rooms[index])
+                ->image,
+            before->directory->find(rooms[index])->image
+        );
+    }
+    if (!rejecting)
+    {
+        ASSERT_TRUE(releaseRoom(rooms.back()));
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return stats.walInflight == 8 &&
+                       stats.queuedDataActions == 1 &&
+                       stats.rpcInflight == 0;
+            }
+        ));
+        EXPECT_EQ(s.authority->stats().pending, 8u);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
+    }
+    if (scenario != ProfiledWindowScenario::Drain)
+    {
+        s.coordinator->stop();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return s.coordinator->stats().stopping &&
+                       s.coordinator->stats().queuedDataActions == 0;
+            }
+        ));
+        EXPECT_FALSE(s.coordinator->stats().stopped);
+        EXPECT_EQ(s.coordinator->stats().walInflight, submitted);
+        EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+        EXPECT_EQ(
+            s.coordinator->stats().rejected,
+            rejectedBefore + (rejecting ? 0 : 1)
+        );
+    }
+    if (rejecting)
+    {
+        // Two later admission failures cannot return their original
+        // Data bodies while the oldest real WAL remains
+        // unacknowledged.
+        EXPECT_EQ(s.coordinator->stats().dataBytes, retainedBytes);
+        pause.release();
+        ASSERT_TRUE(
+            s.until([&] { return s.coordinator->stats().stopped; })
+        );
+        EXPECT_TRUE(applied(0));
+        EXPECT_FALSE(applied(1));
+        EXPECT_FALSE(applied(2));
+        EXPECT_EQ(
+            s.coordinator->stats().rejected,
+            rejectedBefore + 2
+        );
+    }
+    else
+    {
+        ASSERT_TRUE(pause.releaseAndRearm());
+        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return applied(0) && stats.queuedDataActions == 0 &&
+                       stats.walInflight ==
+                           (scenario == ProfiledWindowScenario::Drain
+                                ? 8
+                                : 7);
+            }
+        ));
+        for (std::size_t index = 1; index < roomCount; ++index)
+        {
+            EXPECT_FALSE(applied(index));
+        }
+        EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+        if (scenario == ProfiledWindowScenario::Stop)
+        {
+            EXPECT_FALSE(s.coordinator->stats().stopped);
+        }
+        // Draining the first slot refills the wrapped ring with
+        // room9; room2..8 still require this second actual WAL
+        // acknowledgement.
+        pause.release();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                const auto
+                    count = scenario == ProfiledWindowScenario::Stop
+                                ? 8u
+                                : 9u;
+                for (std::size_t index = 0; index < count; ++index)
+                    if (!applied(index))
+                        return false;
+                return !stats.walInflight && !stats.inflight &&
+                       !stats.rpcInflight && !stats.dataBytes &&
+                       (scenario != ProfiledWindowScenario::Stop ||
+                        stats.stopped);
+            }
+        ));
+        EXPECT_EQ(
+            s.coordinator->stats().rejected,
+            rejectedBefore +
+                (scenario == ProfiledWindowScenario::Stop ? 1 : 0)
+        );
+        if (scenario == ProfiledWindowScenario::Stop)
+        {
+            EXPECT_FALSE(applied(8));
+        }
+        else
+        {
+            for (std::size_t index = 0; index < roomCount; ++index)
+            {
+                EXPECT_EQ(
+                    s.authority->snapshot()
+                        ->directory->find(rooms[index])
+                        ->image.logicalTick,
+                    before->directory->find(rooms[index])
+                            ->image.logicalTick +
+                        1
+                );
+            }
+        }
+    }
+    EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().inflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().dataBytes, 0u);
+    EXPECT_EQ(s.authority->stats().pending, 0u);
+}
+} // namespace
+
+TEST(
+    RoomCoordinator,
+    ProfiledEightSubmissionsWrapOnlyAfterTheHeadWalAck
+)
+{
+    exerciseProfiledSubmissionWindow(ProfiledWindowScenario::Drain);
+}
+TEST(
+    RoomCoordinator,
+    ProfiledStopDrainsEightWalLoansAndCancelsOnlyQueuedNinth
+)
+{
+    exerciseProfiledSubmissionWindow(ProfiledWindowScenario::Stop);
+}
+TEST(
+    RoomCoordinator,
+    ProfiledLaterAdmissionFailuresRetainFifoAndDataBodies
+)
+{
+    exerciseProfiledSubmissionWindow(ProfiledWindowScenario::Reject);
+}
