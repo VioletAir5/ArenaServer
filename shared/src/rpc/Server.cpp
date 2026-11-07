@@ -20,6 +20,7 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/write.hpp>
 
+#include "Diagnostics.h"
 #include "security/SecureErase.h"
 
 namespace arena::internal_rpc
@@ -172,6 +173,8 @@ struct ServerState : std::enable_shared_from_this<ServerState>
                 throw std::invalid_argument(
                     "invalid RPC handler registration"
                 );
+        if (config.diagnostics)
+            traceSource = &logging::processTraceSource();
         listener.open(config.endpoint.protocol());
         listener.set_option(Tcp::acceptor::reuse_address(true));
         listener.bind(config.endpoint);
@@ -204,6 +207,9 @@ struct ServerState : std::enable_shared_from_this<ServerState>
 
     Strand executor;
     Server::Config config;
+    /// Initialized before listener admission; process-owned, not a
+    /// request root.
+    logging::TraceSource* traceSource{nullptr};
     const Server::Handlers handlers;
     Tcp::acceptor listener;
     boost::asio::steady_timer acceptTimer, stopTimer;
@@ -333,6 +339,8 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
         }
         if (response.status() != arena::rpc::OK)
             eraseSecret(*response.mutable_payload());
+        if (trace)
+            trace->finish(response.status(), response.retryable());
         const auto size = static_cast<std::uint32_t>(
             response.ByteSizeLong()
         );
@@ -381,6 +389,9 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
     std::string input, output, correlationId;
     std::uint64_t requestId{0}, jobId{0};
     bool closed{false}, replied{false};
+    /// Decoded-request diagnostics; no arbitrary request bytes
+    /// retained.
+    std::optional<RpcTrace> trace;
 };
 
 struct ServerJob : std::enable_shared_from_this<ServerJob>
@@ -436,6 +447,8 @@ void ServerPeer::close()
     if (closed)
         return;
     closed = true;
+    if (trace)
+        trace->finish(arena::rpc::CANCELLED);
     boost::system::error_code ignored;
     timer.cancel(ignored);
     socket.cancel(ignored);
@@ -532,6 +545,13 @@ void ServerState::admit(
     arena::rpc::Request request
 )
 {
+    peer->trace.emplace(
+        config.diagnostics,
+        traceSource,
+        request.correlation_id(),
+        true
+    );
+    peer->trace->start(request.request_id());
     peer->requestId = request.request_id();
     peer->correlationId = correlation(request.correlation_id())
                               ? request.correlation_id()

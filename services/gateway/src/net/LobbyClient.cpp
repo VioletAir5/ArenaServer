@@ -187,9 +187,14 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     State(boost::asio::any_io_executor executor, Config configured)
         : config(std::move(configured))
         , strand(boost::asio::make_strand(std::move(executor)))
-        , business(strand, config.endpoint, config.maxInflight)
-        , control(strand, config.endpoint, 1)
-        , probeClient(strand, config.endpoint, 1)
+        , business(
+              strand,
+              config.endpoint,
+              config.maxInflight,
+              config.diagnostics
+          )
+        , control(strand, config.endpoint, 1, config.diagnostics)
+        , probeClient(strand, config.endpoint, 1, config.diagnostics)
         , timer(strand)
     {
         if (!config.endpoint.address().is_loopback() ||

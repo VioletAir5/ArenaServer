@@ -16,6 +16,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/ip/tcp.hpp>
 
+#include "logging/StructuredLog.h"
 #include "rpc.pb.h"
 
 namespace arena::internal_rpc
@@ -95,11 +96,16 @@ public:
     using Completion = std::function<void(arena::rpc::Response)>;
 
     /** @brief Binds one exact loopback endpoint and finite admission
-     * limit. */
+     * limit. Enabled diagnostics initializes its nonce before
+     * admission.
+     * @param[in] diagnostics Optional shared logger, no sink I/O
+     * here.
+     */
     Client(
         boost::asio::any_io_executor,
         boost::asio::ip::tcp::endpoint,
-        std::size_t maxInflight = 128
+        std::size_t maxInflight = 128,
+        std::shared_ptr<logging::StructuredLog> diagnostics = {}
     );
     ~Client() noexcept;
     Client(const Client&) = delete;

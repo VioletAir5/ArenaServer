@@ -22,6 +22,7 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/write.hpp>
 
+#include "Diagnostics.h"
 #include "security/SecureErase.h"
 
 namespace arena::internal_rpc
@@ -120,17 +121,29 @@ struct ClientState
     ClientState(
         boost::asio::any_io_executor executor,
         Tcp::endpoint target,
-        std::size_t limit
+        std::size_t limit,
+        std::shared_ptr<logging::StructuredLog> diagnostics
     )
         : executor(boost::asio::make_strand(std::move(executor)))
         , endpoint(std::move(target))
         , maximum(limit)
+        , diagnostics(std::move(diagnostics))
+        , traceSource(
+              this->diagnostics ? &logging::processTraceSource()
+                                : nullptr
+          )
     {
     }
     /// Every socket, timer and accepted callback runs on this strand.
     Strand executor;
     Tcp::endpoint endpoint;
     const std::size_t maximum;
+    /// Strong optional logger ownership for accepted operation
+    /// handoff.
+    const std::shared_ptr<logging::StructuredLog> diagnostics;
+    /// Process-owned source qualified during construction, never
+    /// lazily in callbacks.
+    logging::TraceSource* const traceSource;
     /// Only admission and registry removal require cross-thread
     /// locking.
     mutable std::mutex mutex;
@@ -147,7 +160,8 @@ struct Operation : std::enable_shared_from_this<Operation>
         const arena::rpc::Request& request,
         Tcp::endpoint target,
         Clock::time_point deadline,
-        Client::Completion completion
+        Client::Completion completion,
+        RpcTrace trace
     )
         : state(owner)
         , executor(owner->executor)
@@ -159,6 +173,7 @@ struct Operation : std::enable_shared_from_this<Operation>
         , correlationId(request.correlation_id())
         , version(request.protocol_version())
         , completion(std::move(completion))
+        , trace(std::move(trace))
     {
         const auto size = static_cast<std::uint32_t>(
             request.ByteSizeLong()
@@ -418,6 +433,7 @@ struct Operation : std::enable_shared_from_this<Operation>
         }
         arena::security::eraseSecret(outbound);
         arena::security::eraseSecret(inbound);
+        trace.finish(response.status(), response.retryable());
         auto callback = std::move(completion);
         try
         {
@@ -444,6 +460,9 @@ struct Operation : std::enable_shared_from_this<Operation>
     /// Storage profile.
     std::uint32_t version;
     Client::Completion completion;
+    /// Once-only request/result gate; owner strand after
+    /// construction.
+    RpcTrace trace;
     std::string outbound, inbound;
     std::array<unsigned char, 4> header{};
     /// Cancellation can be requested before the strand starts this
@@ -468,7 +487,8 @@ void Call::cancel() const
 Client::Client(
     boost::asio::any_io_executor executor,
     boost::asio::ip::tcp::endpoint endpoint,
-    std::size_t maxInflight
+    std::size_t maxInflight,
+    std::shared_ptr<logging::StructuredLog> diagnostics
 )
 {
     const auto address = endpoint.address();
@@ -482,7 +502,8 @@ Client::Client(
     m_state = std::make_shared<detail::ClientState>(
         std::move(executor),
         std::move(endpoint),
-        maxInflight
+        maxInflight,
+        std::move(diagnostics)
     );
 }
 
@@ -521,6 +542,19 @@ std::expected<Call, arena::rpc::Status> Client::call(
                 );
         }
     } cleanup{request};
+    detail::RpcTrace trace(
+        m_state->diagnostics,
+        m_state->traceSource,
+        options.context ? options.context->correlationId
+                        : request.correlation_id(),
+        options.context.has_value() ||
+            !request.correlation_id().empty()
+    );
+    const auto reject = [&](arena::rpc::Status status)
+    {
+        trace.finish(status);
+        return std::unexpected(status);
+    };
     using namespace std::chrono;
     const auto now = detail::Clock::now();
     const auto endpoint = options.endpoint.value_or(
@@ -530,7 +564,7 @@ std::expected<Call, arena::rpc::Status> Client::call(
     if (!endpoint.port() ||
         !(address == boost::asio::ip::address_v4::loopback() ||
           address == boost::asio::ip::address_v6::loopback()))
-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+        return reject(arena::rpc::INVALID_ARGUMENT);
     if (!completion || options.timeout <= milliseconds::zero() ||
         options.timeout > seconds(30) ||
         !methodValid(request.method()) ||
@@ -539,9 +573,9 @@ std::expected<Call, arena::rpc::Status> Client::call(
         (options.context &&
          !correlationValid(options.context->correlationId)) ||
         request.ByteSizeLong() > maxFrame)
-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+        return reject(arena::rpc::INVALID_ARGUMENT);
     if (const auto error = prepareServicePath(request, options))
-        return std::unexpected(*error);
+        return reject(*error);
     auto deadline = now + options.timeout;
     if (options.context)
     {
@@ -549,43 +583,51 @@ std::expected<Call, arena::rpc::Status> Client::call(
         request.set_correlation_id(options.context->correlationId);
     }
     if (deadline <= now)
-        return std::unexpected(arena::rpc::DEADLINE_EXCEEDED);
+        return reject(arena::rpc::DEADLINE_EXCEEDED);
     const auto owner = m_state;
     std::lock_guard lock(owner->mutex);
     if (!owner->accepting)
-        return std::unexpected(arena::rpc::UNAVAILABLE);
+        return reject(arena::rpc::UNAVAILABLE);
     if (owner->operations.size() >= owner->maximum)
-        return std::unexpected(arena::rpc::OVERLOADED);
+        return reject(arena::rpc::OVERLOADED);
     if (owner->sequence == std::numeric_limits<std::uint64_t>::max())
-        return std::unexpected(arena::rpc::INTERNAL);
+        return reject(arena::rpc::INTERNAL);
     const auto id = ++owner->sequence;
     request.set_request_id(id);
+    trace.start(id);
     if (request.correlation_id().empty())
-        request.set_correlation_id("rpc-" + std::to_string(id));
+    {
+        if (!options.context && !trace.correlation().empty())
+            request.set_correlation_id(std::string(trace.correlation()
+            ));
+        else
+            request.set_correlation_id("rpc-" + std::to_string(id));
+    }
     if (!correlationValid(request.correlation_id()))
-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+        return reject(arena::rpc::INVALID_ARGUMENT);
 
     const auto admittedAt = detail::Clock::now();
     if (deadline <= admittedAt)
-        return std::unexpected(arena::rpc::DEADLINE_EXCEEDED);
+        return reject(arena::rpc::DEADLINE_EXCEEDED);
     const auto remaining = ceil<milliseconds>(deadline - admittedAt);
     const auto unixNow = duration_cast<milliseconds>(
                              system_clock::now().time_since_epoch()
     )
                              .count();
     if (unixNow < 0)
-        return std::unexpected(arena::rpc::INTERNAL);
+        return reject(arena::rpc::INTERNAL);
     request.set_deadline_unix_ms(
         static_cast<std::uint64_t>(unixNow + remaining.count())
     );
     if (request.ByteSizeLong() > maxFrame)
-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+        return reject(arena::rpc::INVALID_ARGUMENT);
     auto operation = std::make_shared<detail::Operation>(
         owner,
         request,
         endpoint,
         deadline,
-        std::move(completion)
+        std::move(completion),
+        std::move(trace)
     );
     owner->operations.emplace(id, operation);
     try
@@ -598,7 +640,7 @@ std::expected<Call, arena::rpc::Status> Client::call(
     catch (...)
     {
         owner->operations.erase(id);
-        return std::unexpected(arena::rpc::INTERNAL);
+        return reject(arena::rpc::INTERNAL);
     }
     return Call(operation);
 }

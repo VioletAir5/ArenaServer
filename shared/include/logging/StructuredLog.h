@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -108,6 +109,63 @@ std::expected<TraceId, EncodeError> makeTraceId(
     std::uint64_t nonceLow,
     std::uint64_t request
 ) noexcept;
+
+/** @brief Reads only the exact canonical public trace spelling.
+ * @param[in] value Bounded correlation bytes, never logged verbatim.
+ */
+std::expected<TraceId, EncodeError> readTraceId(std::string_view value
+) noexcept;
+
+/** @brief Owns one nonce and an independent, nonwrapping root
+ * counter. A child fork must exec before using this source; copied
+ * fork state is not a new nonce. The supervised service launcher uses
+ * exec.
+ */
+class TraceSource
+{
+public:
+    /** @brief Generates a nonzero process nonce; crypto failure
+     * throws. */
+    TraceSource();
+    /** @brief Owns an explicitly supplied nonsecret nonce.
+     * @param[in] high Nonsecret nonce high word.
+     * @param[in] low Nonsecret nonce low word.
+     */
+    TraceSource(std::uint64_t high, std::uint64_t low);
+    /** @brief Allocates one root, or refuses counter exhaustion. */
+    std::expected<TraceId, EncodeError> next() noexcept;
+    /** @brief Reuses canonical correlation or counts a local break.
+     * Legacy transport bytes are never modified or emitted.
+     * @param[in] correlation Incoming public correlation bytes.
+     * @param[in] parentExpected Empty input is a break when a parent
+     * is expected.
+     */
+    std::expected<TraceId, EncodeError> select(
+        std::string_view correlation, bool parentExpected = true
+    ) noexcept;
+    /** @brief Counts local trace breaks, saturating at UINT64_MAX. */
+    std::uint64_t discontinuities() const noexcept;
+    /** @brief Counts refused roots after exhaustion, saturating. */
+    std::uint64_t exhaustions() const noexcept;
+
+private:
+    /// Immutable, nonsecret root namespace.
+    std::uint64_t m_high{0}, m_low{0};
+    /// Shared across callers; UINT64_MAX permanently closes
+    /// admission.
+    std::atomic<std::uint64_t> m_next{0};
+    /// Explicit legacy/invalid-context observability, never a trace
+    /// join.
+    std::atomic<std::uint64_t> m_discontinuities{0};
+    /// Exhaustion never reuses a root, including failed selections.
+    std::atomic<std::uint64_t> m_exhaustions{0};
+};
+/** @brief Returns the process-owned source; initialize before
+ * admission. First construction may throw a fixed crypto failure.
+ * Enabled RPC owners initialize it during construction, never in
+ * completion loops.
+ */
+TraceSource& processTraceSource();
 
 class PlayerHash
 {

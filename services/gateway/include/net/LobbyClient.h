@@ -59,6 +59,9 @@ public:
         /// One propagated RPC budget in the inclusive range [1ms,
         /// 1000ms].
         std::chrono::milliseconds timeout{1000};
+        /// Optional shared diagnostics for actual outbound RPC
+        /// operations.
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     };
     struct Stats
     {

@@ -72,6 +72,9 @@ public:
         std::chrono::milliseconds writeTimeout{250};
         /// Optional short owner-strand business admission gate.
         std::function<bool(const arena::rpc::Request&)> admission;
+        /// Optional bounded diagnostics, retained through peer
+        /// completion.
+        std::shared_ptr<logging::StructuredLog> diagnostics;
     };
 
     struct Stats

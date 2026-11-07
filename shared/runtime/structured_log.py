@@ -4,6 +4,7 @@ from enum import Enum
 import hashlib
 import hmac
 import json
+import os
 import re
 import struct
 import threading
@@ -70,6 +71,69 @@ def make_trace_id(nonce_high, nonce_low, request):
     object.__setattr__(result, "_text", f"trace-{nonce_high:016x}-{nonce_low:016x}-{request:016x}")
     object.__setattr__(result, "_request", request)
     return result
+
+
+def read_trace_id(text):
+    """Read only canonical numeric traces, never arbitrary correlation text."""
+    if type(text) is not str or not re.fullmatch(
+            r"trace-[0-9a-f]{16}-[0-9a-f]{16}-[0-9a-f]{16}", text):
+        raise LogError(EncodeError.InvalidEvent)
+    return make_trace_id(int(text[6:22], 16), int(text[23:39], 16),
+                         int(text[40:56], 16))
+
+class TraceSource:
+    """One owned nonce and independent bounded root sequence, never a hop ID."""
+    __slots__ = ("_high", "_low", "_sequence", "_discontinuities", "_exhaustions", "_lock")
+    def __init__(self, nonce_high=None, nonce_low=None):
+        if nonce_high is None and nonce_low is None:
+            try:
+                nonce = os.urandom(16)
+                nonce_high, nonce_low = struct.unpack(">QQ", nonce)
+                if not (nonce_high or nonce_low):
+                    raise ValueError("zero nonce")
+            except Exception:
+                raise LogError(EncodeError.CryptoFailure) from None
+        if (not _u64(nonce_high) or not _u64(nonce_low)
+                or not (nonce_high or nonce_low)):
+            raise LogError(EncodeError.InvalidEvent)
+        self._high, self._low = nonce_high, nonce_low
+        self._sequence = self._discontinuities = self._exhaustions = 0
+        self._lock = threading.Lock()
+    def next(self):
+        with self._lock:
+            if self._sequence == _U64:
+                self._exhaustions = min(_U64, self._exhaustions + 1)
+                raise LogError(EncodeError.TooLarge)
+            value = make_trace_id(self._high, self._low, self._sequence + 1)
+            self._sequence += 1
+            return value
+    def select(self, correlation, *, parent_expected=True):
+        if correlation == "" and not parent_expected:
+            return self.next()
+        try:
+            return read_trace_id(correlation)
+        except LogError:
+            with self._lock:
+                self._discontinuities = min(_U64, self._discontinuities + 1)
+            return self.next()
+    @property
+    def exhaustions(self):
+        with self._lock:
+            return self._exhaustions
+    @property
+    def discontinuities(self):
+        with self._lock:
+            return self._discontinuities
+
+_PROCESS_TRACE_SOURCE = None
+_PROCESS_TRACE_LOCK = threading.Lock()
+def process_trace_source():
+    """Lazily share one nonce/root source across diagnostics in this process."""
+    global _PROCESS_TRACE_SOURCE
+    with _PROCESS_TRACE_LOCK:
+        if _PROCESS_TRACE_SOURCE is None:
+            _PROCESS_TRACE_SOURCE = TraceSource()
+        return _PROCESS_TRACE_SOURCE
 
 class PlayerHash:
     """Opaque public pseudonym; no arbitrary string constructor."""
