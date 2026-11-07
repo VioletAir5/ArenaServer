@@ -80,3 +80,13 @@ find_package(Threads REQUIRED)
 target_sources(arena_shared PRIVATE src/rpc/Client.cpp src/rpc/Server.cpp)
 target_link_libraries(arena_shared PUBLIC Boost::boost Threads::Threads)
 target_compile_definitions(arena_shared PUBLIC BOOST_ERROR_CODE_HEADER_ONLY)
+
+# Typed diagnostics remain opt-in until service boundary integration.
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+add_library(arena_logging src/logging/StructuredLog.cpp)
+target_include_directories(arena_logging PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(arena_logging PUBLIC OpenSSL::Crypto Threads::Threads)
+target_compile_options(arena_logging PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
