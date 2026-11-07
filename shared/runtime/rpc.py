@@ -8,6 +8,7 @@ import re
 import struct
 import time
 from google.protobuf.message import DecodeError
+from shared.runtime import structured_log as _logging
 
 OK, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE, OVERLOADED = range(5)
 DEADLINE_EXCEEDED, CANCELLED, CONFLICT, INTERNAL, OUTCOME_UNKNOWN, UNAUTHENTICATED = range(5, 11)
@@ -24,6 +25,55 @@ class RpcError(Exception):
         super().__init__("RPC request failed")
         self.status, self.retryable = status, bool(retryable) and status not in (OUTCOME_UNKNOWN, INCOMPATIBLE_VERSION, CALL_CYCLE)
 
+
+
+class _RpcTrace:
+    """One optional final result; selected status is not a peer ACK."""
+    def __init__(self, logger, source, correlation, hop, parent_expected=True):
+        self._logger = logger
+        self._trace = source.select(correlation, parent_expected=parent_expected)
+        self._hop = hop
+        self._started = time.monotonic_ns()
+        self._finished = False
+    def _emit(self, kind, status, retryable, duration):
+        try:
+            self._logger.emit(_logging.TypedEvent(
+                kind=kind, request_id=self._trace.request_id(),
+                rpc_request_id=self._hop, trace=self._trace, status=status,
+                retryable_hint=retryable,
+                timestamp_unix_ms=max(0, time.time_ns() // 1000000),
+                duration_ns=duration))
+        except Exception:
+            # Diagnostics cannot change transport completion or retry semantics.
+            pass
+    def correlation(self):
+        return self._trace.view()
+    def finish(self, status, retryable=False):
+        if self._finished:
+            return
+        self._finished = True
+        self._emit(_logging.Kind.RpcResult, status, bool(retryable),
+                   max(0, time.monotonic_ns() - self._started))
+
+def _trace_start(logger, source, correlation, hop, parent_expected=True):
+    if logger is None:
+        return None
+    try:
+        return _RpcTrace(logger, source, correlation, hop, parent_expected)
+    except Exception:
+        return None
+
+def _trace_finish(trace, status, retryable=False):
+    if trace is not None:
+        try:
+            trace.finish(status, retryable)
+        except Exception:
+            pass
+
+def _check_diagnostics(logger):
+    if logger is not None and not isinstance(logger, _logging.StructuredLog):
+        raise ValueError("diagnostics must be StructuredLog")
+    return _logging.process_trace_source() if logger is not None else None
 
 @dataclass(frozen=True, slots=True)
 class Context:
@@ -166,7 +216,7 @@ class Server:
     """
     def __init__(self, protocol, handlers, *, max_connections=128,
                  read_timeout=1, max_timeout=5, service_token=None, admission=None,
-                 service="", caller_tokens=None):
+                 service="", caller_tokens=None, diagnostics=None):
         if type(max_connections) is not int or not 1 <= max_connections <= 4096:
             raise ValueError("invalid connection limit")
         if service_token is not None and (not isinstance(service_token, str) or not 32 <= len(service_token) <= 256):
@@ -175,6 +225,8 @@ class Server:
             raise ValueError('admission must be callable')
         if bool(service) != (caller_tokens is not None) or (service and service_token is not None):
             raise ValueError("service profiles require explicit caller credentials")
+        self._trace_source = _check_diagnostics(diagnostics)
+        self._diagnostics = diagnostics
         self._service = service
         self._caller_tokens = validate_service_credentials(service, caller_tokens) if service else None
         self._admission = admission
@@ -229,24 +281,29 @@ class Server:
                 continue
         return joined.result()
 
-    async def _respond(self, writer, request, status, *, retryable=False, payload=b"", deadline=None):
+    async def _respond(self, writer, request, status, *, retryable=False, payload=b"", deadline=None, trace=None):
         limit = time.monotonic() + self.read_timeout
         if deadline is not None:
             limit = min(limit, deadline)
         # An expired request may enqueue a small error immediately, but cannot
         # wait for a slow peer to make output space beyond its original budget.
         async with deadline_scope(limit):
-            await _write(writer, self.protocol.Response(request_id=request.request_id,
+            response = self.protocol.Response(request_id=request.request_id,
                 correlation_id=request.correlation_id[:64], status=status,
                 retryable=retryable, payload=payload,
-                protocol_version=PROTOCOL_VERSION if self._service else 0))
+                protocol_version=PROTOCOL_VERSION if self._service else 0)
+            _trace_finish(trace, status, retryable)
+            await _write(writer, response)
 
     async def _serve(self, reader, writer):
         operation = peer = request = context = None
         replied = False
+        trace = None
+        diagnostic_status = INTERNAL
         try:
             async with timeout_scope(self.read_timeout):
                 request = self.protocol.Request.FromString(await _read(reader))
+            trace = _trace_start(self._diagnostics, self._trace_source, request.correlation_id, request.request_id)
             if not _metadata(request):
                 raise RpcError(INVALID_ARGUMENT)
             if self._token is not None and not hmac.compare_digest(request.service_token.encode(), self._token.encode()):
@@ -282,32 +339,35 @@ class Server:
             context.check()
             if not isinstance(payload, bytes) or len(payload) > MAX_FRAME - 256:
                 raise RpcError(INTERNAL)
-            await self._respond(writer, request, OK, payload=payload, deadline=context.deadline)
+            await self._respond(writer, request, OK, payload=payload, deadline=context.deadline, trace=trace)
             replied = True
             self.completed += 1
             self.method_completed[request.method] = self.method_completed.get(request.method,0)+1
         except RpcError as error:
+            diagnostic_status = error.status
             if request is not None:
                 try:
                     await self._respond(writer, request, error.status, retryable=error.retryable,
-                        deadline=context.deadline if context is not None else None)
+                        deadline=context.deadline if context is not None else None, trace=trace)
                     replied = True
                 except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         except (DecodeError, asyncio.IncompleteReadError, ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
-            pass
+            diagnostic_status = CANCELLED
         except asyncio.CancelledError:
+            diagnostic_status = CANCELLED
             self.cancelled += 1
             raise
         except Exception:
             if request is not None:
                 try:
                     await self._respond(writer, request, INTERNAL,
-                        deadline=context.deadline if context is not None else None)
+                        deadline=context.deadline if context is not None else None, trace=trace)
                     replied = True
                 except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         finally:
+            _trace_finish(trace, diagnostic_status)
             for task in (operation, peer):
                 self._cancel_once(task)
             await self._join([t for t in (operation, peer) if t is not None])
@@ -346,7 +406,7 @@ class Server:
 class Client:
     """Explicit cancellation and finite admission; never automatically retry."""
     def __init__(self, protocol, host, port, *, max_inflight=128, service_token="",
-                 caller_service="", target_service=""):
+                 caller_service="", target_service="", diagnostics=None):
         if host not in ("127.0.0.1", "::1") or type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("invalid loopback endpoint")
         if type(max_inflight) is not int or not 1 <= max_inflight <= 4096:
@@ -356,6 +416,8 @@ class Client:
         if (bool(caller_service) != bool(target_service) or
                 caller_service and (not _service_name(caller_service) or not _service_name(target_service))):
             raise ValueError("invalid RPC service profile")
+        self._trace_source = _check_diagnostics(diagnostics)
+        self._diagnostics = diagnostics
         self._caller, self._target = caller_service, target_service
         self._token = service_token
         self.protocol, self.host, self.port = protocol, host, port
@@ -375,48 +437,64 @@ class Client:
             deadline_unix_ms=int(time.time() * 1000 +
                                  max(0, deadline - time.monotonic()) * 1000),
             idempotency_key=idempotency_key, payload=payload, service_token=self._token)
-        if self._caller:
-            path = context.service_path if context is not None and context.service_path else (self._caller,)
-            request.service_path.extend(_checked_service_path(self._caller, self._target, path))
-            request.caller_service, request.target_service = self._caller, self._target
-            request.protocol_version = PROTOCOL_VERSION
-        elif context is not None and context.service_path:
-            raise RpcError(INVALID_ARGUMENT)
-        if not _metadata(request) or request.ByteSize() > MAX_FRAME:
-            raise RpcError(INVALID_ARGUMENT)
-        if time.monotonic() >= deadline:
-            raise RpcError(DEADLINE_EXCEEDED)
-        if self.inflight >= self.max_inflight:
-            raise RpcError(OVERLOADED, retryable=True)
-        self.inflight += 1
-        writer = None
-        sent = False
-        finished = False
+        trace = _trace_start(self._diagnostics, self._trace_source,
+                             correlation_id or "", request.request_id,
+                             context is not None or bool(correlation_id))
+        diagnostic_status, diagnostic_retryable = INTERNAL, False
         try:
-            async with deadline_scope(deadline):
-                reader, writer = await asyncio.open_connection(self.host, self.port, limit=MAX_FRAME + 4)
-                sent = True
-                await _write(writer, request)
-                response = self.protocol.Response.FromString(await _read(reader))
-                if (response.request_id != request.request_id
-                        or response.correlation_id != request.correlation_id
-                        or not 0 <= response.status <= CALL_CYCLE):
-                    raise RpcError(INTERNAL)
-                if (response.protocol_version != request.protocol_version and not
-                        (response.protocol_version == PROTOCOL_VERSION and response.status == INCOMPATIBLE_VERSION)):
-                    raise RpcError(INCOMPATIBLE_VERSION)
-                finished = True
-                if response.status != OK:
-                    raise RpcError(response.status, retryable=response.retryable)
-                return response.payload
-        except (TimeoutError, asyncio.TimeoutError):
-            raise RpcError(DEADLINE_EXCEEDED) from None
-        except (DecodeError, asyncio.IncompleteReadError, ConnectionError, OSError):
-            raise RpcError(OUTCOME_UNKNOWN if sent else UNAVAILABLE,
-                           retryable=not sent) from None
-        finally:
+            if trace is not None and context is None and not correlation_id:
+                request.correlation_id = trace.correlation()
+            if self._caller:
+                path = context.service_path if context is not None and context.service_path else (self._caller,)
+                request.service_path.extend(_checked_service_path(self._caller, self._target, path))
+                request.caller_service, request.target_service = self._caller, self._target
+                request.protocol_version = PROTOCOL_VERSION
+            elif context is not None and context.service_path:
+                raise RpcError(INVALID_ARGUMENT)
+            if not _metadata(request) or request.ByteSize() > MAX_FRAME:
+                raise RpcError(INVALID_ARGUMENT)
+            if time.monotonic() >= deadline:
+                raise RpcError(DEADLINE_EXCEEDED)
+            if self.inflight >= self.max_inflight:
+                raise RpcError(OVERLOADED, retryable=True)
+            self.inflight += 1
+            writer = None
+            sent = False
+            finished = False
             try:
-                if writer is not None:
-                    await _close(writer, deadline, abort=not finished)
+                async with deadline_scope(deadline):
+                    reader, writer = await asyncio.open_connection(self.host, self.port, limit=MAX_FRAME + 4)
+                    sent = True
+                    await _write(writer, request)
+                    response = self.protocol.Response.FromString(await _read(reader))
+                    if (response.request_id != request.request_id
+                            or response.correlation_id != request.correlation_id
+                            or not 0 <= response.status <= CALL_CYCLE):
+                        raise RpcError(INTERNAL)
+                    if (response.protocol_version != request.protocol_version and not
+                            (response.protocol_version == PROTOCOL_VERSION and response.status == INCOMPATIBLE_VERSION)):
+                        raise RpcError(INCOMPATIBLE_VERSION)
+                    finished = True
+                    if response.status != OK:
+                        raise RpcError(response.status, retryable=response.retryable)
+                    diagnostic_status = OK
+                    return response.payload
+            except (TimeoutError, asyncio.TimeoutError):
+                raise RpcError(DEADLINE_EXCEEDED) from None
+            except (DecodeError, asyncio.IncompleteReadError, ConnectionError, OSError):
+                raise RpcError(OUTCOME_UNKNOWN if sent else UNAVAILABLE,
+                               retryable=not sent) from None
             finally:
-                self.inflight -= 1
+                try:
+                    if writer is not None:
+                        await _close(writer, deadline, abort=not finished)
+                finally:
+                    self.inflight -= 1
+        except RpcError as error:
+            diagnostic_status, diagnostic_retryable = error.status, error.retryable
+            raise
+        except asyncio.CancelledError:
+            diagnostic_status = CANCELLED
+            raise
+        finally:
+            _trace_finish(trace, diagnostic_status, diagnostic_retryable)

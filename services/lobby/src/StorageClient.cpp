@@ -285,7 +285,10 @@ StorageClient::StorageClient(
 )
     : m_config(validated(std::move(config)))
     , m_client(
-          std::move(executor), m_config.endpoint, m_config.maxInflight
+          std::move(executor),
+          m_config.endpoint,
+          m_config.maxInflight,
+          m_config.diagnostics
       )
 {
 }

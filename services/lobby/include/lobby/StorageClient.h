@@ -44,6 +44,9 @@ public:
         std::size_t maxInflight{128};
         /// Child timeout clipped to its inherited parent deadline.
         std::chrono::milliseconds timeout{1000};
+        /// Optional shared diagnostics for actual outbound RPC
+        /// operations.
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;

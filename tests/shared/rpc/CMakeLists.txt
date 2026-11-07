@@ -45,3 +45,27 @@ target_compile_options(arena_rpc_server_tests PRIVATE -Wall -Wextra -Wpedantic
 target_link_options(arena_rpc_server_tests PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_rpc_server_tests)
+
+# One full C++ run produces the independently checked trace witness.
+add_executable(arena_rpc_trace_tests RpcTraceTest.cpp)
+target_link_libraries(arena_rpc_trace_tests PRIVATE
+    arena_shared GTest::gtest_main)
+target_compile_options(arena_rpc_trace_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_rpc_trace_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+set(rpc_trace_xml "${CMAKE_CURRENT_BINARY_DIR}/rpc-trace.xml")
+add_test(NAME RpcTraceCpp COMMAND arena_rpc_trace_tests
+    "--gtest_output=xml:${rpc_trace_xml}")
+set_tests_properties(RpcTraceCpp PROPERTIES TIMEOUT 30
+    FIXTURES_SETUP rpc_trace_xml LABELS "unit;rpc;logging")
+if(ARENA_ENABLE_RPC_TESTS)
+    add_test(NAME RpcTracePython COMMAND "${rpc_python}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/RpcDiagnosticsTest.py"
+        --repository-root "${PROJECT_SOURCE_DIR}"
+        --descriptor "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
+        --cpp-xml "${rpc_trace_xml}"
+        --report "${CMAKE_CURRENT_BINARY_DIR}/rpc-diagnostics-report.json")
+    set_tests_properties(RpcTracePython PROPERTIES TIMEOUT 45
+        FIXTURES_REQUIRED rpc_trace_xml LABELS "integration;rpc;logging")
+endif()

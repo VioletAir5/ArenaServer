@@ -12,6 +12,7 @@
 
 #include "net/RequestExecution.h"
 
+#include "logging/StructuredLog.h"
 #include "runtime/OwnerScheduler.h"
 
 namespace service::gateway
@@ -31,6 +32,9 @@ struct RequestDispatcher::State
     ReplySink reply;
     std::shared_ptr<spdlog::logger> logger;
     RequestAdmission admission;
+    /// Process nonce qualified before this dispatcher admits
+    /// requests.
+    arena::logging::TraceSource* traces{nullptr};
     const std::thread::id owner{std::this_thread::get_id()};
     std::unordered_map<std::uint64_t, Pending> pending;
     std::uint64_t generation{0};
@@ -217,7 +221,9 @@ RequestDispatcher::RequestDispatcher(
             "dispatcher requires context, "
             "sealed registry and reply sink"
         );
+    auto& traces = arena::logging::processTraceSource();
     m_state = std::make_shared<State>();
+    m_state->traces = &traces;
     m_state->admission = std::move(admission);
     m_state->context = std::move(context);
     m_state->registry = std::move(registry);
@@ -336,10 +342,12 @@ void RequestDispatcher::dispatch(
     const auto deadline = arena::runtime::OwnerClock::now() +
                           route->options.timeout;
     const std::weak_ptr<State> weak = m_state;
+    const auto trace = m_state->traces->next();
+    if (!trace)
+        return reject(arena::protocol::ERR_UNAVAILABLE);
     auto execution = std::make_shared<RequestExecution>(
         deadline,
-        "connection-" + std::to_string(request->connectionId) +
-            "-request-" + std::to_string(id),
+        std::string(trace->view()),
         [weak, post = channel.poster(), id, ticket](
             RequestExecution::OwnerAction action
         )

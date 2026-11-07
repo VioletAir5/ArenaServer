@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 
 namespace arena::logging
 {
@@ -256,6 +257,100 @@ std::expected<TraceId, EncodeError> makeTraceId(
     hexWord(value.m_text.data() + 40, request);
     value.m_request = request;
     return value;
+}
+std::expected<TraceId, EncodeError> readTraceId(std::string_view value
+) noexcept
+{
+    if (value.size() != 56 || !value.starts_with("trace-") ||
+        value[22] != '-' || value[39] != '-')
+        return std::unexpected(EncodeError::InvalidEvent);
+    std::array<std::uint64_t, 3> words{};
+    constexpr std::array<std::size_t, 3> offsets{6, 23, 40};
+    for (std::size_t i = 0; i < words.size(); ++i)
+        for (std::size_t digit = 0; digit < 16; ++digit)
+        {
+            const auto c = value[offsets[i] + digit];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                return std::unexpected(EncodeError::InvalidEvent);
+            words[i] = (words[i] << 4) |
+                       static_cast<std::uint64_t>(
+                           c <= '9' ? c - '0' : c - 'a' + 10
+                       );
+        }
+    return makeTraceId(words[0], words[1], words[2]);
+}
+TraceSource::TraceSource()
+{
+    std::array<unsigned char, 16> nonce{};
+    if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1)
+        throw std::runtime_error("logging root nonce unavailable");
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        m_high = (m_high << 8) | nonce[i];
+        m_low = (m_low << 8) | nonce[i + 8];
+    }
+    if (!m_high && !m_low)
+        throw std::runtime_error("logging root nonce unavailable");
+}
+TraceSource::TraceSource(std::uint64_t high, std::uint64_t low)
+    : m_high(high)
+    , m_low(low)
+{
+    if (!high && !low)
+        throw std::invalid_argument("invalid logging root nonce");
+}
+std::expected<TraceId, EncodeError> TraceSource::next() noexcept
+{
+    auto before = m_next.load(std::memory_order_relaxed);
+    while (before != std::numeric_limits<std::uint64_t>::max())
+        if (m_next.compare_exchange_weak(
+                before,
+                before + 1,
+                std::memory_order_relaxed
+            ))
+            return makeTraceId(m_high, m_low, before + 1);
+    auto failures = m_exhaustions.load(std::memory_order_relaxed);
+    while (failures != std::numeric_limits<std::uint64_t>::max() &&
+           !m_exhaustions.compare_exchange_weak(
+               failures,
+               failures + 1,
+               std::memory_order_relaxed
+           ))
+    {
+    }
+    return std::unexpected(EncodeError::TooLarge);
+}
+std::expected<TraceId, EncodeError> TraceSource::select(
+    std::string_view correlation, bool parentExpected
+) noexcept
+{
+    if (auto trace = readTraceId(correlation))
+        return trace;
+    if (correlation.empty() && !parentExpected)
+        return next();
+    auto before = m_discontinuities.load(std::memory_order_relaxed);
+    while (before != std::numeric_limits<std::uint64_t>::max() &&
+           !m_discontinuities.compare_exchange_weak(
+               before,
+               before + 1,
+               std::memory_order_relaxed
+           ))
+    {
+    }
+    return next();
+}
+std::uint64_t TraceSource::discontinuities() const noexcept
+{
+    return m_discontinuities.load(std::memory_order_relaxed);
+}
+std::uint64_t TraceSource::exhaustions() const noexcept
+{
+    return m_exhaustions.load(std::memory_order_relaxed);
+}
+TraceSource& processTraceSource()
+{
+    static TraceSource source;
+    return source;
 }
 std::string_view PlayerHash::view() const noexcept
 {

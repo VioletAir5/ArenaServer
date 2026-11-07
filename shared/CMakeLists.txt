@@ -90,3 +90,6 @@ target_link_libraries(arena_logging PUBLIC OpenSSL::Crypto Threads::Threads)
 target_compile_options(arena_logging PRIVATE
     -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+
+# RPC diagnostics use the concrete typed logger, never the sink transport.
+target_link_libraries(arena_shared PUBLIC arena_logging)
