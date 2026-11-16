@@ -56,6 +56,17 @@ struct Options
     std::optional<boost::asio::ip::tcp::endpoint> endpoint{};
 };
 
+/** @brief Enables a finite, sequential-only idle connection cache. */
+struct ClientConfig
+{
+    /// Zero preserves one connection per call; positive values cannot
+    /// exceed admission.
+    std::size_t maxIdleConnections{0};
+    /// An idle connection expires without extending any call
+    /// deadline.
+    std::chrono::milliseconds idleTimeout{100};
+};
+
 /** @brief Cancels an accepted call without retaining its connection.
  */
 class Call
@@ -73,13 +84,16 @@ private:
     std::weak_ptr<detail::Operation> m_operation;
 };
 
-/** @brief Exchanges one bounded protobuf request per loopback
- * connection.
+/** @brief Exchanges bounded protobuf requests over loopback
+ * connections.
  *
  * call(), stop() and inflight() are thread-safe. Only accepted calls
  * invoke completion, exactly once on a shared strand. Rejections
  * return synchronously without posting callbacks, so overload cannot
  * create a hidden callback queue. There are no automatic retries.
+ * The optional finite cache reuses a socket sequentially only after a
+ * complete validated response explicitly acknowledges reuse. Idle and
+ * closing owners remain bounded; no checkout waits for another call.
  * Transport loss after write admission returns OUTCOME_UNKNOWN, never
  * retryable. Deadline/cancellation also never imply that a remote
  * mutation rolled back; resolve it using the same idempotency key.
@@ -94,18 +108,36 @@ class Client final
 public:
     static constexpr std::size_t maxFrame = 256 * 1024;
     using Completion = std::function<void(arena::rpc::Response)>;
+    using Config = ClientConfig;
+    struct Stats
+    {
+        std::size_t inflight{0};
+        /// Includes completed operations whose cancellation handlers
+        /// have not retired.
+        std::size_t physicalCalls{0};
+        std::size_t idleConnections{0};
+        /// Includes closing socket owners until their final callback
+        /// releases them.
+        std::size_t physicalConnections{0};
+        std::size_t pendingIdleHandlers{0};
+        std::uint64_t opened{0}, reused{0};
+        bool stopping{false}, stopped{false};
+    };
 
     /** @brief Binds one exact loopback endpoint and finite admission
      * limit. Enabled diagnostics initializes its nonce before
      * admission.
      * @param[in] diagnostics Optional shared logger, no sink I/O
      * here.
+     * @param[in] config Optional globally bounded sequential idle
+     * cache.
      */
     Client(
         boost::asio::any_io_executor,
         boost::asio::ip::tcp::endpoint,
         std::size_t maxInflight = 128,
-        std::shared_ptr<logging::StructuredLog> diagnostics = {}
+        std::shared_ptr<logging::StructuredLog> diagnostics = {},
+        Config config = {}
     );
     ~Client() noexcept;
     Client(const Client&) = delete;
@@ -134,6 +166,9 @@ public:
     /** @brief Counts admitted calls before their completion is
      * dispatched. */
     std::size_t inflight() const;
+    /** @brief Observes logical and physical shutdown without pumping
+     * the executor. */
+    Stats stats() const;
 
 private:
     /// Registry owns operations; each operation only weakly

@@ -40,7 +40,9 @@ enum class Mode
     WrongId,
     WrongCorrelation,
     UnknownStatus,
-    RemoteError
+    RemoteError,
+    AckThenClose,
+    AckExtra
 };
 
 struct Peer : std::enable_shared_from_this<Peer>
@@ -115,6 +117,9 @@ struct Peer : std::enable_shared_from_this<Peer>
             response.set_request_id(request.request_id());
             response.set_correlation_id(request.correlation_id());
             response.set_payload(request.payload());
+            response.set_keep_alive(
+                mode == Mode::AckThenClose || mode == Mode::AckExtra
+            );
             if (mode == Mode::WrongId)
                 response.set_request_id(request.request_id() + 1);
             if (mode == Mode::WrongCorrelation)
@@ -145,6 +150,8 @@ struct Peer : std::enable_shared_from_this<Peer>
                 output.resize(2);
             else
                 output += body;
+            if (mode == Mode::AckExtra)
+                output.push_back('x');
             if (mode == Mode::Fragmented)
                 writeFragment();
             else
@@ -177,10 +184,8 @@ struct Peer : std::enable_shared_from_this<Peer>
             boost::asio::async_write(
                 socket,
                 boost::asio::buffer(output.data() + offset, size),
-                [self = shared_from_this()](
-                    auto error,
-                    std::size_t size
-                )
+                [self = shared_from_this(
+                 )](auto error, std::size_t size)
                 {
                     if (!error)
                     {
@@ -259,14 +264,20 @@ protected:
     std::shared_ptr<Peer> peer;
     std::unique_ptr<Client> client;
 
-    void open(Mode mode = Mode::Echo, std::size_t limit = 128)
+    void open(
+        Mode mode = Mode::Echo,
+        std::size_t limit = 128,
+        Client::Config configured = {}
+    )
     {
         peer = std::make_shared<Peer>(context, mode);
         peer->accept();
         client = std::make_unique<Client>(
             context.get_executor(),
             peer->endpoint(),
-            limit
+            limit,
+            nullptr,
+            configured
         );
     }
     void pump(std::chrono::milliseconds duration = 15ms)
@@ -917,22 +928,17 @@ TEST_F(
     ASSERT_EQ(peer->requests.size(), 2);
     ASSERT_EQ(other->requests.size(), 1);
     EXPECT_EQ(other->requests.front().payload(), "second-B");
-    EXPECT_TRUE(
-        std::any_of(
-            peer->requests.begin(),
-            peer->requests.end(),
-            [](const auto& value)
-            { return value.payload() == "first-A"; }
-        )
-    );
-    EXPECT_TRUE(
-        std::any_of(
-            peer->requests.begin(),
-            peer->requests.end(),
-            [](const auto& value)
-            { return value.payload() == "default-A"; }
-        )
-    );
+    EXPECT_TRUE(std::any_of(
+        peer->requests.begin(),
+        peer->requests.end(),
+        [](const auto& value) { return value.payload() == "first-A"; }
+    ));
+    EXPECT_TRUE(std::any_of(
+        peer->requests.begin(),
+        peer->requests.end(),
+        [](const auto& value)
+        { return value.payload() == "default-A"; }
+    ));
     EXPECT_EQ(client->inflight(), 0);
 }
 
@@ -967,6 +973,103 @@ TEST_F(RpcClientTest, InvalidRouteOverridesRejectBeforeOpeningSocket)
     EXPECT_EQ(callbacks, 0);
     EXPECT_EQ(client->inflight(), 0);
     EXPECT_TRUE(peer->requests.empty());
+}
+
+TEST_F(
+    RpcClientTest,
+    ReuseRequiresExplicitAckAndRetiresEofOrUnexpectedIdleBytes
+)
+{
+    for (const auto mode :
+         {Mode::Echo, Mode::AckThenClose, Mode::AckExtra})
+    {
+        open(mode, 2, Client::Config{1, 100ms});
+        for (int index = 0; index != 2; ++index)
+        {
+            int callbacks = 0;
+            auto accepted = client->call(
+                request(),
+                {},
+                [&](auto reply)
+                {
+                    ++callbacks;
+                    EXPECT_EQ(reply.status(), arena::rpc::OK);
+                }
+            );
+            ASSERT_TRUE(accepted);
+            ASSERT_TRUE(until(
+                [&] {
+                    return callbacks == 1 &&
+                           client->stats().physicalConnections == 0;
+                }
+            ));
+            accepted->cancel();
+            pump(1ms);
+            EXPECT_EQ(callbacks, 1);
+        }
+        EXPECT_EQ(client->stats().opened, 2);
+        EXPECT_EQ(client->stats().reused, 0);
+        EXPECT_EQ(peer->requests.size(), 2);
+        client->stop();
+        ASSERT_TRUE(until([&] { return client->stats().stopped; }));
+        client.reset();
+        peer->stop();
+        peer.reset();
+        pump(1ms);
+    }
+}
+
+TEST_F(
+    RpcClientTest,
+    ReuseConfigHasFiniteOptInBoundsAndPreservesLegacyDefaults
+)
+{
+    open();
+    const auto target = peer->endpoint();
+    for (const auto configured :
+         {Client::Config{3, 10ms},
+          Client::Config{1, 0ms},
+          Client::Config{1, 1001ms}})
+        EXPECT_THROW(
+            (Client(
+                context.get_executor(),
+                target,
+                2,
+                nullptr,
+                configured
+            )),
+            std::invalid_argument
+        );
+    EXPECT_NO_THROW((Client(
+        context.get_executor(),
+        target,
+        2,
+        nullptr,
+        Client::Config{0, 0ms}
+    )));
+    EXPECT_NO_THROW((Client(
+        context.get_executor(),
+        target,
+        2,
+        nullptr,
+        Client::Config{2, 1000ms}
+    )));
+}
+
+TEST_F(
+    RpcClientTest,
+    StopObservationWaitsForOwnerEvenWithoutAcceptedCalls
+)
+{
+    open(Mode::Echo, 2, Client::Config{1, 100ms});
+    client->stop();
+    EXPECT_TRUE(client->stats().stopping);
+    EXPECT_FALSE(client->stats().stopped);
+    pump(1ms);
+    EXPECT_TRUE(client->stats().stopped);
+    EXPECT_EQ(client->stats().physicalCalls, 0);
+    EXPECT_EQ(client->stats().physicalConnections, 0);
+    EXPECT_EQ(client->stats().pendingIdleHandlers, 0);
 }
 
 } // namespace

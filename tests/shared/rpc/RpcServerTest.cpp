@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -104,8 +105,7 @@ Server::Handlers echo(std::atomic<int>* calls = nullptr)
              complete(result);
              complete(result);
              return {};
-         }}
-    };
+         }}};
 }
 
 struct RunningServer
@@ -116,13 +116,11 @@ struct RunningServer
         int threads = 1
     )
         : work(boost::asio::make_work_guard(io))
-        , server(
-              std::make_unique<Server>(
-                  io.get_executor(),
-                  std::move(configured),
-                  std::move(handlers)
-              )
-          )
+        , server(std::make_unique<Server>(
+              io.get_executor(),
+              std::move(configured),
+              std::move(handlers)
+          ))
     {
         for (int index = 0; index < threads; ++index)
             workers.emplace_back([this] { io.run(); });
@@ -134,8 +132,8 @@ struct RunningServer
         if (server)
         {
             server->stop();
-            EXPECT_TRUE(until([&]
-                              { return server->stats().stopped; }));
+            EXPECT_TRUE(until([&] { return server->stats().stopped; })
+            );
             server.reset();
         }
         work.reset();
@@ -168,8 +166,7 @@ struct RawPeer
             socket.set_option(
                 boost::asio::socket_base::receive_buffer_size(1024)
             );
-        socket.connect(
-            {boost::asio::ip::address_v4::loopback(), port}
+        socket.connect({boost::asio::ip::address_v4::loopback(), port}
         );
     }
     void send(const arena::rpc::Request& value, bool fragment = false)
@@ -346,9 +343,8 @@ TEST(
     std::atomic<int> calls{0};
     auto handlers = echo(&calls);
     handlers["auth.context"] =
-        [](auto input,
-           Context context,
-           auto complete) -> Server::Cancellation
+        [](auto input, Context context, auto complete
+        ) -> Server::Cancellation
     {
         EXPECT_TRUE(input.service_token().empty());
         EXPECT_EQ(
@@ -536,21 +532,19 @@ TEST(
 {
     std::atomic<int> cancellations{0};
     auto routes = echo();
-    routes["auth.immediate"] =
-        [&](auto, auto, auto complete) -> Server::Cancellation
+    routes["auth.immediate"] = [&](auto, auto, auto complete
+                               ) -> Server::Cancellation
     {
         complete(response());
         return [&] { ++cancellations; };
     };
-    routes["auth.throw"] =
-        [](auto, auto, auto) -> Server::Cancellation
-    {
-        throw std::runtime_error(
-            "private diagnostic must not escape"
+    routes["auth.throw"] = [](auto, auto, auto
+                           ) -> Server::Cancellation {
+        throw std::runtime_error("private diagnostic must not escape"
         );
     };
-    routes["auth.cancel"] =
-        [&](auto, auto, auto complete) -> Server::Cancellation
+    routes["auth.cancel"] = [&](auto, auto, auto complete
+                            ) -> Server::Cancellation
     {
         return [&, complete]
         {
@@ -621,8 +615,8 @@ TEST(RpcServerTest, DisconnectAndRepeatedStopWaitForActualCleanup)
         pending(response());
         pending(response());
     }
-    ASSERT_TRUE(until([&]
-                      { return server.server->stats().stopped; }));
+    ASSERT_TRUE(until([&] { return server.server->stats().stopped; })
+    );
     EXPECT_EQ(cancellations, 1);
     EXPECT_EQ(server.server->stats().completed, 1);
 }
@@ -667,8 +661,8 @@ TEST(RpcServerTest, StopGraceAllowsAdmittedResponseAndClosesIdlePeers)
     const auto output = peer.receive();
     ASSERT_TRUE(output);
     EXPECT_EQ(output->status(), arena::rpc::OK);
-    ASSERT_TRUE(until([&]
-                      { return server.server->stats().stopped; }));
+    ASSERT_TRUE(until([&] { return server.server->stats().stopped; })
+    );
     EXPECT_EQ(cancellations, 0);
 }
 
@@ -1013,5 +1007,801 @@ TEST(
     EXPECT_EQ(transportFailures, 0);
     EXPECT_EQ(client.inflight(), 0);
 }
+arena::rpc::Response exchange(
+    Client& client, arena::rpc::Request input, Options options = {}
+)
+{
+    auto promise = std::make_shared<
+        std::promise<arena::rpc::Response>>();
+    auto future = promise->get_future();
+    const auto accepted = client.call(
+        std::move(input),
+        options,
+        [promise](auto output)
+        { promise->set_value(std::move(output)); }
+    );
+    if (!accepted)
+    {
+        ADD_FAILURE() << "reuse call rejected: " << accepted.error();
+        return response(accepted.error());
+    }
+    if (future.wait_for(2s) != std::future_status::ready)
+    {
+        accepted->cancel();
+        ADD_FAILURE() << "reuse call did not finish";
+        return response(arena::rpc::INTERNAL);
+    }
+    return future.get();
+}
+
+TEST(
+    RpcServerTest,
+    ThousandSequentialOptInCallsUseOneSocketAndFreshContexts
+)
+{
+    const auto baseline = descriptors();
+    {
+        auto configured = config();
+        configured.allowConnectionReuse = true;
+        configured.readTimeout = 1000ms;
+        std::atomic<int> calls{0};
+        RunningServer server(
+            configured,
+            {{"auth.echo",
+              [&](auto input, auto context, auto complete
+              ) -> Server::Cancellation
+              {
+                  EXPECT_EQ(
+                      context.correlationId,
+                      input.correlation_id()
+                  );
+                  EXPECT_EQ(
+                      context.servicePath,
+                      (std::vector<std::string>{"lobby", "auth"})
+                  );
+                  EXPECT_GT(context.deadline, Clock::now());
+                  ++calls;
+                  auto output = response();
+                  output.set_payload(input.payload());
+                  complete(output);
+                  complete(response(arena::rpc::INTERNAL));
+                  return {};
+              }}},
+            3
+        );
+        Client client(
+            server.io.get_executor(),
+            {boost::asio::ip::address_v4::loopback(), server.port()},
+            8,
+            nullptr,
+            Client::Config{1, 500ms}
+        );
+        for (int index = 0; index != 1000; ++index)
+        {
+            auto input = request();
+            input.set_payload(std::to_string(index));
+            input.set_correlation_id(
+                "reuse-" + std::to_string(index)
+            );
+            const auto output = exchange(client, std::move(input));
+            ASSERT_EQ(output.status(), arena::rpc::OK);
+            ASSERT_EQ(output.payload(), std::to_string(index));
+            ASSERT_EQ(
+                output.correlation_id(),
+                "reuse-" + std::to_string(index)
+            );
+            ASSERT_TRUE(output.keep_alive());
+        }
+        EXPECT_EQ(calls.load(), 1000);
+        EXPECT_EQ(server.server->stats().accepted, 1000);
+        EXPECT_EQ(server.server->stats().completed, 1000);
+        EXPECT_EQ(client.stats().opened, 1);
+        EXPECT_EQ(client.stats().reused, 999);
+        EXPECT_EQ(client.stats().idleConnections, 1);
+        EXPECT_EQ(server.server->stats().peers, 1);
+        client.stop();
+        server.server->stop();
+        ASSERT_TRUE(until(
+            [&] {
+                return client.stats().stopped &&
+                       server.server->stats().stopped;
+            }
+        ));
+        EXPECT_EQ(client.stats().physicalCalls, 0);
+        EXPECT_EQ(client.stats().physicalConnections, 0);
+        EXPECT_EQ(client.stats().pendingIdleHandlers, 0);
+        EXPECT_EQ(server.server->stats().pendingHandlers, 0);
+        EXPECT_EQ(server.server->stats().physicalPeers, 0);
+        EXPECT_EQ(server.server->stats().physicalJobs, 0);
+    }
+    EXPECT_EQ(descriptors(), baseline);
+}
+
+TEST(
+    RpcServerTest,
+    EitherDefaultOptOutKeepsUnaryCloseEvenForHandlerSuppliedAck
+)
+{
+    for (const bool serverOptIn : {false, true})
+    {
+        auto configured = config();
+        configured.allowConnectionReuse = serverOptIn;
+        RunningServer server(
+            configured,
+            {{"auth.echo",
+              [](auto, auto, auto complete) -> Server::Cancellation
+              {
+                  auto output = response();
+                  output.set_keep_alive(true);
+                  complete(std::move(output));
+                  return {};
+              }}}
+        );
+        Client client(
+            server.io.get_executor(),
+            {boost::asio::ip::address_v4::loopback(), server.port()},
+            4,
+            nullptr,
+            Client::Config{serverOptIn ? 0u : 1u, 100ms}
+        );
+        for (int index = 0; index != 3; ++index)
+        {
+            const auto output = exchange(client, request());
+            EXPECT_EQ(output.status(), arena::rpc::OK);
+            EXPECT_FALSE(output.keep_alive());
+        }
+        EXPECT_EQ(client.stats().opened, 3);
+        EXPECT_EQ(client.stats().reused, 0);
+        EXPECT_EQ(client.stats().idleConnections, 0);
+        client.stop();
+        ASSERT_TRUE(until([&] { return client.stats().stopped; }));
+    }
+}
+
+TEST(
+    RpcServerTest,
+    SequentialCyclesRevalidateAuthenticationMetadataAndDeadline
+)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    std::atomic<int> calls{0};
+    RunningServer server(configured, echo(&calls));
+    const std::vector<std::pair<
+        std::function<void(arena::rpc::Request&)>,
+        arena::rpc::Status>>
+        invalid{
+            {[](auto& input)
+             { input.set_service_token(std::string(32, 'x')); },
+             arena::rpc::UNAUTHENTICATED},
+            {[](auto& input) { input.set_target_service("room"); },
+             arena::rpc::INVALID_ARGUMENT},
+            {[](auto& input) { input.set_protocol_version(99); },
+             arena::rpc::INCOMPATIBLE_VERSION},
+            {[](auto& input) { input.add_service_path("auth"); },
+             arena::rpc::CALL_CYCLE},
+            {[](auto& input) { input.set_deadline_unix_ms(1); },
+             arena::rpc::DEADLINE_EXCEEDED}};
+    for (const auto& [mutate, status] : invalid)
+    {
+        RawPeer peer(server.port());
+        auto input = request();
+        input.set_keep_alive(true);
+        peer.send(input);
+        auto first = peer.receive();
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(first->keep_alive());
+        input = request();
+        input.set_request_id(72);
+        input.set_correlation_id("fresh-second-cycle");
+        input.set_keep_alive(true);
+        mutate(input);
+        peer.send(input);
+        const auto second = peer.receive();
+        ASSERT_TRUE(second);
+        EXPECT_EQ(second->request_id(), 72);
+        EXPECT_EQ(second->correlation_id(), "fresh-second-cycle");
+        EXPECT_EQ(second->status(), status);
+        EXPECT_FALSE(second->keep_alive());
+        EXPECT_TRUE(peer.eof());
+    }
+    EXPECT_EQ(calls.load(), 5);
+    EXPECT_EQ(server.server->stats().accepted, 5);
+}
+
+TEST(RpcServerTest, IdleCacheIsGlobalAcrossExactRoutesAndExpires)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    RunningServer first(configured, echo());
+    RunningServer second(configured, echo());
+    Client client(
+        first.io.get_executor(),
+        {boost::asio::ip::address_v4::loopback(), first.port()},
+        4,
+        nullptr,
+        Client::Config{1, 200ms}
+    );
+    ASSERT_EQ(exchange(client, request()).status(), arena::rpc::OK);
+    Options other;
+    other.endpoint = Tcp::endpoint(
+        boost::asio::ip::address_v4::loopback(),
+        second.port()
+    );
+    ASSERT_EQ(
+        exchange(client, request(), other).status(),
+        arena::rpc::OK
+    );
+    ASSERT_TRUE(until([&] { return first.server->stats().peers == 0; }
+    ));
+    EXPECT_EQ(client.stats().idleConnections, 1);
+    EXPECT_LE(client.stats().physicalConnections, 5);
+    ASSERT_EQ(exchange(client, request()).status(), arena::rpc::OK);
+    EXPECT_EQ(client.stats().opened, 3);
+    EXPECT_EQ(client.stats().reused, 0);
+    ASSERT_TRUE(
+        until([&] { return client.stats().physicalConnections == 0; })
+    );
+    EXPECT_EQ(client.stats().idleConnections, 0);
+    EXPECT_EQ(client.stats().pendingIdleHandlers, 0);
+    client.stop();
+    ASSERT_TRUE(until([&] { return client.stats().stopped; }));
+}
+
+TEST(
+    RpcServerTest,
+    IdlePeersConsumeServerCapacityWithoutHiddenCheckoutQueueOrRetry
+)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    configured.maxPeers = 1;
+    configured.readTimeout = 1000ms;
+    std::atomic<int> calls{0};
+    RunningServer server(configured, echo(&calls));
+    const Tcp::endpoint target(
+        boost::asio::ip::address_v4::loopback(),
+        server.port()
+    );
+    Client first(
+        server.io.get_executor(),
+        target,
+        2,
+        nullptr,
+        Client::Config{1, 500ms}
+    );
+    Client second(
+        server.io.get_executor(),
+        target,
+        2,
+        nullptr,
+        Client::Config{1, 500ms}
+    );
+    ASSERT_EQ(exchange(first, request()).status(), arena::rpc::OK);
+    const auto rejected = exchange(second, request());
+    EXPECT_NE(rejected.status(), arena::rpc::OK);
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(second.stats().opened, 1);
+    EXPECT_EQ(second.stats().reused, 0);
+    EXPECT_EQ(second.inflight(), 0);
+    EXPECT_LE(server.server->stats().physicalPeers, 1);
+    EXPECT_GE(server.server->stats().rejected, 1);
+    first.stop();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return first.stats().stopped &&
+                   server.server->stats().physicalPeers == 0;
+        }
+    ));
+    // Only a new caller admission may try again after capacity is
+    // available.
+    ASSERT_EQ(exchange(second, request()).status(), arena::rpc::OK);
+    EXPECT_EQ(calls.load(), 2);
+    EXPECT_EQ(second.stats().opened, 2);
+    second.stop();
+    ASSERT_TRUE(until([&] { return second.stats().stopped; }));
+}
+
+TEST(
+    RpcServerTest,
+    OldCancellationCannotTouchNewCycleAndStopWaitsForRealHeldJob
+)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    std::mutex mutex;
+    Server::Completion held;
+    std::atomic<int> cancellations{0};
+    RunningServer server(
+        configured,
+        {{"auth.echo",
+          [&](auto input, auto, auto complete) -> Server::Cancellation
+          {
+              if (input.payload() == "held")
+              {
+                  std::lock_guard lock(mutex);
+                  held = std::move(complete);
+                  return [&] { ++cancellations; };
+              }
+              complete(response());
+              return {};
+          }}}
+    );
+    server.release = [&]
+    {
+        std::lock_guard lock(mutex);
+        if (held)
+        {
+            auto complete = std::move(held);
+            complete(response());
+        }
+    };
+    Client client(
+        server.io.get_executor(),
+        {boost::asio::ip::address_v4::loopback(), server.port()},
+        4,
+        nullptr,
+        Client::Config{1, 500ms}
+    );
+    std::promise<void> warm;
+    auto warmDone = warm.get_future();
+    auto old = client.call(
+        request(),
+        {},
+        [&](auto output)
+        {
+            EXPECT_EQ(output.status(), arena::rpc::OK);
+            warm.set_value();
+        }
+    );
+    ASSERT_TRUE(old);
+    ASSERT_EQ(warmDone.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(until([&]
+                      { return client.stats().physicalCalls == 0; }));
+    auto input = request();
+    input.set_payload("held");
+    std::atomic<int> replies{0};
+    auto current = client.call(
+        std::move(input),
+        {},
+        [&](auto output)
+        {
+            EXPECT_EQ(output.status(), arena::rpc::CANCELLED);
+            ++replies;
+        }
+    );
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(
+        until([&] { return server.server->stats().active == 1; })
+    );
+    old->cancel();
+    EXPECT_EQ(replies.load(), 0);
+    EXPECT_EQ(client.stats().opened, 1);
+    EXPECT_EQ(client.stats().reused, 1);
+    client.stop();
+    server.server->stop();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return replies.load() == 1 && cancellations.load() == 1 &&
+                   client.stats().stopped;
+        }
+    ));
+    EXPECT_EQ(server.server->stats().active, 1);
+    EXPECT_FALSE(server.server->stats().stopped);
+    server.release();
+    ASSERT_TRUE(until([&] { return server.server->stats().stopped; })
+    );
+    EXPECT_EQ(server.server->stats().completed, 2);
+    EXPECT_EQ(server.server->stats().pendingHandlers, 0);
+    EXPECT_EQ(server.server->stats().physicalPeers, 0);
+}
+
+TEST(
+    RpcServerTest, EarlyPipelinedBytesPoisonReuseBeforeAcknowledgement
+)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    std::mutex mutex;
+    Server::Completion held;
+    std::atomic<int> cancellations{0};
+    RunningServer server(
+        configured,
+        {{"auth.echo",
+          [&](auto, auto, auto complete) -> Server::Cancellation
+          {
+              std::lock_guard lock(mutex);
+              held = std::move(complete);
+              return [&] { ++cancellations; };
+          }}}
+    );
+    server.release = [&]
+    {
+        std::lock_guard lock(mutex);
+        if (held)
+        {
+            auto complete = std::move(held);
+            complete(response());
+        }
+    };
+    RawPeer peer(server.port());
+    auto input = request();
+    input.set_keep_alive(true);
+    peer.send(input);
+    ASSERT_TRUE(
+        until([&] { return server.server->stats().active == 1; })
+    );
+    const char byte = 'x';
+    boost::asio::write(peer.socket, boost::asio::buffer(&byte, 1));
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return cancellations.load() == 1 &&
+                   server.server->stats().peers == 0;
+        }
+    ));
+    EXPECT_TRUE(peer.eof());
+    EXPECT_EQ(server.server->stats().active, 1);
+    server.release();
+    ASSERT_TRUE(
+        until([&] { return server.server->stats().active == 0; })
+    );
+    EXPECT_EQ(server.server->stats().accepted, 1);
+    EXPECT_EQ(server.server->stats().completed, 1);
+}
+
+TEST(
+    RpcServerTest,
+    ConcurrentCallsHaveExclusiveSocketsAndNoAcquisitionQueue
+)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    configured.maxActive = 2;
+    configured.maxPeers = 2;
+    std::mutex mutex;
+    std::vector<Server::Completion> held;
+    RunningServer server(
+        configured,
+        {{"auth.echo",
+          [&](auto, auto, auto complete) -> Server::Cancellation
+          {
+              std::lock_guard lock(mutex);
+              held.push_back(std::move(complete));
+              return {};
+          }}}
+    );
+    server.release = [&]
+    {
+        std::lock_guard lock(mutex);
+        for (auto& complete : held)
+            if (complete)
+            {
+                auto release = std::move(complete);
+                release(response());
+            }
+    };
+    Client client(
+        server.io.get_executor(),
+        {boost::asio::ip::address_v4::loopback(), server.port()},
+        2,
+        nullptr,
+        Client::Config{2, 500ms}
+    );
+    std::atomic<int> callbacks{0};
+    auto first = client.call(
+        request(),
+        {},
+        [&](auto output)
+        {
+            EXPECT_EQ(output.status(), arena::rpc::OK);
+            ++callbacks;
+        }
+    );
+    auto second = client.call(
+        request(),
+        {},
+        [&](auto output)
+        {
+            EXPECT_EQ(output.status(), arena::rpc::OK);
+            ++callbacks;
+        }
+    );
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(
+        until([&] { return server.server->stats().active == 2; })
+    );
+    auto rejected = client.call(
+        request(),
+        {},
+        [&](auto) { ADD_FAILURE() << "rejection queued a callback"; }
+    );
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(client.stats().opened, 2);
+    EXPECT_EQ(client.stats().reused, 0);
+    EXPECT_EQ(server.server->stats().peers, 2);
+    EXPECT_EQ(callbacks.load(), 0);
+    server.release();
+    ASSERT_TRUE(until(
+        [&] {
+            return callbacks.load() == 2 &&
+                   client.stats().physicalCalls == 0;
+        }
+    ));
+    EXPECT_EQ(client.stats().idleConnections, 2);
+    EXPECT_EQ(client.stats().physicalConnections, 2);
+    EXPECT_EQ(server.server->stats().accepted, 2);
+    client.stop();
+    server.server->stop();
+    ASSERT_TRUE(until(
+        [&] {
+            return client.stats().stopped &&
+                   server.server->stats().stopped;
+        }
+    ));
+}
+
+TEST(
+    RpcServerTest,
+    ReusedCallCancellationAndDeadlineCloseWithoutRetryAndRetainActualLoan
+)
+{
+    for (const bool cancel : {true, false})
+    {
+        auto configured = config();
+        configured.allowConnectionReuse = true;
+        std::mutex mutex;
+        Server::Completion held;
+        std::atomic<int> cancellations{0};
+        RunningServer server(
+            configured,
+            {{"auth.echo",
+              [&](auto input, auto, auto complete
+              ) -> Server::Cancellation
+              {
+                  if (input.payload() == "held")
+                  {
+                      std::lock_guard lock(mutex);
+                      held = std::move(complete);
+                      return [&] { ++cancellations; };
+                  }
+                  complete(response());
+                  return {};
+              }}}
+        );
+        server.release = [&]
+        {
+            std::lock_guard lock(mutex);
+            if (held)
+            {
+                auto release = std::move(held);
+                release(response());
+            }
+        };
+        Client client(
+            server.io.get_executor(),
+            {boost::asio::ip::address_v4::loopback(), server.port()},
+            2,
+            nullptr,
+            Client::Config{1, 500ms}
+        );
+        ASSERT_EQ(
+            exchange(client, request()).status(),
+            arena::rpc::OK
+        );
+        ASSERT_TRUE(
+            until([&] { return client.stats().physicalCalls == 0; })
+        );
+        auto input = request();
+        input.set_payload("held");
+        Options options;
+        options.timeout = cancel ? 1000ms : 60ms;
+        std::atomic<int> callbacks{0};
+        auto accepted = client.call(
+            std::move(input),
+            options,
+            [&](auto output)
+            {
+                EXPECT_EQ(
+                    output.status(),
+                    cancel ? arena::rpc::CANCELLED
+                           : arena::rpc::DEADLINE_EXCEEDED
+                );
+                EXPECT_FALSE(output.retryable());
+                EXPECT_FALSE(output.keep_alive());
+                ++callbacks;
+            }
+        );
+        ASSERT_TRUE(accepted);
+        ASSERT_TRUE(
+            until([&] { return server.server->stats().active == 1; })
+        );
+        if (cancel)
+            accepted->cancel();
+        ASSERT_TRUE(until(
+            [&]
+            {
+                return callbacks.load() == 1 &&
+                       cancellations.load() == 1 &&
+                       client.stats().physicalCalls == 0 &&
+                       client.stats().physicalConnections == 0;
+            }
+        ));
+        EXPECT_EQ(client.stats().opened, 1);
+        EXPECT_EQ(client.stats().reused, 1);
+        EXPECT_EQ(server.server->stats().accepted, 2);
+        EXPECT_EQ(server.server->stats().active, 1);
+        EXPECT_EQ(server.server->stats().completed, 1);
+        server.release();
+        ASSERT_TRUE(
+            until([&] { return server.server->stats().active == 0; })
+        );
+        ASSERT_EQ(
+            exchange(client, request()).status(),
+            arena::rpc::OK
+        );
+        EXPECT_EQ(client.stats().opened, 2);
+        EXPECT_EQ(server.server->stats().accepted, 3);
+        client.stop();
+        server.server->stop();
+        ASSERT_TRUE(until(
+            [&] {
+                return client.stats().stopped &&
+                       server.server->stats().stopped;
+            }
+        ));
+        EXPECT_EQ(callbacks.load(), 1);
+    }
+}
+
+TEST(
+    RpcServerTest,
+    IgnoredMetadataAndReservedSlackDoNotEnterBoundedCompletionStorage
+)
+{
+    for (const bool reuse : {false, true})
+    {
+        auto configured = config();
+        configured.maxFrame = 128;
+        configured.allowConnectionReuse = reuse;
+        RunningServer server(
+            configured,
+            {{"auth.echo",
+              [](auto input, auto, auto complete
+              ) -> Server::Cancellation
+              {
+                  auto output = response();
+                  output.set_request_id(
+                      std::numeric_limits<std::uint64_t>::max()
+                  );
+                  output.set_protocol_version(99);
+                  output.set_keep_alive(true);
+                  output.set_correlation_id(
+                      std::string(Client::maxFrame + 1, 'm')
+                  );
+                  output.mutable_payload()->reserve(4 * 1024 * 1024);
+                  output.set_payload(
+                      input.payload() == "oversized"
+                          ? std::string(129, 'x')
+                      : input.payload() == "final-bound"
+                          ? std::string(118, 'f')
+                          : "kept"
+                  );
+                  complete(std::move(output));
+                  return {};
+              }}}
+        );
+        Client client(
+            server.io.get_executor(),
+            {boost::asio::ip::address_v4::loopback(), server.port()},
+            4,
+            nullptr,
+            Client::Config{reuse ? 1u : 0u, 500ms}
+        );
+        for (int index = 0; index != 2; ++index)
+        {
+            auto output = exchange(client, request());
+            ASSERT_EQ(output.status(), arena::rpc::OK);
+            EXPECT_EQ(output.payload(), "kept");
+            EXPECT_EQ(output.correlation_id(), "server-contract");
+            EXPECT_EQ(output.protocol_version(), protocolVersion);
+            EXPECT_NE(
+                output.request_id(),
+                std::numeric_limits<std::uint64_t>::max()
+            );
+            EXPECT_EQ(output.keep_alive(), reuse);
+        }
+        EXPECT_EQ(client.stats().opened, reuse ? 1 : 2);
+        EXPECT_EQ(client.stats().reused, reuse ? 1 : 0);
+        auto input = request();
+        for (const auto kind : {"oversized", "final-bound"})
+        {
+            input = request();
+            input.set_payload(kind);
+            const auto oversized = exchange(client, std::move(input));
+            EXPECT_EQ(oversized.status(), arena::rpc::INTERNAL);
+            EXPECT_TRUE(oversized.payload().empty());
+            EXPECT_FALSE(oversized.keep_alive());
+        }
+        client.stop();
+        server.server->stop();
+        ASSERT_TRUE(until(
+            [&] {
+                return client.stats().stopped &&
+                       server.server->stats().stopped;
+            }
+        ));
+        EXPECT_EQ(server.server->stats().physicalJobs, 0);
+    }
+}
+
+TEST(
+    RpcServerTest,
+    PhysicalJobCreditOutlivesDeadlineHandlerAndCancellationCapture
+)
+{
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    configured.maxActive = 1;
+    Server* owner = nullptr;
+    std::atomic<int> released{0};
+    RunningServer server(
+        configured,
+        {{"auth.echo",
+          [&](auto, auto, auto complete) -> Server::Cancellation
+          {
+              auto tail = std::shared_ptr<int>(
+                  new int(0),
+                  [&](int* value)
+                  {
+                      EXPECT_EQ(owner->stats().physicalJobs, 1);
+                      EXPECT_EQ(owner->stats().active, 0);
+                      if (owner->stats().stopping)
+                          EXPECT_FALSE(owner->stats().stopped);
+                      delete value;
+                      ++released;
+                  }
+              );
+              complete(response());
+              return [tail] {};
+          }}}
+    );
+    owner = server.server.get();
+    Client client(
+        server.io.get_executor(),
+        {boost::asio::ip::address_v4::loopback(), server.port()},
+        4,
+        nullptr,
+        Client::Config{1, 500ms}
+    );
+    for (int index = 1; index <= 2; ++index)
+    {
+        ASSERT_EQ(
+            exchange(client, request()).status(),
+            arena::rpc::OK
+        );
+        ASSERT_TRUE(until(
+            [&]
+            {
+                return released.load() == index &&
+                       owner->stats().physicalJobs == 0;
+            }
+        ));
+    }
+    EXPECT_EQ(client.stats().opened, 1);
+    EXPECT_EQ(client.stats().reused, 1);
+    client.stop();
+    owner->stop();
+    ASSERT_TRUE(until(
+        [&]
+        { return client.stats().stopped && owner->stats().stopped; }
+    ));
+    EXPECT_EQ(owner->stats().physicalJobs, 0);
+}
+
 } // namespace
 } // namespace arena::internal_rpc

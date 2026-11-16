@@ -116,17 +116,27 @@ using Clock = std::chrono::steady_clock;
 using Strand = boost::asio::strand<boost::asio::any_io_executor>;
 using Tcp = boost::asio::ip::tcp;
 
+struct ClientConnection;
+struct ClientCounters
+{
+    std::atomic<std::size_t> calls{0}, connections{0}, idle{0},
+        idleHandlers{0};
+    std::atomic<std::uint64_t> opened{0}, reused{0};
+};
+
 struct ClientState
 {
     ClientState(
         boost::asio::any_io_executor executor,
         Tcp::endpoint target,
         std::size_t limit,
-        std::shared_ptr<logging::StructuredLog> diagnostics
+        std::shared_ptr<logging::StructuredLog> diagnostics,
+        Client::Config config
     )
         : executor(boost::asio::make_strand(std::move(executor)))
         , endpoint(std::move(target))
         , maximum(limit)
+        , config(config)
         , diagnostics(std::move(diagnostics))
         , traceSource(
               this->diagnostics ? &logging::processTraceSource()
@@ -138,6 +148,11 @@ struct ClientState
     Strand executor;
     Tcp::endpoint endpoint;
     const std::size_t maximum;
+    const Client::Config config;
+    const std::shared_ptr<ClientCounters>
+        counters = std::make_shared<ClientCounters>();
+    /// Only the strand mutates the globally bounded idle cache.
+    std::vector<std::shared_ptr<ClientConnection>> idle;
     /// Strong optional logger ownership for accepted operation
     /// handoff.
     const std::shared_ptr<logging::StructuredLog> diagnostics;
@@ -151,6 +166,81 @@ struct ClientState
         operations;
     std::uint64_t sequence{0};
     bool accepting{true};
+    std::atomic<bool> stopProcessed{false};
+};
+
+/** @brief Owns one socket lease; checkout drains both idle handlers
+ * before a write. */
+struct ClientConnection
+    : std::enable_shared_from_this<ClientConnection>
+{
+    ClientConnection(
+        const std::shared_ptr<ClientState>& owner,
+        Tcp::endpoint endpoint,
+        std::uint32_t version,
+        std::string caller,
+        std::string target
+    )
+        : owner(owner)
+        , counters(owner->counters)
+        , socket(owner->executor)
+        , timer(owner->executor)
+        , endpoint(endpoint)
+        , version(version)
+        , caller(std::move(caller))
+        , target(std::move(target))
+    {
+        ++counters->connections;
+    }
+    ~ClientConnection()
+    {
+        --counters->connections;
+    }
+    bool matches(
+        Tcp::endpoint other,
+        std::uint32_t profile,
+        const std::string& from,
+        const std::string& to
+    ) const
+    {
+        return endpoint == other && version == profile &&
+               caller == from && target == to;
+    }
+    void removeIdle()
+    {
+        if (!idle)
+            return;
+        idle = false;
+        --counters->idle;
+        if (const auto state = owner.lock())
+            std::erase(state->idle, shared_from_this());
+    }
+    void close()
+    {
+        closed = true;
+        removeIdle();
+        waiting.reset();
+        boost::system::error_code ignored;
+        timer.cancel(ignored);
+        socket.cancel(ignored);
+        socket.close(ignored);
+    }
+    void cache();
+    void checkout(const std::shared_ptr<Operation>&);
+    void retired(bool poison);
+
+    std::weak_ptr<ClientState> owner;
+    const std::shared_ptr<ClientCounters> counters;
+    Tcp::socket socket;
+    boost::asio::steady_timer timer;
+    const Tcp::endpoint endpoint;
+    const std::uint32_t version;
+    const std::string caller, target;
+    /// At most one operation waits for this socket's own canceled
+    /// idle callbacks.
+    std::weak_ptr<Operation> waiting;
+    std::size_t idlePending{0};
+    bool idle{false}, closed{false};
 };
 
 struct Operation : std::enable_shared_from_this<Operation>
@@ -165,13 +255,15 @@ struct Operation : std::enable_shared_from_this<Operation>
     )
         : state(owner)
         , executor(owner->executor)
-        , socket(executor)
+        , counters(owner->counters)
         , timer(executor)
         , endpoint(std::move(target))
         , deadline(deadline)
         , requestId(request.request_id())
         , correlationId(request.correlation_id())
         , version(request.protocol_version())
+        , caller(request.caller_service())
+        , target(request.target_service())
         , completion(std::move(completion))
         , trace(std::move(trace))
     {
@@ -194,12 +286,14 @@ struct Operation : std::enable_shared_from_this<Operation>
             arena::security::eraseSecret(outbound);
             throw;
         }
+        ++counters->calls;
     }
 
     ~Operation()
     {
         arena::security::eraseSecret(outbound);
         arena::security::eraseSecret(inbound);
+        --counters->calls;
     }
 
     void cancel()
@@ -261,7 +355,37 @@ struct Operation : std::enable_shared_from_this<Operation>
                             );
                     }
                 );
-                socket.async_connect(
+                const auto owner = state.lock();
+                if (!owner)
+                    return finish(arena::rpc::CANCELLED);
+                for (auto it = owner->idle.rbegin();
+                     it != owner->idle.rend();
+                     ++it)
+                    if ((*it)->matches(
+                            endpoint,
+                            version,
+                            caller,
+                            target
+                        ))
+                    {
+                        connection = *it;
+                        connection->checkout(shared_from_this());
+                        return;
+                    }
+                if (owner->config.maxIdleConnections &&
+                    counters->connections.load() >=
+                        owner->maximum +
+                            owner->config.maxIdleConnections)
+                    return finish(arena::rpc::OVERLOADED);
+                connection = std::make_shared<ClientConnection>(
+                    owner,
+                    endpoint,
+                    version,
+                    caller,
+                    target
+                );
+                ++counters->opened;
+                connection->socket.async_connect(
                     endpoint,
                     [self = shared_from_this()](auto error)
                     {
@@ -269,33 +393,38 @@ struct Operation : std::enable_shared_from_this<Operation>
                             [&]
                             {
                                 if (error)
-                                {
                                     self->transportFailure();
-                                    return;
-                                }
-                                // A write can partially reach the
-                                // peer before error. Conservatively
-                                // forbid transparent replay from
-                                // here.
-                                self->sent = true;
-                                boost::asio::async_write(
-                                    self->socket,
-                                    boost::asio::buffer(
-                                        self->outbound
-                                    ),
-                                    [self](auto error, std::size_t)
-                                    {
-                                        self->advance(
-                                            [&]
-                                            {
-                                                if (error)
-                                                    self->transportFailure();
-                                                else
-                                                    self->readHeader();
-                                            }
-                                        );
-                                    }
-                                );
+                                else
+                                    self->write();
+                            }
+                        );
+                    }
+                );
+            }
+        );
+    }
+
+    void write()
+    {
+        advance(
+            [this]
+            {
+                // Once a write is admitted, transport failure is
+                // ambiguous and never retried.
+                sent = true;
+                boost::asio::async_write(
+                    connection->socket,
+                    boost::asio::buffer(outbound),
+                    [self = shared_from_this(
+                     )](auto error, std::size_t)
+                    {
+                        self->advance(
+                            [&]
+                            {
+                                if (error)
+                                    self->transportFailure();
+                                else
+                                    self->readHeader();
                             }
                         );
                     }
@@ -307,9 +436,10 @@ struct Operation : std::enable_shared_from_this<Operation>
     void readHeader()
     {
         // No write references remain after async_write completion.
-        outbound.clear();
+        arena::security::eraseSecret(outbound);
+        std::string{}.swap(outbound);
         boost::asio::async_read(
-            socket,
+            connection->socket,
             boost::asio::buffer(header),
             [self = shared_from_this()](auto error, std::size_t)
             {
@@ -340,7 +470,7 @@ struct Operation : std::enable_shared_from_this<Operation>
     void readBody()
     {
         boost::asio::async_read(
-            socket,
+            connection->socket,
             boost::asio::buffer(inbound),
             [self = shared_from_this()](auto error, std::size_t)
             {
@@ -388,7 +518,10 @@ struct Operation : std::enable_shared_from_this<Operation>
                             response.status() ==
                                 arena::rpc::CALL_CYCLE)
                             response.set_retryable(false);
-                        self->complete(std::move(response));
+                        const bool reusable = response.keep_alive() &&
+                                              response.status() ==
+                                                  arena::rpc::OK;
+                        self->complete(std::move(response), reusable);
                     }
                 );
             }
@@ -417,22 +550,48 @@ struct Operation : std::enable_shared_from_this<Operation>
         complete(std::move(response));
     }
 
-    void complete(arena::rpc::Response response)
+    void
+    complete(arena::rpc::Response response, bool reusable = false)
     {
         if (finished)
             return;
         finished = true;
         boost::system::error_code ignored;
         timer.cancel(ignored);
-        socket.cancel(ignored);
-        socket.close(ignored);
-        if (const auto owner = state.lock())
+        const auto owner = state.lock();
+        bool cache = false;
+        if (owner)
         {
             std::lock_guard lock(owner->mutex);
             owner->operations.erase(requestId);
+            cache = reusable && owner->accepting &&
+                    owner->config.maxIdleConnections;
         }
-        arena::security::eraseSecret(outbound);
-        arena::security::eraseSecret(inbound);
+        if (connection)
+        {
+            if (cache)
+            {
+                // No data I/O remains after the complete validated
+                // response frame.
+                arena::security::eraseSecret(outbound);
+                arena::security::eraseSecret(inbound);
+                std::string{}.swap(outbound);
+                std::string{}.swap(inbound);
+                try
+                {
+                    connection->cache();
+                }
+                catch (...)
+                {
+                    connection->close();
+                }
+                connection.reset();
+            }
+            else
+                connection->close();
+        }
+        // Failed/canceled buffers and their closed socket owner stay
+        // charged until the operation's final callback retires.
         trace.finish(response.status(), response.retryable());
         auto callback = std::move(completion);
         try
@@ -450,7 +609,8 @@ struct Operation : std::enable_shared_from_this<Operation>
     /// cycles.
     std::weak_ptr<ClientState> state;
     Strand executor;
-    Tcp::socket socket;
+    const std::shared_ptr<ClientCounters> counters;
+    std::shared_ptr<ClientConnection> connection;
     boost::asio::steady_timer timer;
     Tcp::endpoint endpoint;
     Clock::time_point deadline;
@@ -459,6 +619,7 @@ struct Operation : std::enable_shared_from_this<Operation>
     /// Expected negotiated service profile; zero is the existing
     /// Storage profile.
     std::uint32_t version;
+    const std::string caller, target;
     Client::Completion completion;
     /// Once-only request/result gate; owner strand after
     /// construction.
@@ -471,6 +632,100 @@ struct Operation : std::enable_shared_from_this<Operation>
     /// Only the strand observes transport progress and completion.
     bool sent{false}, finished{false};
 };
+void ClientConnection::cache()
+{
+    const auto state = owner.lock();
+    if (!state || closed)
+        return close();
+    while (state->idle.size() >= state->config.maxIdleConnections)
+        state->idle.front()->close();
+    state->idle.push_back(shared_from_this());
+    idle = true;
+    ++counters->idle;
+    timer.expires_after(state->config.idleTimeout);
+    ++idlePending;
+    ++counters->idleHandlers;
+    try
+    {
+        timer.async_wait([self = shared_from_this()](auto error)
+                         { self->retired(!error); });
+    }
+    catch (...)
+    {
+        --idlePending;
+        --counters->idleHandlers;
+        throw;
+    }
+    ++idlePending;
+    ++counters->idleHandlers;
+    try
+    {
+        // Readiness consumes no bytes. Success, including already
+        // queued EOF/data, poisons checkout rather than silently
+        // discarding an early frame byte.
+        socket.async_wait(
+            Tcp::socket::wait_read,
+            [self = shared_from_this()](auto error) {
+                self->retired(
+                    error != boost::asio::error::operation_aborted
+                );
+            }
+        );
+    }
+    catch (...)
+    {
+        --idlePending;
+        --counters->idleHandlers;
+        throw;
+    }
+}
+void ClientConnection::checkout(
+    const std::shared_ptr<Operation>& operation
+)
+{
+    removeIdle();
+    waiting = operation;
+    boost::system::error_code ignored;
+    timer.cancel(ignored);
+    socket.cancel(ignored);
+    if (!idlePending)
+        retired(false);
+}
+void ClientConnection::retired(bool poison)
+{
+    if (idlePending)
+    {
+        --idlePending;
+        --counters->idleHandlers;
+    }
+    if (poison)
+    {
+        const auto operation = waiting.lock();
+        close();
+        if (operation)
+            operation->advance([&] { operation->transportFailure(); }
+            );
+        return;
+    }
+    if (idlePending)
+        return;
+    const auto operation = waiting.lock();
+    waiting.reset();
+    if (!operation)
+        return;
+    operation->advance(
+        [&]
+        {
+            if (closed)
+                operation->transportFailure();
+            else
+            {
+                ++counters->reused;
+                operation->write();
+            }
+        }
+    );
+}
 } // namespace detail
 
 Call::Call(std::weak_ptr<detail::Operation> operation)
@@ -488,7 +743,8 @@ Client::Client(
     boost::asio::any_io_executor executor,
     boost::asio::ip::tcp::endpoint endpoint,
     std::size_t maxInflight,
-    std::shared_ptr<logging::StructuredLog> diagnostics
+    std::shared_ptr<logging::StructuredLog> diagnostics,
+    Config config
 )
 {
     const auto address = endpoint.address();
@@ -499,11 +755,19 @@ Client::Client(
         throw std::invalid_argument(
             "invalid internal RPC endpoint or limit"
         );
+    if (config.maxIdleConnections &&
+        (config.maxIdleConnections > maxInflight ||
+         config.idleTimeout < std::chrono::milliseconds(1) ||
+         config.idleTimeout > std::chrono::seconds(1)))
+        throw std::invalid_argument(
+            "invalid bounded RPC connection cache"
+        );
     m_state = std::make_shared<detail::ClientState>(
         std::move(executor),
         std::move(endpoint),
         maxInflight,
-        std::move(diagnostics)
+        std::move(diagnostics),
+        config
     );
 }
 
@@ -533,9 +797,8 @@ std::expected<Call, arena::rpc::Status> Client::call(
         ~RequestCleanup() noexcept
         {
             if (!request.payload().empty())
-                arena::security::eraseSecret(
-                    *request.mutable_payload()
-                );
+                arena::security::eraseSecret(*request.mutable_payload(
+                ));
             if (!request.service_token().empty())
                 arena::security::eraseSecret(
                     *request.mutable_service_token()
@@ -557,8 +820,7 @@ std::expected<Call, arena::rpc::Status> Client::call(
     };
     using namespace std::chrono;
     const auto now = detail::Clock::now();
-    const auto endpoint = options.endpoint.value_or(
-        m_state->endpoint
+    const auto endpoint = options.endpoint.value_or(m_state->endpoint
     );
     const auto address = endpoint.address();
     if (!endpoint.port() ||
@@ -588,12 +850,15 @@ std::expected<Call, arena::rpc::Status> Client::call(
     std::lock_guard lock(owner->mutex);
     if (!owner->accepting)
         return reject(arena::rpc::UNAVAILABLE);
-    if (owner->operations.size() >= owner->maximum)
+    if (owner->operations.size() >= owner->maximum ||
+        (owner->config.maxIdleConnections &&
+         owner->counters->calls.load() >= owner->maximum))
         return reject(arena::rpc::OVERLOADED);
     if (owner->sequence == std::numeric_limits<std::uint64_t>::max())
         return reject(arena::rpc::INTERNAL);
     const auto id = ++owner->sequence;
     request.set_request_id(id);
+    request.set_keep_alive(owner->config.maxIdleConnections != 0);
     trace.start(id);
     if (request.correlation_id().empty())
     {
@@ -669,11 +934,15 @@ void Client::stop()
                 std::lock_guard lock(owner->mutex);
                 abandoned.swap(owner->operations);
             }
+            while (!owner->idle.empty())
+                owner->idle.front()->close();
             for (const auto& [id, operation] : abandoned)
             {
                 (void)id;
                 operation->finish(arena::rpc::CANCELLED);
             }
+            abandoned.clear();
+            owner->stopProcessed.store(true);
         }
     );
 }
@@ -682,5 +951,23 @@ std::size_t Client::inflight() const
 {
     std::lock_guard lock(m_state->mutex);
     return m_state->operations.size();
+}
+Client::Stats Client::stats() const
+{
+    const auto owner = m_state;
+    std::lock_guard lock(owner->mutex);
+    const auto& c = *owner->counters;
+    return Stats{
+        owner->operations.size(),
+        c.calls.load(),
+        c.idle.load(),
+        c.connections.load(),
+        c.idleHandlers.load(),
+        c.opened.load(),
+        c.reused.load(),
+        !owner->accepting,
+        !owner->accepting && owner->stopProcessed.load() &&
+            owner->operations.empty() && !c.calls.load() &&
+            !c.connections.load() && !c.idleHandlers.load()};
 }
 } // namespace arena::internal_rpc
