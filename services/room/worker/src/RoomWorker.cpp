@@ -1141,6 +1141,46 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             response(*job, receipt(*route))
         );
     }
+    /** @brief Reclaims only an unstarted control on its owner.
+     * @param[in] pending Weak identity of the canceled admission.
+     */
+    void cancelQueuedControl(const std::weak_ptr<Job>& pending
+    ) noexcept
+    {
+        auto job = pending.lock();
+        if (!job)
+            return;
+        const auto found = std::find(queue.begin(), queue.end(), job);
+        if (found == queue.end())
+            return;
+        queue.erase(found);
+        // The durable control is outside this queue; its busy flag
+        // and physical loan must survive cancellation until the real
+        // ACK.
+        finish(job, arena::rpc::CANCELLED, false);
+        job.reset();
+        pump();
+    }
+    /** @brief Requests an owner-only queued-control cancellation.
+     * @param[in] pending Weak identity without retaining its payload.
+     */
+    void requestControlCancellation(const std::weak_ptr<Job>& pending
+    ) noexcept
+    {
+        try
+        {
+            boost::asio::post(
+                strand,
+                [self = shared_from_this(), pending]
+                { self->cancelQueuedControl(pending); }
+            );
+        }
+        catch (...)
+        {
+            // The original pump still observes the atomic flag after
+            // the active durable control receives its physical ACK.
+        }
+    }
     /** @brief Serializes cache transitions while asynchronous durable
      * work is held. */
     void pumpControl() noexcept
@@ -1561,8 +1601,20 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             job->completion(std::move(r));
             return {};
         }
+        Server::Cancellation controlCancellation;
         try
         {
+            if (!job->operations)
+                controlCancellation =
+                    [cancelled,
+                     owner = weak_from_this(),
+                     pending = std::weak_ptr<Job>(job)]() noexcept
+                {
+                    if (cancelled->exchange(true))
+                        return;
+                    if (const auto self = owner.lock())
+                        self->requestControlCancellation(pending);
+                };
             boost::asio::post(
                 strand,
                 [self = shared_from_this(), job]
@@ -1591,6 +1643,12 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                                 throw;
                             }
                         }
+                        else if (job->cancelled->load())
+                            self->finish(
+                                job,
+                                arena::rpc::CANCELLED,
+                                false
+                            );
                         else
                             self->queue.push_back(job);
                     }
@@ -1620,7 +1678,9 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             finish(job, arena::rpc::OVERLOADED, false);
             return {};
         }
-        return [cancelled] { cancelled->store(true); };
+        if (job->operations)
+            return [cancelled] { cancelled->store(true); };
+        return controlCancellation;
     }
     arena::rpc::Response health(const arena::rpc::Request& request)
     {

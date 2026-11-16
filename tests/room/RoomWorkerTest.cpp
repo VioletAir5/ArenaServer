@@ -832,6 +832,102 @@ TEST(
     EXPECT_EQ(h.worker->stats().stages, 1);
 }
 TEST(
+    RoomWorker,
+    CancelledQueuedControlReturnsAdmissionBeforeHeldDurableAck
+)
+{
+    Harness h("node-a", 4);
+    const auto image = h.create();
+    const auto stage = h.staging(image);
+    holdSync.store(true);
+    syncEntered.store(false);
+    SyncRelease release;
+    auto results = std::make_shared<
+        std::array<std::optional<arena::rpc::Response>, 3>>();
+    auto callbacks = std::make_shared<std::array<unsigned, 3>>();
+    const auto submit = [&](std::size_t index)
+    {
+        arena::internal_rpc::Options options;
+        options.timeout = 10s;
+        return h.client->call(
+            h.request(
+                "room.stage",
+                unwrap(wire::serializeMessage(stage))
+            ),
+            std::move(options),
+            [results, callbacks, index](auto response)
+            {
+                ++(*callbacks)[index];
+                (*results)[index] = std::move(response);
+            }
+        );
+    };
+    auto active = submit(0);
+    ASSERT_TRUE(active);
+    ASSERT_TRUE(h.until([] { return syncEntered.load(); }));
+    auto queued = submit(1);
+    ASSERT_TRUE(queued);
+    ASSERT_TRUE(
+        h.until([&] { return h.worker->stats().activeJobs == 2; })
+    );
+    EXPECT_EQ(
+        h.call("room.create", pb::CreateRequest{}).status(),
+        arena::rpc::OVERLOADED
+    );
+    const auto dropped = h.worker->stats().dropped;
+    queued->cancel();
+    queued->cancel();
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.worker->stats();
+            return (*results)[1] && stats.activeJobs == 1 &&
+                   stats.rpcActive == 1;
+        }
+    ));
+    EXPECT_EQ((*results)[1]->status(), arena::rpc::CANCELLED);
+    EXPECT_EQ((*callbacks)[1], 1u);
+    EXPECT_TRUE(holdSync.load());
+    EXPECT_EQ(h.worker->stats().journalPending, 1);
+    EXPECT_EQ(h.worker->stats().stages, 0);
+    auto replacement = submit(2);
+    ASSERT_TRUE(replacement);
+    ASSERT_TRUE(
+        h.until([&] { return h.worker->stats().activeJobs == 2; })
+    );
+    EXPECT_EQ(h.worker->stats().dropped, dropped);
+    EXPECT_FALSE((*results)[2]);
+    replacement->cancel();
+    active->cancel();
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            return (*results)[0] && (*results)[2] &&
+                   h.worker->stats().activeJobs == 1;
+        }
+    ));
+    EXPECT_EQ((*results)[0]->status(), arena::rpc::CANCELLED);
+    EXPECT_EQ((*results)[2]->status(), arena::rpc::CANCELLED);
+    h.worker->stop();
+    EXPECT_EQ(h.worker->stats().activeJobs, 1);
+    EXPECT_EQ(h.worker->stats().journalPending, 1);
+    EXPECT_FALSE(h.worker->stats().stopped);
+    holdSync.store(false);
+    ASSERT_TRUE(h.until(
+        [&]
+        { return h.worker->stats().stopped && !h.client->inflight(); }
+    ));
+    const auto final = h.worker->stats();
+    EXPECT_EQ(final.activeJobs, 0);
+    EXPECT_EQ(final.journalPending, 0);
+    EXPECT_EQ(final.rpcActive, 0);
+    EXPECT_EQ(final.rpcPeers, 0);
+    EXPECT_TRUE(final.journalClosed);
+    EXPECT_EQ(final.stages, 1);
+    for (const auto count : *callbacks)
+        EXPECT_EQ(count, 1u);
+}
+TEST(
     RoomWorker, HealthRpcExposesPhysicalQueueAndDropsWhileCpuIsPaused
 )
 {
