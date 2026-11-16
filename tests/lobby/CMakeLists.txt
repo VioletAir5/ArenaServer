@@ -265,3 +265,15 @@ target_link_options(arena_capacity_plan_tests PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 add_test(NAME RoomCapacityPlanCpp COMMAND arena_capacity_plan_tests)
 set_tests_properties(RoomCapacityPlanCpp PROPERTIES TIMEOUT 20 LABELS "unit;lobby;capacity")
+
+# Standalone fixed-cohort tests keep the allocation probe out of other targets.
+add_executable(arena_normal_ack_observer_tests NormalAckObserverTest.cpp)
+target_link_libraries(arena_normal_ack_observer_tests PRIVATE
+    arena_lobby_authority GTest::gtest_main)
+target_compile_options(arena_normal_ack_observer_tests PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_normal_ack_observer_tests PRIVATE
+    -Wl,--wrap=_Znwm
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_normal_ack_observer_tests)
