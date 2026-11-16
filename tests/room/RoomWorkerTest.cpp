@@ -1686,7 +1686,19 @@ TEST(RoomWorker, DestroyWithQueuedAndComputingJobsJoinsRealThreads)
     // Initialize any process runtime's first-thread helpers before
     // measuring every actual kernel task; no thread is filtered from
     // the baseline.
-    std::thread([] {}).join();
+    std::atomic<int> joinedHelperTid{0};
+    std::thread([&] { joinedHelperTid.store(::gettid()); }).join();
+    ASSERT_GT(joinedHelperTid.load(), 0);
+    // join() can return before Linux removes the helper's task entry.
+    // Establish the full baseline only after that known task retires.
+    const auto joinedTask = std::filesystem::path("/proc/self/task") /
+                            std::to_string(joinedHelperTid.load());
+    const auto helperDeadline = std::chrono::steady_clock::now() +
+                                100ms;
+    while (std::filesystem::exists(joinedTask) &&
+           std::chrono::steady_clock::now() < helperDeadline)
+        std::this_thread::yield();
+    ASSERT_FALSE(std::filesystem::exists(joinedTask));
     const auto threads = threadCount(), fds = descriptors();
     {
         Harness h;
