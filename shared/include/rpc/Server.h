@@ -48,16 +48,15 @@ public:
         std::string service;
         /// Loopback listener; port zero selects an ephemeral port.
         boost::asio::ip::tcp::endpoint endpoint{
-            boost::asio::ip::address_v4::loopback(), 0
-        };
+            boost::asio::ip::address_v4::loopback(), 0};
         /// Each caller role has its own secret; request labels do not
         /// grant roles.
         std::map<std::string, std::string> callerTokens;
         /// Maximum owned health/read/write sockets, independently of
         /// jobs.
         std::size_t maxPeers{64};
-        /// Includes cancelled jobs whose physical cleanup has not
-        /// completed.
+        /// Includes cancelled jobs and completed jobs whose deadline
+        /// callbacks or cancellation closures have not retired.
         std::size_t maxActive{32};
         /// Bound includes all protobuf metadata and payload bytes.
         std::size_t maxFrame{Client::maxFrame};
@@ -75,6 +74,9 @@ public:
         /// Optional bounded diagnostics, retained through peer
         /// completion.
         std::shared_ptr<logging::StructuredLog> diagnostics;
+        /// Both peers must opt in; each socket still owns only one
+        /// request at a time.
+        bool allowConnectionReuse{false};
     };
 
     struct Stats
@@ -100,6 +102,15 @@ public:
         /// Listener and peers are closed and every physical handler
         /// has ended.
         bool stopped{false};
+        /// Includes canceled callbacks until their final owner-strand
+        /// return.
+        std::size_t pendingHandlers{0};
+        /// Peer owners including closed sockets whose callbacks have
+        /// not retired.
+        std::size_t physicalPeers{0};
+        /// Includes completed jobs until all owned timer/cancel tails
+        /// are destroyed.
+        std::size_t physicalJobs{0};
     };
 
     /** @brief Validates and binds synchronously, then starts

@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -111,7 +113,8 @@ struct OwnedResponse final
     OwnedResponse(const OwnedResponse&) = delete;
     ~OwnedResponse()
     {
-        eraseSecret(*value.mutable_payload());
+        if (!value.payload().empty())
+            eraseSecret(*value.mutable_payload());
     }
     /// The only protobuf payload owned by this move-only handoff.
     arena::rpc::Response value;
@@ -127,10 +130,38 @@ struct ServerJob;
  * completion. */
 struct CompletionGate
 {
+    explicit CompletionGate(std::size_t limit)
+        : capacity(limit)
+    {
+    }
+    ~CompletionGate()
+    {
+        releaseStorage();
+    }
+    char* data() noexcept
+    {
+        return large ? large.get() : small.data();
+    }
+    void releaseStorage() noexcept
+    {
+        volatile char* bytes = data();
+        for (std::size_t index = 0; index != dirty; ++index)
+            bytes[index] = 0;
+        used = dirty = 0;
+        large.reset();
+    }
     std::atomic<bool> claimed{false};
+    std::atomic<bool> wakeFailed{false};
     std::mutex mutex;
     std::shared_ptr<ServerState> owner;
     std::uint64_t id{0};
+    /// Small replies allocate no frame backing; larger replies
+    /// allocate exactly their bounded size.
+    std::array<char, 512> small;
+    std::unique_ptr<char[]> large;
+    const std::size_t capacity;
+    std::size_t used{0}, dirty{0};
+    bool internalFallback{false}, consumed{false};
     void submit(arena::rpc::Response);
 };
 
@@ -147,6 +178,7 @@ struct ServerState : std::enable_shared_from_this<ServerState>
         , listener(executor)
         , acceptTimer(executor)
         , stopTimer(executor)
+        , completionTimer(executor)
     {
         if (!identity(config.service) ||
             !config.endpoint.address().is_loopback() ||
@@ -194,6 +226,8 @@ struct ServerState : std::enable_shared_from_this<ServerState>
     void complete(std::uint64_t, arena::rpc::Response);
     void beginStop(std::chrono::milliseconds);
     void forceStop();
+    void drainCompletion(std::uint64_t);
+    void pollCompletions();
     void checkStopped()
     {
         if (stopRequested.load() && !listener.is_open() &&
@@ -201,8 +235,55 @@ struct ServerState : std::enable_shared_from_this<ServerState>
         {
             boost::system::error_code ignored;
             stopTimer.cancel(ignored);
-            stopped.store(true);
+            completionTimer.cancel(ignored);
+            if (!pendingHandlers.load() && !physicalPeers.load() &&
+                !physicalJobCount.load())
+                stopped.store(true);
         }
+    }
+    /** @brief Counts the callback itself, including cancellation and
+     * stop tails. */
+    struct HandlerLoan
+    {
+        explicit HandlerLoan(std::shared_ptr<ServerState> value)
+            : state(std::move(value))
+        {
+            ++state->pendingHandlers;
+        }
+        HandlerLoan(HandlerLoan&& other) noexcept
+            : state(std::move(other.state))
+        {
+        }
+        HandlerLoan(const HandlerLoan&) = delete;
+        ~HandlerLoan()
+        {
+            if (state)
+                --state->pendingHandlers;
+        }
+        void finish()
+        {
+            const auto owner = std::move(state);
+            --owner->pendingHandlers;
+            owner->checkStopped();
+        }
+        std::shared_ptr<ServerState> state;
+    };
+    template <class Action> auto tracked(Action action)
+    {
+        return [loan = HandlerLoan(shared_from_this()),
+                action = std::move(action)](auto&&... args) mutable
+        {
+            try
+            {
+                action(std::forward<decltype(args)>(args)...);
+            }
+            catch (...)
+            {
+                loan.finish();
+                throw;
+            }
+            loan.finish();
+        };
     }
 
     Strand executor;
@@ -212,12 +293,14 @@ struct ServerState : std::enable_shared_from_this<ServerState>
     logging::TraceSource* traceSource{nullptr};
     const Server::Handlers handlers;
     Tcp::acceptor listener;
-    boost::asio::steady_timer acceptTimer, stopTimer;
+    boost::asio::steady_timer acceptTimer, stopTimer, completionTimer;
+    bool completionPollArmed{false};
     std::uint16_t boundPort{0};
-    std::uint64_t sequence{0};
+    std::uint64_t sequence{0}, jobSequence{0};
     std::map<std::uint64_t, std::shared_ptr<ServerPeer>> peers;
     std::map<std::uint64_t, std::shared_ptr<ServerJob>> jobs;
-    std::atomic<std::size_t> peerCount{0}, activeCount{0};
+    std::atomic<std::size_t> peerCount{0}, activeCount{0},
+        pendingHandlers{0}, physicalPeers{0}, physicalJobCount{0};
     std::atomic<std::uint64_t> accepted{0}, rejected{0}, completed{0},
         cancelled{0};
     std::atomic<bool> stopRequested{false}, stopped{false};
@@ -234,113 +317,261 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
         , id(identity)
         , socket(std::move(connection))
         , timer(state->executor)
+        , stateLifetime(state)
     {
+        ++state->physicalPeers;
     }
 
     ~ServerPeer()
     {
         eraseSecret(input);
         eraseSecret(output);
+        --stateLifetime->physicalPeers;
+        stateLifetime->checkStopped();
     }
+
+    enum class Phase
+    {
+        Reading,
+        Executing,
+        RetiringMonitor,
+        Writing,
+        RetiringWrite,
+        Closed
+    };
 
     void read()
     {
         const auto state = owner.lock();
-        if (!state)
+        if (!state || state->stopRequested.load())
             return close();
-        timer.expires_after(state->config.readTimeout);
-        timer.async_wait(
-            [self = shared_from_this()](auto error)
-            {
-                if (!error)
-                    self->close();
-            }
-        );
+        phase = Phase::Reading;
+        const auto generation = cycle;
+        armTimer(state->config.readTimeout, Phase::Reading);
         boost::asio::async_read(
             socket,
             boost::asio::buffer(header),
-            [self = shared_from_this()](auto error, std::size_t)
-            {
-                const auto state = self->owner.lock();
-                if (error || self->closed || !state)
-                    return self->close();
-                std::uint32_t length = 0;
-                for (const auto byte : self->header)
-                    length = (length << 8) | byte;
-                if (!length || length > state->config.maxFrame)
+            state->tracked(
+                [self = shared_from_this(),
+                 generation](auto error, std::size_t)
                 {
-                    ++state->rejected;
-                    return self->close();
-                }
-                self->input.resize(length);
-                boost::asio::async_read(
-                    self->socket,
-                    boost::asio::buffer(self->input),
-                    [self](auto error, std::size_t)
+                    if (self->closed || self->cycle != generation ||
+                        self->phase != Phase::Reading)
+                        return;
+                    const auto state = self->owner.lock();
+                    if (error || !state ||
+                        Clock::now() >= self->phaseDeadline)
+                        return self->close();
+                    std::uint32_t length = 0;
+                    for (const auto byte : self->header)
+                        length = (length << 8) | byte;
+                    if (!length || length > state->config.maxFrame)
                     {
-                        const auto state = self->owner.lock();
-                        if (error || self->closed || !state)
-                            return self->close();
-                        boost::system::error_code ignored;
-                        self->timer.cancel(ignored);
-                        arena::rpc::Request request;
-                        const bool parsed = request.ParseFromString(
-                            self->input
-                        );
-                        eraseSecret(self->input);
-                        if (!parsed)
-                        {
-                            eraseSecret(
-                                *request.mutable_service_token()
-                            );
-                            eraseSecret(*request.mutable_payload());
-                            ++state->rejected;
-                            return self->close();
-                        }
-                        state->admit(self, std::move(request));
+                        ++state->rejected;
+                        return self->close();
                     }
-                );
-            }
+                    self->input.resize(length);
+                    boost::asio::async_read(
+                        self->socket,
+                        boost::asio::buffer(self->input),
+                        state->tracked(
+                            [self,
+                             generation](auto error, std::size_t)
+                            {
+                                if (self->closed ||
+                                    self->cycle != generation ||
+                                    self->phase != Phase::Reading)
+                                    return;
+                                const auto state = self->owner.lock();
+                                if (error || !state ||
+                                    Clock::now() >=
+                                        self->phaseDeadline)
+                                    return self->close();
+                                boost::system::error_code ignored;
+                                self->timer.cancel(ignored);
+                                arena::rpc::Request request;
+                                const bool
+                                    parsed = request.ParseFromString(
+                                        self->input
+                                    );
+                                eraseSecret(self->input);
+                                std::string{}.swap(self->input);
+                                if (!parsed)
+                                {
+                                    eraseSecret(
+                                        *request
+                                             .mutable_service_token()
+                                    );
+                                    eraseSecret(
+                                        *request.mutable_payload()
+                                    );
+                                    ++state->rejected;
+                                    return self->close();
+                                }
+                                self->phase = Phase::Executing;
+                                state->admit(
+                                    self,
+                                    std::move(request)
+                                );
+                            }
+                        )
+                    );
+                }
+            )
         );
     }
 
     void monitor()
     {
+        const auto state = owner.lock();
+        if (!state)
+            return close();
+        monitorPending = true;
         socket.async_read_some(
             boost::asio::buffer(extra),
-            [self = shared_from_this()](auto, std::size_t)
-            {
-                // One request owns the connection. EOF and pipelining
-                // both retire it.
-                self->close();
-            }
+            state->tracked(
+                [self = shared_from_this(),
+                 generation = cycle,
+                 job = jobId](auto error, std::size_t bytes)
+                {
+                    if (self->closed || self->cycle != generation ||
+                        self->jobId != job)
+                        return;
+                    self->monitorPending = false;
+                    // Even operation_aborted may accompany a consumed
+                    // byte. Never discard it.
+                    if (self->phase == Phase::RetiringMonitor &&
+                        error ==
+                            boost::asio::error::operation_aborted &&
+                        bytes == 0)
+                        self->resume();
+                    else
+                        self->close();
+                }
+            )
         );
     }
 
     void reply(arena::rpc::Response result)
     {
         OwnedResponse owned(std::move(result));
-        auto& response = owned.value;
         if (closed || replied)
             return;
         const auto state = owner.lock();
         if (!state)
             return close();
         replied = true;
+        auto& response = owned.value;
+        // Handler-provided acknowledgements never grant permission to
+        // reuse a socket.
+        response.set_keep_alive(false);
+        const bool reusable = state->config.allowConnectionReuse &&
+                              reuseRequested &&
+                              !state->stopRequested.load() &&
+                              response.status() == arena::rpc::OK &&
+                              response.ByteSizeLong() <=
+                                  state->config.maxFrame;
+        if (reusable)
+        {
+            pendingResponse.emplace(std::move(response));
+            phase = Phase::RetiringMonitor;
+            if (monitorPending)
+            {
+                boost::system::error_code ignored;
+                socket.cancel(ignored);
+            }
+            resume();
+            return;
+        }
+        writeReply(std::move(response), false);
+    }
+
+    void armTimer(std::chrono::milliseconds timeout, Phase expected)
+    {
+        const auto state = owner.lock();
+        phaseDeadline = Clock::now() + timeout;
+        timer.expires_at(phaseDeadline);
+        ++timerPending;
+        try
+        {
+            timer.async_wait(state->tracked(
+                [self = shared_from_this(),
+                 generation = cycle,
+                 expected](auto error)
+                {
+                    if (self->cycle != generation)
+                        return;
+                    --self->timerPending;
+                    if (!error && self->phase == expected)
+                        self->close();
+                    self->resume();
+                }
+            ));
+        }
+        catch (...)
+        {
+            --timerPending;
+            throw;
+        }
+    }
+
+    void resume()
+    {
+        if (closed)
+            return;
+        if (phase == Phase::RetiringMonitor && !monitorPending &&
+            !timerPending && !jobTimerPending)
+        {
+            auto response = std::move(*pendingResponse);
+            pendingResponse.reset();
+            writeReply(std::move(response.value), true);
+        }
+        else if (phase == Phase::RetiringWrite && !timerPending)
+        {
+            correlationId.clear();
+            trace.reset();
+            requestId = jobId = 0;
+            replyDeadline.reset();
+            replied = reuseRequested = false;
+            ++cycle;
+            read();
+        }
+    }
+
+    void writeReply(arena::rpc::Response result, bool reusable)
+    {
+        OwnedResponse owned(std::move(result));
+        if (closed)
+            return;
+        const auto state = owner.lock();
+        if (!state)
+            return close();
+        auto& response = owned.value;
+        if (replyDeadline && Clock::now() >= *replyDeadline)
+        {
+            response.set_status(arena::rpc::DEADLINE_EXCEEDED);
+            response.set_retryable(false);
+        }
         response.set_request_id(requestId);
         response.set_correlation_id(correlationId);
         response.set_protocol_version(protocolVersion);
+        response.set_keep_alive(
+            reusable && !state->stopRequested.load() &&
+            response.status() == arena::rpc::OK
+        );
         if (!arena::rpc::Status_IsValid(response.status()) ||
             response.ByteSizeLong() > state->config.maxFrame)
         {
             response.set_status(arena::rpc::INTERNAL);
             response.set_retryable(false);
+            response.set_keep_alive(false);
             eraseSecret(*response.mutable_payload());
         }
         if (response.status() != arena::rpc::OK)
             eraseSecret(*response.mutable_payload());
         if (trace)
             trace->finish(response.status(), response.retryable());
+        const bool next = response.keep_alive();
         const auto size = static_cast<std::uint32_t>(
             response.ByteSizeLong()
         );
@@ -355,19 +586,38 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
             ))
             return close();
         eraseSecret(*response.mutable_payload());
-        timer.expires_after(state->config.writeTimeout);
-        timer.async_wait(
-            [self = shared_from_this()](auto error)
-            {
-                if (!error)
-                    self->close();
-            }
-        );
+        phase = Phase::Writing;
+        const auto generation = cycle;
+        armTimer(state->config.writeTimeout, Phase::Writing);
         boost::asio::async_write(
             socket,
             boost::asio::buffer(output),
-            [self = shared_from_this()](auto, std::size_t)
-            { self->close(); }
+            state->tracked(
+                [self = shared_from_this(),
+                 generation,
+                 next](auto error, std::size_t bytes)
+                {
+                    if (self->closed || self->cycle != generation ||
+                        self->phase != Phase::Writing)
+                        return;
+                    const auto state = self->owner.lock();
+                    if (error ||
+                        Clock::now() >= self->phaseDeadline ||
+                        bytes != self->output.size() || !next ||
+                        !state || state->stopRequested.load() ||
+                        self->cycle ==
+                            std::numeric_limits<std::uint64_t>::max())
+                        return self->close();
+                    boost::system::error_code ignored;
+                    self->timer.cancel(ignored);
+                    eraseSecret(self->output);
+                    std::string{}.swap(self->output);
+                    // Do not accumulate canceled write timers across
+                    // persistent cycles.
+                    self->phase = Phase::RetiringWrite;
+                    self->resume();
+                }
+            )
         );
     }
 
@@ -388,7 +638,17 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
     std::array<char, 1> extra{};
     std::string input, output, correlationId;
     std::uint64_t requestId{0}, jobId{0};
-    bool closed{false}, replied{false};
+    bool closed{false}, replied{false}, reuseRequested{false},
+        monitorPending{false}, jobTimerPending{false};
+    std::size_t timerPending{0};
+    std::uint64_t cycle{1};
+    Phase phase{Phase::Reading};
+    Clock::time_point phaseDeadline{};
+    std::optional<Clock::time_point> replyDeadline;
+    std::optional<OwnedResponse> pendingResponse;
+    /// Keeps physical callback accounting alive after the listener
+    /// owner is released.
+    const std::shared_ptr<ServerState> stateLifetime;
     /// Decoded-request diagnostics; no arbitrary request bytes
     /// retained.
     std::optional<RpcTrace> trace;
@@ -396,12 +656,27 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
 
 struct ServerJob : std::enable_shared_from_this<ServerJob>
 {
+    struct PhysicalLoan
+    {
+        explicit PhysicalLoan(std::shared_ptr<ServerState> value)
+            : state(std::move(value))
+        {
+            ++state->physicalJobCount;
+        }
+        ~PhysicalLoan()
+        {
+            --state->physicalJobCount;
+            state->checkStopped();
+        }
+        std::shared_ptr<ServerState> state;
+    };
     ServerJob(
         const std::shared_ptr<ServerState>& state,
         const std::shared_ptr<ServerPeer>& connection,
         std::shared_ptr<CompletionGate> completion
     )
-        : owner(state)
+        : physical(state)
+        , owner(state)
         , peer(connection)
         , gate(std::move(completion))
         , deadline(state->executor)
@@ -434,6 +709,9 @@ struct ServerJob : std::enable_shared_from_this<ServerJob>
             }
     }
 
+    /// Declared first so timer, gate and cancellation captures retire
+    /// before the credit.
+    PhysicalLoan physical;
     std::weak_ptr<ServerState> owner;
     std::weak_ptr<ServerPeer> peer;
     std::shared_ptr<CompletionGate> gate;
@@ -447,6 +725,8 @@ void ServerPeer::close()
     if (closed)
         return;
     closed = true;
+    phase = Phase::Closed;
+    pendingResponse.reset();
     if (trace)
         trace->finish(arena::rpc::CANCELLED);
     boost::system::error_code ignored;
@@ -467,26 +747,142 @@ void ServerPeer::close()
 void CompletionGate::submit(arena::rpc::Response response)
 {
     OwnedResponse owned(std::move(response));
-    if (claimed.exchange(true))
-        return;
     std::shared_ptr<ServerState> state;
     {
         std::lock_guard lock(mutex);
-        state = std::move(owner);
+        if (claimed.load())
+            return;
+        state = owner;
+        if (!state)
+            return;
+        try
+        {
+            // The framework replaces only these fields before its
+            // final frame bound.
+            owned.value.clear_request_id();
+            if (!owned.value.correlation_id().empty())
+                eraseSecret(*owned.value.mutable_correlation_id());
+            owned.value.clear_correlation_id();
+            owned.value.clear_protocol_version();
+            owned.value.clear_keep_alive();
+            const auto size = owned.value.ByteSizeLong();
+            internalFallback = !arena::rpc::Status_IsValid(
+                                   owned.value.status()
+                               ) ||
+                               size > capacity;
+            if (!internalFallback)
+            {
+                if (size > small.size())
+                    large.reset(new char[size]);
+                used = dirty = size;
+                internalFallback = !owned.value.SerializeToArray(
+                    data(),
+                    static_cast<int>(used)
+                );
+            }
+        }
+        catch (...)
+        {
+            // An allocation-free outcome still records that the
+            // actual business job ended.
+            internalFallback = true;
+        }
+        claimed.store(true);
     }
     if (state)
-        boost::asio::post(
-            state->executor,
-            [state, id = id, owned = std::move(owned)]() mutable
-            { state->complete(id, std::move(owned.value)); }
-        );
+        try
+        {
+            boost::asio::post(
+                state->executor,
+                state->tracked([state, id = id]
+                               { state->drainCompletion(id); })
+            );
+        }
+        catch (...)
+        {
+            // One retained result per admitted job; the prearmed
+            // owner poll drains it.
+            wakeFailed.store(true);
+        }
+}
+
+void ServerState::drainCompletion(std::uint64_t id)
+{
+    const auto found = jobs.find(id);
+    if (found == jobs.end())
+        return;
+    const auto gate = found->second->gate;
+    OwnedResponse ready(arena::rpc::Response{});
+    {
+        std::lock_guard lock(gate->mutex);
+        if (!gate->claimed.load() || gate->consumed)
+            return;
+        try
+        {
+            if (gate->internalFallback)
+                ready.value.set_status(arena::rpc::INTERNAL);
+            else if (!ready.value.ParseFromArray(
+                         gate->data(),
+                         static_cast<int>(gate->used)
+                     ))
+            {
+                eraseSecret(*ready.value.mutable_payload());
+                ready.value.Clear();
+                ready.value.set_status(arena::rpc::INTERNAL);
+            }
+        }
+        catch (...)
+        {
+            // Keep the bounded bytes and owner until allocation
+            // permits consumption.
+            gate->wakeFailed.store(true);
+            return;
+        }
+        gate->releaseStorage();
+        gate->consumed = true;
+        gate->owner.reset();
+    }
+    complete(id, std::move(ready.value));
+}
+
+void ServerState::pollCompletions()
+{
+    if (completionPollArmed || jobs.empty())
+        return;
+    completionTimer.expires_after(10ms);
+    completionPollArmed = true;
+    try
+    {
+        completionTimer.async_wait(tracked(
+            [self = shared_from_this()](auto error)
+            {
+                self->completionPollArmed = false;
+                if (!error)
+                {
+                    for (auto it = self->jobs.begin();
+                         it != self->jobs.end();)
+                    {
+                        const auto current = it++;
+                        if (current->second->gate->wakeFailed.load())
+                            self->drainCompletion(current->first);
+                    }
+                    self->pollCompletions();
+                }
+            }
+        ));
+    }
+    catch (...)
+    {
+        completionPollArmed = false;
+        throw;
+    }
 }
 
 void ServerState::accept()
 {
     if (stopRequested.load())
         return;
-    listener.async_accept(
+    listener.async_accept(tracked(
         [self = shared_from_this()](auto error, Tcp::socket socket)
         {
             if (!error)
@@ -502,7 +898,10 @@ void ServerState::accept()
                     optionError
                 );
                 if (self->stopRequested.load() || optionError ||
-                    self->peers.size() >= self->config.maxPeers)
+                    self->physicalPeers.load() >=
+                        self->config.maxPeers ||
+                    self->sequence ==
+                        std::numeric_limits<std::uint64_t>::max())
                 {
                     ++self->rejected;
                     boost::system::error_code ignored;
@@ -528,16 +927,16 @@ void ServerState::accept()
             else
             {
                 self->acceptTimer.expires_after(10ms);
-                self->acceptTimer.async_wait(
+                self->acceptTimer.async_wait(self->tracked(
                     [self](auto waitError)
                     {
                         if (!waitError)
                             self->accept();
                     }
-                );
+                ));
             }
         }
-    );
+    ));
 }
 
 void ServerState::admit(
@@ -553,6 +952,7 @@ void ServerState::admit(
     );
     peer->trace->start(request.request_id());
     peer->requestId = request.request_id();
+    peer->reuseRequested = request.keep_alive();
     peer->correlationId = correlation(request.correlation_id())
                               ? request.correlation_id()
                               : std::string{};
@@ -607,8 +1007,10 @@ void ServerState::admit(
         return reject(arena::rpc::NOT_FOUND);
     if (stopRequested.load())
         return reject(arena::rpc::UNAVAILABLE);
-    if (jobs.size() >= config.maxActive)
+    if (physicalJobCount.load() >= config.maxActive)
         return reject(arena::rpc::OVERLOADED);
+    if (jobSequence == std::numeric_limits<std::uint64_t>::max())
+        return reject(arena::rpc::INTERNAL);
     if (config.admission)
         try
         {
@@ -634,36 +1036,62 @@ void ServerState::admit(
     Context context{
         Clock::now() + std::chrono::milliseconds(remaining),
         request.correlation_id(),
-        {}
-    };
+        {}};
     for (const auto& node : request.service_path())
         context.servicePath.push_back(node);
     context.servicePath.push_back(config.service);
-    auto gate = std::make_shared<CompletionGate>();
+    auto gate = std::make_shared<CompletionGate>(config.maxFrame);
     gate->owner = shared_from_this();
-    gate->id = peer->id;
+    gate->id = ++jobSequence;
     auto job = std::make_shared<ServerJob>(
         shared_from_this(),
         peer,
         gate
     );
-    jobs.emplace(peer->id, job);
-    peer->jobId = peer->id;
+    jobs.emplace(gate->id, job);
+    peer->jobId = gate->id;
+    peer->replyDeadline = context.deadline;
+    try
+    {
+        // Arm the bounded fallback before external work can own a
+        // completion.
+        pollCompletions();
+        job->deadline.expires_at(context.deadline);
+        peer->jobTimerPending = true;
+        job->deadline.async_wait(tracked(
+            [job, generation = peer->cycle, id = gate->id](auto error)
+            {
+                const auto peer = job->peer.lock();
+                if (!peer || peer->cycle != generation ||
+                    peer->jobId != id)
+                    return;
+                if (!error && !job->gate->claimed.load())
+                {
+                    job->requestCancel();
+                    peer->failure(arena::rpc::DEADLINE_EXCEEDED);
+                }
+                peer->jobTimerPending = false;
+                peer->resume();
+            }
+        ));
+        peer->monitor();
+    }
+    catch (...)
+    {
+        // No handler has run: revoke the provisional job without a
+        // phantom loan.
+        jobs.erase(gate->id);
+        gate->owner.reset();
+        gate->claimed.store(true);
+        peer->jobId = 0;
+        peer->jobTimerPending = false;
+        boost::system::error_code ignored;
+        job->deadline.cancel(ignored);
+        eraseSecret(*request.mutable_payload());
+        return peer->close();
+    }
     ++activeCount;
     ++accepted;
-    job->deadline.expires_at(context.deadline);
-    job->deadline.async_wait(
-        [job](auto error)
-        {
-            if (!error && !job->gate->claimed.load())
-            {
-                job->requestCancel();
-                if (const auto peer = job->peer.lock())
-                    peer->failure(arena::rpc::DEADLINE_EXCEEDED);
-            }
-        }
-    );
-    peer->monitor();
     try
     {
         job->cancel = handler->second(
@@ -698,7 +1126,7 @@ void ServerState::complete(
     job->deadline.cancel(ignored);
     --activeCount;
     ++completed;
-    if (const auto peer = job->peer.lock())
+    if (const auto peer = job->peer.lock(); peer && peer->jobId == id)
     {
         if (Clock::now() >= job->deadline.expiry())
         {
@@ -718,7 +1146,8 @@ void ServerState::beginStop(std::chrono::milliseconds grace)
     acceptTimer.cancel(ignored);
     std::vector<std::shared_ptr<ServerPeer>> idle;
     for (const auto& [id, peer] : peers)
-        if (!peer->jobId)
+        if (peer->phase == ServerPeer::Phase::Reading ||
+            peer->phase == ServerPeer::Phase::RetiringWrite)
             idle.push_back(peer);
     for (auto& peer : idle)
         peer->close();
@@ -727,13 +1156,13 @@ void ServerState::beginStop(std::chrono::milliseconds grace)
     else
     {
         stopTimer.expires_after(grace);
-        stopTimer.async_wait(
+        stopTimer.async_wait(tracked(
             [self = shared_from_this()](auto error)
             {
                 if (!error)
                     self->forceStop();
             }
-        );
+        ));
     }
     checkStopped();
 }
@@ -756,17 +1185,13 @@ Server::Server(
     Config config,
     Handlers handlers
 )
-    : m_state(
-          std::make_shared<detail::ServerState>(
-              std::move(executor),
-              std::move(config),
-              std::move(handlers)
-          )
-      )
+    : m_state(std::make_shared<detail::ServerState>(
+          std::move(executor), std::move(config), std::move(handlers)
+      ))
 {
     boost::asio::post(
         m_state->executor,
-        [state = m_state] { state->accept(); }
+        m_state->tracked([state = m_state] { state->accept(); })
     );
 }
 Server::~Server() noexcept
@@ -794,8 +1219,10 @@ Server::Stats Server::stats() const noexcept
         state.completed.load(),
         state.cancelled.load(),
         state.stopRequested.load(),
-        state.stopped.load()
-    };
+        state.stopped.load(),
+        state.pendingHandlers.load(),
+        state.physicalPeers.load(),
+        state.physicalJobCount.load()};
 }
 void Server::stop(std::chrono::milliseconds grace)
 {
@@ -805,7 +1232,8 @@ void Server::stop(std::chrono::milliseconds grace)
         return;
     boost::asio::post(
         m_state->executor,
-        [state = m_state, grace] { state->beginStop(grace); }
+        m_state->tracked([state = m_state, grace]
+                         { state->beginStop(grace); })
     );
 }
 } // namespace arena::internal_rpc
