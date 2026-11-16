@@ -6039,6 +6039,31 @@ TEST(
     }
     EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
     const auto frozen = s.now();
+    const auto blockedView = s.authority->snapshot();
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    auto released = std::move(proxy.heldMatching.back());
+    proxy.heldMatching.pop_back();
+    released->send();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return lobbySyncEntered.load() &&
+                   proxy.executeAttempts == 3 &&
+                   proxy.heldMatching.size() == 2 &&
+                   s.coordinator->stats().walInflight != 0;
+        }
+    ));
+    // A returned physical RPC permit must wake this same semantic
+    // view before any Authority WAL acknowledgement can publish.
+    EXPECT_EQ(s.authority->snapshot(), blockedView);
+    EXPECT_EQ(proxy.activations.size(), 3u);
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+    for (std::size_t index = 0; index != ids.size(); ++index)
+        EXPECT_FALSE(s.authority->snapshot()
+                         ->directory->find(ids[index])
+                         ->receipts.at(inputs[index])
+                         .applied);
+    pause.release();
     proxy.holdAllMatching = false;
     proxy.releaseAllMatching();
     ASSERT_TRUE(s.until(
@@ -6087,6 +6112,65 @@ TEST(
         );
         EXPECT_EQ(proxy.activationCount(ids[index]), 1u);
     }
+}
+
+TEST(
+    RoomCoordinator,
+    ProfiledDataGateKeepsReceiptPruningWithoutDataOrExternalPublication
+)
+{
+    Stack s(6, authorityCodecMaxBytes, 4);
+    s.stopCoordinator();
+    configureExactWorkerProfiles(s);
+    s.openCoordinator();
+    const auto id = s.manual();
+    const auto input = s.input(id, 1);
+    s.tick(id);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.walInflight;
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    const auto receipt = before->directory->find(id)->receipts.at(
+        input
+    );
+    ASSERT_TRUE(receipt.applied);
+    ASSERT_FALSE(hasDurableTick(s, id));
+    s.coordinator->wake();
+    s.until([] { return false; }, 10ms);
+    ASSERT_EQ(s.authority->snapshot(), before);
+    const auto expires = Authority::Clock::time_point(
+        std::chrono::nanoseconds(receipt.expiresAt)
+    );
+    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    expires - s.origin
+                )
+                    .count() +
+                1;
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return !s.authority->snapshot()
+                        ->directory->find(id)
+                        ->receipts.contains(input);
+        }
+    ));
+    const auto after = s.authority->snapshot();
+    EXPECT_GT(after->revision, before->revision);
+    EXPECT_EQ(
+        after->directory->controlRevision(),
+        before->directory->controlRevision()
+    );
+    EXPECT_EQ(
+        after->directory->find(id)->image,
+        before->directory->find(id)->image
+    );
+    s.stopCoordinator();
 }
 
 namespace

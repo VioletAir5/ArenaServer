@@ -1235,6 +1235,75 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 }
             ))
             return previous->m_images;
+        if (previous && previous->directory && previous->m_images &&
+            previous->directory->size() == planned.size() &&
+            std::all_of(
+                changes.begin(),
+                changes.end(),
+                [](const auto& command)
+                {
+                    return std::holds_alternative<RoomApply>(command
+                           ) ||
+                           std::holds_alternative<RoomAccept>(command
+                           ) ||
+                           std::holds_alternative<RoomPruneReceipts>(
+                               command
+                           );
+                }
+            ))
+        {
+            std::vector<RoomIdentity> applied;
+            applied.reserve(changes.size());
+            for (const auto& command : changes)
+                if (const auto* apply = std::get_if<RoomApply>(
+                        &command
+                    ))
+                    applied.push_back(apply->room);
+            std::sort(applied.begin(), applied.end());
+            applied.erase(
+                std::unique(applied.begin(), applied.end()),
+                applied.end()
+            );
+            const bool preserved = std::all_of(
+                applied.begin(),
+                applied.end(),
+                [&](RoomIdentity id)
+                {
+                    const auto* before = previous->directory->find(id
+                    );
+                    const auto* after = planned.find(id);
+                    return before && after &&
+                           before->identity == id &&
+                           after->identity == id &&
+                           before->lifecycle == after->lifecycle &&
+                           after->lifecycle !=
+                               RoomRouteLifecycle::Retired &&
+                           previous->roomImages.contains(id);
+                }
+            );
+            if (preserved)
+            {
+                // Copy map nodes linearly. Closed commands preserve
+                // every identity and lifecycle; only Apply can
+                // replace an image.
+                auto images = previous->roomImages;
+                for (const auto id : applied)
+                {
+                    const auto* before = previous->directory->find(id
+                    );
+                    const auto* after = planned.find(id);
+                    // Repeated commands use the final planned image,
+                    // and a repeated unchanged image keeps its shared
+                    // leaf.
+                    if (before->image != after->image)
+                        images.at(id
+                        ) = decodeProjection(id, after->image);
+                }
+                return std::make_shared<const Snapshot::ImageBacking>(
+                    std::move(images)
+                );
+            }
+        }
         return std::make_shared<const Snapshot::ImageBacking>(
             projectImages(planned, previous)
         );

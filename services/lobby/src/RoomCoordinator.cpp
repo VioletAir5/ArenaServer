@@ -364,7 +364,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         Progress, ///< Continue the current durable handoff.
         Recover,  ///< Recover a missing or replaced owner.
         Prune, ///< Remove applied receipts whose retention elapsed.
-        Data   ///< Execute an already canonical cutoff.
+        Activate, ///< Grant a cold canonical cutoff its ownership.
+        Execute   ///< Execute an already installed canonical cutoff.
     };
     /** @brief Owns a semantic choice and a non-owning record
      * identity. */
@@ -419,7 +420,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Sorted weak summaries contain no prior directory or
         /// snapshot owner.
         std::vector<ReceiptMemo> receipts;
+        /// Exact Worker method demand; never cached physical
+        /// capacity.
+        std::array<std::uint8_t, detail::CapacityPlan::maxWorkers>
+            dataMethods{};
+        /// Control candidates remain runnable when all Data RPCs are
+        /// full.
+        bool hasControlWork{false};
     };
+    static_assert(
+        sizeof(WorkView) <= 384,
+        "The fixed semantic WorkView header must remain bounded"
+    );
     /** @brief Pre-registers one bounded RPC result for owner
      * delivery. */
     struct RpcDelivery
@@ -705,6 +717,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 next->items.push_back(
                     {id, WorkKind::Progress, {}, record}
                 );
+                next->hasControlWork = true;
                 continue;
             }
             const auto node = RoomClient::nodeOf(route->owner);
@@ -730,12 +743,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         }
                     }
                 if (target)
+                {
                     next->items.push_back(
                         {id,
                          WorkKind::Recover,
                          std::move(*target),
                          record}
                     );
+                    next->hasControlWork = true;
+                }
                 continue;
             }
             if (*observed->worker != route->owner)
@@ -743,6 +759,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 next->items.push_back(
                     {id, WorkKind::Recover, *observed->worker, record}
                 );
+                next->hasControlWork = true;
                 continue;
             }
             ReceiptMemo memo{id, record, nowNanos, false, {}};
@@ -788,6 +805,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 next->items.push_back(
                     {id, WorkKind::Prune, {}, record}
                 );
+                next->hasControlWork = true;
             }
             // Pruning and Data own independent loans. A busy or
             // cooling Control job must not hide this room's pending
@@ -800,8 +818,25 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                RoomIngressKind::Tick;
                     }
                 ))
-                next->items.push_back({id, WorkKind::Data, {}, record}
+            {
+                const auto grant = installed.find(id);
+                const bool active = grant != installed.end() &&
+                                    grant->second.owner ==
+                                        route->owner &&
+                                    grant->second.epoch ==
+                                        route->ownerEpoch;
+                next->items.push_back(
+                    {id,
+                     active ? WorkKind::Execute : WorkKind::Activate,
+                     {},
+                     record}
                 );
+                const auto nodeIndex = static_cast<std::size_t>(
+                    observed - next->qualified.nodes.data()
+                );
+                if (nodeIndex < next->dataMethods.size())
+                    next->dataMethods[nodeIndex] |= active ? 1 : 2;
+            }
         }
         // Publish only a complete plan. A pass retains its own
         // immutable view across the existing synchronous
@@ -938,6 +973,31 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const auto found = workerRpcCredits.find(owner);
         return found == workerRpcCredits.end() ||
                found->second->canAcquire(kind);
+    }
+    /** @brief Reads this pass's live capacity for the complete
+     * semantic demand.
+     * @param[in] view Exact source and installation-qualified method
+     * choices.
+     */
+    bool dataRpcAvailable(const WorkView& view) const noexcept
+    {
+        if (config.client.workerProfiles.empty() ||
+            view.qualified.nodes.size() > view.dataMethods.size())
+            return true;
+        for (std::size_t index = 0;
+             index < view.qualified.nodes.size();
+             ++index)
+        {
+            const auto methods = view.dataMethods[index];
+            const auto& worker = view.qualified.nodes[index].worker;
+            if (worker &&
+                (((methods & 1) &&
+                  rpcAvailable(*worker, RpcClass::Execute)) ||
+                 ((methods & 2) &&
+                  rpcAvailable(*worker, RpcClass::Control))))
+                return true;
+        }
+        return false;
     }
     /** @brief Reserves before copying a source or constructing an RPC
      * payload.
@@ -2294,6 +2354,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     self->done(route.identity, true);
                     return;
                 }
+                // Invalidate before allocation or partial grant
+                // assignment.
+                self->workView.reset();
                 self->installed[route.identity] = {
                     route.owner,
                     route.ownerEpoch};
@@ -2798,6 +2861,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         if (!installedRevision ||
             *installedRevision != controlRevision)
         {
+            workView.reset();
             std::erase_if(
                 installed,
                 [&](const auto& entry)
@@ -2823,7 +2887,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             requestPass();
         };
         const auto& items = view->items;
-        if (!items.empty())
+        const bool dataAvailable = dataRpcAvailable(*view);
+        if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
             auto start = routeAfter ? std::upper_bound(
                                           items.begin(),
@@ -2842,9 +2907,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 const auto& item = *current;
                 if (++current == items.end())
                     current = items.begin();
-                const auto lane = item.kind == WorkKind::Data
-                                      ? Lane::Data
-                                      : Lane::Control;
+                const bool data = item.kind == WorkKind::Activate ||
+                                  item.kind == WorkKind::Execute;
+                if (data && !dataAvailable)
+                    continue;
+                const auto lane = data ? Lane::Data : Lane::Control;
                 const auto limit = lane == Lane::Data
                                        ? 2 * config.maxInflight
                                        : config.maxInflight;
@@ -2878,17 +2945,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     if (eligible(item.room))
                         change(*route, RoomPruneReceipts{item.room});
                     break;
-                case WorkKind::Data:
+                case WorkKind::Activate:
+                case WorkKind::Execute:
                 {
-                    const auto installedOwner = installed.find(
-                        item.room
-                    );
-                    const bool
-                        active = installedOwner != installed.end() &&
-                                 installedOwner->second.owner ==
-                                     route->owner &&
-                                 installedOwner->second.epoch ==
-                                     route->ownerEpoch;
+                    const bool active = item.kind ==
+                                        WorkKind::Execute;
                     const auto method = active ? RpcClass::Execute
                                                : RpcClass::Control;
                     if (!rpcAvailable(route->owner, method) ||

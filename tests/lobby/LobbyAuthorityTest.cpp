@@ -9451,6 +9451,163 @@ TEST_F(
 
 TEST_F(
     LobbyAuthorityTest,
+    TypedMixedApplyProjectionKeepsSharedLeavesUntilWalAndAfterReopen
+)
+{
+    open();
+    const auto managed = match();
+    const std::array ids{manual(55), manual(56), manual(57)};
+    for (std::size_t index = 0; index < ids.size(); ++index)
+        login(9 + index, ids[index].room);
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto view = authority->snapshot();
+            return std::all_of(
+                ids.begin(),
+                ids.end(),
+                [&](auto id)
+                { return !view->directory->find(id)->inbox.empty(); }
+            );
+        }
+    ));
+    const auto before = authority->snapshot();
+    const auto first = prepareAcceptedCutoff(ids[0]);
+    const auto second = prepareAcceptedCutoff(ids[1]);
+    const auto* same = before->directory->find(managed);
+    ASSERT_TRUE(same);
+    ASSERT_TRUE(before->roomImages.at(managed)->managed);
+    const RoomApply unchanged{
+        managed,
+        same->owner,
+        same->ownerEpoch,
+        same->image,
+        {},
+        {}};
+    const auto oldFirst = before->roomImages.at(ids[0]);
+    const auto oldSecond = before->roomImages.at(ids[1]);
+    const auto firstBytes = service::room::wire::encodeImage(*oldFirst
+    )
+                                .value();
+    const auto secondBytes = service::room::wire::encodeImage(
+                                 *oldSecond
+    )
+                                 .value();
+    Pending pending{std::make_shared<std::optional<Result>>(), {}};
+    holdWal();
+    auto admitted = authority->submitRooms(
+        {5, config.journal.maxRecordBytes},
+        [first,
+         second,
+         unchanged,
+         untouched = ids[2]](const auto&, auto, auto)
+        {
+            // The repeated proposal and interleaved Prune must use
+            // the same final canonical image as the original full
+            // projection.
+            return Authority::RoomDelta{
+                {second,
+                 RoomPruneReceipts{untouched},
+                 unchanged,
+                 first,
+                 second},
+                pong(first.image.checksum)};
+        },
+        Authority::Clock::now() + 3s,
+        [result = pending.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admitted);
+    pending.cancel = std::move(*admitted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_EQ(before->roomImages.at(ids[0]), oldFirst);
+    EXPECT_EQ(before->roomImages.at(ids[1]), oldSecond);
+    unblockSync();
+    const auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    const auto after = committed->committed;
+    EXPECT_EQ(&after->core, &before->core);
+    EXPECT_EQ(&after->meta, &before->meta);
+    EXPECT_NE(&after->roomImages, &before->roomImages);
+    EXPECT_EQ(after->roomImages.size(), before->roomImages.size());
+    EXPECT_EQ(
+        after->roomImages.at(managed),
+        before->roomImages.at(managed)
+    );
+    EXPECT_EQ(
+        after->roomImages.at(ids[2]),
+        before->roomImages.at(ids[2])
+    );
+    for (const auto& apply : {first, second})
+    {
+        EXPECT_NE(
+            after->roomImages.at(apply.room),
+            before->roomImages.at(apply.room)
+        );
+        EXPECT_EQ(
+            service::room::wire::encodeImage(
+                *after->roomImages.at(apply.room)
+            )
+                .value(),
+            apply.image.checkpoint
+        );
+        EXPECT_TRUE(after->directory->find(apply.room)->inbox.empty()
+        );
+        EXPECT_FALSE(
+            before->directory->find(apply.room)->inbox.empty()
+        );
+    }
+    EXPECT_EQ(
+        service::room::wire::encodeImage(*oldFirst).value(),
+        firstBytes
+    );
+    EXPECT_EQ(
+        service::room::wire::encodeImage(*oldSecond).value(),
+        secondBytes
+    );
+    const auto keys = lastWalKeys(directory / "authority.wal");
+    EXPECT_FALSE(keys.contains("authority/core"));
+    EXPECT_FALSE(keys.contains("authority/meta"));
+    std::map<RoomIdentity, RoomRouteRecord> routes;
+    std::map<RoomIdentity, std::string> checkpoints;
+    for (const auto& [id, image] : after->roomImages)
+    {
+        routes.emplace(id, *after->directory->find(id));
+        checkpoints.emplace(
+            id,
+            service::room::wire::encodeImage(*image).value()
+        );
+    }
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(recovered->roomImages.size(), checkpoints.size());
+    for (const auto& [id, bytes] : checkpoints)
+    {
+        EXPECT_EQ(*recovered->directory->find(id), routes.at(id));
+        EXPECT_EQ(
+            service::room::wire::encodeImage(
+                *recovered->roomImages.at(id)
+            )
+                .value(),
+            bytes
+        );
+    }
+    EXPECT_EQ(
+        service::room::wire::encodeImage(*oldFirst).value(),
+        firstBytes
+    );
+    EXPECT_EQ(
+        service::room::wire::encodeImage(*oldSecond).value(),
+        secondBytes
+    );
+}
+
+TEST_F(
+    LobbyAuthorityTest,
     SettlingApplyCannotConsumeTheOnlyAcknowledgedSettlementWitness
 )
 {
