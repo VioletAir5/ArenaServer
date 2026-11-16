@@ -36,7 +36,9 @@ NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
                 "ARENA_MAX_CONNECTIONS_PER_IP": 65536,
                 "ARENA_LOBBY_MAX_INFLIGHT": 1024,
-                "ARENA_LOBBY_TIMEOUT_MS": 1000},
+                "ARENA_LOBBY_TIMEOUT_MS": 1000,
+                "ARENA_PACKET_RATE_CAPACITY": 1000000,
+                "ARENA_PACKET_RATE_PER_SECOND": 1000000},
     "auth": {"ARENA_AUTH_WORKERS": 16, "ARENA_AUTH_MAX_QUEUED": 4096,
              "ARENA_AUTH_MAX_INFLIGHT": 1024},
     "lobby": {"ARENA_LOBBY_MAX_PLAYERS": 100000, "ARENA_MAX_ROOMS": 10000,
@@ -44,10 +46,29 @@ NUMERIC_ENV = {
               "ARENA_BATTLE_TICKS": 1000000,
               "ARENA_READY_TIMEOUT_TICKS": 1000000,
               "ARENA_LOBBY_MAX_INFLIGHT": 1024,
-              "ARENA_TRANSPORT_LEASE_MS": 30000},
+              "ARENA_TRANSPORT_LEASE_MS": 30000,
+              "ARENA_LOBBY_ROOM_COMMANDS": 65536,
+              "ARENA_LOBBY_COORDINATOR_DATA_BYTES": 1024 * 1024 * 1024},
     "storage": {},
     "room": {"ARENA_ROOM_MAX_INFLIGHT": 256, "ARENA_ROOM_MAX_ROOMS": 16384,
-             "ARENA_ROOM_MAX_STAGES": 16384, "ARENA_ROOM_MAX_CACHE_BYTES": 16 * 1024 * 1024},
+             "ARENA_ROOM_MAX_STAGES": 16384, "ARENA_ROOM_MAX_CACHE_BYTES": 16 * 1024 * 1024,
+             "ARENA_ROOM_COMPUTE_THREADS": 32, "ARENA_ROOM_MAX_ROOM_JOBS": 256,
+             "ARENA_ROOM_MAX_PENDING_BYTES": 16 * 1024 * 1024,
+             "ARENA_ROOM_MAX_ROOM_PENDING_BYTES": 16 * 1024 * 1024,
+             "ARENA_ROOM_MAX_PENDING_OPERATIONS": 65536,
+             "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS": 65536,
+             "ARENA_ROOM_MESSAGE_BUDGET": 257},
+}
+NUMERIC_MINIMUMS = {"ARENA_ROOM_COMPUTE_THREADS": 2}
+WORKER_PROFILE_FIELDS = {
+    "maxInflight": "ARENA_ROOM_MAX_INFLIGHT",
+    "computeThreads": "ARENA_ROOM_COMPUTE_THREADS",
+    "maxPendingBytes": "ARENA_ROOM_MAX_PENDING_BYTES",
+    "maxPendingOperations": "ARENA_ROOM_MAX_PENDING_OPERATIONS",
+    "maxRoomJobs": "ARENA_ROOM_MAX_ROOM_JOBS",
+    "maxRoomPendingBytes": "ARENA_ROOM_MAX_ROOM_PENDING_BYTES",
+    "maxRoomPendingOperations": "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS",
+    "messageBudget": "ARENA_ROOM_MESSAGE_BUDGET",
 }
 
 
@@ -217,6 +238,40 @@ def room_nodes(args):
     return nodes, health
 
 
+def worker_profiles(text, nodes):
+    """Validate the C++ capacity grammar while retaining the exact operator JSON."""
+    name = "ARENA_ROOM_WORKER_PROFILES"
+    try:
+        if not isinstance(text, str) or not 0 < len(text.encode()) <= 65536:
+            raise ValueError()
+        profiles = json.loads(text, object_pairs_hook=unique_object)
+        if not isinstance(profiles, list) or not 1 <= len(profiles) <= 128:
+            raise ValueError()
+        names, inflight = set(), 0
+        for row in profiles:
+            if not isinstance(row, dict) or set(row) != {"nodeId", *WORKER_PROFILE_FIELDS}:
+                raise ValueError()
+            node = row["nodeId"]
+            if not isinstance(node, str) or not 1 <= len(node) <= 64 or \
+                    not "a" <= node[0] <= "z" or \
+                    any(c not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for c in node) or \
+                    node in names:
+                raise ValueError()
+            names.add(node)
+            for field, setting in WORKER_PROFILE_FIELDS.items():
+                value = row[field]
+                if type(value) not in (int, float) or \
+                        not NUMERIC_MINIMUMS.get(setting, 1) <= value <= NUMERIC_ENV["room"][setting] or \
+                        value != int(value):
+                    raise ValueError()
+            inflight += int(row["maxInflight"])
+        if inflight > 4096 or names != set(nodes):
+            raise ValueError()
+    except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
+        raise ConfigurationError("invalid " + name) from None
+    return text
+
+
 def configuration(args, environment):
     """Build explicit role-scoped environments without ambient secret inheritance."""
     if not sys.platform.startswith("linux"):
@@ -296,6 +351,8 @@ def configuration(args, environment):
         if value not in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full"):
             raise ConfigurationError("invalid PGSSLMODE")
         pg["PGSSLMODE"] = value
+    profiles = worker_profiles(environment["ARENA_ROOM_WORKER_PROFILES"], nodes) \
+        if "ARENA_ROOM_WORKER_PROFILES" in environment else None
     # Deliberately exclude HOME, LD_PRELOAD, PYTHONPATH, PGSERVICE, PGOPTIONS,
     # legacy account credentials, clock injection, and all ambient ARENA_*.
     base = {name: environment[name] for name in ("PATH", "LANG", "LC_ALL", "TZ")
@@ -310,7 +367,8 @@ def configuration(args, environment):
             child["ARENA_RUNTIME_CONFIG"] = str(runtime)
         for name, maximum in NUMERIC_ENV[service].items():
             if name in environment:
-                bounded_int(environment[name], maximum, name)
+                bounded_int(environment[name], maximum, name,
+                            minimum=NUMERIC_MINIMUMS.get(name, 1))
                 child[name] = environment[name]
         if role == "storage":
             child.update(pg)
@@ -343,6 +401,8 @@ def configuration(args, environment):
                          ARENA_ROOM_NODES=json.dumps([
                              {"nodeId": node, "host": "127.0.0.1", "port": port}
                              for node, port in nodes.items()], separators=(",", ":")))
+            if profiles is not None:
+                child["ARENA_ROOM_WORKER_PROFILES"] = profiles
             if "ARENA_OPERATIONS_TOKEN" in credentials:
                 child["ARENA_OPERATIONS_TOKEN"] = credentials["ARENA_OPERATIONS_TOKEN"]
             command = (str(binaries[role]),)

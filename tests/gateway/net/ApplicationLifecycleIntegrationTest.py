@@ -111,12 +111,21 @@ def invalid_configuration(binary):
         "ARENA_MAX_CONNECTIONS_PER_IP": ("0", "", " 2"),
         "ARENA_TCP_PORT": ("0", "65536", "-1", "abc"),
         "ARENA_WS_PORT": ("0", "65536", "2.5"),
+        "ARENA_PACKET_RATE_CAPACITY": (
+            "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
+        "ARENA_PACKET_RATE_PER_SECOND": (
+            "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
     }
     for key, values in invalid.items():
         for value in values:
-            with application(binary, "epoll", **{key: value}) as (process, log, _, _):
+            with application(binary, "epoll", **{key: value}) as (process, log, tcp_port, ws_port):
                 assert process.wait(timeout=5) == 2, (key, value, contents(log))
-                assert key in contents(log), contents(log)
+                output = contents(log)
+                assert key in output, output
+                assert "GATEWAY_READY" not in output, output
+                for port in (tcp_port, ws_port):
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", port))
     with application(binary, "asio", "handshake", ARENA_TCP_PORT="12345",
                      ARENA_WS_PORT="12345") as (process, log, _, _):
         assert process.wait(timeout=5) == 2, contents(log)

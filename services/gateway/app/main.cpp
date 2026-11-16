@@ -9,7 +9,6 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -38,14 +37,13 @@
 #include "net/ITcpServer.h"
 #include "net/InetAddress.h"
 #include "net/PacketEcho.h"
-#include "net/PacketRatePolicy.h"
-#include "net/PacketTypePolicy.h"
 #include "net/PreLoginHandshake.h"
 #include "net/RemoteLobbyRoutes.h"
 #include "net/TcpServer.h"
 #include "net/WebSocketServer.h"
 #include "os/FileDescriptor.h"
 
+#include "StartupLimits.h"
 #include "runtime/RuntimeConfig.h"
 #include "runtime/RuntimeControl.h"
 
@@ -53,37 +51,8 @@ using namespace service::gateway;
 
 namespace
 {
-std::size_t positiveLimit(const char* name, std::size_t fallback)
-{
-    const auto* configured = std::getenv(name);
-    if (!configured)
-        return fallback;
-    const std::string_view text(configured);
-    std::size_t result = 0;
-    const auto parsed = std::from_chars(
-        text.data(),
-        text.data() + text.size(),
-        result
-    );
-    if (parsed.ec != std::errc{} ||
-        parsed.ptr != text.data() + text.size() || result == 0)
-        throw std::invalid_argument(
-            std::string(name) + " must be a positive integer"
-        );
-    return result;
-}
-
-std::size_t boundedLimit(
-    const char* name, std::size_t fallback, std::size_t maximum
-)
-{
-    const auto result = positiveLimit(name, fallback);
-    if (result > maximum)
-        throw std::invalid_argument(
-            std::string(name) + " exceeds its upper bound"
-        );
-    return result;
-}
+using app::boundedLimit;
+using app::positiveLimit;
 
 /** @brief Validates an explicitly configured TCP or WebSocket port.
  */
@@ -295,11 +264,9 @@ class GatewayLobbyRuntime final
 public:
     explicit GatewayLobbyRuntime(LobbyClient::Config config)
         : m_work(boost::asio::make_work_guard(m_io))
-        , m_client(
-              std::make_shared<LobbyClient>(
-                  m_io.get_executor(), std::move(config)
-              )
-          )
+        , m_client(std::make_shared<LobbyClient>(
+              m_io.get_executor(), std::move(config)
+          ))
         , m_worker([this] { m_io.run(); })
     {
     }
@@ -390,6 +357,16 @@ try
                      "[raw|packet|handshake] [ws-origin]\n";
         return 2;
     }
+    app::PacketRateLimits packetRateLimits;
+    try
+    {
+        packetRateLimits = app::packetRateLimits();
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 2;
+    }
     // Block reactor-owned signals before persistence/control workers
     // inherit masks.
     std::optional<ShutdownSignalMask> signalMask;
@@ -430,8 +407,7 @@ try
             );
         admissionLimits = AdmissionController::Limits{
             positiveLimit("ARENA_MAX_CONNECTIONS", 1000),
-            positiveLimit("ARENA_MAX_CONNECTIONS_PER_IP", 100)
-        };
+            positiveLimit("ARENA_MAX_CONNECTIONS_PER_IP", 100)};
     }
     catch (const std::exception& error)
     {
@@ -440,14 +416,8 @@ try
     }
     PacketPolicyFactory packetPolicies;
     if (protocol == "handshake")
-        packetPolicies =
-            [](PacketPolicyChain& policies, const ConnectionContext&)
-        {
-            policies.add<PacketRatePolicy>(200.0, 100.0);
-            policies.add<PacketTypePolicy>(
-                std::vector<std::uint16_t>{1}
-            );
-        };
+        packetPolicies = app::handshakePacketPolicies(packetRateLimits
+        );
     ConnectionHandlerFactory handlerFactory;
     if (protocol == "packet")
     {
@@ -459,8 +429,7 @@ try
         LobbyClient::Config config;
         config.endpoint = {
             boost::asio::ip::address_v4::loopback(),
-            listenerPort("ARENA_LOBBY_PORT", 7102)
-        };
+            listenerPort("ARENA_LOBBY_PORT", 7102)};
         const auto* token = std::getenv("ARENA_LOBBY_TOKEN");
         if (!token)
             throw std::invalid_argument(
@@ -496,8 +465,7 @@ try
         {
             arena::runtime::RuntimeControl::Config configured;
             configured.store = runtimeConfig;
-            if (const auto* path = std::getenv(
-                    "ARENA_RUNTIME_CONFIG"
+            if (const auto* path = std::getenv("ARENA_RUNTIME_CONFIG"
                 ))
                 configured.configFile = path;
             if (const auto* text = std::getenv("ARENA_HEALTH_PORT"))
@@ -512,8 +480,7 @@ try
                 if (value.empty() || parsed.ec != std::errc{} ||
                     parsed.ptr != value.data() + value.size() ||
                     port > 65535)
-                    throw std::invalid_argument(
-                        "invalid health port"
+                    throw std::invalid_argument("invalid health port"
                     );
                 configured.healthPort = static_cast<std::uint16_t>(
                     port
@@ -549,12 +516,11 @@ try
                     "health and business listener ports must differ"
                 );
             control = std::make_shared<
-                arena::runtime::RuntimeControl>(
-                std::move(configured)
+                arena::runtime::RuntimeControl>(std::move(configured)
             );
             if (control->port() == tcpPort ||
-                (protocol == "handshake" &&
-                 control->port() == wsPort))
+                (protocol == "handshake" && control->port() == wsPort
+                ))
                 throw std::invalid_argument(
                     "ephemeral health port overlaps a business "
                     "listener"

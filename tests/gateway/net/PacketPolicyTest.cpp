@@ -1,10 +1,13 @@
 #include <limits>
+#include <map>
+#include <string>
 
 #include "net/FrameProtocol.h"
 #include "net/PacketEcho.h"
 #include "net/PacketRatePolicy.h"
 #include "net/PacketTypePolicy.h"
 
+#include "../../../services/gateway/app/StartupLimits.h"
 #include "ProtocolTestHarness.h"
 
 namespace
@@ -209,6 +212,165 @@ TEST(
         PacketRatePolicy(1, 1, PacketDecision::Close, {}),
         std::invalid_argument
     );
+}
+
+TEST_F(
+    PacketPolicyTest,
+    StartupPolicyUsesFrozenBudgetAndIndependentBuckets
+)
+{
+    std::map<std::string, std::string> values{
+        {"ARENA_PACKET_RATE_CAPACITY", "3"},
+        {"ARENA_PACKET_RATE_PER_SECOND", "4"}};
+    const auto lookup = [&](const char* name) -> const char*
+    {
+        const auto found = values.find(name);
+        return found == values.end() ? nullptr
+                                     : found->second.c_str();
+    };
+    auto limits = app::packetRateLimits(lookup);
+    PacketRatePolicy::Clock::time_point now{};
+    const auto factory = app::handshakePacketPolicies(
+        limits,
+        [&] { return now; }
+    );
+    values["ARENA_PACKET_RATE_CAPACITY"] = "999";
+    limits.capacity = 999;
+    PacketPolicyChain first, second;
+    factory(first, *context);
+    factory(second, *context);
+    for (unsigned index = 0; index < 3; ++index)
+        EXPECT_EQ(
+            first.inspect(*context, {1, {}}),
+            PacketDecision::Continue
+        );
+    EXPECT_EQ(
+        first.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+    now += std::chrono::milliseconds(125);
+    EXPECT_EQ(
+        first.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+    now += std::chrono::milliseconds(125);
+    EXPECT_EQ(
+        first.inspect(*context, {1, {}}),
+        PacketDecision::Continue
+    );
+    EXPECT_EQ(
+        first.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+    for (unsigned index = 0; index < 3; ++index)
+        EXPECT_EQ(
+            second.inspect(*context, {1, {}}),
+            PacketDecision::Continue
+        );
+    EXPECT_EQ(
+        second.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+    now += std::chrono::seconds(10);
+    for (unsigned index = 0; index < 3; ++index)
+        EXPECT_EQ(
+            first.inspect(*context, {1, {}}),
+            PacketDecision::Continue
+        );
+    EXPECT_EQ(
+        first.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+}
+
+TEST_F(PacketPolicyTest, DefaultStartupPolicyRetainsBurstAndRefill)
+{
+    const auto limits = app::packetRateLimits(
+        [](const char*) -> const char* { return nullptr; }
+    );
+    PacketRatePolicy::Clock::time_point now{};
+    PacketPolicyChain policies;
+    app::handshakePacketPolicies(limits, [&] { return now; })(
+        policies,
+        *context
+    );
+    for (unsigned index = 0; index < 200; ++index)
+        ASSERT_EQ(
+            policies.inspect(*context, {1, {}}),
+            PacketDecision::Continue
+        );
+    EXPECT_EQ(
+        policies.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+    now += std::chrono::milliseconds(5);
+    EXPECT_EQ(
+        policies.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+    now += std::chrono::milliseconds(5);
+    EXPECT_EQ(
+        policies.inspect(*context, {1, {}}),
+        PacketDecision::Continue
+    );
+}
+
+TEST_F(PacketPolicyTest, MaximumStartupPolicyStillHasAFiniteBurst)
+{
+    const auto limits = app::packetRateLimits([](const char*)
+                                              { return "1000000"; });
+    PacketPolicyChain policies;
+    app::handshakePacketPolicies(
+        limits,
+        [] { return PacketRatePolicy::Clock::time_point{}; }
+    )(policies, *context);
+    for (unsigned index = 0; index < 1000000; ++index)
+        ASSERT_EQ(
+            policies.inspect(*context, {1, {}}),
+            PacketDecision::Continue
+        );
+    EXPECT_EQ(
+        policies.inspect(*context, {1, {}}),
+        PacketDecision::Close
+    );
+}
+
+TEST(
+    PacketRatePolicyConfigurationTest,
+    StartupRejectsInvalidOrUnboundedValues
+)
+{
+    for (const auto name :
+         {"ARENA_PACKET_RATE_CAPACITY",
+          "ARENA_PACKET_RATE_PER_SECOND"})
+        for (const auto value :
+             {"",
+              "0",
+              "-1",
+              "+1",
+              "1.5",
+              "1e6",
+              "nan",
+              "NaN",
+              "inf",
+              "Infinity",
+              " 2",
+              "2 ",
+              "1000001",
+              "18446744073709551616"})
+        {
+            SCOPED_TRACE(std::string(name) + "=" + value);
+            EXPECT_THROW(
+                app::packetRateLimits(
+                    [&](const char* key) -> const char* {
+                        return std::string_view(key) == name
+                                   ? value
+                                   : nullptr;
+                    }
+                ),
+                std::invalid_argument
+            );
+        }
 }
 
 TEST(PacketPolicyChainTest, SealedChainRejectsReconfiguration)

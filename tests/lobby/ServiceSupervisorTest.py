@@ -581,6 +581,149 @@ class ServiceSupervisorTest(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def capacity_profiles(self, nodes=("room-a", "room-b"), inflight=256):
+        return [dict(nodeId=node, maxInflight=inflight, computeThreads=16,
+                     maxPendingBytes=16 * 1024 * 1024, maxPendingOperations=65536,
+                     maxRoomJobs=4, maxRoomPendingBytes=256 * 1024,
+                     maxRoomPendingOperations=1028, messageBudget=257) for node in nodes]
+
+    def test_capacity_environment_forwarding_is_exact_and_role_scoped(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        rows = self.capacity_profiles()
+        rows[0]["computeThreads"] = 16.0  # Integral JSON doubles are accepted by C++.
+        profiles = json.dumps(rows, indent=1)
+        numeric = {
+            "ARENA_PACKET_RATE_CAPACITY": "1000000",
+            "ARENA_PACKET_RATE_PER_SECOND": "1000000",
+            "ARENA_LOBBY_ROOM_COMMANDS": "1024",
+            "ARENA_LOBBY_COORDINATOR_DATA_BYTES": "1073741824",
+            "ARENA_ROOM_MAX_INFLIGHT": "256",
+            "ARENA_ROOM_COMPUTE_THREADS": "0016",
+            "ARENA_ROOM_MAX_ROOM_JOBS": "4",
+            "ARENA_ROOM_MAX_PENDING_BYTES": "16777216",
+            "ARENA_ROOM_MAX_ROOM_PENDING_BYTES": "262144",
+            "ARENA_ROOM_MAX_PENDING_OPERATIONS": "65536",
+            "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS": "1028",
+            "ARENA_ROOM_MESSAGE_BUDGET": "257",
+        }
+        with patch.object(module.subprocess, "Popen") as spawn:
+            original = module.configuration(args, self.environment)
+            configured = module.configuration(args, dict(self.environment, **numeric,
+                ARENA_ROOM_WORKER_PROFILES=profiles))
+            spawn.assert_not_called()
+        before = {child.role: child for child in original.specs}
+        owners = {"gateway": ("ARENA_PACKET_RATE_CAPACITY", "ARENA_PACKET_RATE_PER_SECOND"),
+                  "lobby": ("ARENA_LOBBY_ROOM_COMMANDS", "ARENA_LOBBY_COORDINATOR_DATA_BYTES"),
+                  "room": ("ARENA_ROOM_MAX_INFLIGHT", "ARENA_ROOM_COMPUTE_THREADS",
+                           "ARENA_ROOM_MAX_ROOM_JOBS", "ARENA_ROOM_MAX_PENDING_BYTES",
+                           "ARENA_ROOM_MAX_ROOM_PENDING_BYTES", "ARENA_ROOM_MAX_PENDING_OPERATIONS",
+                           "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS", "ARENA_ROOM_MESSAGE_BUDGET")}
+        for child in configured.specs:
+            expected = dict(before[child.role].environment)
+            expected.update({name: numeric[name] for name in owners.get(child.service, ())})
+            if child.role == "lobby":
+                expected["ARENA_ROOM_WORKER_PROFILES"] = profiles
+            self.assertEqual(child.environment, expected)
+            self.assertEqual(child.command, before[child.role].command)
+            self.assertNotIn(profiles, repr(child))
+        self.assertNotIn(profiles, repr(configured))
+        self.assertEqual(configured.ports, original.ports)
+        self.assertFalse(self.launchers)
+
+    def test_capacity_numeric_bounds_fail_before_spawn_and_do_not_echo_values(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        bounds = {"ARENA_PACKET_RATE_CAPACITY": (1, 1000000),
+                  "ARENA_PACKET_RATE_PER_SECOND": (1, 1000000),
+                  "ARENA_LOBBY_ROOM_COMMANDS": (1, 65536),
+                  "ARENA_LOBBY_COORDINATOR_DATA_BYTES": (1, 1073741824),
+                  "ARENA_ROOM_MAX_INFLIGHT": (1, 256),
+                  "ARENA_ROOM_COMPUTE_THREADS": (2, 32),
+                  "ARENA_ROOM_MAX_ROOM_JOBS": (1, 256),
+                  "ARENA_ROOM_MAX_PENDING_BYTES": (1, 16777216),
+                  "ARENA_ROOM_MAX_ROOM_PENDING_BYTES": (1, 16777216),
+                  "ARENA_ROOM_MAX_PENDING_OPERATIONS": (1, 65536),
+                  "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS": (1, 65536),
+                  "ARENA_ROOM_MESSAGE_BUDGET": (1, 257)}
+        for name, (minimum, maximum) in bounds.items():
+            for value in (str(minimum), str(maximum)):
+                with self.subTest(name=name, accepted=value), patch.object(module.subprocess, "Popen") as spawn:
+                    configured = module.configuration(args, dict(self.environment, **{name: value}))
+                    owners = [child for child in configured.specs if name in module.NUMERIC_ENV[child.service]]
+                    self.assertTrue(owners)
+                    self.assertTrue(all(child.environment[name] == value for child in owners))
+                    spawn.assert_not_called()
+            for value in (None, True, "", "0", str(maximum + 1), "+1", "1.5", " 1", self.secret_values[0]):
+                with self.subTest(name=name, invalid_type=type(value).__name__), \
+                        patch.object(module.subprocess, "Popen") as spawn:
+                    with self.assertRaises(module.ConfigurationError) as caught:
+                        module.configuration(args, dict(self.environment, **{name: value}))
+                    self.assertEqual(str(caught.exception), "invalid " + name)
+                    self.assertNotIn(self.secret_values[0], str(caught.exception))
+                    spawn.assert_not_called()
+        with patch.object(module.subprocess, "Popen") as spawn:
+            with self.assertRaises(module.ConfigurationError):
+                module.configuration(args, dict(self.environment, ARENA_ROOM_COMPUTE_THREADS="1"))
+            spawn.assert_not_called()
+        self.assertFalse(self.launchers)
+
+    def test_capacity_profile_validation_rejects_bad_shapes_duplicates_and_node_sets(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        rows = self.capacity_profiles()
+        texts = [None, "", "[", "{}", "[]", "[[]]", "[null]", "[true]",
+                 "\ud800", " " * 65536 + json.dumps(rows),
+                 json.dumps([rows[0], rows[0]]), json.dumps([rows[0]]),
+                 json.dumps([dict(rows[0], nodeId="room-unknown"), rows[1]]),
+                 json.dumps([dict(rows[0], nodeId="1room"), rows[1]]),
+                 json.dumps([dict(rows[0], nodeId="room."), rows[1]]),
+                 json.dumps([dict(rows[0], nodeId="a" * 65), rows[1]]),
+                 json.dumps([dict(rows[0], nodeId=self.secret_values[0]), rows[1]]),
+                 json.dumps([dict(rows[0], extra=self.secret_values[0]), rows[1]])]
+        missing = dict(rows[0])
+        missing.pop("messageBudget")
+        texts.append(json.dumps([missing, rows[1]]))
+        text = json.dumps(rows)
+        texts.append(text.replace('"maxInflight": 256', '"maxInflight": 256, "maxInflight": 256', 1))
+        for field in module.WORKER_PROFILE_FIELDS:
+            setting = module.WORKER_PROFILE_FIELDS[field]
+            for value in (True, "16", None, 0, module.NUMERIC_ENV["room"][setting] + 1, 1.5, float("nan")):
+                texts.append(json.dumps([dict(rows[0], **{field: value}), rows[1]]))
+        texts.append(json.dumps([dict(rows[0], computeThreads=1), rows[1]]))
+        for index, text in enumerate(texts):
+            with self.subTest(case=index), patch.object(module.subprocess, "Popen") as spawn:
+                with self.assertRaises(module.ConfigurationError) as caught:
+                    module.configuration(args, dict(self.environment, ARENA_ROOM_WORKER_PROFILES=text))
+                self.assertEqual(str(caught.exception), "invalid ARENA_ROOM_WORKER_PROFILES")
+                for secret in self.secret_values:
+                    self.assertNotIn(secret, str(caught.exception))
+                spawn.assert_not_called()
+        self.assertFalse(self.launchers)
+
+    def test_capacity_profile_count_and_utf8_byte_bounds_match_cpp(self):
+        module = self.operations_module()
+        names = ["room-" + str(index) for index in range(128)]
+        # C++ profiles permit 128 rows; the launcher still caps physical nodes at 16.
+        text = json.dumps(self.capacity_profiles(names, inflight=32))
+        with patch.object(module.subprocess, "Popen") as spawn:
+            self.assertEqual(module.worker_profiles(text, names), text)
+            with self.assertRaises(module.ConfigurationError):
+                module.worker_profiles(json.dumps(self.capacity_profiles(names + ["room-extra"], inflight=1)),
+                                       names + ["room-extra"])
+            with self.assertRaises(module.ConfigurationError):
+                module.worker_profiles(json.dumps(self.capacity_profiles(names, inflight=33)), names)
+            base = json.dumps(self.capacity_profiles())
+            boundary = base + " " * (65536 - len(base.encode()))
+            args = module.arguments(self.command()[2:])
+            configured = module.configuration(args, dict(self.environment, ARENA_ROOM_WORKER_PROFILES=boundary))
+            lobby = next(child for child in configured.specs if child.role == "lobby")
+            self.assertEqual(lobby.environment["ARENA_ROOM_WORKER_PROFILES"], boundary)
+            with self.assertRaises(module.ConfigurationError):
+                module.worker_profiles(boundary + " ", ("room-a", "room-b"))
+            spawn.assert_not_called()
+        self.assertFalse(self.launchers)
+
     def test_optional_operations_token_configuration_is_lobby_only_and_absent_compatible(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])
