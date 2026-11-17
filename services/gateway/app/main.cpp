@@ -358,9 +358,12 @@ try
         return 2;
     }
     app::PacketRateLimits packetRateLimits;
+    std::size_t
+        maxPendingRequests = RequestDispatcher::kMaxPendingRequests;
     try
     {
         packetRateLimits = app::packetRateLimits();
+        maxPendingRequests = app::pendingRequestLimit();
     }
     catch (const std::exception& error)
     {
@@ -577,13 +580,15 @@ try
         handlerFactory =
             [registry = std::move(handshakeRegistry),
              packetPolicies,
-             requestAdmission](ConnectionContext::Ptr connection)
+             requestAdmission,
+             maxPendingRequests](ConnectionContext::Ptr connection)
         {
             return makePreLoginHandshakeHandler(
                 std::move(connection),
                 registry,
                 packetPolicies,
-                requestAdmission
+                requestAdmission,
+                maxPendingRequests
             );
         };
     const auto drainGrace = [&]

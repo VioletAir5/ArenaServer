@@ -17,6 +17,7 @@
 
 #include "net/PacketRatePolicy.h"
 #include "net/PacketTypePolicy.h"
+#include "net/RequestDispatcher.h"
 
 namespace service::gateway::app
 {
@@ -68,6 +69,19 @@ std::size_t boundedLimit(
             std::string(name) + " exceeds its upper bound"
         );
     return result;
+}
+
+/** @brief Freezes the positive finite request count before a
+ * connection can exist. */
+template <class Getenv = decltype(&std::getenv)>
+std::size_t pendingRequestLimit(Getenv lookup = std::getenv)
+{
+    return boundedLimit(
+        "ARENA_MAX_PENDING_REQUESTS",
+        RequestDispatcher::kMaxPendingRequests,
+        RequestDispatcher::kMaxConfiguredPendingRequests,
+        lookup
+    );
 }
 
 /** @brief Owns the finite per-connection packet budget selected at

@@ -109,6 +109,8 @@ def invalid_configuration(binary):
     invalid = {
         "ARENA_MAX_CONNECTIONS": ("0", "-1", "12x", "18446744073709551616"),
         "ARENA_MAX_CONNECTIONS_PER_IP": ("0", "", " 2"),
+        "ARENA_MAX_PENDING_REQUESTS": (
+            "", "0", "-1", "+1", "1.5", "nan", "inf", "1025", "18446744073709551616", " 2", "2 "),
         "ARENA_TCP_PORT": ("0", "65536", "-1", "abc"),
         "ARENA_WS_PORT": ("0", "65536", "2.5"),
         "ARENA_PACKET_RATE_CAPACITY": (
@@ -137,6 +139,28 @@ def invalid_configuration(binary):
             assert process.wait(timeout=5) == 2, contents(log)
             assert "gateway runtime failed" in contents(log), contents(log)
 
+
+
+def invalid_lobby_peer_configuration(binary):
+    """Reject the new peer cap before any Lobby executor, state, or dependency exists."""
+    for value in ("", "0", "-1", "+1", "1.5", "nan", "inf", "4097", "18446744073709551616", " 2", "2 "):
+        tcp_port, health_port = ports()
+        with tempfile.TemporaryDirectory(prefix="arena-invalid-lobby-peers-") as root:
+            state = Path(root) / "must-not-be-created"
+            configured = environment(tcp_port, health_port, ARENA_LOBBY_MAX_PEERS=value,
+                ARENA_LOBBY_PORT=str(tcp_port), ARENA_HEALTH_PORT=str(health_port),
+                ARENA_LOBBY_STATE_DIR=str(state))
+            result = subprocess.run([binary], env=configured, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=5)
+            output = result.stdout + result.stderr
+            assert result.returncode == 2, output
+            assert "ARENA_LOBBY_MAX_PEERS" in output, output
+            assert "listening" not in output and "READY" not in output, output
+            assert "runtime error:" not in output and "AddressSanitizer" not in output, output
+            assert not state.exists(), "invalid peer cap created Lobby persistence"
+            for port in (tcp_port, health_port):
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))
 
 
 def startup_port_collisions(binary):
@@ -378,6 +402,8 @@ def main():
     elif args.scenario == "invalid":
         invalid_configuration(str(args.binary))
         startup_port_collisions(str(args.binary))
+        if args.lobby is not None:
+            invalid_lobby_peer_configuration(str(args.lobby))
     else:
         for name in ("auth", "lobby", "descriptor", "pg_bin", "report"):
             if getattr(args, name) is None:

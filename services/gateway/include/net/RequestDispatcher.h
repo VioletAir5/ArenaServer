@@ -51,13 +51,19 @@ using RequestAdmission = std::function<bool(std::uint32_t)>;
 class RequestDispatcher final
 {
 public:
+    /// Existing default count, independent of frame and owner mailbox
+    /// limits.
     static constexpr std::size_t kMaxPendingRequests = 64;
+    /// Inclusive ceiling for an explicitly configured per-connection
+    /// count.
+    static constexpr std::size_t kMaxConfiguredPendingRequests = 1024;
     RequestDispatcher(
         ConnectionContext::Ptr,
         std::shared_ptr<const MessageRegistry>,
         ReplySink,
         std::shared_ptr<spdlog::logger> logger = {},
-        RequestAdmission admission = {}
+        RequestAdmission admission = {},
+        std::size_t maxPendingRequests = kMaxPendingRequests
     );
     ~RequestDispatcher();
     RequestDispatcher(const RequestDispatcher&) = delete;

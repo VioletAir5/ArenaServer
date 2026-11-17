@@ -221,11 +221,9 @@ ErrorCode sendReply(
                 ? RejectionReason::Unauthenticated
                 : RejectionReason::HandlerRejected
         );
-    channel.send(
-        std::as_bytes(
-            std::span(frame->peek(), frame->readableBytes())
-        )
-    );
+    channel.send(std::as_bytes(
+        std::span(frame->peek(), frame->readableBytes())
+    ));
     return code;
 }
 } // namespace
@@ -235,7 +233,8 @@ ArenaProtocol::ArenaProtocol(
     std::shared_ptr<const MessageRegistry> registry,
     PacketPolicyFactory policies,
     std::shared_ptr<spdlog::logger> logger,
-    RequestAdmission admission
+    RequestAdmission admission,
+    std::size_t maxPendingRequests
 )
     : m_context(std::move(context))
     , m_dispatcher(
@@ -243,7 +242,8 @@ ArenaProtocol::ArenaProtocol(
           std::move(registry),
           sendReply,
           std::move(logger),
-          std::move(admission)
+          std::move(admission),
+          maxPendingRequests
       )
 {
     PacketPolicyChain chain;
@@ -307,16 +307,14 @@ FrameResult ArenaProtocol::onFrame(FrameContext& frame)
             requestId,
             id,
             std::move(envelope),
-            m_context
-        }
+            m_context}
     );
     m_dispatcher.dispatch(
         frame.connection,
         ReplyMetadata{
             std::move(request),
             frame.header.m_requestId,
-            explicitId
-        },
+            explicitId},
         frame.header.m_type == protocol::PacketHeader::kEchoRequest &&
             validPayload
     );
@@ -328,7 +326,8 @@ ConnectionHandler makeArenaProtocolHandler(
     std::shared_ptr<const MessageRegistry> registry,
     PacketPolicyFactory policies,
     std::shared_ptr<spdlog::logger> logger,
-    RequestAdmission admission
+    RequestAdmission admission,
+    std::size_t maxPendingRequests
 )
 {
     auto protocol = std::make_shared<ArenaProtocol>(
@@ -336,7 +335,8 @@ ConnectionHandler makeArenaProtocolHandler(
         std::move(registry),
         std::move(policies),
         std::move(logger),
-        std::move(admission)
+        std::move(admission),
+        maxPendingRequests
     );
     ConnectionHandler handler;
     handler.onMessage = [protocol](

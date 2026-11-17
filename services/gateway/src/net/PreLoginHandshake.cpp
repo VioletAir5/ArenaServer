@@ -25,8 +25,7 @@ std::shared_ptr<const MessageRegistry> defaultMessageRegistry()
         );
         routes->registerHandler(
             arena::protocol::MSG_LOGIN_REQUEST,
-            [](auto, auto complete)
-            {
+            [](auto, auto complete) {
                 complete(
                     std::unexpected(arena::protocol::ERR_UNAVAILABLE)
                 );
@@ -34,9 +33,8 @@ std::shared_ptr<const MessageRegistry> defaultMessageRegistry()
             MessageRouteOptions{false}
         );
         routes->seal();
-        return std::shared_ptr<const MessageRegistry>(
-            std::move(routes)
-        );
+        return std::shared_ptr<const MessageRegistry>(std::move(routes
+        ));
     }();
     return registry;
 }
@@ -45,7 +43,8 @@ ConnectionHandler makePreLoginHandshakeHandler(
     ConnectionContext::Ptr context,
     std::shared_ptr<const MessageRegistry> registry,
     PacketPolicyFactory policies,
-    RequestAdmission admission
+    RequestAdmission admission,
+    std::size_t maxPendingRequests
 )
 {
     return makeArenaProtocolHandler(
@@ -53,7 +52,8 @@ ConnectionHandler makePreLoginHandshakeHandler(
         registry ? std::move(registry) : defaultMessageRegistry(),
         std::move(policies),
         {},
-        std::move(admission)
+        std::move(admission),
+        maxPendingRequests
     );
 }
 } // namespace service::gateway

@@ -594,6 +594,8 @@ class ServiceSupervisorTest(unittest.TestCase):
         rows[0]["computeThreads"] = 16.0  # Integral JSON doubles are accepted by C++.
         profiles = json.dumps(rows, indent=1)
         numeric = {
+            "ARENA_MAX_PENDING_REQUESTS": "1024",
+            "ARENA_LOBBY_MAX_PEERS": "4096",
             "ARENA_PACKET_RATE_CAPACITY": "1000000",
             "ARENA_PACKET_RATE_PER_SECOND": "1000000",
             "ARENA_LOBBY_ROOM_COMMANDS": "1024",
@@ -613,8 +615,8 @@ class ServiceSupervisorTest(unittest.TestCase):
                 ARENA_ROOM_WORKER_PROFILES=profiles))
             spawn.assert_not_called()
         before = {child.role: child for child in original.specs}
-        owners = {"gateway": ("ARENA_PACKET_RATE_CAPACITY", "ARENA_PACKET_RATE_PER_SECOND"),
-                  "lobby": ("ARENA_LOBBY_ROOM_COMMANDS", "ARENA_LOBBY_COORDINATOR_DATA_BYTES"),
+        owners = {"gateway": ("ARENA_MAX_PENDING_REQUESTS", "ARENA_PACKET_RATE_CAPACITY", "ARENA_PACKET_RATE_PER_SECOND"),
+                  "lobby": ("ARENA_LOBBY_MAX_PEERS", "ARENA_LOBBY_ROOM_COMMANDS", "ARENA_LOBBY_COORDINATOR_DATA_BYTES"),
                   "room": ("ARENA_ROOM_MAX_INFLIGHT", "ARENA_ROOM_COMPUTE_THREADS",
                            "ARENA_ROOM_MAX_ROOM_JOBS", "ARENA_ROOM_MAX_PENDING_BYTES",
                            "ARENA_ROOM_MAX_ROOM_PENDING_BYTES", "ARENA_ROOM_MAX_PENDING_OPERATIONS",
@@ -631,10 +633,34 @@ class ServiceSupervisorTest(unittest.TestCase):
         self.assertEqual(configured.ports, original.ports)
         self.assertFalse(self.launchers)
 
+    def test_public_flow_limits_are_optional_and_have_literal_role_owners(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        values = {"ARENA_MAX_PENDING_REQUESTS": "1024", "ARENA_LOBBY_MAX_PEERS": "4096"}
+        with patch.object(module.subprocess, "Popen") as spawn:
+            original = module.configuration(args, self.environment)
+            configured = module.configuration(args, dict(self.environment, **values))
+            spawn.assert_not_called()
+        before = {child.role: child for child in original.specs}
+        for child in configured.specs:
+            expected = dict(before[child.role].environment)
+            for name in values:
+                self.assertNotIn(name, before[child.role].environment)
+            if child.role == "gateway":
+                expected["ARENA_MAX_PENDING_REQUESTS"] = "1024"
+            if child.role == "lobby":
+                expected["ARENA_LOBBY_MAX_PEERS"] = "4096"
+            self.assertEqual(child.environment, expected)
+            self.assertEqual(child.command, before[child.role].command)
+        self.assertEqual(configured.ports, original.ports)
+        self.assertFalse(self.launchers)
+
     def test_capacity_numeric_bounds_fail_before_spawn_and_do_not_echo_values(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])
-        bounds = {"ARENA_PACKET_RATE_CAPACITY": (1, 1000000),
+        bounds = {"ARENA_MAX_PENDING_REQUESTS": (1, 1024),
+                  "ARENA_LOBBY_MAX_PEERS": (1, 4096),
+                  "ARENA_PACKET_RATE_CAPACITY": (1, 1000000),
                   "ARENA_PACKET_RATE_PER_SECOND": (1, 1000000),
                   "ARENA_LOBBY_ROOM_COMMANDS": (1, 65536),
                   "ARENA_LOBBY_COORDINATOR_DATA_BYTES": (1, 1073741824),

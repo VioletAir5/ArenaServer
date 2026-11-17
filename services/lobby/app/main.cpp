@@ -237,6 +237,27 @@ struct ServiceLifetime
 int main()
 try
 {
+    const auto rpcMaxPeers = []
+    {
+        try
+        {
+            const auto count = setting(
+                "ARENA_LOBBY_MAX_PEERS",
+                64,
+                4096
+            );
+            if (!count)
+                throw std::invalid_argument("zero Lobby RPC peers");
+            return count;
+        }
+        catch (const std::invalid_argument&)
+        {
+            // Report the setting name without echoing untrusted
+            // environment values.
+            std::cerr << "Invalid ARENA_LOBBY_MAX_PEERS\n";
+            throw;
+        }
+    }();
     boost::asio::io_context io;
     const auto port = setting("ARENA_LOBBY_PORT", 7102, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -394,6 +415,7 @@ try
         throw std::invalid_argument("Lobby listeners overlap");
     Server::Config rpcConfig;
     rpcConfig.service = "lobby";
+    rpcConfig.maxPeers = rpcMaxPeers;
     rpcConfig.endpoint = {
         boost::asio::ip::address_v4::loopback(),
         static_cast<std::uint16_t>(port)};

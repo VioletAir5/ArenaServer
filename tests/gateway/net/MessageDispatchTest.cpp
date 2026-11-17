@@ -1,10 +1,12 @@
 #include <atomic>
 #include <barrier>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -13,10 +15,12 @@
 #include "net/ArenaProtocol.h"
 #include "net/ConnectionHost.h"
 #include "net/PacketBuffer.h"
+#include "net/PreLoginHandshake.h"
 #include "net/RequestExecution.h"
 #include "protocol/EnvelopeCodec.hpp"
 #include "protocol/PacketCodec.hpp"
 
+#include "../../../services/gateway/app/StartupLimits.h"
 #include "runtime/OwnerScheduler.h"
 
 namespace
@@ -85,10 +89,48 @@ struct MessageDispatchTest : testing::Test
     void start(
         std::shared_ptr<MessageRegistry> registry,
         std::shared_ptr<spdlog::logger> logger = {},
-        RequestAdmission admission = {}
+        RequestAdmission admission = {},
+        std::optional<std::size_t> maxPendingRequests = {},
+        bool preLogin = false
     )
     {
         registry->seal();
+        auto handler = [&]
+        {
+            if (preLogin)
+            {
+                if (maxPendingRequests)
+                    return makePreLoginHandshakeHandler(
+                        context,
+                        std::move(registry),
+                        {},
+                        std::move(admission),
+                        *maxPendingRequests
+                    );
+                return makePreLoginHandshakeHandler(
+                    context,
+                    std::move(registry),
+                    {},
+                    std::move(admission)
+                );
+            }
+            if (maxPendingRequests)
+                return makeArenaProtocolHandler(
+                    context,
+                    std::move(registry),
+                    {},
+                    std::move(logger),
+                    std::move(admission),
+                    *maxPendingRequests
+                );
+            return makeArenaProtocolHandler(
+                context,
+                std::move(registry),
+                {},
+                std::move(logger),
+                std::move(admission)
+            );
+        }();
         runtime = std::make_shared<ConnectionHost>(
             transport,
             context,
@@ -100,15 +142,8 @@ struct MessageDispatchTest : testing::Test
                     return arena::runtime::OwnerTimer(
                         [&] { ++cancellations; }
                     );
-                }
-            },
-            makeArenaProtocolHandler(
-                context,
-                std::move(registry),
-                {},
-                std::move(logger),
-                std::move(admission)
-            )
+                }},
+            std::move(handler)
         );
         runtime->start();
     }
@@ -124,11 +159,9 @@ struct MessageDispatchTest : testing::Test
             std::as_bytes(std::span(*payload))
         );
         ASSERT_TRUE(frame);
-        runtime->received(
-            std::as_bytes(
-                std::span(frame->peek(), frame->readableBytes())
-            )
-        );
+        runtime->received(std::as_bytes(
+            std::span(frame->peek(), frame->readableBytes())
+        ));
     }
     wire::Envelope response()
     {
@@ -141,12 +174,10 @@ struct MessageDispatchTest : testing::Test
             {
                 EXPECT_EQ(header.m_type, 2);
                 EXPECT_EQ(header.m_requestId, 7);
-                EXPECT_TRUE(
-                    service::protocol::EnvelopeCodec::decode(
-                        std::as_bytes(std::span(payload)),
-                        result
-                    )
-                );
+                EXPECT_TRUE(service::protocol::EnvelopeCodec::decode(
+                    std::as_bytes(std::span(payload)),
+                    result
+                ));
                 ++responses;
                 return true;
             }
@@ -309,8 +340,7 @@ TEST_F(
             wire::Envelope reply;
             reply.mutable_login_response()->set_accepted(true);
             complete(reply);
-            complete(
-                std::move(reply)
+            complete(std::move(reply)
             ); // A copied completion still replies once.
         },
         MessageRouteOptions{false}
@@ -329,24 +359,18 @@ TEST_F(
     EXPECT_EQ(cancellations, 1);
     const auto logs = output.str();
     EXPECT_NE(
-        logs.find(
-            "event=request_start connection_id=1 request_id=7 "
-            "msg_id=10"
-        ),
+        logs.find("event=request_start connection_id=1 request_id=7 "
+                  "msg_id=10"),
         std::string::npos
     );
     EXPECT_NE(
-        logs.find(
-            "event=request_handler connection_id=1 "
-            "request_id=7 msg_id=10"
-        ),
+        logs.find("event=request_handler connection_id=1 "
+                  "request_id=7 msg_id=10"),
         std::string::npos
     );
     EXPECT_NE(
-        logs.find(
-            "event=request_end connection_id=1 request_id=7 "
-            "msg_id=10 code=0"
-        ),
+        logs.find("event=request_end connection_id=1 request_id=7 "
+                  "msg_id=10 code=0"),
         std::string::npos
     );
     EXPECT_EQ(logs.find("never-log-this-secret"), std::string::npos);
@@ -530,8 +554,7 @@ TEST_F(
     auto registry = std::make_shared<MessageRegistry>();
     registry->registerHandler(
         wire::MSG_LOGIN_REQUEST,
-        [](auto, auto)
-        {
+        [](auto, auto) {
             throw std::runtime_error("private implementation detail");
         },
         MessageRouteOptions{false}
@@ -670,8 +693,7 @@ TEST_F(
     transport->output.clear();
     for (auto& task : posts)
         task();
-    receive(
-        request
+    receive(request
     ); // The deadline released the original pending slot.
     ASSERT_EQ(completions.size(), 2);
     wire::Envelope reply;
@@ -914,11 +936,9 @@ TEST_F(
                 id,
                 wire::MSG_PING,
                 std::move(envelope),
-                context
-            }),
+                context}),
             7,
-            true
-        };
+            true};
     };
     dispatcher.dispatch(*runtime, request(901), true);
     dispatcher.drain([&] { ++drained; });
@@ -972,11 +992,9 @@ TEST_F(
                 904,
                 wire::MSG_PING,
                 std::move(request),
-                context
-            }),
+                context}),
             7,
-            true
-        },
+            true},
         true
     );
     wire::Envelope reply;
@@ -1018,19 +1036,16 @@ TEST_F(
     std::thread worker(
         [&]
         {
-            EXPECT_TRUE(
-                executions[0]->completeOnOwner(
-                    [&]() -> MessageReply
-                    {
-                        ++mutations;
-                        wire::Envelope reply;
-                        reply.mutable_login_response()->set_accepted(
-                            true
-                        );
-                        return reply;
-                    }
-                )
-            );
+            EXPECT_TRUE(executions[0]->completeOnOwner(
+                [&]() -> MessageReply
+                {
+                    ++mutations;
+                    wire::Envelope reply;
+                    reply.mutable_login_response()->set_accepted(true
+                    );
+                    return reply;
+                }
+            ));
         }
     );
     worker.join();
@@ -1044,17 +1059,15 @@ TEST_F(
     posts[0]();
     EXPECT_EQ(mutations, 0);
     EXPECT_TRUE(transport->output.empty());
-    EXPECT_TRUE(
-        executions[1]->completeOnOwner(
-            [&]() -> MessageReply
-            {
-                ++mutations;
-                wire::Envelope reply;
-                reply.mutable_login_response()->set_accepted(true);
-                return reply;
-            }
-        )
-    );
+    EXPECT_TRUE(executions[1]->completeOnOwner(
+        [&]() -> MessageReply
+        {
+            ++mutations;
+            wire::Envelope reply;
+            reply.mutable_login_response()->set_accepted(true);
+            return reply;
+        }
+    ));
     EXPECT_TRUE(response().login_response().accepted());
     EXPECT_EQ(mutations, 1);
     EXPECT_EQ(cancelled, 1);
@@ -1231,8 +1244,7 @@ TEST_F(
                     runtime->shutdown();
                     EXPECT_EQ(transport->shutdownCalls, 0);
                     wire::Envelope reply;
-                    reply.mutable_login_response()->set_accepted(
-                        true
+                    reply.mutable_login_response()->set_accepted(true
                     );
                     return reply;
                 }
@@ -1303,6 +1315,199 @@ TEST_F(
     for (auto& task : queued)
         task();
     EXPECT_EQ(response().request_id(), 3);
+}
+
+TEST(
+    RequestDispatchConfigurationTest,
+    StartupCapHasLiteralDefaultAndFiniteBounds
+)
+{
+    EXPECT_EQ(
+        app::pendingRequestLimit(
+            [](const char*) -> const char* { return nullptr; }
+        ),
+        64
+    );
+    for (const auto& [text, expected] :
+         std::vector<std::pair<const char*, std::size_t>>{
+             {"1", 1},
+             {"0064", 64},
+             {"1024", 1024}})
+        EXPECT_EQ(
+            app::pendingRequestLimit(
+                [&](const char* name)
+                {
+                    EXPECT_STREQ(name, "ARENA_MAX_PENDING_REQUESTS");
+                    return text;
+                }
+            ),
+            expected
+        );
+    for (const auto text :
+         {"",
+          "0",
+          "-1",
+          "+1",
+          "1.5",
+          "1e3",
+          "nan",
+          "inf",
+          " 2",
+          "2 ",
+          "1025",
+          "18446744073709551616"})
+        EXPECT_THROW(
+            app::pendingRequestLimit([&](const char*) { return text; }
+            ),
+            std::invalid_argument
+        );
+}
+
+TEST_F(
+    MessageDispatchTest,
+    ConfiguredHandshakePendingCapRecoversAfterCompletionAndTimeout
+)
+{
+    std::vector<RequestCompletion> callbacks;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto, auto complete)
+        { callbacks.push_back(std::move(complete)); },
+        MessageRouteOptions{false}
+    );
+    start(registry, {}, {}, 3, true);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.mutable_login_request()->set_account("alice");
+    for (unsigned id = 1; id <= 3; ++id)
+    {
+        request.set_request_id(id);
+        receive(request);
+    }
+    ASSERT_EQ(callbacks.size(), 3);
+    ASSERT_EQ(deadlines.size(), 3);
+    EXPECT_TRUE(transport->output.empty());
+    request.set_request_id(4);
+    receive(request);
+    EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
+    EXPECT_EQ(callbacks.size(), 3);
+    EXPECT_EQ(deadlines.size(), 3);
+    transport->output.clear();
+    wire::Envelope reply;
+    reply.mutable_login_response()->set_accepted(true);
+    callbacks[0](reply);
+    EXPECT_TRUE(response().login_response().accepted());
+    transport->output.clear();
+    receive(request);
+    ASSERT_EQ(callbacks.size(), 4);
+    ASSERT_EQ(deadlines.size(), 4);
+    EXPECT_TRUE(transport->output.empty());
+    deadlines[1]();
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+    transport->output.clear();
+    request.set_request_id(5);
+    receive(request);
+    EXPECT_EQ(callbacks.size(), 5);
+    EXPECT_EQ(deadlines.size(), 5);
+    callbacks[1](std::move(reply));
+    deadlines[1]();
+    EXPECT_TRUE(transport->output.empty());
+}
+
+TEST_F(
+    MessageDispatchTest,
+    MaximumHandshakePendingCapStillRejectsTheNextRequest
+)
+{
+    unsigned calls = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto) { ++calls; },
+        MessageRouteOptions{false}
+    );
+    start(registry, {}, {}, 1024, true);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.mutable_ping()->set_nonce(1);
+    for (unsigned id = 1; id <= 1025; ++id)
+    {
+        request.set_request_id(id);
+        receive(request);
+    }
+    EXPECT_EQ(calls, 1024);
+    EXPECT_EQ(deadlines.size(), 1024);
+    EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    InvalidPendingCapsFailThroughEveryConstructionEntry
+)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->seal();
+    ReplySink sink = [](auto&, const auto&, auto) -> ErrorCode
+    { return wire::ERR_OK; };
+    for (const std::size_t limit : {0u, 1025u})
+    {
+        EXPECT_THROW(
+            (RequestDispatcher(context, registry, sink, {}, {}, limit)
+            ),
+            std::invalid_argument
+        );
+        EXPECT_THROW(
+            (ArenaProtocol(context, registry, {}, {}, {}, limit)),
+            std::invalid_argument
+        );
+        EXPECT_THROW(
+            makeArenaProtocolHandler(
+                context,
+                registry,
+                {},
+                {},
+                {},
+                limit
+            ),
+            std::invalid_argument
+        );
+        EXPECT_THROW(
+            makePreLoginHandshakeHandler(
+                context,
+                registry,
+                {},
+                {},
+                limit
+            ),
+            std::invalid_argument
+        );
+    }
+}
+
+TEST_F(
+    MessageDispatchTest, DefaultHandshakePendingCapRemainsLiteral64
+)
+{
+    unsigned calls = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto) { ++calls; },
+        MessageRouteOptions{false}
+    );
+    start(registry, {}, {}, std::nullopt, true);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.mutable_ping()->set_nonce(1);
+    for (unsigned id = 1; id <= 65; ++id)
+    {
+        request.set_request_id(id);
+        receive(request);
+    }
+    EXPECT_EQ(calls, 64);
+    EXPECT_EQ(deadlines.size(), 64);
+    EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
 }
 
 } // namespace
