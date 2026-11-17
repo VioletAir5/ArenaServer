@@ -1006,6 +1006,26 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                (!config.client.cache.maxIdleConnections ||
                 observed.physicalCalls < config.client.maxInflight);
     }
+    /** @brief Defers Stage before encoding when its native client is
+     * full. A stats failure must also release the already selected
+     * Control job.
+     */
+    bool controlClientAvailable() const noexcept
+    {
+        try
+        {
+            const auto observed = controlClient.stats();
+            return !observed.stopping &&
+                   observed.inflight < config.client.maxInflight &&
+                   (!config.client.cache.maxIdleConnections ||
+                    observed.physicalCalls < config.client.maxInflight
+                   );
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
     /** @brief Reads this pass's live capacity for the complete
      * semantic demand.
      * @param[in] view Exact source and installation-qualified method
@@ -2171,6 +2191,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const RoomIdentity id{
             image.actor.roomId.value(),
             image.actor.incarnation};
+        if (!controlClientAvailable())
+        {
+            deferRpc(id);
+            return;
+        }
         auto admission = reserveRpc(owner, RpcClass::Control);
         if (!admission.allowed)
         {
@@ -2701,6 +2726,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             if (!live || *live != h.target)
             {
                 done(id);
+                return;
+            }
+            if (!controlClientAvailable())
+            {
+                deferRpc(id);
                 return;
             }
             auto admission = reserveRpc(h.target, RpcClass::Control);
