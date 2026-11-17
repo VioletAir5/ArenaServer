@@ -1096,6 +1096,141 @@ class RestartBudgetTest(unittest.TestCase):
         self.assertEqual(self.rows("second")[0]["monotonic_seconds"], 101.25)
 
 
+class ObservationConfigurationTest(unittest.TestCase):
+    """Pure configuration only: no inherited socket setup or child fixture."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="arena-observation-config-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repo, self.build = self.root / "repo", self.root / "build"
+        storage = self.repo / "services/storage/server.py"
+        storage.parent.mkdir(parents=True)
+        storage.write_text("# never executed\n")
+        for relative in ("services/auth/ArenaAuth", "services/lobby/ArenaLobby",
+                         "services/gateway/app/ArenaServer", "services/room/worker/ArenaRoom"):
+            path = self.build / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("# never executed\n")
+            path.chmod(0o700)
+        descriptor = self.build / "shared/generated/rpc.desc"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_bytes(b"configuration-only descriptor")
+        self.module = ServiceSupervisorTest.operations_module(self)
+        self.args = self.module.arguments(["--repo-root", str(self.repo), "--build-dir", str(self.build),
+            "--python", sys.executable, "--state-dir", str(self.root / "state"),
+            "--log-dir", str(self.root / "logs")])
+        self.environment = {name: "role-" + str(index) + "-" + "x" * 48
+                            for index, name in enumerate((*self.module.TOKENS, "ARENA_JWT_KEY"))}
+        self.environment.update(PGHOST="/unused/private/socket", PGPORT="5432",
+                                PGDATABASE="unused_private_db", PGUSER="unused_private_owner")
+        self.operations_token = "operations-" + "z" * 48
+        self.directory = self.root / "reports"
+        self.directory.mkdir(mode=0o700)
+        for module, name in ((self.module.subprocess, "Popen"), (self.module.socket, "socket")):
+            guard = patch.object(module, name, side_effect=AssertionError("configuration must not spawn or bind"))
+            self.addCleanup(guard.stop)
+            guard.start()
+
+    def observation(self):
+        return {"ARENA_NORMAL_ACK_CAPTURE": "1", "ARENA_NORMAL_ACK_OPERATIONS_PORT": "49999",
+                "ARENA_NORMAL_ACK_REPORT_DIR": str(self.directory), "ARENA_NORMAL_ACK_RUN_NONCE": "a" * 32,
+                "ARENA_NORMAL_ACK_SOURCE_PIN": "b" * 64}
+
+    def configured(self, values):
+        return self.module.configuration(self.args, dict(self.environment,
+            ARENA_OPERATIONS_TOKEN=self.operations_token, **values))
+
+    def test_observation_has_literal_five_keys_and_only_lobby_owns_them(self):
+        names = ("ARENA_NORMAL_ACK_CAPTURE", "ARENA_NORMAL_ACK_OPERATIONS_PORT",
+                 "ARENA_NORMAL_ACK_REPORT_DIR", "ARENA_NORMAL_ACK_RUN_NONCE", "ARENA_NORMAL_ACK_SOURCE_PIN")
+        self.assertEqual(self.module.OBSERVATION_ENV, names)
+        self.assertFalse(set(names) & set().union(*(set(row) for row in self.module.NUMERIC_ENV.values())))
+        original, changed = self.configured({}), self.configured(self.observation())
+        before = {child.role: child for child in original.specs}
+        self.assertEqual(tuple(child.role for child in changed.specs), ROLES)
+        for child in changed.specs:
+            expected = dict(before[child.role].environment)
+            self.assertTrue(all(name not in expected for name in names))
+            if child.role == "lobby":
+                expected.update(self.observation())
+                self.assertEqual(child.environment["ARENA_OPERATIONS_TOKEN"], self.operations_token)
+            else:
+                self.assertNotIn("ARENA_OPERATIONS_TOKEN", child.environment)
+            self.assertEqual(child.environment, expected)
+            self.assertEqual(child.command, before[child.role].command)
+        self.assertEqual(changed.ports, (*original.ports, 49999))
+
+    def test_disabled_observation_preserves_absence_and_ignores_unused_private_values(self):
+        original = self.configured({})
+        unused = dict(self.observation(), ARENA_NORMAL_ACK_OPERATIONS_PORT="invalid",
+                      ARENA_NORMAL_ACK_REPORT_DIR="not/absolute", ARENA_NORMAL_ACK_RUN_NONCE="UPPERCASE",
+                      ARENA_NORMAL_ACK_SOURCE_PIN="")
+        unused.pop("ARENA_NORMAL_ACK_CAPTURE")
+        ignored = self.configured(unused)
+        self.assertEqual(ignored.specs, original.specs)
+        self.assertEqual(ignored.ports, original.ports)
+        for capture in ("0", "0000000000"):
+            changed = self.configured(dict(unused, ARENA_NORMAL_ACK_CAPTURE=capture))
+            for child in changed.specs:
+                expected = dict(next(row for row in original.specs if row.role == child.role).environment)
+                if child.role == "lobby":
+                    expected["ARENA_NORMAL_ACK_CAPTURE"] = capture
+                self.assertEqual(child.environment, expected)
+            self.assertEqual(changed.ports, original.ports)
+
+    def test_capture_and_port_grammar_match_finite_cpp_numeric_parser(self):
+        for name, invalid in (("ARENA_NORMAL_ACK_CAPTURE", ("", "-1", "+1", "2", "true", " 1", "1 ", "１", "0" * 11, 1, None)),
+                              ("ARENA_NORMAL_ACK_OPERATIONS_PORT", ("", "0", "65536", "-1", "+1", " 1", "１", "1.0", "0" * 11, 1, None))):
+            for value in invalid:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(self.module.ConfigurationError, name):
+                    self.configured(dict(self.observation(), **{name: value}))
+        accepted = dict(self.observation(), ARENA_NORMAL_ACK_CAPTURE="01", ARENA_NORMAL_ACK_OPERATIONS_PORT="0000049999")
+        plan = self.configured(accepted)
+        self.assertEqual(plan.specs[-2].environment["ARENA_NORMAL_ACK_CAPTURE"], "01")
+        self.assertEqual(plan.ports[-1], 49999)
+
+    def test_observation_port_rejects_every_role_and_health_collision(self):
+        original = self.configured({})
+        self.assertEqual(len(original.ports), 13)
+        for port in original.ports:
+            with self.subTest(port=port), self.assertRaisesRegex(self.module.ConfigurationError, "overlap"):
+                self.configured(dict(self.observation(), ARENA_NORMAL_ACK_OPERATIONS_PORT=str(port)))
+
+    def test_observation_requires_existing_distinct_operations_credential(self):
+        with self.assertRaisesRegex(self.module.ConfigurationError, "ARENA_OPERATIONS_TOKEN"):
+            self.module.configuration(self.args, dict(self.environment, **self.observation()))
+        for token in (self.environment["ARENA_JWT_KEY"], self.environment["ARENA_LOBBY_TOKEN"]):
+            with self.subTest(token=token), self.assertRaisesRegex(self.module.ConfigurationError, "must differ"):
+                self.module.configuration(self.args, dict(self.environment, ARENA_OPERATIONS_TOKEN=token,
+                                                          **self.observation()))
+
+    def test_observation_hex_bindings_are_exact_lowercase_nonzero(self):
+        for name, length in (("ARENA_NORMAL_ACK_RUN_NONCE", 32), ("ARENA_NORMAL_ACK_SOURCE_PIN", 64)):
+            for value in (None, "", "0" * length, "A" * length, "g" * length, "a" * (length - 1), "a" * (length + 1)):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(self.module.ConfigurationError, name):
+                    self.configured(dict(self.observation(), **{name: value}))
+
+    def test_observation_directory_is_existing_canonical_owned_exact_0700(self):
+        link = self.root / "alias"
+        link.symlink_to(self.directory, target_is_directory=True)
+        invalid = ("relative", str(self.root / "missing"), str(self.directory) + "/",
+                   str(self.root) + "/./reports", str(link), "/" + "a" * 4096, str(self.directory) + "\x7f")
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaisesRegex(self.module.ConfigurationError, "ARENA_NORMAL_ACK_REPORT_DIR"):
+                self.configured(dict(self.observation(), ARENA_NORMAL_ACK_REPORT_DIR=value))
+        for mode in (0o755, 0o1700):
+            self.directory.chmod(mode)
+            with self.assertRaisesRegex(self.module.ConfigurationError, "ARENA_NORMAL_ACK_REPORT_DIR"):
+                self.configured(self.observation())
+        self.directory.chmod(0o700)
+        owner = self.directory.stat().st_uid
+        with patch.object(self.module.os, "geteuid", return_value=owner + 1), \
+             self.assertRaisesRegex(self.module.ConfigurationError, "ARENA_NORMAL_ACK_REPORT_DIR"):
+            self.configured(self.observation())
+        self.assertNotIn(str(self.directory), repr(self.configured(self.observation())))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=ROOT)
