@@ -1,0 +1,353 @@
+"""Own the exact signed public cohort; no database writes or fault actions.
+
+The caller supplies the already prepared fixture's 2002 seed accounts. Every
+login, ticket, Ready and status request goes through the real public TCP port.
+This module makes no AH offer, latency, memory or whole-run acceptance claim.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+import socket
+import struct
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+for folder in (ROOT / "tests/auth", ROOT / "tests/room", ROOT / "tests/gateway/net"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+from JourneyProtocol import Bot
+from OnlinePresenceIntegrationTest import parse, scalar, text
+from RoomIntegrationTest import unsigned_field
+from MessageDispatchIntegrationTest import envelope
+from WebSocketIntegrationTest import packet
+
+PLAYERS = 2002
+ROOMS = 1001
+
+
+class CohortError(RuntimeError):
+    """A fixed diagnostic; never includes password, token or account text."""
+
+
+def require(value, message):
+    if not value:
+        raise CohortError(message)
+
+
+class PublicPeer(Bot):
+    """Serialize setup/Ping IO; register ownership before configuring a socket."""
+    def __init__(self, port, register, *, connect=socket.create_connection):
+        self.ws, self.request_id, self.closed = False, 0, False
+        self.socket = None
+        self.lock = threading.RLock()
+        self.initialized = False
+        self.handed_off = False
+        register(self)
+        self.socket = connect(("127.0.0.1", port), 1)
+        self.socket.settimeout(1)
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.initialized = True
+
+    def rpc(self, message, payload, response_msg=None, error=None):
+        with self.lock:
+            require(not self.closed and self.initialized and not self.handed_off,
+                    "public peer is not available")
+            # One absolute client wait, including every partial prefix/body read.
+            # This does not refresh any Gateway or downstream intent deadline.
+            deadline = time.monotonic() + 1
+            self.request_id += 1
+            outgoing = packet(envelope(message, self.request_id, message, payload))
+
+            def remaining():
+                value = deadline - time.monotonic()
+                require(value > 0, "public setup exchange exceeded 1s")
+                self.socket.settimeout(value)
+
+            def read_exact(size):
+                data = bytearray()
+                while len(data) < size:
+                    remaining()
+                    part = self.socket.recv(size - len(data))
+                    require(part, "public setup connection closed")
+                    data.extend(part)
+                return data
+
+            remaining()
+            self.socket.sendall(outgoing)
+            prefix = read_exact(15)
+            magic, length, kind, wire_id, version = struct.unpack("!IIHIB", prefix)
+            # Existing packet() setup helper uses wire ID7; Envelope IDs vary.
+            require((magic, kind, wire_id, version) == (0x4152454E, 2, 7, 1)
+                    and 7 <= length <= 65536, "invalid public setup response frame")
+            reply = parse(read_exact(length - 7))
+            require(time.monotonic() <= deadline and scalar(reply, 1) == self.request_id,
+                    "public setup response deadline or correlation failed")
+            if error is not None:
+                require(scalar(reply, 4) == 14 and
+                        scalar(parse(scalar(reply, 14)), 1) == error,
+                        "unexpected public setup error")
+                return None
+            require(scalar(reply, 4) == response_msg, "public setup route rejected request")
+            return scalar(reply, response_msg)
+
+    def ping_if_idle(self, nonce):
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.initialized and not self.closed and not self.handed_off:
+                raw = self.rpc(12, unsigned_field(1, nonce), 13)
+                require(scalar(parse(raw), 1) == nonce, "public Ping correlation failed")
+        finally:
+            self.lock.release()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.socket is not None:
+                # Closing a duplicate never shuts down an inherited child FD.
+                # Keep ownership visible if close raises and needs diagnosis.
+                self.socket.close()
+                self.socket = None
+
+
+@dataclass(frozen=True)
+class SignedPlayer:
+    player: int
+    session: int
+    epoch: int
+    token: bytes = field(repr=False)
+    peer: object = field(repr=False)
+
+
+@dataclass(frozen=True)
+class PlayingRoom:
+    room: int
+    incarnation: int
+    match: int
+    members: tuple
+    snapshot: dict
+
+
+class PublicCohort:
+    """One setup lifetime, <=32 setup workers and <=8 Ping workers.
+
+    Idle Pings begin during bootstrap and continue after it, avoiding the
+    existing 60s public idle timeout without changing the server lease. A
+    peer's lock prevents maintenance from racing setup or FD handoff. Failed
+    setup stops queued work, joins workers and closes all registered peers.
+    """
+    def __init__(self, seed, port, *, peer_factory=PublicPeer, workers=32,
+                 monotonic=time.monotonic):
+        accounts = tuple(seed.accounts)
+        require(len(accounts) == PLAYERS and len({x.player_id for x in accounts}) == PLAYERS
+                and len({x.account_name for x in accounts}) == PLAYERS,
+                "public cohort needs exactly 2002 unique seed accounts")
+        require(all(type(x.player_id) is int and x.player_id > 0 and
+                    isinstance(x.account_name, str) and x.account_name for x in accounts),
+                "invalid seed identity")
+        require(isinstance(seed.password, str) and 1 <= len(seed.password.encode()) <= 256,
+                "invalid private seed credential")
+        require(type(port) is int and 0 < port <= 65535 and type(workers) is int
+                and 1 <= workers <= 32, "invalid public setup bounds")
+        self.accounts, self.password, self.port = accounts, seed.password, port
+        self.factory, self.workers, self.now = peer_factory, workers, monotonic
+        self.peers, self.players, self.rooms = {}, {}, ()
+        self._mutex = threading.Lock()
+        self._stop = threading.Event()
+        self._maintenance = None
+        self._failure = None
+        self._hot = None
+        self._started = self.ready = self.closed = False
+
+    def _check(self):
+        require(not self._stop.is_set() and self._failure is None,
+                "public cohort stopped or maintenance failed")
+
+    def _register(self, index, peer):
+        with self._mutex:
+            require(index not in self.peers, "duplicate public peer owner")
+            self.peers[index] = peer
+
+    def _maintain(self):
+        cursor = 0
+        try:
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="d35-ping") as pool:
+                while not self._stop.wait(.25):
+                    with self._mutex:
+                        eligible = tuple(peer for _, peer in sorted(self.peers.items())
+                                         if peer is not self._hot)
+                    if not eligible:
+                        continue
+                    selected = [eligible[(cursor + i) % len(eligible)]
+                                for i in range(min(32, len(eligible)))]
+                    cursor = (cursor + len(selected)) % len(eligible)
+                    pending = [pool.submit(peer.ping_if_idle, cursor + i + 1)
+                               for i, peer in enumerate(selected)]
+                    for future in pending:
+                        future.result()
+        except Exception:
+            self._failure = "public Ping failed"
+            self._stop.set()
+
+    def _login(self, index):
+        self._check()
+        account = self.accounts[index]
+        peer = self.factory(self.port, lambda value: self._register(index, value))
+        with self._mutex:
+            require(self.peers.get(index) is peer, "public factory omitted early ownership")
+        # The old Bot.login hardcodes test-password; use the fixture credential.
+        raw = peer.rpc(10, text(1, account.account_name.encode()) +
+                       text(2, self.password.encode()), 11)
+        grant = parse(raw)
+        player, session, epoch = scalar(grant, 4), scalar(grant, 6), scalar(grant, 5)
+        token = scalar(grant, 2)
+        require(scalar(grant, 1) == 1 and player == account.player_id and
+                type(session) is int and session > 0 and type(epoch) is int and epoch > 0
+                and isinstance(token, bytes) and 0 < len(token) <= 16384
+                and scalar(grant, 7) == 0 and not scalar(grant, 8),
+                "public signed login identity differs from seed")
+        return SignedPlayer(player, session, epoch, token, peer)
+
+    def _playing(self, signed):
+        self._check()
+        deadline = self.now() + 9
+        ticket = signed.peer.match_join(signed.player)
+        require(self.now() < deadline, "public ticket assignment exceeded 9s")
+        ticket_id = scalar(ticket, 2)
+        require(type(ticket_id) is int and ticket_id > 0,
+                "public match join returned no ticket")
+        # Queue/match and Ready/Playing each retain a finite original 9s wait.
+        while scalar(ticket, 4) != 3:
+            self._check()
+            require(self.now() < deadline, "public ticket assignment exceeded 9s")
+            require(scalar(ticket, 4) in (1, 2), "public ticket ended without assignment")
+            self._stop.wait(.01)
+            ticket = signed.peer.match_status(ticket_id)
+            require(self.now() < deadline, "public ticket assignment exceeded 9s")
+        room, match = scalar(ticket, 13), scalar(ticket, 9)
+        require(room > 0 and match > 0 and scalar(ticket, 1) == signed.player,
+                "public assigned ticket identity mismatch")
+        state = signed.peer.status()
+        require(state["snapshot"]["room"] == room and state["match"] == match,
+                "public ticket and room disagree")
+        deadline = self.now() + 9
+        signed.peer.ready(state, signed.player)
+        require(self.now() < deadline, "public Ready/Playing exceeded 9s")
+        while True:
+            self._check()
+            require(self.now() < deadline, "public Ready/Playing exceeded 9s")
+            state = signed.peer.status()
+            require(self.now() < deadline, "public Ready/Playing exceeded 9s")
+            if state["phase"] == 3:
+                break
+            require(state["phase"] in (1, 2), "public room ended before Playing")
+            self._stop.wait(.01)
+        snapshot = state["snapshot"]
+        require(snapshot["room"] == room and state["match"] == match and
+                snapshot["incarnation"] > 0 and len(snapshot["players"]) == 2 and
+                signed.player in snapshot["players"] and
+                set(state["members"]) == set(snapshot["players"]),
+                "public Playing roster is not an exact two-player match")
+        for player, member in snapshot["players"].items():
+            live = state["members"][player]
+            require(member["session"] == live["session"] and member["epoch"] == live["epoch"]
+                    and live["ready"] and live["presence"] == 1 and member["seq"] == 0,
+                    "public Playing membership or initial sequence mismatch")
+        return PlayingRoom(room, snapshot["incarnation"], match,
+                           tuple(snapshot["players"]), snapshot)
+
+    def start(self):
+        require(not self._started and not self.closed, "public cohort starts only once")
+        self._started = True
+        try:
+            self._maintenance = threading.Thread(target=self._maintain, name="d35-ping-owner")
+            self._maintenance.start()
+            with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="d35-login") as pool:
+                futures = [pool.submit(self._login, index) for index in range(PLAYERS)]
+                try:
+                    signed = tuple(future.result() for future in futures)
+                except BaseException:
+                    self._stop.set()
+                    for future in futures:
+                        future.cancel()
+                    raise
+            self.players = {player.player: player for player in signed}
+            require(len(self.players) == PLAYERS and len({p.session for p in signed}) == PLAYERS,
+                    "public cohort reused a player or session")
+            descriptors = [p.peer.socket.fileno() for p in signed]
+            require(len(set(descriptors)) == PLAYERS and min(descriptors) >= 0,
+                    "public cohort reused or closed a transport")
+            with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="d35-ready") as pool:
+                futures = [pool.submit(self._playing, player) for player in signed]
+                try:
+                    observations = tuple(future.result() for future in futures)
+                except BaseException:
+                    self._stop.set()
+                    for future in futures:
+                        future.cancel()
+                    raise
+            rooms = {}
+            for observation in observations:
+                key = observation.room
+                previous = rooms.setdefault(key, observation)
+                require((previous.incarnation, previous.match, previous.members) ==
+                        (observation.incarnation, observation.match, observation.members),
+                        "public members observed different room allocations")
+            require(len(rooms) == ROOMS and sum(len(r.members) for r in rooms.values()) == PLAYERS
+                    and len({r.match for r in rooms.values()}) == ROOMS
+                    and {p for r in rooms.values() for p in r.members} == set(self.players),
+                    "public cohort did not form exactly 1001 disjoint rooms")
+            for room in rooms.values():
+                for player in room.members:
+                    require(room.snapshot["players"][player]["session"] == self.players[player].session,
+                            "public room contains a different signed session")
+            self._check()
+            self.rooms = tuple(rooms[key] for key in sorted(rooms))
+            self.ready = True
+            return self.rooms
+        except BaseException as failure:
+            self.close()
+            if not isinstance(failure, Exception):
+                raise
+            raise CohortError("public cohort setup failed; owners closed") from None
+
+    def handoff_fd(self, player):
+        """Stop parent IO before pass_fds; do not close until child takeover ACK."""
+        self._check()
+        require(self.ready and not self.closed and self._hot is None
+                and player in self.players, "public HOT handoff is not available")
+        peer = self.players[player].peer
+        with peer.lock:
+            with self._mutex:
+                self._hot = peer
+            require(not peer.closed and peer.initialized, "public HOT socket is closed")
+            # Already queued maintenance tasks also see this fence under lock.
+            peer.handed_off = True
+            return peer.socket.fileno()
+
+    def retire_hot_duplicate(self):
+        """Caller has observed actual child takeover; no shutdown or reconnect."""
+        require(self._hot is not None and not self._hot.closed,
+                "public HOT duplicate is not pending handoff")
+        self._hot.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self._stop.set()
+        failed = False
+        if self._maintenance is not None and self._maintenance.ident is not None:
+            try:
+                self._maintenance.join(timeout=6)
+                failed = self._maintenance.is_alive()
+            except Exception:
+                failed = True
+        for peer in tuple(self.peers.values()):
+            try:
+                peer.close()
+            except Exception:
+                failed = True
+        self.closed = not failed
+        require(not failed, "public cohort cleanup incomplete; owners retained")

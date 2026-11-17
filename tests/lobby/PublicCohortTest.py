@@ -1,0 +1,409 @@
+"""Pure lifecycle/identity tests; all process and real socket creation denied."""
+from types import SimpleNamespace
+import socket
+import subprocess
+import threading
+import unittest
+from unittest.mock import patch
+
+from PublicCohort import (CohortError, PublicCohort, PublicPeer, SignedPlayer,
+                          PLAYERS, require)
+from OnlinePresenceIntegrationTest import parse, scalar, text
+from RoomIntegrationTest import unsigned_field
+from MessageDispatchIntegrationTest import envelope
+from WebSocketIntegrationTest import packet
+
+
+def seed():
+    return SimpleNamespace(accounts=tuple(SimpleNamespace(player_id=i,
+        account_name="seed-" + str(i)) for i in range(1, PLAYERS + 1)),
+        password="private-fixture-password")
+
+
+class FakeSocket:
+    def __init__(self, descriptor=99, fail_config=False):
+        self.descriptor, self.closes = descriptor, 0
+        self.fail_config = fail_config
+        self.incoming = bytearray()
+        self.sent, self.timeouts = [], []
+
+    def fileno(self):
+        return self.descriptor if not self.closes else -1
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+        if self.fail_config:
+            raise OSError("test configuration failure")
+
+    def setsockopt(self, *args):
+        pass
+
+    def sendall(self, data):
+        self.sent.append(bytes(data))
+
+    def recv(self, size):
+        value = self.incoming[:min(size, 1)]
+        del self.incoming[:len(value)]
+        return value
+
+    def close(self):
+        self.closes += 1
+
+    def shutdown(self, *args):
+        raise AssertionError("duplicate close must never shutdown")
+
+
+class FakePeer:
+    def __init__(self, owner, register):
+        self.owner = owner
+        self.lock = threading.RLock()
+        self.closed = self.handed_off = False
+        self.initialized = True
+        self.player = 0
+        self.close_count = self.pings = 0
+        self.socket = FakeSocket(10000 + len(owner.created))
+        owner.created.append(self)
+        register(self)
+
+    def rpc(self, message, payload, response):
+        require(message == 10 and response == 11, "unexpected fake setup message")
+        fields = parse(payload)
+        self.player = int(scalar(fields, 1).decode().split("-")[1])
+        require(scalar(fields, 2) == self.owner.credential.encode(), "wrong fixture password")
+        player = self.player + (1 if self.player == self.owner.wrong_player else 0)
+        return unsigned_field(1, 1) + text(2, b"signed-test-token") + \
+            unsigned_field(4, player) + unsigned_field(5, 20000 + self.player) + \
+            unsigned_field(6, 30000 + self.player)
+
+    def ticket(self):
+        other = self.player + 1 if self.player & 1 else self.player - 1
+        assigned = other in self.owner.joined
+        return {1: [self.player], 2: [self.player * 10], 4: [3 if assigned else 1],
+                9: [1000 + (self.player - 1) // 2],
+                13: [2000 + (self.player - 1) // 2]}
+
+    def match_join(self, key):
+        with self.owner.mutex:
+            require(key == self.player, "wrong fake join key")
+            self.owner.joined.add(self.player)
+            return self.ticket()
+
+    def match_status(self, ticket):
+        with self.owner.mutex:
+            require(ticket == self.player * 10, "wrong fake ticket")
+            return self.ticket()
+
+    def status(self):
+        with self.owner.mutex:
+            first = (self.player - 1) // 2 * 2 + 1
+            members = (first, first + 1)
+            playing = all(p in self.owner.ready for p in members)
+            return dict(phase=3 if playing else 2, match=1000 + (first - 1) // 2,
+                snapshot=dict(room=2000 + (first - 1) // 2, incarnation=first + 99,
+                    players={p: dict(session=30000 + p, epoch=40000 + p, seq=0)
+                             for p in members}),
+                members={p: dict(session=30000 + p, epoch=40000 + p,
+                                ready=p in self.owner.ready, presence=1) for p in members})
+
+    def ready(self, state, player):
+        with self.owner.mutex:
+            require(player == self.player, "wrong fake Ready player")
+            if not self.owner.never_ready:
+                self.owner.ready.add(player)
+        return self.status()
+
+    def ping_if_idle(self, nonce):
+        with self.lock:
+            if not self.closed and not self.handed_off:
+                self.pings += 1
+
+    def close(self):
+        with self.lock:
+            if not self.closed:
+                self.close_count += 1
+                self.closed = True
+                self.socket.close()
+
+
+class Factory:
+    def __init__(self, wrong_player=None, never_ready=False):
+        self.created, self.joined, self.ready = [], set(), set()
+        self.mutex = threading.Lock()
+        self.wrong_player, self.never_ready = wrong_player, never_ready
+        self.credential = seed().password
+
+    def __call__(self, port, register):
+        require(port == 12345, "unexpected public port")
+        # Creation and early registration are atomic in this pure model.
+        with self.mutex:
+            return FakePeer(self, register)
+
+
+class PublicCohortTests(unittest.TestCase):
+    def setUp(self):
+        self.denied_socket = patch.object(socket, "socket", side_effect=AssertionError("real socket denied"))
+        self.denied_process = patch.object(subprocess, "Popen", side_effect=AssertionError("process denied"))
+        self.denied_socket.start()
+        self.denied_process.start()
+
+    def tearDown(self):
+        self.denied_process.stop()
+        self.denied_socket.stop()
+
+    def test_exact_2002_fixture_credentials_form_1001_disjoint_public_rooms(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        try:
+            rooms = cohort.start()
+            self.assertEqual(len(rooms), 1001)
+            self.assertEqual(len(cohort.players), 2002)
+            self.assertEqual(len(factory.created), 2002)
+            self.assertEqual({p for room in rooms for p in room.members}, set(range(1, 2003)))
+            self.assertEqual(len({p.session for p in cohort.players.values()}), 2002)
+            with self.assertRaises(CohortError):
+                cohort.start()
+        finally:
+            cohort.close()
+        self.assertFalse(cohort._maintenance.is_alive())
+        self.assertTrue(all(peer.close_count == peer.socket.closes == 1 for peer in factory.created))
+        cohort.close()
+
+    def test_wrong_signed_identity_closes_every_early_registered_owner(self):
+        factory = Factory(wrong_player=17)
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        with self.assertRaisesRegex(CohortError, "setup failed"):
+            cohort.start()
+        self.assertTrue(cohort.closed)
+        self.assertFalse(cohort._maintenance.is_alive())
+        self.assertTrue(factory.created)
+        self.assertTrue(all(p.closed and p.socket.closes == 1 for p in factory.created))
+
+    def test_rejects_reduced_duplicate_and_unbounded_setup_inputs(self):
+        value = seed()
+        for accounts in (value.accounts[:-1], value.accounts[:-1] + (value.accounts[0],)):
+            with self.assertRaises(CohortError):
+                PublicCohort(SimpleNamespace(accounts=accounts, password=value.password), 12345)
+        for workers in (0, 33, True):
+            with self.assertRaises(CohortError):
+                PublicCohort(value, 12345, workers=workers)
+
+    def test_ready_keeps_original_nine_second_deadline(self):
+        factory = Factory(never_ready=True)
+        ticks = iter(range(100))
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory,
+                              monotonic=lambda: next(ticks))
+        peer = factory(12345, lambda p: cohort._register(0, p))
+        signed = cohort._login(1)
+        with factory.mutex:
+            factory.joined.add(1)
+            factory.joined.add(2)
+        with self.assertRaisesRegex(CohortError, "Ready/Playing exceeded 9s"):
+            cohort._playing(signed)
+        cohort.close()
+
+    def test_assigned_response_after_deadline_cannot_pass(self):
+        factory = Factory()
+        now = [0]
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory, monotonic=lambda: now[0])
+        signed = cohort._login(0)
+        factory.joined.add(2)
+        original_join = signed.peer.match_join
+        original_status = signed.peer.match_status
+
+        def queued(key):
+            ticket = original_join(key)
+            ticket[4] = [1]
+            return ticket
+
+        def late_status(ticket):
+            value = original_status(ticket)
+            now[0] = 10
+            return value
+
+        signed.peer.match_join = queued
+        signed.peer.match_status = late_status
+        try:
+            with self.assertRaisesRegex(CohortError, "assignment exceeded 9s"):
+                cohort._playing(signed)
+        finally:
+            cohort.close()
+
+    def test_ready_rpc_time_is_part_of_original_deadline(self):
+        factory = Factory()
+        now = [0]
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory, monotonic=lambda: now[0])
+        signed = cohort._login(0)
+        factory.joined.add(2)
+
+        def late_ready(*_):
+            factory.ready.update((1, 2))
+            now[0] = 10
+
+        signed.peer.ready = late_ready
+        try:
+            with self.assertRaisesRegex(CohortError, "Ready/Playing exceeded 9s"):
+                cohort._playing(signed)
+        finally:
+            cohort.close()
+
+    def test_playing_response_after_deadline_cannot_pass(self):
+        factory = Factory()
+        now = [0]
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory, monotonic=lambda: now[0])
+        signed = cohort._login(0)
+        factory.joined.add(2)
+        original_status = signed.peer.status
+        calls = [0]
+
+        def ready(*_):
+            factory.ready.update((1, 2))
+
+        def late_playing():
+            calls[0] += 1
+            value = original_status()
+            if calls[0] == 2:
+                now[0] = 10
+            return value
+
+        signed.peer.ready = ready
+        signed.peer.status = late_playing
+        try:
+            with self.assertRaisesRegex(CohortError, "Ready/Playing exceeded 9s"):
+                cohort._playing(signed)
+        finally:
+            cohort.close()
+
+    def test_handoff_closes_only_parent_duplicate_after_observed_takeover(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        peer = cohort._login(0).peer
+        cohort.players = {1: SignedPlayer(1, 30001, 20001, b"hidden", peer)}
+        cohort.ready = True
+        descriptor = peer.socket.fileno()
+        self.assertEqual(cohort.handoff_fd(1), descriptor)
+        self.assertEqual(peer.socket.closes, 0)
+        self.assertTrue(peer.handed_off)
+        peer.ping_if_idle(777)  # A maintenance task selected before the fence.
+        self.assertEqual(peer.pings, 0)
+        with self.assertRaises(CohortError):
+            cohort.handoff_fd(1)
+        cohort.retire_hot_duplicate()
+        self.assertEqual(peer.socket.closes, 1)
+        with self.assertRaises(CohortError):
+            cohort.retire_hot_duplicate()
+        cohort.close()
+
+    def test_real_peer_registers_before_fallible_socket_configuration(self):
+        owners = []
+        transport = FakeSocket(fail_config=True)
+        with self.assertRaises(OSError):
+            PublicPeer(12345, owners.append, connect=lambda *_: transport)
+        self.assertEqual(len(owners), 1)
+        owners[0].close()
+        self.assertEqual(transport.closes, 1)
+
+    def test_real_peer_handoff_fences_already_selected_ping_and_other_rpc(self):
+        owners = []
+        transport = FakeSocket()
+        peer = PublicPeer(12345, owners.append, connect=lambda *_: transport)
+        with peer.lock:
+            peer.handed_off = True
+        with patch.object(PublicPeer.__bases__[0], "rpc", side_effect=AssertionError("parent IO after fence")):
+            peer.ping_if_idle(99)
+            with self.assertRaises(CohortError):
+                peer.rpc(12, b"", 13)
+        peer.close()
+        self.assertEqual(transport.closes, 1)
+
+    def test_real_peer_checks_partial_wire_and_envelope_correlation(self):
+        transport = FakeSocket()
+        transport.incoming.extend(packet(envelope(13, 1, 13, unsigned_field(1, 99)), 2))
+        peer = PublicPeer(12345, lambda _: None, connect=lambda *_: transport)
+        try:
+            self.assertEqual(scalar(parse(peer.rpc(12, unsigned_field(1, 99), 13)), 1), 99)
+            self.assertEqual(len(transport.sent), 1)
+            self.assertTrue(all(0 < value <= 1 for value in transport.timeouts))
+        finally:
+            peer.close()
+
+    def test_real_peer_partial_reads_cannot_refresh_absolute_wait(self):
+        transport = FakeSocket()
+        transport.incoming.extend(packet(envelope(13, 1, 13, unsigned_field(1, 99)), 2))
+        peer = PublicPeer(12345, lambda _: None, connect=lambda *_: transport)
+        ticks = iter(i / 10 for i in range(100))
+        try:
+            with patch("PublicCohort.time.monotonic", side_effect=lambda: next(ticks)):
+                with self.assertRaisesRegex(CohortError, "exceeded 1s"):
+                    peer.rpc(12, unsigned_field(1, 99), 13)
+            self.assertTrue(transport.incoming)
+            waits = transport.timeouts[1:]
+            self.assertEqual(waits, sorted(waits, reverse=True))
+        finally:
+            peer.close()
+
+    def test_thread_start_failure_closes_without_joining_unstarted_thread(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("test start failure")):
+            with self.assertRaisesRegex(CohortError, "setup failed"):
+                cohort.start()
+        self.assertTrue(cohort.closed)
+        self.assertEqual(factory.created, [])
+        cohort.close()
+
+    def test_close_error_does_not_skip_other_registered_peers(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        first = cohort._login(0).peer
+        second = cohort._login(1).peer
+        original = first.close
+        with patch.object(first, "close", side_effect=OSError("test close failure")):
+            with self.assertRaisesRegex(CohortError, "cleanup incomplete"):
+                cohort.close()
+        self.assertFalse(cohort.closed)
+        self.assertTrue(second.closed)
+        self.assertFalse(first.closed)
+        cohort.close()
+        self.assertTrue(first.closed)
+        self.assertTrue(cohort.closed)
+
+    def test_join_timeout_still_attempts_all_known_peer_closes(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        peer = cohort._login(0).peer
+        owner = SimpleNamespace(ident=123, join=lambda **_: None, is_alive=lambda: True)
+        cohort._maintenance = owner
+        with self.assertRaisesRegex(CohortError, "cleanup incomplete"):
+            cohort.close()
+        self.assertTrue(peer.closed)
+        self.assertFalse(cohort.closed)
+        owner.is_alive = lambda: False
+        cohort.close()
+        self.assertTrue(cohort.closed)
+
+    def test_handoff_refuses_known_maintenance_failure(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        signed = cohort._login(0)
+        cohort.players, cohort.ready = {1: signed}, True
+        cohort._failure = "test failure"
+        with self.assertRaisesRegex(CohortError, "maintenance failed"):
+            cohort.handoff_fd(1)
+        self.assertFalse(signed.peer.handed_off)
+        cohort.close()
+
+    def test_real_peer_retains_socket_owner_when_close_raises(self):
+        transport = FakeSocket()
+        peer = PublicPeer(12345, lambda _: None, connect=lambda *_: transport)
+        with patch.object(transport, "close", side_effect=OSError("test close failure")):
+            with self.assertRaises(OSError):
+                peer.close()
+        self.assertIs(peer.socket, transport)
+        self.assertTrue(peer.closed)
+        peer.close()
+        self.assertIsNone(peer.socket)
+        self.assertEqual(transport.closes, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
