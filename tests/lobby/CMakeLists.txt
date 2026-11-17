@@ -295,3 +295,17 @@ if(UNIX)
     set_tests_properties(PublicProcessFixtureUnit PROPERTIES TIMEOUT 30
         LABELS "unit;lobby;fixture")
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(arena_normal_ack_operations_tests NormalAckOperationsTest.cpp
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperations.cpp")
+    target_link_libraries(arena_normal_ack_operations_tests PRIVATE
+        arena_lobby_service GTest::gtest_main)
+    target_compile_options(arena_normal_ack_operations_tests PRIVATE
+        -Wall -Wextra -Wpedantic
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+    target_link_options(arena_normal_ack_operations_tests PRIVATE
+        -Wl,--wrap=write -Wl,--wrap=fsync -Wl,--wrap=close -Wl,--wrap=renameat2
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+    gtest_discover_tests(arena_normal_ack_operations_tests)
+endif()
