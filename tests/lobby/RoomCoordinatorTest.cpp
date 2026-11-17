@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <latch>
 #include <limits>
 #include <map>
@@ -6583,4 +6584,274 @@ TEST(
     EXPECT_EQ(ended.rpcPhysicalConnections, 0u);
     EXPECT_EQ(ended.rpcIdleConnections, 0u);
     EXPECT_EQ(ended.rpcPendingIdleHandlers, 0u);
+}
+
+namespace
+{
+std::size_t nativePrecheckDescriptors()
+{
+    return static_cast<std::size_t>(std::distance(
+        std::filesystem::directory_iterator("/proc/self/fd"),
+        std::filesystem::directory_iterator{}
+    ));
+}
+
+void exerciseNativeDataCapacity(bool cache)
+{
+    const auto descriptors = nativePrecheckDescriptors();
+    {
+        Stack s(6);
+        s.stopCoordinator();
+        ReplyProxy proxy(s.io, s.a->port());
+        ReleaseMethodRepliesAndStop cleanup{s, proxy};
+        s.proxyA = proxy.port();
+        s.reload(true);
+        s.coordinatorProbe = 1000ms;
+        s.coordinatorCache = {cache ? 1u : 0u, 100ms};
+        s.openCoordinator(1);
+        std::vector<RoomIdentity> ids;
+        for (std::uint64_t index = 0; index != 3; ++index)
+        {
+            qualifyMethodFixtureClock(s);
+            ids.push_back(s.manual(7 + index, 1 + index));
+        }
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return !stats.inflight && !stats.rpcInflight &&
+                       !stats.rpcPhysicalCalls &&
+                       !stats.walInflight &&
+                       std::none_of(
+                           ids.begin(),
+                           ids.end(),
+                           [&](auto id)
+                           { return hasDurableTick(s, id); }
+                       );
+            }
+        ));
+        // Confirm real owner qualification before the Data capacity
+        // wave; independent control probes may still proceed.
+        const auto probes = proxy.probes;
+        ASSERT_TRUE(s.until([&] { return proxy.probes > probes; }));
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return stats.healthyWorkers == 1 &&
+                       !stats.rpcInflight && !stats.rpcPhysicalCalls;
+            }
+        ));
+        const auto rejected = s.coordinator->stats().rejected;
+        const auto attempts = proxy.executeAttempts;
+        const auto activations = proxy.activations.size();
+        proxy.holdMethod = "room.execute";
+        proxy.holdAllMatching = true;
+        std::vector<std::string> inputs;
+        for (std::size_t index = 0; index != ids.size(); ++index)
+            inputs.push_back(s.input(ids[index], 1, 1 + index));
+        qualifyMethodFixtureClock(s);
+        s.authority->requestTick();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return proxy.heldMatching.size() == 1 &&
+                       std::all_of(
+                           ids.begin(),
+                           ids.end(),
+                           [&](auto id)
+                           { return hasDurableTick(s, id); }
+                       );
+            }
+        ));
+        const auto blocked = s.authority->snapshot();
+        EXPECT_EQ(proxy.executeAttempts, attempts + 1);
+        EXPECT_GE(s.coordinator->stats().rpcInflight, 1u);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        const auto charged = s.coordinator->stats().dataBytes;
+        for (unsigned index = 0; index != 8; ++index)
+        {
+            s.coordinator->wake();
+            s.io.restart();
+            s.io.run_for(1ms);
+        }
+        EXPECT_EQ(s.authority->snapshot(), blocked);
+        EXPECT_EQ(proxy.executeAttempts, attempts + 1);
+        EXPECT_EQ(proxy.activations.size(), activations);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        EXPECT_EQ(s.coordinator->stats().dataBytes, charged);
+        EXPECT_EQ(s.coordinator->stats().queuedDataActions, 0u);
+        for (std::size_t index = 0; index != ids.size(); ++index)
+            EXPECT_FALSE(blocked->directory->find(ids[index])
+                             ->receipts.at(inputs[index])
+                             .applied);
+
+        LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+        proxy.releaseMatching();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return lobbySyncEntered.load() &&
+                       proxy.executeAttempts == attempts + 2 &&
+                       proxy.heldMatching.size() == 1;
+            },
+            500ms
+        ));
+        ASSERT_TRUE(lobbySyncEntered.load());
+        ASSERT_EQ(proxy.executeAttempts, attempts + 2);
+        ASSERT_EQ(proxy.heldMatching.size(), 1u);
+        EXPECT_EQ(s.authority->snapshot(), blocked);
+        EXPECT_EQ(proxy.activations.size(), activations);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        pause.release();
+        proxy.holdAllMatching = false;
+        proxy.releaseAllMatching();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto view = s.authority->snapshot();
+                const auto stats = s.coordinator->stats();
+                return std::all_of(
+                           ids.begin(),
+                           ids.end(),
+                           [&](auto id)
+                           {
+                               const auto
+                                   index = static_cast<std::size_t>(
+                                       std::find(
+                                           ids.begin(),
+                                           ids.end(),
+                                           id
+                                       ) -
+                                       ids.begin()
+                                   );
+                               return view->directory->find(id)
+                                   ->receipts.at(inputs[index])
+                                   .applied;
+                           }
+                       ) &&
+                       !stats.inflight && !stats.rpcInflight &&
+                       !stats.rpcPhysicalCalls && !stats.walInflight;
+            }
+        ));
+        EXPECT_EQ(proxy.executeAttempts, attempts + ids.size());
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        s.stopCoordinator();
+    }
+    EXPECT_EQ(nativePrecheckDescriptors(), descriptors);
+}
+} // namespace
+
+TEST(
+    RoomCoordinator,
+    LegacyNativeN1FillsMidPassAndResumesWithoutRejectedChurn
+)
+{
+    exerciseNativeDataCapacity(false);
+}
+TEST(
+    RoomCoordinator,
+    CachedNativeN1DefersFullDataAndReopensTheSameSourceView
+)
+{
+    exerciseNativeDataCapacity(true);
+}
+
+TEST(
+    RoomCoordinator,
+    NativeFullColdActivateUsesDataAndDoesNotHidePruneOrProbes
+)
+{
+    const auto descriptors = nativePrecheckDescriptors();
+    {
+        Stack s(4);
+        s.stopCoordinator();
+        s.reload(true);
+        s.openCoordinator();
+        qualifyMethodFixtureClock(s);
+        const auto first = s.manual(7, 1);
+        const auto retained = s.input(first, 1, 1);
+        s.tick(first);
+        qualifyMethodFixtureClock(s);
+        const auto second = s.manual(8, 2);
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return !stats.inflight && !stats.rpcInflight &&
+                       !stats.walInflight;
+            }
+        ));
+        s.stopCoordinator();
+        const auto old = s.authority->snapshot();
+        ASSERT_TRUE(
+            old->directory->find(first)->receipts.at(retained).applied
+        );
+        const auto expires = Authority::Clock::time_point(
+            std::chrono::nanoseconds(old->directory->find(first)
+                                         ->receipts.at(retained)
+                                         .expiresAt)
+        );
+        s.elapsed = std::chrono::duration_cast<
+                        std::chrono::milliseconds>(expires - s.origin)
+                        .count() +
+                    1;
+        s.input(first, 2, 1);
+        s.input(second, 1, 2);
+        s.authority->requestTick();
+        ASSERT_TRUE(s.until(
+            [&] {
+                return hasDurableTick(s, first) &&
+                       hasDurableTick(s, second);
+            }
+        ));
+        const auto before = s.authority->snapshot();
+        ReplyProxy proxy(s.io, s.a->port());
+        ReleaseMethodRepliesAndStop cleanup{s, proxy};
+        s.proxyA = proxy.port();
+        s.reload(true);
+        proxy.holdMethod = "room.activate";
+        proxy.holdAllMatching = true;
+        s.openCoordinator(1);
+        ASSERT_TRUE(
+            s.until([&] { return proxy.heldMatching.size() == 1; })
+        );
+        const auto probes = proxy.probes;
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return proxy.probes > probes &&
+                       !s.authority->snapshot()
+                            ->directory->find(first)
+                            ->receipts.contains(retained);
+            },
+            300ms
+        ));
+        EXPECT_EQ(proxy.activations.size(), 1u);
+        EXPECT_EQ(proxy.executeAttempts, 0u);
+        EXPECT_EQ(s.coordinator->stats().rejected, 0u);
+        const auto after = s.authority->snapshot();
+        EXPECT_GT(after->revision, before->revision);
+        for (const auto id : {first, second})
+        {
+            EXPECT_EQ(
+                after->directory->find(id)->image,
+                before->directory->find(id)->image
+            );
+            EXPECT_TRUE(hasDurableTick(s, id));
+        }
+        s.coordinator->stop();
+        proxy.holdAllMatching = false;
+        proxy.releaseAllMatching();
+        ASSERT_TRUE(
+            s.until([&] { return s.coordinator->stats().stopped; })
+        );
+        const auto stopped = s.coordinator->stats();
+        EXPECT_EQ(stopped.rpcPhysicalCalls, 0u);
+        EXPECT_EQ(stopped.rpcPhysicalConnections, 0u);
+        EXPECT_EQ(stopped.rpcPendingIdleHandlers, 0u);
+        EXPECT_EQ(stopped.dataBytes, 0u);
+        s.stopCoordinator();
+    }
+    EXPECT_EQ(nativePrecheckDescriptors(), descriptors);
 }
