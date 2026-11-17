@@ -396,3 +396,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
     gtest_discover_tests(arena_hot_offer_operations_tests)
 endif()
+
+if(UNIX)
+    add_test(NAME PublicFairnessControllerUnit COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/PublicFairnessControllerTest.py")
+    set_tests_properties(PublicFairnessControllerUnit PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE
+        LABELS "unit;lobby;public-fairness")
+endif()
