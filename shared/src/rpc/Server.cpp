@@ -516,6 +516,7 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
     }
 
     void resume()
+    try
     {
         if (closed)
             return;
@@ -533,12 +534,20 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
             requestId = jobId = 0;
             replyDeadline.reset();
             replied = reuseRequested = false;
+            // Old response buffers and every cycle timer have retired
+            // before admission reopens.
+            responseJob.reset();
             ++cycle;
             read();
         }
     }
+    catch (...)
+    {
+        close();
+    }
 
     void writeReply(arena::rpc::Response result, bool reusable)
+    try
     {
         OwnedResponse owned(std::move(result));
         if (closed)
@@ -620,6 +629,10 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
             )
         );
     }
+    catch (...)
+    {
+        close();
+    }
 
     void failure(arena::rpc::Status status)
     {
@@ -630,6 +643,10 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
 
     void close();
 
+    /// First member is destroyed last, after socket/timer/buffer
+    /// retirement. Job -> Peer stays weak; close or the successful
+    /// reuse boundary breaks the lease.
+    std::shared_ptr<ServerJob> responseJob;
     std::weak_ptr<ServerState> owner;
     const std::uint64_t id;
     Tcp::socket socket;
@@ -698,11 +715,12 @@ struct ServerJob : std::enable_shared_from_this<ServerJob>
             gate->claimed.load())
             return;
         cancelSent = true;
-        auto action = std::move(cancel);
-        if (action)
+        // Invocation is once-only, but capture lifetime includes the
+        // physical response tail.
+        if (cancel)
             try
             {
-                action();
+                cancel();
             }
             catch (...)
             {
@@ -1128,6 +1146,10 @@ void ServerState::complete(
     ++completed;
     if (const auto peer = job->peer.lock(); peer && peer->jobId == id)
     {
+        // A real completion ends business work, not an outstanding
+        // socket write. Closed peers may still own canceled callbacks
+        // and must retain the same loan.
+        peer->responseJob = job;
         if (Clock::now() >= job->deadline.expiry())
         {
             response.set_status(arena::rpc::DEADLINE_EXCEEDED);

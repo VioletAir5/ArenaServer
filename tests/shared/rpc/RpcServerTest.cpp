@@ -1,3 +1,7 @@
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -263,6 +267,48 @@ struct RawPeer
     boost::asio::io_context io;
     Tcp::socket socket;
 };
+
+/** @brief Finds only this test connection's accepted descriptor,
+ * never an ambient socket. */
+int acceptedDescriptor(std::uint16_t serverPort, const RawPeer& peer)
+{
+    const auto clientPort = peer.socket.local_endpoint().port();
+    for (const auto& entry :
+         std::filesystem::directory_iterator("/proc/self/fd"))
+    {
+        const auto name = entry.path().filename().string();
+        if (name.empty() ||
+            !std::all_of(
+                name.begin(),
+                name.end(),
+                [](char c) { return c >= '0' && c <= '9'; }
+            ))
+            continue;
+        const int descriptor = std::stoi(name);
+        sockaddr_in local{}, remote{};
+        socklen_t localSize = sizeof(local),
+                  remoteSize = sizeof(remote);
+        if (::getsockname(
+                descriptor,
+                reinterpret_cast<sockaddr*>(&local),
+                &localSize
+            ) ||
+            ::getpeername(
+                descriptor,
+                reinterpret_cast<sockaddr*>(&remote),
+                &remoteSize
+            ))
+            continue;
+        if (local.sin_family == AF_INET &&
+            remote.sin_family == AF_INET &&
+            ntohs(local.sin_port) == serverPort &&
+            ntohs(remote.sin_port) == clientPort &&
+            local.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+            remote.sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+            return descriptor;
+    }
+    return -1;
+}
 
 arena::rpc::Response nativeCall(
     RunningServer& server,
@@ -780,9 +826,14 @@ TEST(
     // A locked small receive window and finite server send buffer
     // keep the write pending after the actual handler has completed.
     EXPECT_EQ(server.server->stats().peers, 1);
+    EXPECT_EQ(server.server->stats().physicalJobs, 1);
     const auto started = Clock::now();
     ASSERT_TRUE(until(
-        [&] { return server.server->stats().peers == 0; },
+        [&]
+        {
+            return server.server->stats().peers == 0 &&
+                   server.server->stats().physicalJobs == 0;
+        },
         750ms
     ));
     EXPECT_LT(Clock::now() - started, 750ms);
@@ -1801,6 +1852,310 @@ TEST(
         { return client.stats().stopped && owner->stats().stopped; }
     ));
     EXPECT_EQ(owner->stats().physicalJobs, 0);
+}
+
+TEST(
+    RpcServerTest,
+    CompletedPartialResponseRetainsCaptureAndAdmissionUntilTransportDrain
+)
+{
+    const auto baseline = descriptors();
+    {
+        std::mutex mutex;
+        Server::Completion pending;
+        std::atomic<int> calls{0}, cancellations{0}, released{0},
+            acceptedFd{-1};
+        std::atomic<std::uint64_t> acceptedInode{0};
+        Server* owner = nullptr;
+        auto configured = config();
+        configured.maxActive = 1;
+        configured.maxPeers = 4;
+        configured.maxBudget = 5s;
+        configured.writeTimeout = 1000ms;
+        RunningServer server(
+            configured,
+            {{"auth.echo",
+              [&](auto, auto, auto complete) -> Server::Cancellation
+              {
+                  ++calls;
+                  auto resource = std::shared_ptr<int>(
+                      new int(0),
+                      [&](int* value)
+                      {
+                          EXPECT_EQ(owner->stats().active, 0);
+                          EXPECT_EQ(owner->stats().physicalJobs, 1);
+                          EXPECT_FALSE(owner->stats().stopped);
+                          struct stat current
+                          {
+                          };
+                          const int status = ::fstat(
+                              acceptedFd.load(),
+                              &current
+                          );
+                          EXPECT_TRUE(
+                              status == -1 ||
+                              static_cast<std::uint64_t>(
+                                  current.st_ino
+                              ) != acceptedInode.load()
+                          );
+                          delete value;
+                          ++released;
+                      }
+                  );
+                  {
+                      std::lock_guard lock(mutex);
+                      pending = std::move(complete);
+                  }
+                  return [resource, &cancellations]
+                  { ++cancellations; };
+              }}}
+        );
+        owner = server.server.get();
+        server.release = [&]
+        {
+            Server::Completion finish;
+            {
+                std::lock_guard lock(mutex);
+                finish = std::move(pending);
+            }
+            if (finish)
+                finish(response());
+        };
+        RawPeer peer(server.port(), true);
+        peer.send(request(5s));
+        ASSERT_TRUE(until(
+            [&]
+            {
+                std::lock_guard lock(mutex);
+                return static_cast<bool>(pending);
+            }
+        ));
+        const int descriptor = acceptedDescriptor(
+            server.port(),
+            peer
+        );
+        ASSERT_GE(descriptor, 0);
+        struct stat identity
+        {
+        };
+        ASSERT_EQ(::fstat(descriptor, &identity), 0);
+        acceptedFd.store(descriptor);
+        acceptedInode.store(static_cast<std::uint64_t>(identity.st_ino
+        ));
+        const int smallSendBuffer = 4096;
+        ASSERT_EQ(
+            ::setsockopt(
+                descriptor,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                &smallSendBuffer,
+                sizeof(smallSendBuffer)
+            ),
+            0
+        );
+        Server::Completion finish;
+        {
+            std::lock_guard lock(mutex);
+            finish = std::move(pending);
+        }
+        auto output = response();
+        output.set_payload(std::string(240 * 1024, 'r'));
+        finish(std::move(output));
+        ASSERT_TRUE(until([&]
+                          { return owner->stats().completed == 1; }));
+        ASSERT_TRUE(
+            until([&] { return peer.socket.available() > 0; }, 250ms)
+        );
+        // The client never reads and its small receive window cannot
+        // absorb this frame. Give canceled job timers a turn; the
+        // socket response is still incomplete.
+        std::this_thread::sleep_for(20ms);
+        ASSERT_EQ(owner->stats().peers, 1);
+        EXPECT_GT(peer.socket.available(), 0);
+        EXPECT_LT(peer.socket.available(), 240u * 1024u);
+        EXPECT_EQ(owner->stats().active, 0);
+        EXPECT_EQ(owner->stats().physicalJobs, 1);
+        EXPECT_EQ(released.load(), 0);
+        EXPECT_EQ(
+            nativeCall(server, request()).status(),
+            arena::rpc::OVERLOADED
+        );
+        EXPECT_EQ(calls.load(), 1);
+        owner->stop(50ms);
+        EXPECT_FALSE(owner->stats().stopped);
+        ASSERT_TRUE(until([&] { return owner->stats().stopped; }));
+        EXPECT_EQ(released.load(), 1);
+        EXPECT_EQ(cancellations.load(), 0);
+        EXPECT_EQ(owner->stats().physicalJobs, 0);
+        EXPECT_EQ(owner->stats().physicalPeers, 0);
+        EXPECT_EQ(owner->stats().pendingHandlers, 0);
+        peer.close();
+    }
+    EXPECT_EQ(descriptors(), baseline);
+}
+
+TEST(
+    RpcServerTest,
+    CancellationCaptureSurvivesDeadlineOrDisconnectUntilRealCompletion
+)
+{
+    for (const bool deadline : {false, true})
+    {
+        std::mutex mutex;
+        Server::Completion pending;
+        std::atomic<int> cancellations{0}, released{0};
+        Server* owner = nullptr;
+        auto configured = config();
+        configured.maxActive = 1;
+        configured.maxBudget = 5s;
+        RunningServer server(
+            configured,
+            {{"auth.echo",
+              [&](auto, auto, auto complete) -> Server::Cancellation
+              {
+                  auto resource = std::shared_ptr<int>(
+                      new int(0),
+                      [&](int* value)
+                      {
+                          EXPECT_EQ(owner->stats().active, 0);
+                          EXPECT_EQ(owner->stats().physicalJobs, 1);
+                          EXPECT_FALSE(owner->stats().stopped);
+                          delete value;
+                          ++released;
+                      }
+                  );
+                  {
+                      std::lock_guard lock(mutex);
+                      pending = std::move(complete);
+                  }
+                  return [resource, &cancellations]
+                  { ++cancellations; };
+              }}}
+        );
+        owner = server.server.get();
+        server.release = [&]
+        {
+            Server::Completion finish;
+            {
+                std::lock_guard lock(mutex);
+                finish = std::move(pending);
+            }
+            if (finish)
+                finish(response());
+        };
+        RawPeer peer(server.port());
+        peer.send(request(deadline ? 100ms : 5s));
+        ASSERT_TRUE(until(
+            [&]
+            {
+                std::lock_guard lock(mutex);
+                return static_cast<bool>(pending);
+            }
+        ));
+        if (deadline)
+        {
+            const auto output = peer.receive();
+            ASSERT_TRUE(output);
+            EXPECT_EQ(
+                output->status(),
+                arena::rpc::DEADLINE_EXCEEDED
+            );
+            EXPECT_FALSE(output->keep_alive());
+        }
+        else
+            peer.close();
+        ASSERT_TRUE(until([&] { return cancellations.load() == 1; }));
+        std::this_thread::sleep_for(10ms);
+        EXPECT_EQ(released.load(), 0);
+        EXPECT_EQ(owner->stats().active, 1);
+        EXPECT_EQ(owner->stats().physicalJobs, 1);
+        owner->stop();
+        EXPECT_FALSE(owner->stats().stopped);
+        server.release();
+        ASSERT_TRUE(until([&] { return owner->stats().stopped; }));
+        EXPECT_EQ(released.load(), 1);
+        EXPECT_EQ(cancellations.load(), 1);
+        EXPECT_EQ(owner->stats().accepted, 1);
+        EXPECT_EQ(owner->stats().completed, 1);
+        EXPECT_EQ(owner->stats().physicalJobs, 0);
+        EXPECT_EQ(owner->stats().pendingHandlers, 0);
+        peer.close();
+    }
+}
+
+TEST(
+    RpcServerTest,
+    ReuseRetiresPreviousResponseLoanBeforeTheNextRequest
+)
+{
+    std::atomic<int> calls{0}, released{0}, cancellations{0};
+    Server* owner = nullptr;
+    auto configured = config();
+    configured.allowConnectionReuse = true;
+    configured.maxActive = 1;
+    RunningServer server(
+        configured,
+        {{"auth.echo",
+          [&](auto input, auto, auto complete) -> Server::Cancellation
+          {
+              EXPECT_EQ(released.load(), calls.load());
+              ++calls;
+              auto resource = std::shared_ptr<int>(
+                  new int(0),
+                  [&](int* value)
+                  {
+                      EXPECT_EQ(owner->stats().active, 0);
+                      EXPECT_EQ(owner->stats().physicalJobs, 1);
+                      EXPECT_FALSE(owner->stats().stopped);
+                      delete value;
+                      ++released;
+                  }
+              );
+              auto output = response();
+              output.set_payload(input.payload());
+              complete(std::move(output));
+              return [resource, &cancellations] { ++cancellations; };
+          }}}
+    );
+    owner = server.server.get();
+    RawPeer peer(server.port());
+    for (unsigned index = 1; index <= 5; ++index)
+    {
+        auto input = request();
+        input.set_keep_alive(true);
+        input.set_request_id(index);
+        input.set_correlation_id(
+            "response-loan-" + std::to_string(index)
+        );
+        input.set_payload(
+            std::string(208, static_cast<char>('a' + index))
+        );
+        peer.send(input);
+        const auto output = peer.receive();
+        ASSERT_TRUE(output);
+        EXPECT_EQ(output->status(), arena::rpc::OK);
+        EXPECT_TRUE(output->keep_alive());
+        EXPECT_EQ(output->request_id(), index);
+        EXPECT_EQ(output->correlation_id(), input.correlation_id());
+        EXPECT_EQ(output->payload(), input.payload());
+        ASSERT_TRUE(until(
+            [&]
+            {
+                return released.load() == static_cast<int>(index) &&
+                       owner->stats().physicalJobs == 0;
+            }
+        ));
+        EXPECT_EQ(owner->stats().peers, 1);
+    }
+    EXPECT_EQ(cancellations.load(), 0);
+    EXPECT_EQ(owner->stats().accepted, 5);
+    EXPECT_EQ(owner->stats().completed, 5);
+    peer.close();
+    owner->stop();
+    ASSERT_TRUE(until([&] { return owner->stats().stopped; }));
+    EXPECT_EQ(owner->stats().physicalJobs, 0);
+    EXPECT_EQ(owner->stats().physicalPeers, 0);
+    EXPECT_EQ(owner->stats().pendingHandlers, 0);
 }
 
 } // namespace
