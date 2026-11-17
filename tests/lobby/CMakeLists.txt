@@ -309,3 +309,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
     gtest_discover_tests(arena_normal_ack_operations_tests)
 endif()
+
+add_executable(arena_public_hot_wire_tests PublicHotWireTest.cpp support/PublicHotWire.cpp)
+target_link_libraries(arena_public_hot_wire_tests PRIVATE arena_shared GTest::gtest_main)
+target_compile_options(arena_public_hot_wire_tests PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_public_hot_wire_tests PRIVATE
+    -Wl,--wrap=_Znwm
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_public_hot_wire_tests)
