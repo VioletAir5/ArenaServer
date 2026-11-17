@@ -994,13 +994,27 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         return found == workerRpcCredits.end() ||
                found->second->canAcquire(kind);
     }
+    /** @brief Peeks only at the native client used by Data work.
+     * The final native admission remains authoritative. A stats-lock
+     * exception follows pass()'s existing retry path.
+     */
+    bool dataClientAvailable() const
+    {
+        const auto observed = client.stats();
+        return !observed.stopping &&
+               observed.inflight < config.client.maxInflight &&
+               (!config.client.cache.maxIdleConnections ||
+                observed.physicalCalls < config.client.maxInflight);
+    }
     /** @brief Reads this pass's live capacity for the complete
      * semantic demand.
      * @param[in] view Exact source and installation-qualified method
      * choices.
      */
-    bool dataRpcAvailable(const WorkView& view) const noexcept
+    bool dataRpcAvailable(const WorkView& view) const
     {
+        if (!dataClientAvailable())
+            return false;
         if (config.client.workerProfiles.empty() ||
             view.qualified.nodes.size() > view.dataMethods.size())
             return true;
@@ -2968,6 +2982,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 case WorkKind::Activate:
                 case WorkKind::Execute:
                 {
+                    // A preceding item may have filled the native
+                    // client after this pass's total-demand peek.
+                    if (!dataClientAvailable())
+                        break;
                     const bool active = item.kind ==
                                         WorkKind::Execute;
                     const auto method = active ? RpcClass::Execute
