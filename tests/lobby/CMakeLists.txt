@@ -277,3 +277,21 @@ target_link_options(arena_normal_ack_observer_tests PRIVATE
     -Wl,--wrap=_Znwm
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_normal_ack_observer_tests)
+
+# Pure fixed-storage HOT classification is independent of process/load acceptance.
+add_executable(arena_hot_offer_audit_tests HotOfferAuditTest.cpp)
+target_link_libraries(arena_hot_offer_audit_tests PRIVATE
+    arena_lobby_authority GTest::gtest_main)
+target_compile_options(arena_hot_offer_audit_tests PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_hot_offer_audit_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_hot_offer_audit_tests)
+
+if(UNIX)
+    add_test(NAME PublicProcessFixtureUnit COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/PublicProcessFixtureTest.py")
+    set_tests_properties(PublicProcessFixtureUnit PROPERTIES TIMEOUT 30
+        LABELS "unit;lobby;fixture")
+endif()
