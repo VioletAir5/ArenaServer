@@ -16,6 +16,7 @@
 #include "lobby.pb.h"
 #include "lobby/AuthClient.h"
 #include "lobby/LobbyAuthority.h"
+#include "lobby/NormalAckControl.h"
 #include "lobby/ReplayArchiver.h"
 #include "lobby/RoomClient.h"
 #include "lobby/StorageClient.h"
@@ -42,6 +43,9 @@ public:
     };
     struct Config
     {
+        /// Opt-in fixed NORMAL observation; absent leaves the ACK
+        /// path unchanged.
+        bool normalAckObservation{false};
         /// Complete durable business policy and journal bindings.
         LobbyAuthority::Config authority;
         /// Absent preserves programmatic callers without an archive
@@ -126,6 +130,29 @@ public:
      * state. */
     Result<arena::lobby::MigrationReply>
         migrationStatus(arena::lobby::MigrationStatusRequest) const;
+    /** @brief Begins one fixed NORMAL observation lifetime on the
+     * owner. Validates all exact current Playing routes before
+     * freezing the original 10s warmup, 60s due window and 30s tail.
+     * Natural warm ACKs trigger arming; no schedule is retimed. One
+     * arm/status/stop command may be pending.
+     */
+    Admission
+        armNormalAck(NormalAckManifest, Completion<NormalAckStatus>);
+    /** @brief Reads scalar observer progress on the same owner as ACK
+     * delivery. */
+    Admission normalAckStatus(Completion<NormalAckStatus>);
+    /** @brief Closes new arming while retaining selected ACK tails.
+     * Does not stop business service; finalization awaits the
+     * existing stop().
+     */
+    Admission stopNormalAck(Completion<NormalAckStatus>);
+    /** @brief Borrows immutable final data after actual
+     * Authority/Journal drain. The shared report remains valid after
+     * this Service wrapper is destroyed. No report exists when
+     * observation is disabled or never began.
+     */
+    std::shared_ptr<const NormalAckReport>
+    finalNormalAckReport() const noexcept;
     /** @brief Fences admission and drains actual child/WAL work
      * without blocking. */
     void stop() noexcept;

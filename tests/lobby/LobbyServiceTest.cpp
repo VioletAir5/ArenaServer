@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include "lobby/ReplayArchive.h"
+#include "lobby/RoomClient.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
 #include "rpc/Server.h"
@@ -30,7 +32,8 @@
 
 namespace
 {
-std::atomic<bool> holdLobbySync{false}, lobbySyncHeld{false};
+std::atomic<bool> holdLobbySync{false}, lobbySyncHeld{false},
+    failLobbySync{false};
 std::mutex lobbySyncMutex;
 std::condition_variable lobbySyncChanged;
 bool releaseLobbySync{true};
@@ -71,6 +74,14 @@ extern "C" int __wrap_fdatasync(int descriptor)
         lobbySyncHeld = true;
         lobbySyncChanged.notify_all();
         lobbySyncChanged.wait(lock, [] { return releaseLobbySync; });
+    }
+    if (count > 0 &&
+        std::string_view(path.data(), static_cast<std::size_t>(count))
+            .ends_with("/lobby/authority.wal") &&
+        failLobbySync.exchange(false))
+    {
+        errno = EIO;
+        return -1;
     }
     return __real_fdatasync(descriptor);
 }
@@ -867,6 +878,484 @@ durableMetadata(Harness& fixture, DurableRooms* rooms = nullptr)
     }
     return metadata;
 }
+/** @brief Recovers genuine public aggregate/codec/WAL values for the
+ * exact production cohort. This is a seam test fixture, not a public
+ * deployment run. */
+NormalAckManifest seedNormalAckRooms(Harness& h)
+{
+    constexpr auto count = NormalAckManifest::roomCount + 1;
+    h.config.authority.rooms.maxRooms = count;
+    h.config.authority.rooms.battleDurationTicks = 20'000;
+    h.config.authority.directoryLimits.maxCommands = 2048;
+    h.start();
+    h.stop();
+    // The recovered directory names this live process generation; a
+    // stable node name would correctly trigger owner recovery.
+    const auto owner = h.workers[0]->stats().workerId;
+    if (owner.empty())
+        throw std::runtime_error("NORMAL fixture owner is not ready");
+    NormalAckManifest manifest;
+    {
+        AtomicJournal store(
+            h.io.get_executor(),
+            h.config.authority.journal
+        );
+        const auto durable = store.snapshot();
+        auto core = decodeCoreCheckpoint(
+            durable->values.at("authority/core")
+        );
+        arena::lobby_meta::Metadata metadata;
+        if (!core || !metadata.ParseFromString(
+                         durable->values.at("authority/meta")
+                     ))
+            throw std::runtime_error(
+                "cannot recover NORMAL fixture roots"
+            );
+        metadata.clear_transports();
+        metadata.set_reserved_epoch(count * 2);
+        metadata.set_transport_high_water(count * 2);
+        metadata.set_incarnation_high_water(count);
+        metadata.set_ticket_next(10000);
+        metadata.set_ticket_last(20000);
+        core->registry.epochWatermark = count * 2;
+        core->registry.sessionWatermark = count * 2;
+        core->rooms.incarnationHighWater = count;
+        core->distributedRooms = true;
+        const auto now = Clock::now().time_since_epoch().count();
+        const auto wall = civilNow();
+        std::vector<RoomDirectoryCommand> creates;
+        RoomMigration migration(
+            h.config.authority.directoryLimits,
+            h.config.authority.bootId
+        );
+        auto loaded = migration.load(store);
+        if (!loaded)
+            throw std::runtime_error(
+                "cannot load NORMAL fixture directory"
+            );
+        auto directory = *loaded;
+        auto publish = [&]
+        {
+            const auto registry = OnlineRegistry::validateCheckpoint(
+                core->registry,
+                h.config.authority.registry
+            );
+            if (!registry)
+                throw std::runtime_error(
+                    "invalid NORMAL fixture registry"
+                );
+            auto candidate = migration.plan(*directory, creates, now);
+            const auto encoded = encodeCoreCheckpoint(*core);
+            if (!candidate || !encoded)
+                throw std::runtime_error(
+                    "invalid NORMAL fixture candidate"
+                );
+            std::string encodedMetadata;
+            if (!metadata.SerializeToString(&encodedMetadata))
+                throw std::runtime_error(
+                    "cannot encode NORMAL fixture metadata"
+                );
+            auto mutations = candidate->mutations();
+            mutations.push_back({"authority/core", *encoded});
+            mutations.push_back(
+                {"authority/meta", std::move(encodedMetadata)}
+            );
+            std::optional<AtomicJournal::Result> acknowledged;
+            if (!store.commit(
+                    candidate->expectedRevision(),
+                    std::move(mutations),
+                    [&](auto value) { acknowledged.emplace(value); }
+                ) ||
+                !h.until([&] { return acknowledged.has_value(); }) ||
+                !*acknowledged)
+                throw std::runtime_error(
+                    "NORMAL fixture WAL was not acknowledged"
+                );
+            auto published = migration.publish(
+                std::move(*candidate),
+                store,
+                **acknowledged
+            );
+            if (!published)
+                throw std::runtime_error(
+                    "NORMAL fixture publication rejected"
+                );
+            directory = std::move(*published);
+            creates.clear();
+        };
+        constexpr std::size_t commandsPerRoom = 7;
+        for (std::size_t index = 0; index != count; ++index)
+        {
+            const auto match = index + 1;
+            const RoomIdentity identity{
+                (std::uint64_t{1} << 63) | match,
+                match};
+            if (index < manifest.normal.size())
+                manifest.normal[index] = identity;
+            else
+                manifest.hot = identity;
+            const auto firstId = index * 2 + 1;
+            const auto secondId = firstId + 1;
+            const service::room::Member first{
+                arena::domain::PlayerId{firstId},
+                arena::domain::SessionId{firstId},
+                1};
+            const service::room::Member second{
+                arena::domain::PlayerId{secondId},
+                arena::domain::SessionId{secondId},
+                1};
+            const service::room::RuntimeAllocation allocation{
+                match,
+                {first, second},
+                {1500, 1500}};
+            const ManagedRoom managed{
+                match,
+                arena::domain::RoomId{identity.room},
+                {{{first.playerId,
+                   first.sessionId,
+                   first.epoch,
+                   1500},
+                  {second.playerId,
+                   second.sessionId,
+                   second.epoch,
+                   1500}}}};
+            RegistryRoomCheckpoint registryRoom{
+                managed.roomId,
+                {},
+                {}};
+            service::room::RuntimeCutoff cutoff;
+            cutoff.nowNanos = now;
+            cutoff.wallMillis = static_cast<std::uint64_t>(wall) *
+                                1000;
+            for (std::size_t slot = 0; slot != 2; ++slot)
+            {
+                const auto& member = allocation.members[slot];
+                const auto player = member.playerId;
+                const auto session = member.sessionId;
+                const auto id = player.value();
+                registryRoom.players.push_back(player);
+                core->registry.entries.push_back(
+                    {{player,
+                      session,
+                      id,
+                      id,
+                      Presence::Online,
+                      managed.roomId,
+                      {},
+                      1},
+                     {player, id, id},
+                     wall + 3600,
+                     true}
+                );
+                auto* transport = metadata.add_transports();
+                transport->set_gateway_instance(gatewayId);
+                transport->set_connection_id(id);
+                transport->set_handle(id);
+                transport->set_player_id(id);
+                transport->set_epoch(id);
+                transport->set_token_expires_at_unix(wall + 3600);
+                transport->set_lease_deadline_nanos(
+                    now + 3'600'000'000'000LL
+                );
+                cutoff.roster.push_back({member, id, id, true});
+                cutoff.currentAuthorizations.push_back(
+                    cutoff.roster.back()
+                );
+                service::room::RuntimeCommand ready;
+                ready.kind = service::room::RuntimeCommandKind::Ready;
+                ready.caller = cutoff.roster.back();
+                ready.incarnation = identity.incarnation;
+                ready.ready = true;
+                cutoff.commands.push_back(ready);
+            }
+            registryRoom.managed = managed;
+            core->registry.rooms.push_back(std::move(registryRoom));
+            const service::room::RuntimePolicy policy{
+                h.config.authority.rooms.actor,
+                h.config.authority.rooms.maxPendingPerRoom,
+                h.config.authority.rooms.battleDurationTicks,
+                h.config.authority.rooms.readyTimeoutTicks,
+                h.config.authority.rooms.resultRetention.count() *
+                    1'000'000};
+            auto initial = service::room::RoomRuntime::create(
+                managed.roomId,
+                identity.incarnation,
+                policy,
+                allocation,
+                cutoff.wallMillis
+            );
+            if (!initial)
+                throw std::runtime_error(
+                    "cannot create NORMAL fixture room"
+                );
+            const auto
+                initialBytes = service::room::wire::encodeImage(
+                    *initial
+                );
+            if (!initialBytes)
+                throw std::runtime_error(
+                    "cannot encode NORMAL initial image"
+                );
+            creates.push_back(RoomCreate{
+                identity,
+                owner,
+                {initial->actor.tick,
+                 initial->actor.checksum,
+                 0,
+                 *initialBytes,
+                 initial->logicalCutoff}});
+            // Accept the actual Ready commands before their original
+            // cutoff.
+            for (std::size_t slot = 0; slot != cutoff.commands.size();
+                 ++slot)
+            {
+                const auto
+                    command = service::room::wire::encodeCommand(
+                        cutoff.commands[slot]
+                    );
+                if (!command)
+                    throw std::runtime_error(
+                        "cannot encode NORMAL Ready command"
+                    );
+                creates.push_back(RoomAccept{
+                    identity,
+                    1,
+                    {"normal-seed/ready/" + std::to_string(slot + 1),
+                     RoomIngressKind::Ready,
+                     0,
+                     *command}});
+            }
+            auto acceptTick =
+                [&](const service::room::RuntimeCutoff& value,
+                    std::uint64_t tick)
+            {
+                auto context = value;
+                context.commands.clear();
+                const auto
+                    encoded = service::room::wire::encodeCutoff(
+                        context
+                    );
+                if (!encoded)
+                    throw std::runtime_error(
+                        "cannot encode NORMAL seed cutoff"
+                    );
+                creates.push_back(RoomAccept{
+                    identity,
+                    1,
+                    {"tick/" + std::to_string(tick),
+                     RoomIngressKind::Tick,
+                     tick,
+                     *encoded}});
+            };
+            auto apply =
+                [&](const service::room::RuntimeImage& before,
+                    const service::room::RuntimeProposal& proposal,
+                    std::uint64_t cursor,
+                    std::vector<RoomAppliedReply> replies)
+            {
+                if (!proposal.replay ||
+                    proposal.replay->tick != before.actor.tick + 1)
+                    throw std::runtime_error(
+                        "NORMAL seed step lacks its actual replay"
+                    );
+                const auto image = service::room::wire::encodeImage(
+                    proposal.image
+                );
+                const auto
+                    replay = service::room::wire::encodeReplayLog(
+                        {before.policy.actor,
+                         before.actor,
+                         {*proposal.replay}}
+                    );
+                if (!image || !replay)
+                    throw std::runtime_error(
+                        "cannot encode NORMAL seed Apply"
+                    );
+                creates.push_back(RoomApply{
+                    identity,
+                    owner,
+                    1,
+                    {proposal.image.actor.tick,
+                     proposal.image.actor.checksum,
+                     cursor,
+                     *image,
+                     proposal.image.logicalCutoff},
+                    std::move(replies),
+                    RoomReplayExtent{
+                        proposal.replay->tick,
+                        proposal.replay->tick,
+                        *replay}});
+            };
+            acceptTick(cutoff, 1);
+            auto ready = service::room::RoomRuntime::step(
+                *initial,
+                cutoff
+            );
+            if (!ready)
+                throw std::runtime_error(
+                    "cannot ready NORMAL fixture room"
+                );
+            if (ready->results.size() != 2 ||
+                ready->results[0].error || ready->results[1].error)
+                throw std::runtime_error(
+                    "NORMAL seed Ready command was rejected"
+                );
+            apply(*initial, *ready, 3, {{1, {}}, {2, {}}, {3, {}}});
+            cutoff.commands.clear();
+            cutoff.nowNanos += 50'000'000;
+            cutoff.wallMillis += 50;
+            acceptTick(cutoff, 2);
+            auto playing = service::room::RoomRuntime::step(
+                ready->image,
+                cutoff
+            );
+            if (!playing || !playing->image.managed ||
+                playing->image.managed->phase !=
+                    service::room::RuntimePhase::Playing)
+                throw std::runtime_error(
+                    "NORMAL fixture did not enter Playing"
+                );
+            apply(ready->image, *playing, 4, {{4, {}}});
+            // Keep every original seed command within the configured
+            // public planner bound, and publish roots with each
+            // complete room group.
+            if (index + 1 == count ||
+                creates.size() + commandsPerRoom >
+                    h.config.authority.directoryLimits.maxCommands)
+                publish();
+        }
+        const auto histories = inspectReplayArchives(
+            *store.snapshot(),
+            {},
+            h.config.authority.journal.maxKeys
+        );
+        if (!histories)
+            throw std::runtime_error(
+                "NORMAL seed replay inspection rejected: " +
+                std::to_string(static_cast<int>(histories.error().code
+                ))
+            );
+        if (histories->size() != count)
+            throw std::runtime_error("NORMAL seed replay history "
+                                     "count differs from exact cohort"
+            );
+        // Recovered same-process ownership includes the real private
+        // cache. Install canonical images through the production RPC
+        // before starting the observer; this creates no NORMAL ACK.
+        RoomClient installer(h.io.get_executor(), h.config.rooms);
+        for (const auto& tail : *histories)
+        {
+            const auto* route = directory->find(
+                {tail.roomId, tail.incarnation}
+            );
+            if (!route || route->initialTick != 0 ||
+                route->image.tick != 2 || tail.firstTick != 1 ||
+                tail.lastTick != 2 ||
+                tail.checksum != route->image.checksum)
+                throw std::runtime_error(
+                    "NORMAL seed replay does not link tick0 to "
+                    "Playing tick2"
+                );
+            const auto image = service::room::wire::decodeImage(
+                route->image.checkpoint
+            );
+            if (!image ||
+                !service::room::RoomRuntime::validate(*image) ||
+                !image->managed ||
+                image->managed->phase !=
+                    service::room::RuntimePhase::Playing)
+                throw std::runtime_error("NORMAL seed replay tail is "
+                                         "not a valid Playing image");
+            const auto packed = service::room::wire::packImage(
+                *image,
+                route->image.cursor
+            );
+            if (!packed ||
+                packed->opaque() != route->image.checkpoint ||
+                packed->physical_tick() != route->image.tick ||
+                packed->logical_tick() != route->image.logicalTick ||
+                packed->checksum() != route->image.checksum ||
+                route->owner != owner)
+                throw std::runtime_error(
+                    "NORMAL canonical activation image differs"
+                );
+            arena::room::ActivateRequest request;
+            request.set_version(1);
+            request.set_worker_id(owner);
+            request.set_owner_epoch(route->ownerEpoch);
+            request.set_directory_revision(directory->revision());
+            *request.mutable_image() = *packed;
+            auto installed = std::make_shared<std::optional<
+                RoomClient::Result<arena::room::CacheReceipt>>>();
+            const auto accepted = installer.activate(
+                std::move(request),
+                {Clock::now() + 1s,
+                 "normal-seed-activate",
+                 {"lobby"}},
+                [installed](auto value)
+                { installed->emplace(std::move(value)); }
+            );
+            if (!accepted ||
+                !h.until([&] { return installed->has_value(); }) ||
+                !**installed)
+                throw std::runtime_error(
+                    "NORMAL actual Worker activation was not "
+                    "acknowledged"
+                );
+            const auto& receipt = ***installed;
+            // The real CacheReceipt carries the image fingerprint,
+            // which binds physical tick/checksum and all opaque
+            // bytes.
+            if (receipt.version() != 1 ||
+                receipt.worker_id() != owner || !receipt.active() ||
+                receipt.owner_epoch() != route->ownerEpoch ||
+                receipt.directory_revision() !=
+                    directory->revision() ||
+                receipt.room_id() != route->identity.room ||
+                receipt.incarnation() !=
+                    route->identity.incarnation ||
+                receipt.cursor() != route->image.cursor ||
+                receipt.logical_tick() != route->image.logicalTick ||
+                receipt.fingerprint() != packed->fingerprint())
+                throw std::runtime_error("NORMAL Worker receipt "
+                                         "differs from canonical seed"
+                );
+        }
+        installer.stop();
+        if (!h.until(
+                [&]
+                {
+                    return !installer.inflight() &&
+                           !h.workers[0]->stats().activeJobs &&
+                           !h.workers[0]->stats().journalPending &&
+                           !h.workers[0]->stats().rpcActive &&
+                           !h.workers[0]->stats().rpcPeers;
+                }
+            ) ||
+            h.workers[0]->stats().activeRoutes != count)
+            throw std::runtime_error(
+                "NORMAL exact Worker cache did not physically settle"
+            );
+        store.stop();
+        if (!h.until([&] { return store.stats().closed; }))
+            throw std::runtime_error(
+                "NORMAL fixture journal did not physically close"
+            );
+    }
+    return manifest;
+}
+NormalAckStatus normalAckStatus(Harness& h)
+{
+    std::optional<LobbyService::Result<NormalAckStatus>> reply;
+    auto accepted = h.service->normalAckStatus(
+        [&](auto value) { reply.emplace(std::move(value)); }
+    );
+    if (!accepted || !h.until([&] { return reply.has_value(); }) ||
+        !*reply)
+        throw std::runtime_error("NORMAL status failed");
+    return **reply;
+}
+
 void businessError(const Execute& result, wire::ErrorCode code)
 {
     ASSERT_TRUE(result);
@@ -888,6 +1377,362 @@ void configureArchive(Harness& h)
     h.config.archive->archiver.minRecords = 1;
     h.config.archive->archiver.pollInterval = 5ms;
     h.config.archive->archiver.maxDeferral = 20ms;
+}
+
+TEST(LobbyServiceTest, NormalAckObservationIsDisabledByDefault)
+{
+    std::uint64_t callbacks = 0;
+    Harness h(false);
+    h.config.authority.onAutoAck = [&](const auto&) { ++callbacks; };
+    h.start();
+    bool invoked = false;
+    auto complete = [&](auto) { invoked = true; };
+    const auto status = h.service->normalAckStatus(complete);
+    const auto arm = h.service->armNormalAck({}, complete);
+    const auto stop = h.service->stopNormalAck(complete);
+    ASSERT_FALSE(status);
+    ASSERT_FALSE(arm);
+    ASSERT_FALSE(stop);
+    EXPECT_EQ(status.error(), rpc::UNAVAILABLE);
+    EXPECT_EQ(arm.error(), rpc::UNAVAILABLE);
+    EXPECT_EQ(stop.error(), rpc::UNAVAILABLE);
+    const auto alice = h.login("alice", 1, "normal-default-off-01");
+    h.joinRoom(1, alice, 19);
+    ASSERT_TRUE(h.until([&] { return callbacks > 0; }));
+    EXPECT_FALSE(invoked);
+    EXPECT_FALSE(h.service->finalNormalAckReport());
+    EXPECT_FALSE(h.service->stats().stopping);
+}
+TEST(
+    LobbyServiceTest,
+    NormalAckControlHasOneOwnerSlotThroughCallbackReturn
+)
+{
+    Harness h(false);
+    h.config.normalAckObservation = true;
+    h.start();
+    std::optional<LobbyService::Result<NormalAckStatus>> first;
+    bool reentrantAccepted = true;
+    auto admitted = h.service->normalAckStatus(
+        [&](auto reply)
+        {
+            first.emplace(std::move(reply));
+            reentrantAccepted = h.service->normalAckStatus([](auto) {}
+            ).has_value();
+        }
+    );
+    ASSERT_TRUE(admitted);
+    const auto overloaded = h.service->stopNormalAck([](auto) {});
+    ASSERT_FALSE(overloaded);
+    EXPECT_EQ(overloaded.error(), rpc::OVERLOADED);
+    ASSERT_TRUE(h.until([&] { return first.has_value(); }));
+    ASSERT_TRUE(*first);
+    EXPECT_TRUE((**first).enabled);
+    EXPECT_FALSE(reentrantAccepted);
+    auto progress = normalAckStatus(h);
+    EXPECT_FALSE(progress.begun);
+    std::optional<LobbyService::Result<NormalAckStatus>> cancelled;
+    auto pending = h.service->armNormalAck(
+        {},
+        [&](auto value) { cancelled.emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(pending);
+    (*pending)();
+    ASSERT_TRUE(h.until([&] { return cancelled.has_value(); }));
+    ASSERT_FALSE(*cancelled);
+    EXPECT_EQ(cancelled->error(), rpc::CANCELLED);
+    EXPECT_FALSE(normalAckStatus(h).begun);
+    std::optional<LobbyService::Result<NormalAckStatus>> next;
+    auto fresh = h.service->normalAckStatus(
+        [&](auto value) { next.emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(fresh);
+    // Retaining/calling completed generations cannot cancel a later
+    // command.
+    (*admitted)();
+    (*pending)();
+    ASSERT_TRUE(h.until([&] { return next.has_value(); }));
+    ASSERT_TRUE(*next);
+}
+TEST(
+    LobbyServiceTest,
+    NormalAckInvalidManifestDoesNotConsumeLifetimeAndStopIsLocal
+)
+{
+    Harness h(false);
+    h.config.normalAckObservation = true;
+    h.start();
+    std::optional<LobbyService::Result<NormalAckStatus>> arm;
+    ASSERT_TRUE(h.service->armNormalAck(
+        {},
+        [&](auto value) { arm.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_FALSE(*arm);
+    EXPECT_EQ(arm->error(), rpc::INVALID_ARGUMENT);
+    EXPECT_FALSE(normalAckStatus(h).begun);
+    std::optional<LobbyService::Result<NormalAckStatus>> stopped;
+    ASSERT_TRUE(h.service->stopNormalAck(
+        [&](auto value) { stopped.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return stopped.has_value(); }));
+    ASSERT_TRUE(*stopped);
+    EXPECT_TRUE((**stopped).stopRequested);
+    EXPECT_FALSE(h.service->stats().stopping);
+    EXPECT_TRUE(h.service->stats().ready);
+    arm.reset();
+    ASSERT_TRUE(h.service->armNormalAck(
+        {},
+        [&](auto value) { arm.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_FALSE(*arm);
+    EXPECT_EQ(arm->error(), rpc::CONFLICT);
+}
+TEST(
+    LobbyServiceTest,
+    NormalAckExactCohortRetainsRealAckTailsUntilPhysicalWalDrain
+)
+{
+    std::uint64_t callbacks = 0;
+    bool observe = false;
+    std::uint64_t witnessErrors = 0;
+    NormalAckManifest manifest;
+    std::array<
+        std::optional<LobbyAuthority::AutoAckObservation>,
+        NormalAckManifest::roomCount>
+        observed;
+    Harness h(false);
+    h.config.normalAckObservation = true;
+    h.config.authority.onAutoAck = [&](const auto& event)
+    {
+        ++callbacks;
+        if (!observe || event.room == manifest.hot)
+            return;
+        const auto found = std::lower_bound(
+            manifest.normal.begin(),
+            manifest.normal.end(),
+            event.room
+        );
+        if (found == manifest.normal.end() || *found != event.room)
+        {
+            witnessErrors |= 1;
+            return;
+        }
+        auto& prior = observed[found - manifest.normal.begin()];
+        if (prior)
+        {
+            if (prior->firstDue != event.firstDue)
+                witnessErrors |= 2;
+            if (event.ordinal <= prior->ordinal)
+                witnessErrors |= 4;
+        }
+        prior = event;
+    };
+    manifest = seedNormalAckRooms(h);
+    h.start();
+    std::optional<LobbyService::Result<NormalAckStatus>> arm;
+    auto wrong = manifest;
+    ++wrong.normal.back().incarnation;
+    ASSERT_TRUE(h.service->armNormalAck(
+        wrong,
+        [&](auto value) { arm.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_FALSE(*arm);
+    EXPECT_EQ(arm->error(), rpc::INVALID_ARGUMENT);
+    wrong = manifest;
+    wrong.normal.back() = wrong.normal.front();
+    arm.reset();
+    ASSERT_TRUE(h.service->armNormalAck(
+        wrong,
+        [&](auto value) { arm.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_FALSE(*arm);
+    EXPECT_EQ(arm->error(), rpc::INVALID_ARGUMENT);
+    arm.reset();
+    ASSERT_TRUE(h.service->armNormalAck(
+        manifest,
+        [&](auto value)
+        {
+            observe = value.has_value();
+            arm.emplace(std::move(value));
+        }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_TRUE(*arm
+    ) << "rpc_status="
+      << (arm->has_value() ? "OK" : rpc::Status_Name(arm->error()))
+      << " service_ready=" << h.service->stats().ready
+      << " service_failed=" << h.service->stats().failed
+      << " authority_ready=" << h.service->stats().authority.ready
+      << " authority_failed=" << h.service->stats().authority.failed
+      << " revision=" << h.service->stats().committedRevision;
+    const auto frozen = **arm;
+    EXPECT_EQ(frozen.start - frozen.warmStart, 10s);
+    EXPECT_EQ(frozen.end - frozen.start, 60s);
+    EXPECT_EQ(frozen.tailDeadline - frozen.end, 30s);
+    // This Debug seam test closes early after genuine NORMAL ACKs.
+    // Full warm-all and latency gates belong to the Release workload.
+    ASSERT_TRUE(
+        h.until([&] { return normalAckStatus(h).warmRooms > 0; }, 8s)
+    );
+    const auto warmed = normalAckStatus(h);
+    EXPECT_GT(warmed.warmRooms, 0u);
+    EXPECT_LE(warmed.warmRooms, NormalAckManifest::roomCount);
+    EXPECT_EQ(warmed.expectedCount, 1'200'000u);
+    EXPECT_EQ(warmed.warmStart, frozen.warmStart);
+    arm.reset();
+    ASSERT_TRUE(h.service->armNormalAck(
+        manifest,
+        [&](auto value) { arm.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_FALSE(*arm);
+    EXPECT_EQ(arm->error(), rpc::CONFLICT);
+    std::optional<LobbyService::Result<NormalAckStatus>> stopped;
+    ASSERT_TRUE(h.service->stopNormalAck(
+        [&](auto value) { stopped.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return stopped.has_value(); }));
+    ASSERT_TRUE(*stopped);
+    EXPECT_TRUE((**stopped).stopRequested);
+    EXPECT_FALSE(h.service->stats().stopping);
+    const auto beforeTail = callbacks;
+    ASSERT_TRUE(h.until([&] { return callbacks > beforeTail; }));
+    struct Release
+    {
+        ~Release()
+        {
+            holdLobbySync = false;
+            unblockLobbySync();
+        }
+    } release;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncMarker.clear();
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    const auto heldCallbacks = callbacks;
+    h.service->stop();
+    h.pump(50ms);
+    EXPECT_EQ(callbacks, heldCallbacks);
+    EXPECT_FALSE(h.service->stats().authority.journal.closed);
+    EXPECT_FALSE(h.service->stats().stopped);
+    EXPECT_FALSE(h.service->finalNormalAckReport());
+    unblockLobbySync();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto closed = h.service->stats();
+    EXPECT_EQ(witnessErrors, 0u);
+    ASSERT_TRUE(closed.authority.journal.closed);
+    EXPECT_TRUE(closed.authority.journal.writerStopped);
+    EXPECT_EQ(closed.authority.journal.pending, 0u);
+    EXPECT_EQ(closed.authority.roomPending, 0u);
+    const auto report = h.service->finalNormalAckReport();
+    ASSERT_TRUE(report);
+    EXPECT_TRUE(report->durableDrained);
+    EXPECT_TRUE(report->status.finalized);
+    EXPECT_EQ(report->status.start, frozen.start);
+    EXPECT_EQ(report->status.end, frozen.end);
+    EXPECT_LT(report->status.seen, report->status.expectedCount);
+    EXPECT_EQ(
+        report->status.missing,
+        report->status.expectedCount - report->status.seen
+    );
+    EXPECT_FALSE(report->status.cohortComplete);
+    EXPECT_FALSE(report->status.p99UpperNanos);
+    EXPECT_EQ(report->histogram.sampleCount, report->status.seen);
+    EXPECT_EQ(report->hot, manifest.hot);
+    EXPECT_EQ(report->rows.front().identity, manifest.normal.front());
+    std::size_t actualWarm = 0;
+    for (std::size_t index = 0; index != observed.size(); ++index)
+    {
+        const auto& row = report->rows[index];
+        EXPECT_EQ(row.identity, manifest.normal[index]);
+        EXPECT_EQ(row.warm, observed[index].has_value());
+        if (observed[index])
+        {
+            ++actualWarm;
+            EXPECT_EQ(row.firstDue, observed[index]->firstDue);
+            EXPECT_EQ(row.lastOrdinal, observed[index]->ordinal);
+        }
+        else
+            EXPECT_EQ(row.lastOrdinal, 0u);
+    }
+    EXPECT_GT(actualWarm, 0u);
+    EXPECT_EQ(report->status.warmRooms, actualWarm);
+    const auto ordinal = report->rows.front().lastOrdinal;
+    const auto finalCallbacks = callbacks;
+    h.service.reset();
+    h.pump(50ms);
+    EXPECT_EQ(callbacks, finalCallbacks);
+    EXPECT_EQ(report->rows.front().lastOrdinal, ordinal);
+    EXPECT_EQ(report->status.expectedCount, 1'200'000u);
+}
+
+TEST(
+    LobbyServiceTest,
+    NormalAckFailedPhysicalWalCannotPublishAnAckOrFastReport
+)
+{
+    std::uint64_t callbacks = 0;
+    Harness h(false);
+    h.config.normalAckObservation = true;
+    h.config.authority.onAutoAck = [&](const auto&) { ++callbacks; };
+    const auto manifest = seedNormalAckRooms(h);
+    h.start();
+    std::optional<LobbyService::Result<NormalAckStatus>> arm;
+    ASSERT_TRUE(h.service->armNormalAck(
+        manifest,
+        [&](auto value) { arm.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return arm.has_value(); }));
+    ASSERT_TRUE(*arm);
+    struct Release
+    {
+        ~Release()
+        {
+            holdLobbySync = false;
+            failLobbySync = false;
+            unblockLobbySync();
+        }
+    } release;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncMarker.clear();
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    const auto heldCallbacks = callbacks;
+    const auto held = normalAckStatus(h);
+    h.pump(50ms);
+    EXPECT_EQ(callbacks, heldCallbacks);
+    EXPECT_EQ(normalAckStatus(h).warmRooms, held.warmRooms);
+    EXPECT_FALSE(h.service->finalNormalAckReport());
+    failLobbySync = true;
+    unblockLobbySync();
+    ASSERT_TRUE(
+        h.until([&] { return h.service->stats().authority.failed; })
+    );
+    EXPECT_EQ(callbacks, heldCallbacks);
+    EXPECT_GT(h.service->stats().authority.journal.ioFailures, 0u);
+    EXPECT_FALSE(h.service->finalNormalAckReport());
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto report = h.service->finalNormalAckReport();
+    ASSERT_TRUE(report);
+    EXPECT_TRUE(report->durableDrained);
+    EXPECT_TRUE(report->status.finalized);
+    EXPECT_EQ(report->status.seen, 0u);
+    EXPECT_EQ(report->status.missing, 1'200'000u);
+    EXPECT_FALSE(report->status.p99UpperNanos);
+    EXPECT_EQ(report->histogram.sampleCount, 0u);
 }
 
 TEST(
