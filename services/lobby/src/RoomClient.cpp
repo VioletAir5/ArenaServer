@@ -63,6 +63,10 @@ RoomClient::Config validated(RoomClient::Config c)
             c.maxInflight = plan->transports;
     }
     valid = valid && c.maxInflight && c.maxInflight <= 4096;
+    valid = valid && (!c.cache.maxIdleConnections ||
+                      (c.cache.maxIdleConnections <= c.maxInflight &&
+                       c.cache.idleTimeout >= 1ms &&
+                       c.cache.idleTimeout <= 1000ms));
     if (!valid)
     {
         arena::security::eraseSecret(c.token);
@@ -85,7 +89,9 @@ RoomClient::RoomClient(
     , m_client(
           std::move(executor),
           m_config.nodes.front().endpoint,
-          m_config.maxInflight
+          m_config.maxInflight,
+          nullptr,
+          m_config.cache
       )
 {
 }
@@ -109,8 +115,7 @@ std::optional<std::string> RoomClient::nodeOf(std::string_view worker)
         !std::all_of(
             worker.begin() + static_cast<std::ptrdiff_t>(colon + 1),
             worker.end(),
-            [](unsigned char c)
-            {
+            [](unsigned char c) {
                 return (c >= '0' && c <= '9') ||
                        (c >= 'a' && c <= 'f');
             }
@@ -152,8 +157,7 @@ RoomClient::endpoint(std::string_view id, bool ready) const
             return std::unexpected(arena::rpc::UNAVAILABLE);
         return boost::asio::ip::tcp::endpoint{
             boost::asio::ip::make_address(found->host),
-            found->port
-        };
+            found->port};
     }
     const auto found = std::find_if(
         m_config.nodes.begin(),
@@ -218,8 +222,7 @@ RoomClient::Admission RoomClient::typed(
         std::move(context),
         [completion = std::move(completion),
          expectedWorker,
-         verify = std::move(verify)](
-            arena::rpc::Response response
+         verify = std::move(verify)](arena::rpc::Response response
         ) mutable
         {
             if (response.status() != arena::rpc::OK)
@@ -493,5 +496,9 @@ void RoomClient::stop()
 std::size_t RoomClient::inflight() const
 {
     return m_client.inflight();
+}
+arena::internal_rpc::Client::Stats RoomClient::stats() const
+{
+    return m_client.stats();
 }
 } // namespace service::lobby

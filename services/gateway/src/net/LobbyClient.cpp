@@ -28,6 +28,52 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Status = arena::rpc::Status;
 using Binding = service::lobby::SessionBinding;
+bool validCache(
+    const arena::internal_rpc::Client::Config& cache,
+    std::size_t maximum
+)
+{
+    return !cache.maxIdleConnections ||
+           (cache.maxIdleConnections <= maximum &&
+            cache.idleTimeout >= 1ms && cache.idleTimeout <= 1000ms);
+}
+LobbyClient::Config validated(LobbyClient::Config config)
+{
+    if (!config.endpoint.address().is_loopback() ||
+        !config.endpoint.port() || config.serviceToken.size() < 32 ||
+        config.serviceToken.size() > 256 ||
+        config.gatewayInstance.size() != 32 ||
+        !std::all_of(
+            config.gatewayInstance.begin(),
+            config.gatewayInstance.end(),
+            [](char c) {
+                return (c >= '0' && c <= '9') ||
+                       (c >= 'a' && c <= 'f');
+            }
+        ) ||
+        config.maxInflight < 1 || config.maxInflight > 1024 ||
+        config.maxConnections < 1 || config.maxConnections > 100000 ||
+        config.timeout < 1ms || config.timeout > 1000ms ||
+        config.heartbeatInterval < 1ms ||
+        config.heartbeatInterval > 1000ms ||
+        config.heartbeatTimeout < 1ms ||
+        config.heartbeatTimeout > 1000ms ||
+        config.heartbeatMaxInflight < 1 ||
+        config.heartbeatMaxInflight > 64 ||
+        !validCache(config.businessCache, config.maxInflight) ||
+        !validCache(
+            config.heartbeatCache,
+            config.heartbeatMaxInflight
+        ) ||
+        !validCache(config.probeCache, 1))
+    {
+        arena::security::eraseSecret(config.serviceToken);
+        throw std::invalid_argument(
+            "invalid Lobby client configuration"
+        );
+    }
+    return config;
+}
 std::int64_t unixSeconds()
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -82,8 +128,7 @@ struct ResponseCleanup
 };
 unsigned expectedReply(const arena::protocol::Envelope& message)
 {
-    const auto payload = static_cast<unsigned>(
-        message.payload_case()
+    const auto payload = static_cast<unsigned>(message.payload_case()
     );
     if (message.msg_id() && message.msg_id() != payload)
         return 0;
@@ -118,8 +163,7 @@ bool validReply(
     if (!reply.has_message() || !reply.committed_revision())
         return false;
     const auto& message = reply.message();
-    const auto payload = static_cast<unsigned>(
-        message.payload_case()
+    const auto payload = static_cast<unsigned>(message.payload_case()
     );
     if (message.request_id() != expected.requestId ||
         (message.msg_id() && message.msg_id() != payload))
@@ -185,39 +229,31 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     std::uint64_t cursor{0}, heartbeats{0}, revoked{0};
 
     State(boost::asio::any_io_executor executor, Config configured)
-        : config(std::move(configured))
+        : config(validated(std::move(configured)))
         , strand(boost::asio::make_strand(std::move(executor)))
         , business(
               strand,
               config.endpoint,
               config.maxInflight,
-              config.diagnostics
+              config.diagnostics,
+              config.businessCache
           )
-        , control(strand, config.endpoint, 1, config.diagnostics)
-        , probeClient(strand, config.endpoint, 1, config.diagnostics)
+        , control(
+              strand,
+              config.endpoint,
+              config.heartbeatMaxInflight,
+              config.diagnostics,
+              config.heartbeatCache
+          )
+        , probeClient(
+              strand,
+              config.endpoint,
+              1,
+              config.diagnostics,
+              config.probeCache
+          )
         , timer(strand)
     {
-        if (!config.endpoint.address().is_loopback() ||
-            !config.endpoint.port() ||
-            config.serviceToken.size() < 32 ||
-            config.serviceToken.size() > 256 ||
-            config.gatewayInstance.size() != 32 ||
-            !std::all_of(
-                config.gatewayInstance.begin(),
-                config.gatewayInstance.end(),
-                [](char c)
-                {
-                    return (c >= '0' && c <= '9') ||
-                           (c >= 'a' && c <= 'f');
-                }
-            ) ||
-            config.maxInflight < 1 || config.maxInflight > 1024 ||
-            config.maxConnections < 1 ||
-            config.maxConnections > 100000 || config.timeout < 1ms ||
-            config.timeout > 1000ms)
-            throw std::invalid_argument(
-                "invalid Lobby client configuration"
-            );
     }
     ~State()
     {
@@ -241,8 +277,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         return Route{
             {boost::asio::ip::make_address(node->host), node->port},
             snapshot->version(),
-            node->id
-        };
+            node->id};
     }
     void probe()
     {
@@ -269,8 +304,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         options.context = Context{
             Clock::now() + budget,
             "gateway_lobby_ready",
-            {"gateway"}
-        };
+            {"gateway"}};
         ++probeActive;
         try
         {
@@ -363,13 +397,13 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         if (!endpoint)
             return std::unexpected(arena::rpc::UNAVAILABLE);
         arena::rpc::Request request;
-        if constexpr (
-            std::is_same_v<Request, arena::lobby::ExecuteRequest>
-        )
+        if constexpr (std::is_same_v<
+                          Request,
+                          arena::lobby::ExecuteRequest>)
             request.set_method("lobby.execute");
-        else if constexpr (
-            std::is_same_v<Request, arena::lobby::DetachRequest>
-        )
+        else if constexpr (std::is_same_v<
+                               Request,
+                               arena::lobby::DetachRequest>)
             request.set_method("lobby.detach");
         else
             request.set_method("lobby.heartbeat");
@@ -382,7 +416,11 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         if (!input.SerializeToString(request.mutable_payload()))
             return std::unexpected(arena::rpc::INVALID_ARGUMENT);
         arena::internal_rpc::Options options;
-        options.timeout = config.timeout;
+        options.timeout = heartbeat ? std::min(
+                                          config.timeout,
+                                          config.heartbeatTimeout
+                                      )
+                                    : config.timeout;
         options.context = std::move(context);
         options.endpoint = endpoint->endpoint;
         auto& count = heartbeat ? controlActive : businessActive;
@@ -409,9 +447,8 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     [self = shared_from_this(),
                      heartbeat,
                      validate = std::move(validate),
-                     completion = std::move(completion)](
-                        arena::rpc::Response response
-                    ) mutable
+                     completion = std::move(completion
+                     )](arena::rpc::Response response) mutable
                     {
                         struct Done
                         {
@@ -422,35 +459,30 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                             }
                         } done{
                             heartbeat ? self->controlActive
-                                      : self->businessActive
-                        };
+                                      : self->businessActive};
                         ResponseCleanup cleanup{response};
                         if (response.status() != arena::rpc::OK)
                             return completion(
                                 std::unexpected(response.status())
                             );
                         Reply reply;
-                        if (!reply.ParseFromString(
-                                response.payload()
+                        if (!reply.ParseFromString(response.payload()
                             ) ||
                             !validate(reply))
                         {
-                            if constexpr (
-                                std::is_same_v<
-                                    Reply,
-                                    arena::lobby::ExecuteReply>
-                            )
+                            if constexpr (std::is_same_v<
+                                              Reply,
+                                              arena::lobby::
+                                                  ExecuteReply>)
                                 if (reply.has_message())
                                     scrub(*reply.mutable_message());
                             return completion(
                                 std::unexpected(arena::rpc::INTERNAL)
                             );
                         }
-                        if constexpr (
-                            std::is_same_v<
-                                Reply,
-                                arena::lobby::ExecuteReply>
-                        )
+                        if constexpr (std::is_same_v<
+                                          Reply,
+                                          arena::lobby::ExecuteReply>)
                         {
                             struct Cleanup
                             {
@@ -458,8 +490,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                                 ~Cleanup()
                                 {
                                     if (value.has_message())
-                                        scrub(
-                                            *value.mutable_message()
+                                        scrub(*value.mutable_message()
                                         );
                                 }
                             } owned{reply};
@@ -495,8 +526,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
             input.message().request_id(),
             input.player_id(),
             input.session_epoch(),
-            expected
-        };
+            expected};
         return send<
             arena::lobby::ExecuteRequest,
             arena::lobby::ExecuteReply>(
@@ -591,9 +621,8 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
             },
             [self = shared_from_this(),
              flags = std::move(flags),
-             completion = std::move(completion)](
-                HeartbeatResult result
-            ) mutable
+             completion = std::move(completion
+             )](HeartbeatResult result) mutable
             {
                 if (result)
                 {
@@ -615,7 +644,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     {
         if (stopping.load())
             return;
-        timer.expires_after(250ms);
+        timer.expires_after(config.heartbeatInterval);
         timerPending = true;
         timer.async_wait(
             [weak = weak_from_this()](boost::system::error_code error)
@@ -628,8 +657,10 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     return;
                 self->probe();
                 arena::lobby::HeartbeatRequest request;
+                std::uint64_t nextCursor;
                 {
                     std::lock_guard lock(self->mutex);
+                    nextCursor = self->cursor;
                     auto current = self->connections.upper_bound(
                         self->cursor
                     );
@@ -641,24 +672,34 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     {
                         if (current == self->connections.end())
                             current = self->connections.begin();
-                        self->cursor = current->first;
+                        nextCursor = current->first;
                         if (current->second.valid->load())
-                            request.add_connection_ids(
-                                current->first
+                            request.add_connection_ids(current->first
                             );
                         ++current;
                     }
                 }
+                bool admitted = !request.connection_ids_size();
                 if (request.connection_ids_size())
-                    self->heartbeat(
+                    admitted = bool(self->heartbeat(
                         std::move(request),
                         Context{
-                            Clock::now() + self->config.timeout,
+                            Clock::now() +
+                                std::min(
+                                    self->config.timeout,
+                                    self->config.heartbeatTimeout
+                                ),
                             "gateway_presence",
-                            {"gateway"}
-                        },
+                            {"gateway"}},
                         [](auto) {}
-                    );
+                    ));
+                // A refused control call renewed no identity. The
+                // next periodic scan must offer this same batch.
+                if (admitted)
+                {
+                    std::lock_guard lock(self->mutex);
+                    self->cursor = nextCursor;
+                }
                 self->arm();
             }
         );
@@ -730,11 +771,9 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
 LobbyClient::LobbyClient(
     boost::asio::any_io_executor executor, Config config
 )
-    : m_state(
-          std::make_shared<State>(
-              std::move(executor), std::move(config)
-          )
-      )
+    : m_state(std::make_shared<State>(
+          std::move(executor), std::move(config)
+      ))
 {
     m_state->start();
 }
@@ -840,8 +879,7 @@ void LobbyClient::untrack(Binding binding, bool sendDetach) noexcept
                 Context{
                     Clock::now() + state->config.timeout,
                     "detach_" + std::to_string(binding.connectionId),
-                    {"gateway"}
-                },
+                    {"gateway"}},
                 [](auto) {}
             );
         }
@@ -887,6 +925,9 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
     result.businessInflight = state->businessActive.load();
     result.heartbeatInflight = state->controlActive.load();
     result.probeInflight = state->probeActive.load();
+    result.businessRpc = state->business.stats();
+    result.heartbeatRpc = state->control.stats();
+    result.probeRpc = state->probeClient.stats();
     const auto version = state->config.runtime
                              ? state->config.runtime->snapshot()
                                    ->version()
@@ -903,7 +944,10 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
     result.stopped = !result.accepting && !result.businessInflight &&
                      !result.heartbeatInflight &&
                      !result.probeInflight && !result.ownerPosts &&
-                     !state->timerPending.load();
+                     !state->timerPending.load() &&
+                     result.businessRpc.stopped &&
+                     result.heartbeatRpc.stopped &&
+                     result.probeRpc.stopped;
     return result;
 }
 } // namespace service::gateway

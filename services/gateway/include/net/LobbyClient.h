@@ -41,8 +41,7 @@ public:
         /// Explicit loopback endpoint used only without runtime
         /// discovery.
         boost::asio::ip::tcp::endpoint endpoint{
-            boost::asio::ip::address_v4::loopback(), 7102
-        };
+            boost::asio::ip::address_v4::loopback(), 7102};
         /// Gateway-to-Lobby credential, never logged or replaced with
         /// a default.
         std::string serviceToken;
@@ -62,6 +61,18 @@ public:
         /// Optional shared diagnostics for actual outbound RPC
         /// operations.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Separate finite caches; zero keeps unary transport
+        /// behavior.
+        arena::internal_rpc::Client::Config businessCache{},
+            heartbeatCache{}, probeCache{};
+        /// Presence scheduling and control budget never extend a
+        /// parent.
+        std::chrono::milliseconds heartbeatInterval{250},
+            heartbeatTimeout{1000};
+        /// Heartbeat admission cap in [1, 64]; also physical when its
+        /// cache is enabled, retaining legacy unary admission
+        /// otherwise.
+        std::size_t heartbeatMaxInflight{1};
     };
     struct Stats
     {
@@ -85,6 +96,10 @@ public:
         bool accepting{false};
         /// Every physical call and timer/post has completed.
         bool stopped{false};
+        /// Exact native accounting, including idle and closing
+        /// owners.
+        arena::internal_rpc::Client::Stats businessRpc, heartbeatRpc,
+            probeRpc;
     };
     using Context = arena::internal_rpc::Context;
     using Call = arena::internal_rpc::Call;
@@ -99,7 +114,7 @@ public:
         expected<arena::lobby::HeartbeatReply, Status>;
     using HeartbeatCompletion = std::function<void(HeartbeatResult)>;
 
-    /** @brief Validates configuration and starts a 250ms control
+    /** @brief Validates configuration and starts a bounded control
      * timer. */
     LobbyClient(boost::asio::any_io_executor, Config);
     ~LobbyClient() noexcept;
@@ -115,8 +130,8 @@ public:
     std::expected<Call, Status> detach(
         arena::lobby::DetachRequest, Context, DetachCompletion
     );
-    /** @brief Uses a separate one-call slot and validates revoked IDs
-     * against its batch. */
+    /** @brief Uses independent bounded slots and validates revoked
+     * IDs against its batch. */
     std::expected<Call, Status> heartbeat(
         arena::lobby::HeartbeatRequest, Context, HeartbeatCompletion
     );
