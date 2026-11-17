@@ -340,3 +340,25 @@ if(UNIX)
     set_tests_properties(PublicCohortUnit PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE
         LABELS "unit;lobby;public-cohort")
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    add_executable(arena_public_hot_producer PublicHotProducerMain.cpp
+        support/PublicHotProducer.cpp support/PublicHotWire.cpp)
+    target_link_libraries(arena_public_hot_producer PRIVATE Threads::Threads)
+    target_compile_options(arena_public_hot_producer PRIVATE
+        -Wall -Wextra -Wpedantic
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+    target_link_options(arena_public_hot_producer PRIVATE
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+    add_executable(arena_public_hot_producer_tests PublicHotProducerTest.cpp
+        support/PublicHotProducer.cpp support/PublicHotWire.cpp)
+    target_link_libraries(arena_public_hot_producer_tests PRIVATE
+        GTest::gtest_main Threads::Threads)
+    target_compile_options(arena_public_hot_producer_tests PRIVATE
+        -Wall -Wextra -Wpedantic
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+    target_link_options(arena_public_hot_producer_tests PRIVATE -Wl,--wrap=send
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+    gtest_discover_tests(arena_public_hot_producer_tests)
+endif()
