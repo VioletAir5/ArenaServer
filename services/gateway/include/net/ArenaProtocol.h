@@ -19,7 +19,9 @@ public:
         std::shared_ptr<const MessageRegistry>,
         PacketPolicyFactory = {},
         std::shared_ptr<spdlog::logger> logger = {},
-        RequestAdmission admission = {}
+        RequestAdmission admission = {},
+        std::size_t maxPendingRequests =
+            RequestDispatcher::kMaxPendingRequests
     );
     /** @brief Installs the durable owner endpoint used by session
      * replacement. */
@@ -51,6 +53,8 @@ ConnectionHandler makeArenaProtocolHandler(
     std::shared_ptr<const MessageRegistry>,
     PacketPolicyFactory = {},
     std::shared_ptr<spdlog::logger> logger = {},
-    RequestAdmission admission = {}
+    RequestAdmission admission = {},
+    std::size_t maxPendingRequests =
+        RequestDispatcher::kMaxPendingRequests
 );
 } // namespace service::gateway

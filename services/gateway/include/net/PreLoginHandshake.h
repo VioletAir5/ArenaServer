@@ -16,6 +16,8 @@ ConnectionHandler makePreLoginHandshakeHandler(
     ConnectionContext::Ptr,
     std::shared_ptr<const MessageRegistry> registry = {},
     PacketPolicyFactory policies = {},
-    RequestAdmission admission = {}
+    RequestAdmission admission = {},
+    std::size_t maxPendingRequests =
+        RequestDispatcher::kMaxPendingRequests
 );
 } // namespace service::gateway

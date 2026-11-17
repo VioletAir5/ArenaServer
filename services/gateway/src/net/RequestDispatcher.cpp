@@ -19,6 +19,13 @@ namespace service::gateway
 {
 struct RequestDispatcher::State
 {
+    explicit State(std::size_t maximum)
+        : maxPendingRequests(maximum)
+    {
+    }
+    /// Immutable count budget for this connection, independent of
+    /// packet and byte limits.
+    const std::size_t maxPendingRequests;
     struct Pending
     {
         ReplyMetadata metadata;
@@ -176,8 +183,7 @@ struct RequestDispatcher::State
             }
             catch (...)
             {
-                result = std::unexpected(
-                    arena::protocol::ERR_INTERNAL
+                result = std::unexpected(arena::protocol::ERR_INTERNAL
                 );
             }
         }
@@ -213,16 +219,20 @@ RequestDispatcher::RequestDispatcher(
     std::shared_ptr<const MessageRegistry> registry,
     ReplySink sink,
     std::shared_ptr<spdlog::logger> logger,
-    RequestAdmission admission
+    RequestAdmission admission,
+    std::size_t maxPendingRequests
 )
 {
-    if (!context || !registry || !registry->sealed() || !sink)
+    if (!maxPendingRequests ||
+        maxPendingRequests > kMaxConfiguredPendingRequests)
         throw std::invalid_argument(
-            "dispatcher requires context, "
-            "sealed registry and reply sink"
+            "invalid per-connection pending request limit"
         );
+    if (!context || !registry || !registry->sealed() || !sink)
+        throw std::invalid_argument("dispatcher requires context, "
+                                    "sealed registry and reply sink");
     auto& traces = arena::logging::processTraceSource();
-    m_state = std::make_shared<State>();
+    m_state = std::make_shared<State>(maxPendingRequests);
     m_state->traces = &traces;
     m_state->admission = std::move(admission);
     m_state->context = std::move(context);
@@ -292,8 +302,7 @@ void RequestDispatcher::dispatch(
             channel,
             request->requestId,
             found->second.generation,
-            []() -> MessageReply
-            {
+            []() -> MessageReply {
                 return std::unexpected(
                     arena::protocol::ERR_DUPLICATE_REQUEST
                 );
@@ -331,7 +340,7 @@ void RequestDispatcher::dispatch(
         (route->options.requiresAuthentication &&
          login != ConnectionSession::LoginState::Authenticated))
         return reject(arena::protocol::ERR_UNAUTHENTICATED);
-    if (m_state->pending.size() >= kMaxPendingRequests)
+    if (m_state->pending.size() >= m_state->maxPendingRequests)
         return reject(arena::protocol::ERR_TOO_MANY_REQUESTS);
     if (m_state->generation ==
         std::numeric_limits<std::uint64_t>::max())
@@ -379,8 +388,7 @@ void RequestDispatcher::dispatch(
             metadata,
             ticket,
             deadline,
-            arena::runtime::OwnerTimer{}
-        }
+            arena::runtime::OwnerTimer{}}
     );
     const RequestCompletion complete =
         [execution](MessageReply result)
@@ -396,8 +404,7 @@ void RequestDispatcher::dispatch(
                         owner,
                         id,
                         ticket,
-                        []() -> MessageReply
-                        {
+                        []() -> MessageReply {
                             return std::unexpected(
                                 arena::protocol::ERR_TIMEOUT
                             );
@@ -416,8 +423,7 @@ void RequestDispatcher::dispatch(
             channel,
             id,
             ticket,
-            []() -> MessageReply
-            {
+            []() -> MessageReply {
                 return std::unexpected(arena::protocol::ERR_INTERNAL);
             },
             true
