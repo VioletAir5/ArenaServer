@@ -504,6 +504,7 @@ NormalAckOperationsServer::NormalAckOperationsServer(
     server.maxBudget = 1000ms;
     server.readTimeout = server.writeTimeout = 250ms;
     server.allowConnectionReuse = false;
+    server.strictRequestWire = true;
     server.admission = [gate = m_gate, service](const auto& request)
     {
         const auto owner = service.lock();
