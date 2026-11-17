@@ -319,3 +319,24 @@ target_link_options(arena_public_hot_wire_tests PRIVATE
     -Wl,--wrap=_Znwm
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_public_hot_wire_tests)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(arena_normal_ack_operations_server_tests NormalAckOperationsServerTest.cpp
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperationsServer.cpp"
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperations.cpp")
+    target_link_libraries(arena_normal_ack_operations_server_tests PRIVATE
+        arena_lobby_service GTest::gtest_main)
+    target_compile_options(arena_normal_ack_operations_server_tests PRIVATE
+        -Wall -Wextra -Wpedantic
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+    target_link_options(arena_normal_ack_operations_server_tests PRIVATE
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+    gtest_discover_tests(arena_normal_ack_operations_server_tests)
+endif()
+
+if(UNIX)
+    add_test(NAME PublicCohortUnit COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/PublicCohortTest.py")
+    set_tests_properties(PublicCohortUnit PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE
+        LABELS "unit;lobby;public-cohort")
+endif()

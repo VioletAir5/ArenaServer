@@ -24,6 +24,7 @@
 #include <google/protobuf/util/json_util.h>
 
 #include "../src/RoomCapacityPlan.h"
+#include "NormalAckOperationsServer.h"
 #include "lobby/LobbyService.h"
 #include "room/RoomWire.h"
 #include "rpc/Server.h"
@@ -256,6 +257,60 @@ struct ServiceLifetime
         }
     }
 };
+/** @brief Drains both inbound listeners before the earlier Service
+ * guard. Stack declaration order keeps every referenced owner alive
+ * on exception.
+ */
+struct InboundLifetime
+{
+    boost::asio::io_context& io;
+    Server& business;
+    std::unique_ptr<service::lobby::app::NormalAckOperationsServer>&
+        operations;
+    Service& service;
+    boost::asio::signal_set& signals;
+    boost::asio::steady_timer& poll;
+    bool& stopping;
+    bool stopped() const noexcept
+    {
+        return business.stats().stopped &&
+               (!operations || (operations->stats().stopped &&
+                                !operations->commandPending()));
+    }
+    ~InboundLifetime()
+    {
+        stopping = true;
+        boost::system::error_code ignored;
+        signals.cancel(ignored);
+        poll.cancel(ignored);
+        business.stop();
+        if (operations)
+            operations->stop();
+        while (!stopped())
+        {
+            if (io.stopped())
+                io.restart();
+            io.run_for(5ms);
+        }
+        service.stop();
+        while (!service.stats().stopped)
+        {
+            if (io.stopped())
+                io.restart();
+            io.run_for(5ms);
+        }
+        // A ready waitStopped callback may have rearmed the poll
+        // timer during drain. Fence it again before its stack owners
+        // retire.
+        signals.cancel(ignored);
+        poll.cancel(ignored);
+        // Retire canceled main-loop handlers while their referenced
+        // signal, timer and std::function owners still exist.
+        if (io.stopped())
+            io.restart();
+        io.poll();
+    }
+};
 } // namespace
 
 int main()
@@ -293,6 +348,18 @@ try
         128,
         1024
     );
+    const auto normalAckConfig = []
+    {
+        try
+        {
+            return service::lobby::app::normalAckOperationsConfig();
+        }
+        catch (const std::invalid_argument& error)
+        {
+            std::cerr << error.what() << '\n';
+            throw;
+        }
+    }();
     service::lobby::RoomClient::Config roomStartup;
     roomStartup.cache.maxIdleConnections = startupSetting(
         "ARENA_ROOM_RPC_IDLE_CONNECTIONS",
@@ -344,6 +411,12 @@ try
         7105,
         65535
     );
+    if (normalAckConfig && normalAckConfig->port &&
+        (normalAckConfig->port == port ||
+         normalAckConfig->port == healthPort))
+        throw std::invalid_argument(
+            "invalid ARENA_NORMAL_ACK_OPERATIONS_PORT"
+        );
     if (!authPort || !storagePort || (port && port == healthPort))
         throw std::invalid_argument(
             "invalid Lobby listener/dependency port"
@@ -365,6 +438,7 @@ try
                                    ? std::getenv("ARENA_NODE_ID")
                                    : "lobby";
     Service::Config config;
+    config.normalAckObservation = normalAckConfig.has_value();
     config.authority.journal.directory = required(
         "ARENA_LOBBY_STATE_DIR"
     );
@@ -501,10 +575,18 @@ try
         std::move(gatewayToken)
     );
     if (!operationsToken.empty())
-        rpcConfig.callerTokens.emplace(
-            "operations",
-            std::move(operationsToken)
-        );
+    {
+        if (normalAckConfig)
+            rpcConfig.callerTokens.emplace(
+                "operations",
+                operationsToken
+            );
+        else
+            rpcConfig.callerTokens.emplace(
+                "operations",
+                std::move(operationsToken)
+            );
+    }
     rpcConfig.maxActive = maxJobs + 1;
     rpcConfig.admission =
         [weakControl, weakService](const auto& request)
@@ -849,15 +931,43 @@ try
         std::move(rpcConfig),
         std::move(handlers)
     );
+    std::unique_ptr<service::lobby::app::NormalAckOperationsServer>
+        normalOperations;
     boost::asio::signal_set signals(io, SIGINT, SIGTERM, SIGHUP);
     boost::asio::steady_timer poll(io);
     bool stopping = false;
     std::function<void()> waitSignal, waitStopped;
+    // This guard is declared after every referenced callback owner.
+    // It also covers private listener construction failure before any
+    // handler is armed.
+    InboundLifetime inbound{
+        io,
+        server,
+        normalOperations,
+        *service,
+        signals,
+        poll,
+        stopping};
+    if (normalAckConfig)
+    {
+        normalOperations = std::make_unique<
+            service::lobby::app::NormalAckOperationsServer>(
+            io.get_executor(),
+            *normalAckConfig,
+            service,
+            std::move(operationsToken)
+        );
+        if (normalOperations->port() == server.port() ||
+            normalOperations->port() == control->port())
+            throw std::invalid_argument(
+                "invalid ARENA_NORMAL_ACK_OPERATIONS_PORT"
+            );
+    }
     waitStopped = [&]
     {
-        if (server.stats().stopped)
+        if (inbound.stopped())
             service->stop();
-        if (server.stats().stopped && service->stats().stopped)
+        if (inbound.stopped() && service->stats().stopped)
         {
             boost::system::error_code ignored;
             signals.cancel(ignored);
@@ -882,8 +992,10 @@ try
                 if (signal == SIGHUP)
                 {
                     if (!stopping)
+                    {
                         control->requestReload();
-                    waitSignal();
+                        waitSignal();
+                    }
                     return;
                 }
                 if (!stopping)
@@ -898,6 +1010,8 @@ try
                                         )
                                       : 5000ms;
                     server.stop(grace);
+                    if (normalOperations)
+                        normalOperations->stop(grace);
                     waitStopped();
                 }
             }
@@ -907,12 +1021,44 @@ try
     listenerReady->store(true);
     std::cout
         << "{\"service\":\"lobby\",\"state\":\"listening\",\"port\":"
-        << server.port() << ",\"health_port\":" << control->port()
-        << "}" << std::endl;
+        << server.port() << ",\"health_port\":" << control->port();
+    if (normalOperations)
+        std::cout << ",\"operations_port\":"
+                  << normalOperations->port();
+    std::cout << "}" << std::endl;
     if (io.stopped())
         io.restart();
     io.run();
     const auto stats = service->stats();
+    if (normalOperations)
+    {
+        if (!inbound.stopped() || !stats.stopped)
+            throw std::runtime_error(
+                "NORMAL operations did not physically drain"
+            );
+        const auto report = service->finalNormalAckReport();
+        if (report)
+        {
+            const auto& settings = normalOperations->config();
+            const auto
+                written = service::lobby::app::writeNormalAckArtifact(
+                    settings.directory(),
+                    settings.binding,
+                    normalOperations->stats(),
+                    stats,
+                    report
+                );
+            if (!written)
+                throw std::runtime_error(
+                    "NORMAL artifact publication failed"
+                );
+            std::cout << "{\"service\":\"lobby\",\"event\":\"normal_"
+                         "ack_artifact\",\"bytes\":"
+                      << written->bytes
+                      << ",\"crc32\":" << written->crc32 << "}"
+                      << std::endl;
+        }
+    }
     std::cout
         << "{\"service\":\"lobby\",\"state\":\"stopped\",\"active\":"
         << stats.active << ",\"auth_inflight\":" << stats.authInflight
