@@ -1,6 +1,6 @@
 /** @file
  * @brief Owns the opt-in, one-peer private NORMAL observation
- * listener.
+ * listener and separate HOT scalar status.
  */
 #pragma once
 
@@ -43,8 +43,8 @@ struct NormalAckOperationsConfig
  */
 std::optional<NormalAckOperationsConfig> normalAckOperationsConfig();
 
-/** @brief Serves only arm/status/stop under the existing operations
- * credential.
+/** @brief Serves NORMAL arm/status/stop and closed HOT status under
+ * the existing operations credential.
  *
  * The application pumps the executor through stats().stopped. The
  * dedicated native Server owns at most one physical peer and one

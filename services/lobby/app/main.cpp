@@ -24,6 +24,7 @@
 #include <google/protobuf/util/json_util.h>
 
 #include "../src/RoomCapacityPlan.h"
+#include "HotOfferOperations.h"
 #include "NormalAckOperationsServer.h"
 #include "lobby/LobbyService.h"
 #include "room/RoomWire.h"
@@ -439,6 +440,7 @@ try
                                    : "lobby";
     Service::Config config;
     config.normalAckObservation = normalAckConfig.has_value();
+    config.hotOfferObservation = normalAckConfig.has_value();
     config.authority.journal.directory = required(
         "ARENA_LOBBY_STATE_DIR"
     );
@@ -1054,6 +1056,29 @@ try
                 );
             std::cout << "{\"service\":\"lobby\",\"event\":\"normal_"
                          "ack_artifact\",\"bytes\":"
+                      << written->bytes
+                      << ",\"crc32\":" << written->crc32 << "}"
+                      << std::endl;
+        }
+        const auto hotReport = service->finalHotOfferReport();
+        if (hotReport)
+        {
+            const auto& settings = normalOperations->config();
+            const auto
+                written = service::lobby::app::writeHotOfferArtifact(
+                    settings.directory(),
+                    settings.binding,
+                    server.stats(),
+                    normalOperations->stats(),
+                    stats,
+                    hotReport
+                );
+            if (!written)
+                throw std::runtime_error(
+                    "HOT artifact publication failed"
+                );
+            std::cout << "{\"service\":\"lobby\",\"event\":\"hot_"
+                         "offer_artifact\",\"bytes\":"
                       << written->bytes
                       << ",\"crc32\":" << written->crc32 << "}"
                       << std::endl;

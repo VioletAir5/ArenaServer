@@ -64,7 +64,8 @@ target_compile_options(arena_lobby_service PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 
 add_executable(ArenaLobby app/main.cpp
-    app/NormalAckOperations.cpp app/NormalAckOperationsServer.cpp)
+    app/NormalAckOperations.cpp app/NormalAckOperationsServer.cpp
+    app/HotOfferOperations.cpp)
 target_link_libraries(ArenaLobby PRIVATE arena_lobby_service)
 target_compile_options(ArenaLobby PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)

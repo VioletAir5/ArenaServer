@@ -15,6 +15,7 @@
 
 #include "lobby.pb.h"
 #include "lobby/AuthClient.h"
+#include "lobby/HotOfferControl.h"
 #include "lobby/LobbyAuthority.h"
 #include "lobby/NormalAckControl.h"
 #include "lobby/ReplayArchiver.h"
@@ -73,6 +74,12 @@ public:
         std::uint32_t settlementMaxAttempts{8};
         std::chrono::milliseconds settlementMaxElapsed{60000};
         std::chrono::milliseconds retryBase{100}, retryMax{5000};
+        /// Paired opt-in HOT observation, requiring NORMAL
+        /// observation.
+        bool hotOfferObservation{false};
+        /// Maximum independent receipt lookups per existing owner
+        /// poll.
+        std::size_t hotOfferPollBudget{64};
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;
@@ -153,6 +160,14 @@ public:
      */
     std::shared_ptr<const NormalAckReport>
     finalNormalAckReport() const noexcept;
+    /** @brief Reads bounded HOT progress on the same serialized
+     * owner. */
+    Admission hotOfferStatus(Completion<HotOfferStatus>);
+    /** @brief Borrows the sole final HOT arrays after actual WAL and
+     * selected completion-capture destruction. Empty when disabled or
+     * never begun. */
+    std::shared_ptr<const HotOfferReport>
+    finalHotOfferReport() const noexcept;
     /** @brief Fences admission and drains actual child/WAL work
      * without blocking. */
     void stop() noexcept;

@@ -323,7 +323,8 @@ gtest_discover_tests(arena_public_hot_wire_tests)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(arena_normal_ack_operations_server_tests NormalAckOperationsServerTest.cpp
         "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperationsServer.cpp"
-        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperations.cpp")
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperations.cpp"
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/HotOfferOperations.cpp")
     target_link_libraries(arena_normal_ack_operations_server_tests PRIVATE
         arena_lobby_service GTest::gtest_main)
     target_compile_options(arena_normal_ack_operations_server_tests PRIVATE
@@ -368,4 +369,30 @@ if(UNIX)
         "${CMAKE_CURRENT_SOURCE_DIR}/PublicProducerControlTest.py")
     set_tests_properties(PublicProducerControlUnit PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE
         LABELS "unit;lobby;public-producer")
+endif()
+
+add_executable(arena_hot_offer_service_tests HotOfferServiceTest.cpp)
+target_link_libraries(arena_hot_offer_service_tests PRIVATE
+    arena_lobby_service arena_room_worker GTest::gtest_main)
+target_compile_options(arena_hot_offer_service_tests PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_hot_offer_service_tests PRIVATE -Wl,--wrap=fdatasync
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_hot_offer_service_tests)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(arena_hot_offer_operations_tests HotOfferOperationsTest.cpp
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/HotOfferOperations.cpp"
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperations.cpp"
+        "${PROJECT_SOURCE_DIR}/services/lobby/app/NormalAckOperationsServer.cpp")
+    target_link_libraries(arena_hot_offer_operations_tests PRIVATE
+        arena_lobby_service GTest::gtest_main)
+    target_compile_options(arena_hot_offer_operations_tests PRIVATE
+        -Wall -Wextra -Wpedantic
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+    target_link_options(arena_hot_offer_operations_tests PRIVATE
+        -Wl,--wrap=write -Wl,--wrap=fsync -Wl,--wrap=close -Wl,--wrap=renameat2
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+    gtest_discover_tests(arena_hot_offer_operations_tests)
 endif()
