@@ -20,6 +20,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "NormalAckObserver.h"
 #include "RoomCapacityPlan.h"
 #include "RoomIngress.h"
 #include "lobby/Protocol.h"
@@ -258,6 +259,160 @@ LobbyService::Config validated(LobbyService::Config config)
         );
     }
     return config;
+}
+
+/** @brief Owns no Service or snapshot; the nested Authority strand
+ * also enters its parent Service strand before invoking this direct
+ * observer. */
+struct NormalAckControl
+{
+    detail::NormalAckObserver observer;
+    NormalAckReport report;
+    const LobbyAuthority* source{nullptr};
+    std::atomic<bool> pending{false}, reportReady{false};
+    /// Admission holds pending exclusively across caller threads;
+    /// epochs never wrap.
+    std::uint64_t nextCommand{0};
+    /// Old cancellation handles can only raise this fence, never
+    /// cancel a later epoch.
+    std::atomic<std::uint64_t> cancelledCommand{0};
+
+    NormalAckStatus status() const noexcept
+    {
+        const auto value = observer.status();
+        NormalAckStatus result;
+        result.enabled = true;
+        result.begun = value.begun;
+        result.armed = value.armed;
+        result.stopRequested = value.stopRequested;
+        result.finalized = value.finalized;
+        result.cohortComplete = value.cohortComplete;
+        result.expectedCount = value.expectedCount;
+        result.seen = value.seen;
+        result.missing = value.missing;
+        result.warmRooms = value.warmRooms;
+        result.collectorErrors = value.collectorErrors;
+        result.lifecycleErrors = value.lifecycleErrors;
+        result.observerFailures = value.observerFailures;
+        result.warmStart = value.warmStart;
+        result.start = value.start;
+        result.end = value.end;
+        result.tailDeadline = value.tailDeadline;
+        result.p99UpperNanos = value.p99UpperNanos;
+        return result;
+    }
+    void finalize(const LobbyAuthority::Stats& authority) noexcept
+    {
+        // Journal.closed includes the writer, completion delivery and
+        // snapshot reclamation. Logical cancellation/empty Service
+        // jobs prove none of it.
+        if (reportReady.load(std::memory_order_relaxed) ||
+            !authority.stopped || authority.writeInFlight ||
+            authority.pending || authority.roomPending ||
+            !authority.journal.closed ||
+            !authority.journal.writerStopped ||
+            authority.journal.pending ||
+            authority.journal.deliveryFailures ||
+            authority.journal.reclaimPending ||
+            !observer.finalize(
+                authority.autoAckObservationFailures,
+                true
+            ))
+            return;
+        const auto view = observer.exportFinal();
+        if (!view)
+            return;
+        report.status = status();
+        std::copy(
+            view->bitmap.begin(),
+            view->bitmap.end(),
+            report.bitmap.begin()
+        );
+        for (std::size_t index = 0; index != view->rows.size();
+             ++index)
+        {
+            const auto& row = view->rows[index];
+            report.rows[index] = {
+                row.identity,
+                row.firstDue,
+                row.lastOrdinal,
+                row.low,
+                row.high,
+                row.offset,
+                row.warm};
+        }
+        report.histogram = *view->histogram;
+        report.durableDrained = true;
+        reportReady.store(true, std::memory_order_release);
+    }
+};
+static_assert(sizeof(NormalAckControl) <= 1024 * 1024);
+static_assert(
+    NormalAckManifest::expected == detail::NormalAckObserver::expected
+);
+static_assert(
+    NormalAckManifest::bitmapWords ==
+    detail::NormalAckObserver::bitmapWords
+);
+LobbyAuthority::Config observedAuthorityConfig(
+    const LobbyService::Config& config,
+    const std::shared_ptr<NormalAckControl>& control
+)
+{
+    auto result = config.authority;
+    if (control)
+        result.onAutoAck =
+            [control, previous = std::move(result.onAutoAck)](
+                const LobbyAuthority::AutoAckObservation& event
+            )
+        {
+            // No post, heap, I/O or lock; the source is bound on the
+            // parent strand before begin(), and every callback enters
+            // that strand.
+            control->observer.observe(control->source, event);
+            if (previous)
+                previous(event);
+        };
+    return result;
+}
+/** @brief Validates a dedicated exact cohort without retaining the
+ * snapshot. */
+bool normalAckManifestValid(
+    const Snapshot& snapshot, const NormalAckManifest& manifest
+) noexcept
+{
+    if (!snapshot.directory || snapshot.roomImages.size() !=
+                                   NormalAckManifest::roomCount + 1)
+        return false;
+    std::array<RoomIdentity, NormalAckManifest::roomCount + 1>
+        identities;
+    std::copy(
+        manifest.normal.begin(),
+        manifest.normal.end(),
+        identities.begin()
+    );
+    identities.back() = manifest.hot;
+    std::sort(identities.begin(), identities.end());
+    for (std::size_t index = 0; index != identities.size(); ++index)
+    {
+        const auto id = identities[index];
+        if (!id.room || !id.incarnation ||
+            (index && id == identities[index - 1]))
+            return false;
+        const auto* route = snapshot.directory->find(id);
+        const auto found = snapshot.roomImages.find(id);
+        if (!route || route->identity != id ||
+            route->lifecycle != RoomRouteLifecycle::Active ||
+            route->handoff || found == snapshot.roomImages.end() ||
+            !found->second ||
+            found->second->actor.roomId.value() != id.room ||
+            found->second->actor.incarnation != id.incarnation ||
+            !found->second->managed ||
+            found->second->managed->phase !=
+                service::room::RuntimePhase::Playing)
+            return false;
+    }
+    return true;
 }
 
 /** @brief Constructs the unique archive before Authority queues
@@ -619,7 +774,14 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         , auth(strand, config.auth)
         , storage(strand, config.storage)
         , archive(openArchive(strand, config))
-        , authority(strand, config.authority)
+        , normalAck(
+              config.normalAckObservation
+                  ? std::make_shared<NormalAckControl>()
+                  : nullptr
+          )
+        , authority(
+              strand, observedAuthorityConfig(config, normalAck)
+          )
         , coordinator(strand, authority, coordinatorConfig(config))
         , timer(strand)
     {
@@ -890,6 +1052,195 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             }
         );
     }
+    struct NormalCommand
+    {
+        // First member is destroyed last, after the user callback and
+        // payload. A reentrant callback therefore cannot admit a
+        // second command yet.
+        struct Loan
+        {
+            std::shared_ptr<NormalAckControl> control;
+            ~Loan()
+            {
+                control->pending.store(
+                    false,
+                    std::memory_order_release
+                );
+            }
+        } loan;
+        enum class Kind
+        {
+            Arm,
+            Status,
+            Stop
+        } kind;
+        std::optional<NormalAckManifest> manifest;
+        Completion<NormalAckStatus> complete;
+        NormalCommand(
+            std::shared_ptr<NormalAckControl> control,
+            Kind operation,
+            std::optional<NormalAckManifest> value,
+            Completion<NormalAckStatus> callback
+        ) noexcept
+            : loan{std::move(control)}
+            , kind(operation)
+            , manifest(std::move(value))
+            , complete(std::move(callback))
+        {
+        }
+    };
+    // Fixed payload bound only. Arbitrary caller std::function
+    // captures and retained cancellation handles are not included in
+    // a whole-heap claim.
+    static_assert(
+        sizeof(NormalAckControl) + sizeof(NormalCommand) <=
+        detail::completeObserverHeapBudget
+    );
+    Admission normalCommand(
+        NormalCommand::Kind kind,
+        std::optional<NormalAckManifest> manifest,
+        Completion<NormalAckStatus> complete
+    )
+    {
+        if (!complete)
+            return std::unexpected(rpc::INVALID_ARGUMENT);
+        if (!normalAck || stopping.load(std::memory_order_acquire))
+            return std::unexpected(rpc::UNAVAILABLE);
+        bool idle = false;
+        if (!normalAck->pending.compare_exchange_strong(
+                idle,
+                true,
+                std::memory_order_acq_rel
+            ))
+            return std::unexpected(rpc::OVERLOADED);
+        if (normalAck->nextCommand == UINT64_MAX)
+        {
+            normalAck->pending.store(
+                false,
+                std::memory_order_release
+            );
+            return std::unexpected(rpc::OVERLOADED);
+        }
+        const auto generation = ++normalAck->nextCommand;
+        std::unique_ptr<NormalCommand> command;
+        bool commandOwnsSlot = false;
+        try
+        {
+            command = std::make_unique<NormalCommand>(
+                normalAck,
+                kind,
+                std::move(manifest),
+                std::move(complete)
+            );
+            commandOwnsSlot = true;
+            // Construct cancellation before post so an allocation
+            // failure cannot report rejected admission after a
+            // command was already accepted.
+            Cancellation cancellation =
+                [weak = std::weak_ptr<NormalAckControl>(normalAck),
+                 generation]
+            {
+                if (auto held = weak.lock())
+                {
+                    auto previous = held->cancelledCommand.load(
+                        std::memory_order_relaxed
+                    );
+                    while (
+                        previous < generation &&
+                        !held->cancelledCommand.compare_exchange_weak(
+                            previous,
+                            generation,
+                            std::memory_order_release,
+                            std::memory_order_relaxed
+                        )
+                    )
+                    {
+                    }
+                }
+            };
+            boost::asio::post(
+                strand,
+                [self = shared_from_this(),
+                 command = std::move(command),
+                 generation]
+                {
+                    Result<NormalAckStatus> result = std::unexpected(
+                        rpc::UNAVAILABLE
+                    );
+                    if (self->normalAck->cancelledCommand.load(
+                            std::memory_order_acquire
+                        ) == generation)
+                        result = std::unexpected(rpc::CANCELLED);
+                    else if (!self->stopping.load(
+                                 std::memory_order_acquire
+                             ))
+                    {
+                        auto& control = *self->normalAck;
+                        const auto progress = control.observer.status(
+                        );
+                        if (command->kind == NormalCommand::Kind::Arm)
+                        {
+                            const auto snapshot = self->authority
+                                                      .snapshot();
+                            if (progress.begun ||
+                                progress.stopRequested)
+                                result = std::unexpected(rpc::CONFLICT
+                                );
+                            else if (!self->authority.stats().ready || !snapshot)
+                                result = std::unexpected(
+                                    rpc::UNAVAILABLE
+                                );
+                            else if (!command->manifest ||
+                                 !normalAckManifestValid(*snapshot, *command->manifest))
+                                result = std::unexpected(
+                                    rpc::INVALID_ARGUMENT
+                                );
+                            else
+                            {
+                                control.source = &self->authority;
+                                control.report.hot = command->manifest
+                                                         ->hot;
+                                if (control.observer.begin(
+                                        control.source,
+                                        command->manifest->normal,
+                                        command->manifest->hot
+                                    ))
+                                    result = control.status();
+                                else
+                                    result = std::unexpected(
+                                        rpc::INTERNAL
+                                    );
+                            }
+                        }
+                        else
+                        {
+                            if (command->kind ==
+                                NormalCommand::Kind::Stop)
+                                control.observer.requestStop();
+                            result = control.status();
+                        }
+                    }
+                    try
+                    {
+                        command->complete(std::move(result));
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            );
+            return std::move(cancellation);
+        }
+        catch (...)
+        {
+            if (!commandOwnsSlot)
+                normalAck->pending.store(
+                    false,
+                    std::memory_order_release
+                );
+            return std::unexpected(rpc::OVERLOADED);
+        }
+    }
     void transact(
         const std::shared_ptr<Job>& job,
         LobbyAuthority::Mutation mutation,
@@ -1055,6 +1406,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         if (stopApplied)
             return;
         stopApplied = true;
+        if (normalAck)
+            normalAck->observer.requestStop();
         std::vector<std::shared_ptr<Job>> pending;
         {
             std::lock_guard lock(mutex);
@@ -1121,6 +1474,9 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     /// Constructed before Authority, destroyed after it; shared by
     /// all archive users.
     std::shared_ptr<ReplayArchiveStore> archive;
+    /// Shared by the ACK callback without owning this State or a
+    /// snapshot.
+    std::shared_ptr<NormalAckControl> normalAck;
     LobbyAuthority authority;
     RoomCoordinator coordinator;
     /// Borrows the value member Authority until its physical pipeline
@@ -2489,6 +2845,18 @@ void LobbyService::State::poll()
 {
     try
     {
+        if (normalAck)
+        {
+            auto& observer = normalAck->observer;
+            observer.checkDeadlines();
+            const auto progress = observer.status();
+            if (progress.begun && !progress.armed &&
+                !progress.stopRequested &&
+                !progress.collectorErrors &&
+                !progress.lifecycleErrors &&
+                progress.warmRooms == NormalAckManifest::roomCount)
+                observer.arm();
+        }
         if ((archiver && archiver->stats().failed) ||
             (archive && archive->stats().poisoned))
         {
@@ -2551,8 +2919,12 @@ void LobbyService::State::poll()
                 active = 0;
                 background = 0;
             }
-            if (!active.load() && !background.load())
+            if (!active.load() && !background.load() &&
+                (!normalAck ||
+                 !normalAck->pending.load(std::memory_order_acquire)))
             {
+                if (normalAck)
+                    normalAck->finalize(authority.stats());
                 stopped = true;
                 keepAlive.reset();
                 return;
@@ -3272,6 +3644,43 @@ LobbyService::migrationStatus(
         request.migration_id()
     );
 }
+LobbyService::Admission LobbyService::armNormalAck(
+    NormalAckManifest manifest, Completion<NormalAckStatus> complete
+)
+{
+    return m_state->normalCommand(
+        State::NormalCommand::Kind::Arm,
+        std::move(manifest),
+        std::move(complete)
+    );
+}
+LobbyService::Admission
+LobbyService::normalAckStatus(Completion<NormalAckStatus> complete)
+{
+    return m_state->normalCommand(
+        State::NormalCommand::Kind::Status,
+        std::nullopt,
+        std::move(complete)
+    );
+}
+LobbyService::Admission
+LobbyService::stopNormalAck(Completion<NormalAckStatus> complete)
+{
+    return m_state->normalCommand(
+        State::NormalCommand::Kind::Stop,
+        std::nullopt,
+        std::move(complete)
+    );
+}
+std::shared_ptr<const NormalAckReport>
+LobbyService::finalNormalAckReport() const noexcept
+{
+    const auto control = m_state->normalAck;
+    if (!control ||
+        !control->reportReady.load(std::memory_order_acquire))
+        return {};
+    return {control, &control->report};
+}
 void LobbyService::stop() noexcept
 {
     try
@@ -3324,7 +3733,13 @@ LobbyService::Stats LobbyService::stats() const noexcept
                                 rooms.migrations;
     result.active = state->active.load() + state->background.load() +
                     result.coordinatorPending +
-                    result.archiver.pending + result.archive.pending;
+                    result.archiver.pending + result.archive.pending +
+                    (state->normalAck &&
+                             state->normalAck->pending.load(
+                                 std::memory_order_acquire
+                             )
+                         ? 1
+                         : 0);
     const auto snapshot = state->authority.snapshot();
     if (snapshot)
     {
