@@ -655,6 +655,85 @@ class ServiceSupervisorTest(unittest.TestCase):
         self.assertEqual(configured.ports, original.ports)
         self.assertFalse(self.launchers)
 
+    def test_rpc_startup_environment_has_literal_role_owners_and_no_defaults(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        values = {
+            "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": ("32", "gateway"),
+            "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": ("32", "gateway"),
+            "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": ("4", "gateway"),
+            "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": ("1", "gateway"),
+            "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": ("100", "gateway"),
+            "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": ("4", "gateway"),
+            "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": ("100", "gateway"),
+            "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": ("200", "gateway"),
+            "ARENA_LOBBY_RPC_CONNECTION_REUSE": ("1", "lobby"),
+            "ARENA_ROOM_RPC_IDLE_CONNECTIONS": ("256", "lobby"),
+            "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": ("100", "lobby"),
+            "ARENA_ROOM_RPC_CONNECTION_REUSE": ("1", "room"),
+        }
+        with patch.object(module.subprocess, "Popen") as spawn:
+            original = module.configuration(args, self.environment)
+            configured = module.configuration(args, dict(self.environment,
+                **{name: value for name, (value, _) in values.items()}))
+            spawn.assert_not_called()
+        before = {child.role: child for child in original.specs}
+        for child in configured.specs:
+            expected = dict(before[child.role].environment)
+            for name, (value, owner) in values.items():
+                self.assertNotIn(name, before[child.role].environment)
+                if child.service == owner:
+                    expected[name] = value
+            self.assertEqual(child.environment, expected)
+            self.assertEqual(child.command, before[child.role].command)
+        self.assertEqual(configured.ports, original.ports)
+        self.assertFalse(self.launchers)
+
+    def test_rpc_startup_ranges_and_relative_bounds_reject_before_spawn(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        bounds = {
+            "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": (1, 1024),
+            "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": (0, 1024),
+            "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": (0, 64),
+            "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": (0, 1),
+            "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": (1, 1000),
+            "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": (1, 64),
+            "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": (1, 1000),
+            "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": (1, 1000),
+            "ARENA_LOBBY_RPC_CONNECTION_REUSE": (0, 1),
+            "ARENA_ROOM_RPC_IDLE_CONNECTIONS": (0, 4096),
+            "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": (1, 1000),
+            "ARENA_ROOM_RPC_CONNECTION_REUSE": (0, 1),
+        }
+        for name, (minimum, maximum) in bounds.items():
+            invalid = (None, True, "", "-1", "+1", " 1", "1 ", "1.5", "١", str(maximum + 1), self.secret_values[0])
+            if minimum:
+                invalid += ("0",)
+            for value in invalid:
+                with self.subTest(name=name, kind=type(value).__name__), patch.object(module.subprocess, "Popen") as spawn:
+                    with self.assertRaises(module.ConfigurationError) as caught:
+                        module.configuration(args, dict(self.environment, **{name: value}))
+                    self.assertEqual(str(caught.exception), "invalid " + name)
+                    self.assertNotIn(self.secret_values[0], str(caught.exception))
+                    spawn.assert_not_called()
+            if minimum == 0:
+                with patch.object(module.subprocess, "Popen") as spawn:
+                    configured = module.configuration(args, dict(self.environment, **{name: "0"}))
+                    self.assertTrue(any(child.environment.get(name) == "0" for child in configured.specs))
+                    spawn.assert_not_called()
+        for invalid, name in (
+                ({"ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": "16", "ARENA_LOBBY_MAX_INFLIGHT": "128", "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": "17"}, "ARENA_LOBBY_RPC_IDLE_CONNECTIONS"),
+                ({"ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": "2", "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": "3"}, "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"),
+                ({"ARENA_ROOM_RPC_IDLE_CONNECTIONS": "257"}, "ARENA_ROOM_RPC_IDLE_CONNECTIONS"),
+                ({"ARENA_ROOM_RPC_IDLE_CONNECTIONS": "3", "ARENA_ROOM_WORKER_PROFILES": json.dumps(self.capacity_profiles(inflight=1))}, "ARENA_ROOM_RPC_IDLE_CONNECTIONS")):
+            with patch.object(module.subprocess, "Popen") as spawn:
+                with self.assertRaises(module.ConfigurationError) as caught:
+                    module.configuration(args, dict(self.environment, **invalid))
+                self.assertEqual(str(caught.exception), "invalid " + name)
+                spawn.assert_not_called()
+        self.assertFalse(self.launchers)
+
     def test_capacity_numeric_bounds_fail_before_spawn_and_do_not_echo_values(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])

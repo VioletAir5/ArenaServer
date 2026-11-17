@@ -84,6 +84,125 @@ std::size_t pendingRequestLimit(Getenv lookup = std::getenv)
     );
 }
 
+/** @brief Parses finite decimal settings, including explicit opt-out
+ * zero. */
+template <class Getenv = decltype(&std::getenv)>
+std::size_t unsignedLimit(
+    const char* name,
+    std::size_t fallback,
+    std::size_t minimum,
+    std::size_t maximum,
+    Getenv lookup = std::getenv
+)
+{
+    const auto* raw = lookup(name);
+    if (!raw)
+        return fallback;
+    const std::string_view text(raw);
+    std::size_t result = 0;
+    const auto parsed = std::from_chars(
+        text.data(),
+        text.data() + text.size(),
+        result
+    );
+    if (text.empty() || parsed.ec != std::errc{} ||
+        parsed.ptr != text.data() + text.size() || result < minimum ||
+        result > maximum)
+        throw std::invalid_argument(std::string("invalid ") + name);
+    return result;
+}
+
+/** @brief Owns validated independent business/control/probe startup
+ * budgets. */
+struct LobbyRpcLimits
+{
+    std::size_t maxInflight{64}, businessIdle{0}, heartbeatIdle{0},
+        probeIdle{0};
+    std::size_t idleTimeoutMs{100}, heartbeatMaxInflight{1},
+        heartbeatIntervalMs{250}, heartbeatTimeoutMs{1000};
+};
+
+/** @brief Freezes all RPC limits before clients, threads or listeners
+ * exist. */
+template <class Getenv = decltype(&std::getenv)>
+LobbyRpcLimits lobbyRpcLimits(Getenv lookup = std::getenv)
+{
+    LobbyRpcLimits result;
+    result.maxInflight = lookup("ARENA_GATEWAY_LOBBY_MAX_INFLIGHT")
+                             ? unsignedLimit(
+                                   "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT",
+                                   64,
+                                   1,
+                                   1024,
+                                   lookup
+                               )
+                             : unsignedLimit(
+                                   "ARENA_LOBBY_MAX_INFLIGHT",
+                                   64,
+                                   1,
+                                   1024,
+                                   lookup
+                               );
+    result.businessIdle = unsignedLimit(
+        "ARENA_LOBBY_RPC_IDLE_CONNECTIONS",
+        0,
+        0,
+        1024,
+        lookup
+    );
+    result.heartbeatIdle = unsignedLimit(
+        "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS",
+        0,
+        0,
+        64,
+        lookup
+    );
+    result.probeIdle = unsignedLimit(
+        "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS",
+        0,
+        0,
+        1,
+        lookup
+    );
+    result.idleTimeoutMs = unsignedLimit(
+        "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS",
+        100,
+        1,
+        1000,
+        lookup
+    );
+    result.heartbeatMaxInflight = unsignedLimit(
+        "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT",
+        1,
+        1,
+        64,
+        lookup
+    );
+    result.heartbeatIntervalMs = unsignedLimit(
+        "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS",
+        250,
+        1,
+        1000,
+        lookup
+    );
+    result.heartbeatTimeoutMs = unsignedLimit(
+        "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS",
+        1000,
+        1,
+        1000,
+        lookup
+    );
+    if (result.businessIdle > result.maxInflight)
+        throw std::invalid_argument(
+            "invalid ARENA_LOBBY_RPC_IDLE_CONNECTIONS"
+        );
+    if (result.heartbeatIdle > result.heartbeatMaxInflight)
+        throw std::invalid_argument(
+            "invalid ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"
+        );
+    return result;
+}
+
 /** @brief Owns the finite per-connection packet budget selected at
  * startup. */
 struct PacketRateLimits

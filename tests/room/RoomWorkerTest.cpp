@@ -2593,3 +2593,61 @@ TEST(
     // establishes that direct capacity validation occurs before State
     // resources exist.
 }
+
+TEST(
+    RoomWorker,
+    SequentialRpcReuseRequiresExplicitWorkerOptInAndDrainsIdleOwners
+)
+{
+    EXPECT_FALSE(RoomWorker::Config{}.allowRpcConnectionReuse);
+    for (const bool enabled : {false, true})
+    {
+        Harness h;
+        h.close();
+        h.start(
+            8,
+            16,
+            true,
+            [enabled](auto& config)
+            { config.allowRpcConnectionReuse = enabled; }
+        );
+        h.client->stop();
+        ASSERT_TRUE(h.until([&] { return h.client->stats().stopped; })
+        );
+        h.client = std::make_unique<Client>(
+            h.io.get_executor(),
+            boost::asio::ip::tcp::endpoint{
+                boost::asio::ip::address_v4::loopback(),
+                h.worker->port()},
+            8,
+            nullptr,
+            Client::Config{1, 100ms}
+        );
+        for (unsigned index = 0; index != 2; ++index)
+        {
+            const auto response = h.call(
+                "health.ready",
+                std::string{}
+            );
+            ASSERT_EQ(response.status(), arena::rpc::OK);
+            EXPECT_EQ(response.keep_alive(), enabled);
+            arena::room::HealthReply health;
+            ASSERT_TRUE(health.ParseFromString(response.payload()));
+            EXPECT_EQ(health.worker_id(), h.worker->stats().workerId);
+            ASSERT_TRUE(h.until(
+                [&] { return h.client->stats().physicalCalls == 0; }
+            ));
+        }
+        const auto used = h.client->stats();
+        EXPECT_EQ(used.opened, enabled ? 1u : 2u);
+        EXPECT_EQ(used.reused, enabled ? 1u : 0u);
+        EXPECT_EQ(used.idleConnections, enabled ? 1u : 0u);
+        h.client->stop();
+        ASSERT_TRUE(h.until([&] { return h.client->stats().stopped; })
+        );
+        EXPECT_EQ(h.client->stats().physicalCalls, 0u);
+        EXPECT_EQ(h.client->stats().physicalConnections, 0u);
+        EXPECT_EQ(h.client->stats().pendingIdleHandlers, 0u);
+        h.close();
+    }
+}

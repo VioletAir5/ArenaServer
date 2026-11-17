@@ -38,12 +38,23 @@ NUMERIC_ENV = {
                 "ARENA_MAX_CONNECTIONS_PER_IP": 65536,
                 "ARENA_LOBBY_MAX_INFLIGHT": 1024,
                 "ARENA_LOBBY_TIMEOUT_MS": 1000,
+                "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": 1024,
+                "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 1024,
+                "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 64,
+                "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 1,
+                "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": 1000,
+                "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": 64,
+                "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": 1000,
+                "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": 1000,
                 "ARENA_PACKET_RATE_CAPACITY": 1000000,
                 "ARENA_PACKET_RATE_PER_SECOND": 1000000},
     "auth": {"ARENA_AUTH_WORKERS": 16, "ARENA_AUTH_MAX_QUEUED": 4096,
              "ARENA_AUTH_MAX_INFLIGHT": 1024},
     "lobby": {"ARENA_LOBBY_MAX_PLAYERS": 100000, "ARENA_MAX_ROOMS": 10000,
               "ARENA_LOBBY_MAX_PEERS": 4096,
+               "ARENA_LOBBY_RPC_CONNECTION_REUSE": 1,
+               "ARENA_ROOM_RPC_IDLE_CONNECTIONS": 4096,
+               "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": 1000,
               "ARENA_DISCONNECT_GRACE_MS": 3600000,
               "ARENA_BATTLE_TICKS": 1000000,
               "ARENA_READY_TIMEOUT_TICKS": 1000000,
@@ -53,6 +64,7 @@ NUMERIC_ENV = {
               "ARENA_LOBBY_COORDINATOR_DATA_BYTES": 1024 * 1024 * 1024},
     "storage": {},
     "room": {"ARENA_ROOM_MAX_INFLIGHT": 256, "ARENA_ROOM_MAX_ROOMS": 16384,
+              "ARENA_ROOM_RPC_CONNECTION_REUSE": 1,
              "ARENA_ROOM_MAX_STAGES": 16384, "ARENA_ROOM_MAX_CACHE_BYTES": 16 * 1024 * 1024,
              "ARENA_ROOM_COMPUTE_THREADS": 32, "ARENA_ROOM_MAX_ROOM_JOBS": 256,
              "ARENA_ROOM_MAX_PENDING_BYTES": 16 * 1024 * 1024,
@@ -61,7 +73,13 @@ NUMERIC_ENV = {
              "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS": 65536,
              "ARENA_ROOM_MESSAGE_BUDGET": 257},
 }
-NUMERIC_MINIMUMS = {"ARENA_ROOM_COMPUTE_THREADS": 2}
+NUMERIC_MINIMUMS = {"ARENA_ROOM_COMPUTE_THREADS": 2,
+                    "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 0,
+                    "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 0,
+                    "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 0,
+                    "ARENA_LOBBY_RPC_CONNECTION_REUSE": 0,
+                    "ARENA_ROOM_RPC_IDLE_CONNECTIONS": 0,
+                    "ARENA_ROOM_RPC_CONNECTION_REUSE": 0}
 WORKER_PROFILE_FIELDS = {
     "maxInflight": "ARENA_ROOM_MAX_INFLIGHT",
     "computeThreads": "ARENA_ROOM_COMPUTE_THREADS",
@@ -355,6 +373,19 @@ def configuration(args, environment):
         pg["PGSSLMODE"] = value
     profiles = worker_profiles(environment["ARENA_ROOM_WORKER_PROFILES"], nodes) \
         if "ARENA_ROOM_WORKER_PROFILES" in environment else None
+    # These are relative capacity checks, not injected child defaults.
+    outbound_name = "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT" if \
+        "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT" in environment else "ARENA_LOBBY_MAX_INFLIGHT"
+    outbound = bounded_int(environment.get(outbound_name, "64"), 1024, outbound_name)
+    heartbeat = bounded_int(environment.get("ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT", "1"),
+                            64, "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT")
+    for name, maximum, capacity in (
+            ("ARENA_LOBBY_RPC_IDLE_CONNECTIONS", 1024, outbound),
+            ("ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS", 64, heartbeat),
+            ("ARENA_ROOM_RPC_IDLE_CONNECTIONS", 4096,
+             sum(row["maxInflight"] for row in json.loads(profiles)) if profiles else 256)):
+        if bounded_int(environment.get(name, "0"), maximum, name, minimum=0) > capacity:
+            raise ConfigurationError("invalid " + name)
     # Deliberately exclude HOME, LD_PRELOAD, PYTHONPATH, PGSERVICE, PGOPTIONS,
     # legacy account credentials, clock injection, and all ambient ARENA_*.
     base = {name: environment[name] for name in ("PATH", "LANG", "LC_ALL", "TZ")

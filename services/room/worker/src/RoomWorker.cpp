@@ -1774,6 +1774,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         c.endpoint = config.endpoint;
         c.callerTokens.emplace("lobby", config.token);
         c.maxActive = config.maxInflight + 1;
+        c.allowConnectionReuse = config.allowRpcConnectionReuse;
         c.maxPeers = 2 * config.maxInflight + 16;
         server = std::make_unique<Server>(
             executor,

@@ -382,4 +382,119 @@ TEST(PacketPolicyChainTest, SealedChainRejectsReconfiguration)
         std::logic_error
     );
 }
+
+TEST(
+    GatewayRpcStartupTest,
+    DefaultsOptOutAndNewBusinessLimitOverridesLegacy
+)
+{
+    std::map<std::string, std::string> values;
+    const auto lookup = [&](const char* name) -> const char*
+    {
+        const auto it = values.find(name);
+        return it == values.end() ? nullptr : it->second.c_str();
+    };
+    const auto defaults = app::lobbyRpcLimits(lookup);
+    EXPECT_EQ(defaults.maxInflight, 64u);
+    EXPECT_EQ(
+        defaults.businessIdle + defaults.heartbeatIdle +
+            defaults.probeIdle,
+        0u
+    );
+    EXPECT_EQ(defaults.idleTimeoutMs, 100u);
+    EXPECT_EQ(defaults.heartbeatMaxInflight, 1u);
+    EXPECT_EQ(defaults.heartbeatIntervalMs, 250u);
+    EXPECT_EQ(defaults.heartbeatTimeoutMs, 1000u);
+    values["ARENA_LOBBY_MAX_INFLIGHT"] = "17";
+    EXPECT_EQ(app::lobbyRpcLimits(lookup).maxInflight, 17u);
+    values["ARENA_GATEWAY_LOBBY_MAX_INFLIGHT"] = "0016";
+    values["ARENA_LOBBY_MAX_INFLIGHT"] = "ignored-invalid";
+    EXPECT_EQ(app::lobbyRpcLimits(lookup).maxInflight, 16u);
+    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "16";
+    values["ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT"] = "64";
+    values["ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"] = "64";
+    values["ARENA_LOBBY_PROBE_IDLE_CONNECTIONS"] = "1";
+    values["ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS"] = "1000";
+    const auto configured = app::lobbyRpcLimits(lookup);
+    EXPECT_EQ(configured.businessIdle, 16u);
+    EXPECT_EQ(configured.heartbeatIdle, 64u);
+    EXPECT_EQ(configured.probeIdle, 1u);
+    EXPECT_EQ(configured.idleTimeoutMs, 1000u);
+}
+
+TEST(
+    GatewayRpcStartupTest,
+    RejectsBadGrammarRangesAndRelativeBoundsByNameOnly
+)
+{
+    const std::map<std::string, std::size_t> maxima{
+        {"ARENA_GATEWAY_LOBBY_MAX_INFLIGHT", 1024},
+        {"ARENA_LOBBY_RPC_IDLE_CONNECTIONS", 1024},
+        {"ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS", 64},
+        {"ARENA_LOBBY_PROBE_IDLE_CONNECTIONS", 1},
+        {"ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS", 1000},
+        {"ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT", 64},
+        {"ARENA_LOBBY_HEARTBEAT_INTERVAL_MS", 1000},
+        {"ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS", 1000}};
+    for (const auto& [name, maximum] : maxima)
+        for (const std::string bad :
+             {std::string{},
+              std::string("-1"),
+              std::string("+1"),
+              std::string("1.5"),
+              std::string(" 1"),
+              std::string("1 "),
+              std::string("private-sentinel"),
+              std::string("18446744073709551616"),
+              std::to_string(maximum + 1)})
+        {
+            try
+            {
+                (void)app::lobbyRpcLimits(
+                    [&](const char* key) -> const char*
+                    { return key == name ? bad.c_str() : nullptr; }
+                );
+                ADD_FAILURE() << name;
+            }
+            catch (const std::invalid_argument& error)
+            {
+                EXPECT_NE(
+                    std::string(error.what()).find(name),
+                    std::string::npos
+                );
+                EXPECT_EQ(
+                    std::string(error.what())
+                        .find("private-sentinel"),
+                    std::string::npos
+                );
+            }
+        }
+    for (const auto name :
+         {"ARENA_GATEWAY_LOBBY_MAX_INFLIGHT",
+          "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS",
+          "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT",
+          "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS",
+          "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS"})
+        EXPECT_THROW(
+            app::lobbyRpcLimits(
+                [&](const char* key) -> const char* {
+                    return std::string_view(key) == name ? "0"
+                                                         : nullptr;
+                }
+            ),
+            std::invalid_argument
+        );
+    for (const auto name :
+         {"ARENA_LOBBY_RPC_IDLE_CONNECTIONS",
+          "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"})
+        EXPECT_THROW(
+            app::lobbyRpcLimits(
+                [&](const char* key) -> const char* {
+                    return std::string_view(key) == name ? "65"
+                                                         : nullptr;
+                }
+            ),
+            std::invalid_argument
+        );
+}
 } // namespace

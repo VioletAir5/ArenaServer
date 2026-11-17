@@ -117,6 +117,14 @@ def invalid_configuration(binary):
             "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
         "ARENA_PACKET_RATE_PER_SECOND": (
             "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
+        "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": ("", "0", "-1", "+1", "1025", " 1", "18446744073709551616"),
+        "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": ("", "-1", "+1", "65", "1025"),
+        "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": ("", "-1", "+1", "2", "65"),
+        "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": ("", "-1", "+1", "2"),
+        "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": ("", "0", "-1", "1001"),
+        "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": ("", "0", "-1", "65"),
+        "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": ("", "0", "-1", "1001"),
+        "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": ("", "0", "-1", "1001"),
     }
     for key, values in invalid.items():
         for value in values:
@@ -384,6 +392,47 @@ def authenticated_shutdown(args):
                                                       remote_inflight_after_join=0)
 
 
+def invalid_rpc_server_configuration(binary, role):
+    """No credentials or PG: startup knobs must fail before child resources."""
+    cases = {"ARENA_ROOM_RPC_CONNECTION_REUSE": ("", "-1", "+1", "2", "true", " 1")}
+    if role == "lobby":
+        cases = {
+            "ARENA_LOBBY_RPC_CONNECTION_REUSE": ("", "-1", "+1", "2", "true", " 1"),
+            "ARENA_ROOM_RPC_IDLE_CONNECTIONS": ("", "-1", "+1", "257", "4097"),
+            "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": ("", "0", "-1", "1001"),
+        }
+    with tempfile.TemporaryDirectory(prefix="arena-rpc-startup-") as root:
+        state = Path(root) / "uncreated-state"
+        base = environment(0, 0, ARENA_HEALTH_PORT="0")
+        if role == "lobby":
+            base.update(ARENA_LOBBY_PORT="0", ARENA_LOBBY_STATE_DIR=str(state),
+                ARENA_ROOM_NODES=json.dumps([
+                    dict(nodeId="room-a", host="127.0.0.1", port=7103),
+                    dict(nodeId="room-b", host="127.0.0.1", port=7104)]))
+        else:
+            base.update(ARENA_ROOM_PORT="0", ARENA_ROOM_STATE_DIR=str(state))
+        for name, values in cases.items():
+            for value in values:
+                result = subprocess.run([binary], env=dict(base, **{name: value}),
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+                output = result.stdout + result.stderr
+                assert result.returncode == 2 and name in output, (name, output)
+                assert "listening" not in output and "READY" not in output, output
+                assert not re.search(r"AddressSanitizer|runtime error:", output), output
+                assert not state.exists(), "invalid RPC startup created persistent state"
+        if role == "lobby":
+            rows = [dict(nodeId=node, maxInflight=1, computeThreads=2,
+                maxPendingBytes=4194304, maxPendingOperations=8192, maxRoomJobs=4,
+                maxRoomPendingBytes=262144, maxRoomPendingOperations=1028,
+                messageBudget=257) for node in ("room-a", "room-b")]
+            configured = dict(base, ARENA_ROOM_WORKER_PROFILES=json.dumps(rows),
+                ARENA_ROOM_RPC_IDLE_CONNECTIONS="3")
+            result = subprocess.run([binary], env=configured, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=5)
+            assert result.returncode == 2 and "ARENA_ROOM_RPC_IDLE_CONNECTIONS" in result.stderr
+            assert not state.exists()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -404,6 +453,9 @@ def main():
         startup_port_collisions(str(args.binary))
         if args.lobby is not None:
             invalid_lobby_peer_configuration(str(args.lobby))
+            invalid_rpc_server_configuration(str(args.lobby), "lobby")
+        if args.room is not None:
+            invalid_rpc_server_configuration(str(args.room), "room")
     else:
         for name in ("auth", "lobby", "descriptor", "pg_bin", "report"):
             if getattr(args, name) is None:

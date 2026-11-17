@@ -23,6 +23,7 @@
 #include <google/protobuf/struct.pb.h>
 #include <google/protobuf/util/json_util.h>
 
+#include "../src/RoomCapacityPlan.h"
 #include "lobby/LobbyService.h"
 #include "room/RoomWire.h"
 #include "rpc/Server.h"
@@ -54,6 +55,29 @@ setting(const char* name, unsigned fallback, unsigned maximum)
         result.ptr != text.data() + text.size() || value > maximum)
         throw std::invalid_argument("invalid Lobby numeric setting");
     return value;
+}
+
+/** @brief Validates startup bounds without echoing configured values.
+ */
+unsigned startupSetting(
+    const char* name,
+    unsigned fallback,
+    unsigned maximum,
+    unsigned minimum = 1
+)
+{
+    try
+    {
+        const auto value = setting(name, fallback, maximum);
+        if (value < minimum)
+            throw std::invalid_argument("numeric range");
+        return value;
+    }
+    catch (const std::invalid_argument&)
+    {
+        std::cerr << "Invalid " << name << '\n';
+        throw std::invalid_argument(std::string("invalid ") + name);
+    }
 }
 
 /** @brief Requires explicit credentials and state paths without
@@ -258,6 +282,59 @@ try
             throw;
         }
     }();
+    const auto rpcReuse = startupSetting(
+                              "ARENA_LOBBY_RPC_CONNECTION_REUSE",
+                              0,
+                              1,
+                              0
+                          ) != 0;
+    const auto maxJobs = startupSetting(
+        "ARENA_LOBBY_MAX_INFLIGHT",
+        128,
+        1024
+    );
+    service::lobby::RoomClient::Config roomStartup;
+    roomStartup.cache.maxIdleConnections = startupSetting(
+        "ARENA_ROOM_RPC_IDLE_CONNECTIONS",
+        0,
+        4096,
+        0
+    );
+    roomStartup.cache.idleTimeout = std::chrono::milliseconds(
+        startupSetting("ARENA_ROOM_RPC_IDLE_TIMEOUT_MS", 100, 1000)
+    );
+    roomStartup.nodes = roomNodes();
+    roomStartup.workerProfiles = workerProfiles();
+    for (const auto& node : roomStartup.nodes)
+        if (!service::lobby::RoomClient::nodeOf(
+                node.id + ":" + std::string(32, 'a')
+            ))
+            throw std::invalid_argument("invalid ARENA_ROOM_NODES");
+    auto transports = roomStartup.maxInflight;
+    if (!roomStartup.workerProfiles.empty())
+    {
+        using Capacity = service::lobby::detail::CapacityPlan;
+        const auto capacity = Capacity::derive(
+            roomStartup.workerProfiles,
+            1,
+            Capacity::maxDataBytes
+        );
+        if (!capacity || !Capacity::matches(
+                             roomStartup.workerProfiles,
+                             roomStartup.nodes
+                         ))
+            throw std::invalid_argument(
+                "invalid ARENA_ROOM_WORKER_PROFILES"
+            );
+        transports = capacity->transports;
+    }
+    if (roomStartup.cache.maxIdleConnections > transports)
+    {
+        std::cerr << "Invalid ARENA_ROOM_RPC_IDLE_CONNECTIONS\n";
+        throw std::invalid_argument(
+            "invalid ARENA_ROOM_RPC_IDLE_CONNECTIONS"
+        );
+    }
     boost::asio::io_context io;
     const auto port = setting("ARENA_LOBBY_PORT", 7102, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -324,7 +401,7 @@ try
         600,
         1000000
     );
-    config.maxJobs = setting("ARENA_LOBBY_MAX_INFLIGHT", 128, 1024);
+    config.maxJobs = maxJobs;
     config.transportLease = std::chrono::milliseconds(
         setting("ARENA_TRANSPORT_LEASE_MS", 1000, 30000)
     );
@@ -341,8 +418,7 @@ try
         true
     );
     config.storage.runtime = store;
-    config.rooms.nodes = roomNodes();
-    config.rooms.workerProfiles = workerProfiles();
+    config.rooms = std::move(roomStartup);
     config.coordinatorDataBytes = setting(
         "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
         512 * 1024 * 1024,
@@ -415,6 +491,7 @@ try
         throw std::invalid_argument("Lobby listeners overlap");
     Server::Config rpcConfig;
     rpcConfig.service = "lobby";
+    rpcConfig.allowConnectionReuse = rpcReuse;
     rpcConfig.maxPeers = rpcMaxPeers;
     rpcConfig.endpoint = {
         boost::asio::ip::address_v4::loopback(),
@@ -428,9 +505,7 @@ try
             "operations",
             std::move(operationsToken)
         );
-    rpcConfig
-        .maxActive = setting("ARENA_LOBBY_MAX_INFLIGHT", 128, 1024) +
-                     1;
+    rpcConfig.maxActive = maxJobs + 1;
     rpcConfig.admission =
         [weakControl, weakService](const auto& request)
     {

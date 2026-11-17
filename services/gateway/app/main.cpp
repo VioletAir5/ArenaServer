@@ -358,12 +358,14 @@ try
         return 2;
     }
     app::PacketRateLimits packetRateLimits;
+    app::LobbyRpcLimits lobbyRpcLimits;
     std::size_t
         maxPendingRequests = RequestDispatcher::kMaxPendingRequests;
     try
     {
         packetRateLimits = app::packetRateLimits();
         maxPendingRequests = app::pendingRequestLimit();
+        lobbyRpcLimits = app::lobbyRpcLimits();
     }
     catch (const std::exception& error)
     {
@@ -441,10 +443,24 @@ try
         config.serviceToken = token;
         config.runtime = runtimeConfig;
         config.gatewayInstance = gatewayInstance();
-        config.maxInflight = boundedLimit(
-            "ARENA_LOBBY_MAX_INFLIGHT",
-            64,
-            1024
+        config.maxInflight = lobbyRpcLimits.maxInflight;
+        const auto idleTimeout = std::chrono::milliseconds(
+            lobbyRpcLimits.idleTimeoutMs
+        );
+        config.businessCache = {
+            lobbyRpcLimits.businessIdle,
+            idleTimeout};
+        config.heartbeatCache = {
+            lobbyRpcLimits.heartbeatIdle,
+            idleTimeout};
+        config.probeCache = {lobbyRpcLimits.probeIdle, idleTimeout};
+        config.heartbeatMaxInflight = lobbyRpcLimits
+                                          .heartbeatMaxInflight;
+        config.heartbeatInterval = std::chrono::milliseconds(
+            lobbyRpcLimits.heartbeatIntervalMs
+        );
+        config.heartbeatTimeout = std::chrono::milliseconds(
+            lobbyRpcLimits.heartbeatTimeoutMs
         );
         config.maxConnections = boundedLimit(
             "ARENA_MAX_CONNECTIONS",

@@ -74,6 +74,8 @@ public:
         /// Short thread-safe operator intent predicate, without RPC
         /// or SQL.
         std::function<bool()> configuredReady;
+        /// Sequential RPC reuse requires both peers to opt in.
+        bool allowRpcConnectionReuse{false};
     };
     /** @brief Measures physical Execute loans for one exact room
      * lifetime. */

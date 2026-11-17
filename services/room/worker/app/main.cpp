@@ -74,6 +74,21 @@ int main()
 try
 {
     using service::room::RoomWorker;
+    const auto allowRpcConnectionReuse = []
+    {
+        try
+        {
+            return setting("ARENA_ROOM_RPC_CONNECTION_REUSE", 0, 1) !=
+                   0;
+        }
+        catch (const std::invalid_argument&)
+        {
+            std::cerr << "Invalid ARENA_ROOM_RPC_CONNECTION_REUSE\n";
+            throw std::invalid_argument(
+                "invalid ARENA_ROOM_RPC_CONNECTION_REUSE"
+            );
+        }
+    }();
     boost::asio::io_context io;
     const auto port = setting("ARENA_ROOM_PORT", 7103, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -125,6 +140,7 @@ try
         std::move(controlConfig)
     );
     RoomWorker::Config config;
+    config.allowRpcConnectionReuse = allowRpcConnectionReuse;
     config.nodeId = nodeId;
     config.token = std::move(token);
     config.directory = directory;
