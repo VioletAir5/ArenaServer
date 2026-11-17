@@ -29,6 +29,9 @@ DATABASE = "arena_day35_fixture"
 TOKEN_NAMES = ("ARENA_STORAGE_AUTH_TOKEN", "ARENA_STORAGE_LOBBY_TOKEN",
                "ARENA_AUTH_TOKEN", "ARENA_LOBBY_TOKEN", "ARENA_ROOM_TOKEN",
                "ARENA_JWT_KEY", "ARENA_OPERATIONS_TOKEN")
+OBSERVATION_ENV = ("ARENA_NORMAL_ACK_CAPTURE", "ARENA_NORMAL_ACK_OPERATIONS_PORT",
+                   "ARENA_NORMAL_ACK_REPORT_DIR", "ARENA_NORMAL_ACK_RUN_NONCE",
+                   "ARENA_NORMAL_ACK_SOURCE_PIN")
 
 
 class FixtureError(RuntimeError):
@@ -144,12 +147,16 @@ class FixtureConfig:
     startup_timeout: float = 15
     stop_timeout: float = 10
     max_run_seconds: float = 240
+    observation_environment: dict = field(default_factory=dict)
 
     def __post_init__(self):
         for name in ("repository", "build", "python", "pg_bin", "root"):
             require(getattr(self, name).is_absolute(), "fixture paths must be absolute")
-        for name in ("source_pins", "artifact_pins", "ports", "capacity_environment"):
+        for name in ("source_pins", "artifact_pins", "ports", "capacity_environment",
+                     "observation_environment"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
+        require(set(self.observation_environment) <= set(OBSERVATION_ENV),
+                "fixture observation settings cannot replace credentials or endpoints")
 
 
 @dataclass(frozen=True)
@@ -393,6 +400,7 @@ class PublicProcessFixture:
         for name in ("logs", "socket", "state", "config"):
             (self.config.root / name).mkdir(mode=0o700)
         self.started_at = self._now()
+        self._observation_environment(prepare=True)
         self._write_runtime()
         self._bind()
         self._validate_launcher()
@@ -458,11 +466,59 @@ class PublicProcessFixture:
                         "--gateway-ws-port", str(c.ports["gateway-ws"])))
         return tuple(map(str, command))
 
+    def _observation_environment(self, *, prepare=False):
+        """Prepare only an owned output subtree; never forward to PG/tools."""
+        values = self.config.observation_environment
+        capture_name, port_name, directory_name, nonce_name, source_name = OBSERVATION_ENV
+
+        def number(name, maximum):
+            value = values.get(name, "0" if name == capture_name else None)
+            require(isinstance(value, str) and value.isascii() and value.isdecimal() and
+                    len(value) <= 10 and int(value) <= maximum, "invalid " + name)
+            return int(value)
+
+        if not number(capture_name, 1):
+            return {capture_name: values[capture_name]} if capture_name in values else {}
+        port = number(port_name, 65535)
+        require(port > 0 and port not in self.config.ports.values(),
+                "private observation port must not overlap fixture listeners")
+        for name, length in ((nonce_name, 32), (source_name, 64)):
+            value = values.get(name)
+            require(isinstance(value, str) and len(value) == length and
+                    all(c in "0123456789abcdef" for c in value) and bool(value.strip("0")),
+                    "invalid " + name)
+        raw = values.get(directory_name)
+        try:
+            require(isinstance(raw, str) and raw and len(os.fsencode(raw)) <= 4096 and
+                    not raw.endswith("/") and not any(ord(c) < 32 or ord(c) == 127 for c in raw),
+                    "invalid " + directory_name)
+            root = self.config.root
+            path = Path(raw)
+            require(self.root_owned and root.resolve(strict=True) == root and
+                    path.is_absolute() and str(path.resolve()) == raw and path != root and
+                    path.is_relative_to(root), "observation output must be fixture-owned")
+            relative = path.relative_to(root)
+            require(relative.parts[0] not in {"logs", "socket", "state", "config", "data"},
+                    "observation output must not replace fixture resources")
+            current = root
+            for part in ("", *relative.parts):
+                current = current / part
+                if prepare and part:
+                    current.mkdir(mode=0o700, exist_ok=True)
+                info = current.lstat()
+                require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and
+                        stat.S_IMODE(info.st_mode) == 0o700 and current.resolve(strict=True) == current,
+                        "observation output must be private and owned")
+        except (OSError, RuntimeError, ValueError, UnicodeError):
+            raise FixtureError("invalid " + directory_name) from None
+        return dict(values)
+
     def _launcher_environment(self):
         environment = self.environment()
         environment.pop("LD_LIBRARY_PATH", None)
         environment.update(self.tokens)
         environment.update(self.config.capacity_environment)
+        environment.update(self._observation_environment())
         return environment
 
     def _validate_launcher(self):

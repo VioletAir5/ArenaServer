@@ -488,6 +488,150 @@ class PublicProcessFixtureTest(unittest.TestCase):
         instance.close.assert_called_once_with()
         instance._popen.assert_not_called()
 
+    def observation(self, **changes):
+        values = {"ARENA_NORMAL_ACK_CAPTURE": "1", "ARENA_NORMAL_ACK_OPERATIONS_PORT": "49999",
+                  "ARENA_NORMAL_ACK_REPORT_DIR": str(self.root / "run/observations"),
+                  "ARENA_NORMAL_ACK_RUN_NONCE": "a" * 32, "ARENA_NORMAL_ACK_SOURCE_PIN": "b" * 64}
+        values.update(changes)
+        return values
+
+    def test_observation_mapping_is_copied_frozen_and_has_a_literal_closed_whitelist(self):
+        names = ("ARENA_NORMAL_ACK_CAPTURE", "ARENA_NORMAL_ACK_OPERATIONS_PORT",
+                 "ARENA_NORMAL_ACK_REPORT_DIR", "ARENA_NORMAL_ACK_RUN_NONCE", "ARENA_NORMAL_ACK_SOURCE_PIN")
+        self.assertEqual(fixture.OBSERVATION_ENV, names)
+        values = self.observation()
+        c = config(self.root, observation_environment=values)
+        original = dict(values)
+        values["ARENA_NORMAL_ACK_RUN_NONCE"] = "c" * 32
+        self.assertEqual(dict(c.observation_environment), original)
+        with self.assertRaises(TypeError):
+            c.observation_environment["ARENA_NORMAL_ACK_CAPTURE"] = "0"
+        for name in ("ARENA_OPERATIONS_TOKEN", "ARENA_JWT_KEY", "ARENA_LOBBY_PORT",
+                     "ARENA_MAX_CONNECTIONS", "LD_PRELOAD", "ARENA_NORMAL_ACK_UNKNOWN"):
+            with self.subTest(name=name), self.assertRaisesRegex(fixture.FixtureError, "cannot replace"):
+                config(self.root, observation_environment={name: "injected"})
+
+    def test_observation_output_is_ready_before_first_popen_and_rechecked_at_start(self):
+        instance = self.make(config=config(self.root, observation_environment=self.observation()))
+        output = Path(instance.config.observation_environment["ARENA_NORMAL_ACK_REPORT_DIR"])
+        def before_tools():
+            self.assertTrue(output.is_dir())
+            self.assertEqual(output.stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(output.stat().st_uid, os.geteuid())
+            raise fixture.FixtureError("stop before first tool")
+        instance._bind = Mock(side_effect=before_tools)
+        with self.assertRaisesRegex(fixture.FixtureError, "stop before first tool"):
+            instance.prepare()
+        instance._popen.assert_not_called()
+        instance.prepared = True
+        instance._attest_files = Mock()
+        instance._spawn = Mock()
+        output.chmod(0o755)
+        with self.assertRaises(fixture.FixtureError):
+            instance.start()
+        instance._spawn.assert_not_called()
+        instance._popen.assert_not_called()
+
+    def test_observation_is_separate_from_pg_capacity_and_owned_operations_token(self):
+        instance = self.make(config=config(self.root, capacity_environment={"ARENA_MAX_CONNECTIONS": "3000"},
+                                         observation_environment=self.observation()))
+        self.directories(instance)
+        original_nonce = instance.nonce
+        instance._observation_environment(prepare=True)
+        environment = instance._launcher_environment()
+        for name, value in self.observation().items():
+            self.assertEqual(environment[name], value)
+            self.assertNotIn(name, instance.environment())
+        self.assertEqual(environment["ARENA_OPERATIONS_TOKEN"], instance.tokens["ARENA_OPERATIONS_TOKEN"])
+        self.assertEqual(environment["ARENA_MAX_CONNECTIONS"], "3000")
+        self.assertEqual(instance.nonce, original_nonce)
+        self.assertFalse(set(instance.config.observation_environment) & set(instance.config.capacity_environment))
+        instance._popen.assert_not_called()
+
+    def test_disabled_observation_ignores_unused_values_without_creating_output(self):
+        for capture in (None, "0", "0000000000"):
+            values = self.observation(ARENA_NORMAL_ACK_OPERATIONS_PORT="invalid",
+                                      ARENA_NORMAL_ACK_REPORT_DIR="relative/unused",
+                                      ARENA_NORMAL_ACK_RUN_NONCE="UPPERCASE", ARENA_NORMAL_ACK_SOURCE_PIN="")
+            if capture is None:
+                values.pop("ARENA_NORMAL_ACK_CAPTURE")
+            else:
+                values["ARENA_NORMAL_ACK_CAPTURE"] = capture
+            instance = self.make(config=config(self.root, observation_environment=values))
+            environment = instance._launcher_environment()
+            expected = {} if capture is None else {"ARENA_NORMAL_ACK_CAPTURE": capture}
+            self.assertEqual({name: environment[name] for name in fixture.OBSERVATION_ENV if name in environment}, expected)
+            self.assertFalse(instance.config.root.exists())
+            instance._popen.assert_not_called()
+
+    def test_observation_rejects_all_thirteen_port_collisions_and_finite_grammar(self):
+        invalid = list(config(self.root).ports.values()) + [0, 65536, "", "+49999", " 49999", "４９９９９", None]
+        for value in invalid:
+            text = str(value) if type(value) is int else value
+            instance = self.make(config=config(self.root, observation_environment=self.observation(
+                ARENA_NORMAL_ACK_OPERATIONS_PORT=text)))
+            with self.subTest(value=value), self.assertRaises(fixture.FixtureError):
+                instance._observation_environment(prepare=True)
+            instance._popen.assert_not_called()
+        for value in ("2", "true", "-1", "１", "0" * 11, None):
+            instance = self.make(config=config(self.root, observation_environment=self.observation(
+                ARENA_NORMAL_ACK_CAPTURE=value)))
+            with self.subTest(value=value), self.assertRaises(fixture.FixtureError):
+                instance._observation_environment(prepare=True)
+            instance._popen.assert_not_called()
+
+    def test_observation_rejects_foreign_paths_resource_subtrees_and_symlinks(self):
+        foreign = self.root / "foreign"
+        foreign.mkdir(mode=0o700)
+        marker = foreign / "preserve"
+        marker.write_text("unchanged")
+        instance = self.make(config=config(self.root, observation_environment=self.observation()))
+        self.directories(instance)
+        alias = instance.config.root / "alias"
+        alias.symlink_to(foreign, target_is_directory=True)
+        bad = (str(foreign), str(alias), str(instance.config.root),
+               *(str(instance.config.root / name / "reports") for name in ("logs", "state", "socket", "config", "data")),
+               str(instance.config.root) + "/./reports", str(instance.config.root / "reports") + "/")
+        for value in bad:
+            other = self.make(config=config(self.root, observation_environment=self.observation(
+                ARENA_NORMAL_ACK_REPORT_DIR=value)))
+            other.root_owned = True
+            with self.subTest(value=value), self.assertRaises(fixture.FixtureError):
+                other._observation_environment(prepare=True)
+            other._popen.assert_not_called()
+        self.assertEqual(marker.read_text(), "unchanged")
+        self.assertEqual(list(foreign.iterdir()), [marker])
+
+    def test_observation_hex_and_directory_modes_are_validated_without_spawn(self):
+        instance = self.make(config=config(self.root, observation_environment=self.observation()))
+        self.directories(instance)
+        instance._observation_environment(prepare=True)
+        output = Path(self.observation()["ARENA_NORMAL_ACK_REPORT_DIR"])
+        for name, length in (("ARENA_NORMAL_ACK_RUN_NONCE", 32), ("ARENA_NORMAL_ACK_SOURCE_PIN", 64)):
+            for value in ("0" * length, "A" * length, "g" * length, "a" * (length + 1), None):
+                other = self.make(config=config(self.root, observation_environment=self.observation(**{name: value})))
+                other.root_owned = True
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(fixture.FixtureError, name):
+                    other._observation_environment()
+                other._popen.assert_not_called()
+        for mode in (0o755, 0o1700):
+            output.chmod(mode)
+            with self.assertRaises(fixture.FixtureError):
+                instance._observation_environment()
+        output.chmod(0o700)
+        self.assertEqual(instance._observation_environment(), self.observation())
+
+    def test_capacity_whitelist_cannot_be_used_as_an_observation_side_channel(self):
+        instance = self.make(config=config(self.root, capacity_environment={"ARENA_NORMAL_ACK_CAPTURE": "1"}))
+        source = instance.config.repository / "tools/runtime/RunServices.py"
+        source.parent.mkdir(parents=True)
+        source.write_text('NUMERIC_ENV = {"gateway": {"ARENA_MAX_CONNECTIONS": 65536}}\n'
+                          'def arguments(argv): raise AssertionError("must reject before arguments")\n')
+        instance._record_binding(source)
+        with self.assertRaisesRegex(fixture.FixtureError, "cannot replace credentials"):
+            instance._validate_launcher()
+        instance._popen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

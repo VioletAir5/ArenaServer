@@ -90,6 +90,9 @@ WORKER_PROFILE_FIELDS = {
     "maxRoomPendingOperations": "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS",
     "messageBudget": "ARENA_ROOM_MESSAGE_BUDGET",
 }
+OBSERVATION_ENV = ("ARENA_NORMAL_ACK_CAPTURE", "ARENA_NORMAL_ACK_OPERATIONS_PORT",
+                   "ARENA_NORMAL_ACK_REPORT_DIR", "ARENA_NORMAL_ACK_RUN_NONCE",
+                   "ARENA_NORMAL_ACK_SOURCE_PIN")
 
 
 class ConfigurationError(Exception):
@@ -161,6 +164,41 @@ def secret(environment, name, maximum=256):
     if any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise ConfigurationError("invalid " + name)
     return value
+
+
+def observation_environment(environment, ports, credentials):
+    """Validate the opt-in private listener before any child or port probe."""
+    capture_name, port_name, directory_name, nonce_name, source_name = OBSERVATION_ENV
+    capture = environment.get(capture_name, "0")
+    if not bounded_int(capture, 1, capture_name, minimum=0):
+        # Match the application: unused private settings are ignored when off.
+        return {capture_name: capture} if capture_name in environment else {}
+    if "ARENA_OPERATIONS_TOKEN" not in credentials:
+        raise ConfigurationError("missing or invalid ARENA_OPERATIONS_TOKEN")
+    port = bounded_int(environment.get(port_name), 65535, port_name)
+    if port in ports:
+        raise ConfigurationError("private observation port must not overlap listeners")
+    directory = environment.get(directory_name)
+    try:
+        valid = isinstance(directory, str) and bool(directory) and \
+            len(os.fsencode(directory)) <= MAX_PATH and \
+            not any(ord(c) < 32 or ord(c) == 127 for c in directory)
+        if valid:
+            path = Path(directory)
+            info = path.lstat()
+            valid = path.is_absolute() and str(path.resolve(strict=True)) == directory and \
+                not directory.endswith("/") and stat.S_ISDIR(info.st_mode) and \
+                info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+    except (OSError, RuntimeError, ValueError, UnicodeError):
+        valid = False
+    if not valid:
+        raise ConfigurationError("invalid " + directory_name)
+    for name, length in ((nonce_name, 32), (source_name, 64)):
+        value = environment.get(name)
+        if not isinstance(value, str) or len(value) != length or \
+                any(c not in "0123456789abcdef" for c in value) or not value.strip("0"):
+            raise ConfigurationError("invalid " + name)
+    return {name: environment[name] for name in OBSERVATION_ENV}
 
 
 @dataclass(frozen=True)
@@ -348,6 +386,10 @@ def configuration(args, environment):
         credentials["ARENA_OPERATIONS_TOKEN"] = secret(environment, "ARENA_OPERATIONS_TOKEN")
     if len(set(credentials.values())) != len(credentials):
         raise ConfigurationError("role credentials and signer key must differ")
+    observation = observation_environment(environment, all_ports, credentials)
+    if bounded_int(observation.get("ARENA_NORMAL_ACK_CAPTURE", "0"), 1,
+                   "ARENA_NORMAL_ACK_CAPTURE", minimum=0):
+        all_ports = (*all_ports, int(observation["ARENA_NORMAL_ACK_OPERATIONS_PORT"]))
     pg = {}
     for name in ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER"):
         value = environment.get(name)
@@ -423,6 +465,7 @@ def configuration(args, environment):
                          ARENA_ROOM_TOKEN=credentials["ARENA_ROOM_TOKEN"])
             command = (str(binaries["room"]),)
         elif role == "lobby":
+            child.update(observation)
             child.update(ARENA_LOBBY_PORT=str(ports[role]),
                          ARENA_AUTH_PORT=str(ports["auth"]),
                          ARENA_STORAGE_PORT=str(ports["storage"]),
