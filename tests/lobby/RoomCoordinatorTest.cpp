@@ -198,6 +198,10 @@ class ReplyProxy
                                 return;
                             }
                             self->method = parsed.method();
+                            self->owner.reuseRequests.emplace_back(
+                                self->method,
+                                parsed.keep_alive()
+                            );
                             if (self->method == "room.execute")
                                 ++self->owner.executeAttempts;
                             if (self->method == "room.activate")
@@ -409,6 +413,8 @@ public:
     /// Actual Execute requests before forwarding, including failed
     /// replies.
     std::size_t executeAttempts{0};
+    /// Observe negotiation on each actual typed transport lane.
+    std::vector<std::pair<std::string, bool>> reuseRequests;
     /// Requests observed before forwarding, including failed
     /// attempts.
     std::vector<arena::room::ActivateRequest> activations;
@@ -502,6 +508,7 @@ struct Stack
     std::size_t coordinatorInflight{32};
     std::size_t coordinatorBatch{32};
     std::size_t workerMaxInflight{32};
+    arena::internal_rpc::Client::Config coordinatorCache{};
     std::vector<RoomClient::WorkerProfile> coordinatorProfiles;
     std::filesystem::path directory;
     const Authority::Clock::time_point origin = Authority::Clock::now(
@@ -614,6 +621,7 @@ struct Stack
             {"room-b",
              {boost::asio::ip::address_v4::loopback(), b->port()}}};
         config.client.maxInflight = transportInflight;
+        config.client.cache = coordinatorCache;
         config.client.workerProfiles = coordinatorProfiles;
         config.maxInflight = coordinatorInflight;
         config.maxBatch = coordinatorBatch;
@@ -653,6 +661,10 @@ struct Stack
         EXPECT_TRUE(until([&] { return coordinator->stats().stopped; }
         ));
         EXPECT_EQ(coordinator->stats().rpcInflight, 0);
+        EXPECT_EQ(coordinator->stats().rpcPhysicalCalls, 0u);
+        EXPECT_EQ(coordinator->stats().rpcPhysicalConnections, 0u);
+        EXPECT_EQ(coordinator->stats().rpcIdleConnections, 0u);
+        EXPECT_EQ(coordinator->stats().rpcPendingIdleHandlers, 0u);
         EXPECT_EQ(coordinator->stats().walInflight, 0);
         EXPECT_EQ(coordinator->stats().migrations, 0);
         coordinator.reset();
@@ -6487,4 +6499,88 @@ TEST(
 )
 {
     exerciseProfiledSubmissionWindow(ProfiledWindowScenario::Reject);
+}
+
+TEST(
+    RoomCoordinator,
+    CacheOptInReachesAllThreeClientsAndPhysicalStopDrains
+)
+{
+    Stack s;
+    s.stopCoordinator();
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct Cleanup
+    {
+        Stack& stack;
+        ReplyProxy& a;
+        ReplyProxy& b;
+        ~Cleanup()
+        {
+            for (auto* proxy : {&a, &b})
+            {
+                proxy->holdNextHint = false;
+                proxy->release();
+            }
+            stack.stopCoordinator();
+        }
+    } cleanup{s, a, b};
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.coordinatorCache = {1, 500ms};
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&] { return s.coordinator->stats().healthyWorkers == 2; }
+    ));
+    const auto id = s.manual();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    const bool sourceA = *RoomClient::nodeOf(before.owner) ==
+                         "room-a";
+    auto& source = sourceA ? a : b;
+    source.holdNextHint = true;
+    auto prepared = std::make_shared<std::optional<
+        std::expected<RoomHandoff, arena::rpc::Status>>>();
+    ASSERT_TRUE(s.coordinator->startMigration(
+        id,
+        before.ownerEpoch,
+        1,
+        sourceA ? "room-b" : "room-a",
+        s.now() + 1s,
+        [prepared](auto result) { *prepared = std::move(result); }
+    ));
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return source.held && s.authority->snapshot()
+                                          ->directory->find(id)
+                                          ->ownerEpoch == 2;
+        }
+    ));
+    std::set<std::string> methods;
+    for (const auto* proxy : {&a, &b})
+        for (const auto& [method, requested] : proxy->reuseRequests)
+        {
+            EXPECT_TRUE(requested) << method;
+            methods.insert(method);
+        }
+    // Create/probe, Execute and Freeze use control, data and hint
+    // clients.
+    for (const auto* method :
+         {"health.ready",
+          "room.create",
+          "room.execute",
+          "room.freeze"})
+        EXPECT_TRUE(methods.contains(method)) << method;
+    EXPECT_GT(s.coordinator->stats().rpcPhysicalCalls, 0u);
+    EXPECT_LE(s.coordinator->stats().rpcIdleConnections, 3u);
+    s.coordinator->stop();
+    EXPECT_FALSE(s.coordinator->stats().stopped);
+    source.release();
+    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().stopped; }
+    ));
+    const auto ended = s.coordinator->stats();
+    EXPECT_EQ(ended.rpcPhysicalCalls, 0u);
+    EXPECT_EQ(ended.rpcPhysicalConnections, 0u);
+    EXPECT_EQ(ended.rpcIdleConnections, 0u);
+    EXPECT_EQ(ended.rpcPendingIdleHandlers, 0u);
 }

@@ -72,8 +72,12 @@ public:
         /// Timer, worker transport, owner posts and WAL callbacks all
         /// drained.
         bool stopped{false};
-        /// Actual accepted transport work retained by RoomClient.
+        /// Logically pending transport work across the three clients.
         std::size_t rpcInflight{0};
+        /// Sum of all three native clients; idle capacity is 3I,
+        /// independent of the configured node count.
+        std::size_t rpcPhysicalCalls{0}, rpcIdleConnections{0},
+            rpcPhysicalConnections{0}, rpcPendingIdleHandlers{0};
         /// Room jobs retained through candidate publication or
         /// definitive reject.
         std::size_t inflight{0};

@@ -8,8 +8,11 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
@@ -17,6 +20,7 @@
 
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
+#include "rpc/Server.h"
 
 namespace
 {
@@ -45,8 +49,7 @@ struct Stack
         const std::string pattern = "/tmp/arena-room-client-XXXXXX";
         std::copy(pattern.begin(), pattern.end(), name.begin());
         if (!::mkdtemp(name.data()))
-            throw std::runtime_error(
-                "temporary Room directory failed"
+            throw std::runtime_error("temporary Room directory failed"
             );
         directory = name.data();
         service::room::RoomWorker::Config c;
@@ -67,8 +70,7 @@ struct Stack
             json(1, true, false)
         );
         if (!snapshot)
-            throw std::runtime_error(
-                "Room discovery fixture rejected"
+            throw std::runtime_error("Room discovery fixture rejected"
             );
         config = std::make_shared<arena::runtime::ConfigStore>(
             *snapshot
@@ -78,8 +80,7 @@ struct Stack
             {"room-a",
              {boost::asio::ip::address_v4::loopback(), a->port()}},
             {"room-b",
-             {boost::asio::ip::address_v4::loopback(), b->port()}}
-        };
+             {boost::asio::ip::address_v4::loopback(), b->port()}}};
         cc.token = std::string(32, 'r');
         cc.runtime = config;
         client = std::make_unique<Client>(io.get_executor(), cc);
@@ -154,8 +155,7 @@ struct Stack
         return {
             std::chrono::steady_clock::now() + 1s,
             "room-client-test",
-            {"lobby"}
-        };
+            {"lobby"}};
     }
     template <class Reply, class Send>
     Client::Result<Reply> call(Send send)
@@ -175,8 +175,8 @@ struct Stack
             );
         return future.get();
     }
-    proto::CreateRequest
-    createRequest(const std::string& worker) const
+    proto::CreateRequest createRequest(const std::string& worker
+    ) const
     {
         proto::CreateRequest request;
         request.set_version(1);
@@ -207,8 +207,7 @@ struct Stack
              1},
             7,
             2,
-            true
-        };
+            true};
         service::room::RuntimeCommand command;
         command
             .kind = input
@@ -350,8 +349,7 @@ TEST(
     const auto aid = s.a->stats().workerId,
                bid = s.b->stats().workerId;
     const auto created = s.call<proto::CreateReply>(
-        [&](auto cb)
-        {
+        [&](auto cb) {
             return s.client
                 ->create(s.createRequest(aid), s.context(), cb);
         }
@@ -451,5 +449,243 @@ TEST(
     EXPECT_EQ(timed.error(), arena::rpc::DEADLINE_EXCEEDED);
     EXPECT_EQ(callbacks, 0);
     EXPECT_EQ(s.client->inflight(), 0);
+}
+struct ProbeNetwork
+{
+    using Server = arena::internal_rpc::Server;
+    boost::asio::io_context io;
+    std::array<std::unique_ptr<Server>, 2> servers;
+    std::unique_ptr<Client> client;
+    std::array<bool, 2> hold{};
+    std::vector<std::pair<arena::rpc::Response, Server::Completion>>
+        held;
+    std::array<std::vector<bool>, 2> requestedReuse;
+    explicit ProbeNetwork(
+        arena::internal_rpc::Client::Config cache = {}
+    )
+    {
+        for (unsigned index = 0; index != 2; ++index)
+        {
+            const std::string node = index ? "room-b" : "room-a";
+            Server::Config config;
+            config.service = "room";
+            config.callerTokens.emplace(
+                "lobby",
+                std::string(32, 'r')
+            );
+            config.allowConnectionReuse = true;
+            config.readTimeout = 1000ms;
+            Server::Handlers handlers;
+            handlers.emplace(
+                "health.ready",
+                [this, index, node](auto request, auto, auto complete)
+                    -> Server::Cancellation
+                {
+                    requestedReuse[index].push_back(
+                        request.keep_alive()
+                    );
+                    proto::HealthReply reply;
+                    reply.set_version(1);
+                    reply.set_node_id(node);
+                    reply.set_worker_id(
+                        node + ":" +
+                        std::string(32, index ? 'b' : 'a')
+                    );
+                    reply.set_ready(true);
+                    reply.mutable_stats();
+                    arena::rpc::Response result;
+                    const auto encoded = rw::serializeMessage(reply);
+                    if (!encoded)
+                        throw std::runtime_error(
+                            "health reply encoding failed"
+                        );
+                    result.set_payload(*encoded);
+                    if (hold[index])
+                        held.emplace_back(
+                            std::move(result),
+                            std::move(complete)
+                        );
+                    else
+                        complete(std::move(result));
+                    return {};
+                }
+            );
+            servers[index] = std::make_unique<Server>(
+                io.get_executor(),
+                std::move(config),
+                std::move(handlers)
+            );
+        }
+        auto value = configuration();
+        value.cache = cache;
+        client = std::make_unique<Client>(
+            io.get_executor(),
+            std::move(value)
+        );
+    }
+    Client::Config configuration() const
+    {
+        Client::Config value;
+        value.token = std::string(32, 'r');
+        value.maxInflight = 2;
+        for (unsigned index = 0; index != 2; ++index)
+            value.nodes.push_back(
+                {index ? "room-b" : "room-a",
+                 {boost::asio::ip::address_v4::loopback(),
+                  servers[index]->port()}}
+            );
+        return value;
+    }
+    template <class Predicate> bool pumpUntil(Predicate predicate)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        do
+        {
+            io.restart();
+            io.poll();
+            if (predicate())
+                return true;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return predicate();
+    }
+    static arena::internal_rpc::Context context()
+    {
+        return {
+            std::chrono::steady_clock::now() + 900ms,
+            "typed-cache",
+            {"lobby"}};
+    }
+    Client::Result<proto::HealthReply> probe(const std::string& node)
+    {
+        auto result = std::make_shared<
+            std::optional<Client::Result<proto::HealthReply>>>();
+        auto accepted = client->probe(
+            node,
+            context(),
+            [result](auto reply)
+            { result->emplace(std::move(reply)); }
+        );
+        if (!accepted)
+            return std::unexpected(accepted.error());
+        if (!pumpUntil([&] { return result->has_value(); }))
+            throw std::runtime_error(
+                "typed cached probe did not complete"
+            );
+        return std::move(**result);
+    }
+    void release()
+    {
+        auto pending = std::exchange(held, {});
+        for (auto& [reply, complete] : pending)
+            complete(std::move(reply));
+    }
+    ~ProbeNetwork()
+    {
+        client->stop();
+        release();
+        for (auto& server : servers)
+            server->stop();
+        EXPECT_TRUE(pumpUntil(
+            [&]
+            {
+                return client->stats().stopped &&
+                       servers[0]->stats().stopped &&
+                       servers[1]->stats().stopped;
+            }
+        ));
+    }
+};
+
+TEST(
+    RoomClientTest,
+    OptInCacheIsGlobalAcrossRoutesAndPhysicalStopDrainsIdleAndBusy
+)
+{
+    ProbeNetwork n({1, 500ms});
+    ASSERT_TRUE(n.probe("room-a"));
+    ASSERT_TRUE(n.probe("room-a"));
+    EXPECT_EQ(n.client->stats().opened, 1u);
+    EXPECT_EQ(n.client->stats().reused, 1u);
+    ASSERT_TRUE(n.probe("room-b"));
+    ASSERT_TRUE(n.pumpUntil(
+        [&] { return n.servers[0]->stats().physicalPeers == 0; }
+    ));
+    EXPECT_EQ(n.client->stats().idleConnections, 1u);
+    ASSERT_TRUE(n.probe("room-a"));
+    EXPECT_EQ(n.client->stats().opened, 3u);
+    EXPECT_EQ(n.client->stats().reused, 1u);
+    EXPECT_LE(n.client->stats().physicalConnections, 3u);
+    n.hold[1] = true;
+    auto result = std::make_shared<
+        std::optional<Client::Result<proto::HealthReply>>>();
+    ASSERT_TRUE(n.client->probe(
+        "room-b",
+        n.context(),
+        [result](auto reply) { result->emplace(std::move(reply)); }
+    ));
+    ASSERT_TRUE(n.pumpUntil([&] { return n.held.size() == 1; }));
+    EXPECT_EQ(n.client->stats().idleConnections, 1u);
+    EXPECT_EQ(n.client->stats().physicalCalls, 1u);
+    n.client->stop();
+    EXPECT_FALSE(n.client->stats().stopped);
+    n.release();
+    ASSERT_TRUE(n.pumpUntil([&] { return n.client->stats().stopped; })
+    );
+    ASSERT_TRUE(result->has_value());
+    ASSERT_FALSE(**result);
+    EXPECT_EQ(result->value().error(), arena::rpc::CANCELLED);
+    EXPECT_EQ(n.client->stats().physicalCalls, 0u);
+    EXPECT_EQ(n.client->stats().physicalConnections, 0u);
+    EXPECT_EQ(n.client->stats().pendingIdleHandlers, 0u);
+    EXPECT_EQ(n.client->stats().opened, 4u);
+}
+
+TEST(
+    RoomClientTest,
+    DefaultIsUnaryAndCacheBoundsUseDerivedProfileCapacity
+)
+{
+    ProbeNetwork n;
+    ASSERT_TRUE(n.probe("room-a"));
+    ASSERT_TRUE(n.probe("room-a"));
+    EXPECT_EQ(n.client->stats().opened, 2u);
+    EXPECT_EQ(n.client->stats().reused, 0u);
+    EXPECT_EQ(n.client->stats().idleConnections, 0u);
+    ASSERT_EQ(n.requestedReuse[0].size(), 2u);
+    EXPECT_FALSE(n.requestedReuse[0][0]);
+    EXPECT_FALSE(n.requestedReuse[0][1]);
+    for (const auto cache :
+         {arena::internal_rpc::Client::Config{3, 100ms},
+          {1, 0ms},
+          {1, 1001ms}})
+    {
+        auto config = n.configuration();
+        config.cache = cache;
+        EXPECT_THROW(
+            Client(n.io.get_executor(), std::move(config)),
+            std::invalid_argument
+        );
+    }
+    auto config = n.configuration();
+    config.maxInflight = 256;
+    config.cache = {3, 100ms};
+    for (const auto& node : config.nodes)
+    {
+        Client::WorkerProfile profile;
+        profile.nodeId = node.id;
+        profile.maxInflight = 1;
+        profile.computeThreads = 2;
+        config.workerProfiles.push_back(std::move(profile));
+    }
+    auto valid = config;
+    valid.cache.maxIdleConnections = 2;
+    Client derived(n.io.get_executor(), std::move(valid));
+    derived.stop();
+    ASSERT_TRUE(n.pumpUntil([&] { return derived.stats().stopped; }));
+    EXPECT_THROW(
+        Client(n.io.get_executor(), std::move(config)),
+        std::invalid_argument
+    );
 }
 } // namespace

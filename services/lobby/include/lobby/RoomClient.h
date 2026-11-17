@@ -24,7 +24,7 @@ namespace service::lobby
  * authority. Every admission captures one exact node from a coherent
  * discovery snapshot. An unavailable owner never falls back to
  * another worker. Accepted completions run once on the native client
- * strand; the executor pumps through stop/inflight.
+ * strand; the executor pumps until stats().stopped after stop.
  */
 class RoomClient final
 {
@@ -66,8 +66,8 @@ public:
         /// Immutable discovery source acquired for each admission,
         /// when configured.
         std::shared_ptr<arena::runtime::ConfigStore> runtime;
-        /// Bound on accepted transports, including queued completion
-        /// delivery.
+        /// Native admission cap; enabled caching also charges
+        /// physical callback tails against this limit.
         std::size_t maxInflight{256};
         /// Per-call child budget clipped to the inherited parent
         /// deadline.
@@ -75,6 +75,8 @@ public:
         /// Explicit actual Worker configuration, one entry per node.
         /// Empty retains legacy caller-selected limits.
         std::vector<WorkerProfile> workerProfiles;
+        /// Global per-client idle cache, not one cache per route.
+        arena::internal_rpc::Client::Config cache{};
     };
     template <class T>
     using Result = std::expected<T, arena::rpc::Status>;
@@ -100,63 +102,44 @@ public:
     std::vector<std::string> nodes() const;
     /** @brief Probes one exact node, including operator-unready
      * records. */
-    Admission probe(
-        std::string nodeId,
-        arena::internal_rpc::Context,
-        Completion<arena::room::HealthReply>
-    );
+    Admission
+    probe(std::string nodeId, arena::internal_rpc::Context, Completion<arena::room::HealthReply>);
     /** @brief Computes an initial image on the exact worker without
      * creating a private cache record. */
-    Admission create(
-        arena::room::CreateRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::CreateReply>
-    );
+    Admission
+        create(arena::room::CreateRequest, arena::internal_rpc::Context, Completion<arena::room::CreateReply>);
     /** @brief Validates and durably stages an inactive image with its
      * exact transfer identity. */
-    Admission stage(
-        arena::room::StageRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::StageReceipt>
-    );
+    Admission
+        stage(arena::room::StageRequest, arena::internal_rpc::Context, Completion<arena::room::StageReceipt>);
     /** @brief Installs the image already acknowledged by Lobby; it
      * cannot publish canonical state. */
-    Admission activate(
-        arena::room::ActivateRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::CacheReceipt>
-    );
+    Admission
+        activate(arena::room::ActivateRequest, arena::internal_rpc::Context, Completion<arena::room::CacheReceipt>);
     /** @brief Computes an isolated ordered-prefix proposal without
      * advancing canonical authority. */
-    Admission execute(
-        arena::room::ExecuteRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::ExecuteReply>
-    );
+    Admission
+        execute(arena::room::ExecuteRequest, arena::internal_rpc::Context, Completion<arena::room::ExecuteReply>);
     /** @brief Fences the exact cached owner epoch while preserving
      * newer staged transfers. */
-    Admission freeze(
-        arena::room::HintRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::CacheReceipt>
-    );
+    Admission
+        freeze(arena::room::HintRequest, arena::internal_rpc::Context, Completion<arena::room::CacheReceipt>);
     /** @brief Releases the exact cached image while retaining its
      * epoch fence. */
-    Admission retire(
-        arena::room::HintRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::CacheReceipt>
-    );
+    Admission
+        retire(arena::room::HintRequest, arena::internal_rpc::Context, Completion<arena::room::CacheReceipt>);
     /** @brief Fences admission and cancels transports without waiting
      * for delivery. */
     void stop();
-    /** @brief Counts real accepted transports until their completion
-     * dispatch ends. */
+    /** @brief Counts logically pending calls; stats includes physical
+     * callback tails and cached connection owners. */
     std::size_t inflight() const;
+    /** @brief Includes idle, closing and canceled callback owners. */
+    arena::internal_rpc::Client::Stats stats() const;
     /** @brief Checks canonical node:32-lowercase-hex process
      * identity. */
-    static std::optional<std::string>
-    nodeOf(std::string_view workerId);
+    static std::optional<std::string> nodeOf(std::string_view workerId
+    );
 
 private:
     /** @brief Resolves only the requested node and its required
@@ -175,21 +158,12 @@ private:
     /** @brief Encodes one request and verifies the complete typed
      * reply identity. */
     template <class Request, class Reply, class Verify>
-    Admission typed(
-        arena::rpc::Request,
-        Request,
-        arena::internal_rpc::Context,
-        Verify,
-        Completion<Reply>
-    );
+    Admission
+        typed(arena::rpc::Request, Request, arena::internal_rpc::Context, Verify, Completion<Reply>);
     /** @brief Shares exact cache-receipt validation for freeze and
      * retirement. */
-    Admission hint(
-        arena::rpc::Request,
-        arena::room::HintRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::room::CacheReceipt>
-    );
+    Admission
+        hint(arena::rpc::Request, arena::room::HintRequest, arena::internal_rpc::Context, Completion<arena::room::CacheReceipt>);
     /// Immutable routes and role policy; the credential is erased at
     /// destruction.
     Config m_config;

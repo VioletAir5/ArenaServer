@@ -851,6 +851,27 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             "lobby-room-coordinator",
             {"lobby"}};
     }
+    bool refreshRpc(Stats& target) const
+    {
+        const auto data = client.stats();
+        const auto control = controlClient.stats();
+        const auto hint = hintClient.stats();
+        target.rpcInflight = data.inflight + control.inflight +
+                             hint.inflight;
+        target.rpcPhysicalCalls = data.physicalCalls +
+                                  control.physicalCalls +
+                                  hint.physicalCalls;
+        target.rpcIdleConnections = data.idleConnections +
+                                    control.idleConnections +
+                                    hint.idleConnections;
+        target.rpcPhysicalConnections = data.physicalConnections +
+                                        control.physicalConnections +
+                                        hint.physicalConnections;
+        target.rpcPendingIdleHandlers = data.pendingIdleHandlers +
+                                        control.pendingIdleHandlers +
+                                        hint.pendingIdleHandlers;
+        return data.stopped && control.stopped && hint.stopped;
+    }
     void refresh()
     {
         auto snapshot = authority.snapshot();
@@ -862,9 +883,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 ++healthy;
         }
         std::lock_guard lock(mutex);
-        counts.rpcInflight = client.inflight() +
-                             controlClient.inflight() +
-                             hintClient.inflight();
+        const auto rpcStopped = refreshRpc(counts);
         counts.inflight = running.size() + transports;
         counts.walInflight = submissionCount;
         counts.dataBytes = dataCredits->used();
@@ -885,7 +904,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                          !transports && !counts.migrations &&
                          !wakePosted.load() && !dataCredits->used() &&
                          rpcDeliveries.empty() &&
-                         !workerRpcPending() && !rpcTails->used();
+                         !workerRpcPending() && !rpcTails->used() &&
+                         rpcStopped;
         // A wake can be admitted between the earlier arm() and this
         // seal. Install a poll before unlocking, even if its post
         // subsequently fails.
@@ -3563,9 +3583,7 @@ RoomCoordinator::Stats RoomCoordinator::stats() const
         state->dataCredits->peak()
     );
     stats.dataByteRejected = state->dataCredits->rejected();
-    stats.rpcInflight = state->client.inflight() +
-                        state->controlClient.inflight() +
-                        state->hintClient.inflight();
+    state->refreshRpc(stats);
     stats.stopping = state->stopping.load();
     if (state->countsVersion != state->runtimeVersion())
     {

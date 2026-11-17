@@ -1,9 +1,11 @@
 #include <array>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -57,8 +59,7 @@ context(std::string correlation = "remote-contract")
     return {
         Clock::now() + 900ms,
         std::move(correlation),
-        {"gateway"}
-    };
+        {"gateway"}};
 }
 arena::lobby::ExecuteRequest command(
     unsigned payload = wire::MSG_LOGIN_REQUEST, std::uint64_t id = 1
@@ -105,11 +106,14 @@ struct Network
     std::vector<arena::rpc::Request> metadata;
     std::vector<arena::internal_rpc::Context> parents;
     std::vector<std::vector<std::uint64_t>> batches;
+    std::vector<arena::internal_rpc::Context> heartbeatParents;
+    std::vector<std::pair<arena::rpc::Response, Server::Completion>>
+        heldHeartbeats;
     std::vector<arena::lobby::DetachRequest> detached;
     std::vector<std::uint64_t> revokeIds;
     arena::rpc::Status executeStatus{arena::rpc::OK},
         heartbeatStatus{arena::rpc::OK};
-    bool hold{false}, publicFailure{false};
+    bool hold{false}, publicFailure{false}, holdHeartbeat{false};
     wire::ErrorCode publicFailureCode{wire::ERR_UNAVAILABLE};
     unsigned fault{0}, cancelled{0}, healthCalls{0};
     bool authReady{true};
@@ -118,14 +122,18 @@ struct Network
         std::size_t maxInflight = 1,
         std::size_t maxConnections = 600,
         bool wrongRole = false,
-        std::shared_ptr<arena::runtime::ConfigStore> runtime = {}
+        std::shared_ptr<arena::runtime::ConfigStore> runtime = {},
+        bool reuse = false,
+        std::function<void(LobbyClient::Config&)> customize = {}
     )
     {
         Server::Config configured;
         configured.service = "lobby";
+        configured.allowConnectionReuse = reuse;
+        if (reuse)
+            configured.readTimeout = 1000ms;
         configured.callerTokens = {
-            {wrongRole ? "auth" : "gateway", std::string(32, 'g')}
-        };
+            {wrongRole ? "auth" : "gateway", std::string(32, 'g')}};
         Server::Handlers handlers;
         handlers.emplace(
             "lobby.execute",
@@ -189,8 +197,7 @@ struct Network
                 if (fault == 1)
                 {
                     message->mutable_room_leave_response();
-                    message->set_msg_id(
-                        wire::MSG_ROOM_LEAVE_RESPONSE
+                    message->set_msg_id(wire::MSG_ROOM_LEAVE_RESPONSE
                     );
                 }
                 if (fault == 2)
@@ -232,7 +239,7 @@ struct Network
         );
         handlers.emplace(
             "lobby.heartbeat",
-            [this](auto request, auto, auto complete)
+            [this](auto request, auto parent, auto complete)
                 -> Server::Cancellation
             {
                 arena::lobby::HeartbeatRequest input;
@@ -241,6 +248,7 @@ struct Network
                     input.connection_ids().begin(),
                     input.connection_ids().end()
                 );
+                heartbeatParents.push_back(parent);
                 auto result = response(heartbeatStatus);
                 if (heartbeatStatus == arena::rpc::OK)
                 {
@@ -250,7 +258,13 @@ struct Network
                         reply.add_revoked_connection_ids(id);
                     reply.SerializeToString(result.mutable_payload());
                 }
-                complete(std::move(result));
+                if (holdHeartbeat)
+                    heldHeartbeats.emplace_back(
+                        std::move(result),
+                        std::move(complete)
+                    );
+                else
+                    complete(std::move(result));
                 return {};
             }
         );
@@ -280,6 +294,8 @@ struct Network
         config.maxInflight = maxInflight;
         config.maxConnections = maxConnections;
         config.runtime = std::move(runtime);
+        if (customize)
+            customize(config);
         client = std::make_shared<LobbyClient>(
             io.get_executor(),
             std::move(config)
@@ -313,14 +329,20 @@ struct Network
             job.complete(std::move(result));
         }
     }
+    void releaseHeartbeats()
+    {
+        auto pending = std::exchange(heldHeartbeats, {});
+        for (auto& [reply, complete] : pending)
+            complete(std::move(reply));
+    }
     ~Network()
     {
         client->stop();
         release();
+        releaseHeartbeats();
         server->stop();
         EXPECT_TRUE(until(
-            [&]
-            {
+            [&] {
                 return client->stats().stopped &&
                        server->stats().stopped;
             }
@@ -376,12 +398,10 @@ protected:
             [&](const auto&, auto bytes)
             {
                 wire::Envelope reply;
-                EXPECT_TRUE(
-                    service::protocol::EnvelopeCodec::decode(
-                        std::as_bytes(std::span(bytes)),
-                        reply
-                    )
-                );
+                EXPECT_TRUE(service::protocol::EnvelopeCodec::decode(
+                    std::as_bytes(std::span(bytes)),
+                    reply
+                ));
                 result.push_back(std::move(reply));
                 return true;
             }
@@ -418,8 +438,7 @@ TEST_F(
 )
 {
     auto login = command();
-    login.mutable_message()->set_request_id(
-        0
+    login.mutable_message()->set_request_id(0
     ); // Dispatcher normalizes legacy identity.
     send(login.message());
     ASSERT_TRUE(
@@ -428,10 +447,8 @@ TEST_F(
     ASSERT_EQ(network->received.size(), 1U);
     EXPECT_NE(network->received[0].message().request_id(), 0U);
     EXPECT_EQ(
-        network->received[0]
-            .message()
-            .login_request()
-            .operation_key(),
+        network->received[0].message().login_request().operation_key(
+        ),
         std::string(32, 'a')
     );
     EXPECT_EQ(
@@ -606,8 +623,8 @@ TEST_F(
     ASSERT_FALSE(deadlines.empty());
     deadlines.back()();
     flush();
-    ASSERT_TRUE(network->until([&]
-                               { return network->cancelled != 0; }));
+    ASSERT_TRUE(network->until([&] { return network->cancelled != 0; }
+    ));
     network->release();
     ASSERT_TRUE(
         until([&] { return network->server->stats().active == 0; })
@@ -637,8 +654,8 @@ TEST(
             context(),
             [&](auto reply) { result = std::move(reply); }
         ));
-        ASSERT_TRUE(network.until([&]
-                                  { return result.has_value(); }));
+        ASSERT_TRUE(network.until([&] { return result.has_value(); })
+        );
         ASSERT_FALSE(*result);
         EXPECT_EQ(result->error(), status);
     }
@@ -654,8 +671,8 @@ TEST(
             context(),
             [&](auto reply) { result = std::move(reply); }
         ));
-        ASSERT_TRUE(network.until([&]
-                                  { return result.has_value(); }));
+        ASSERT_TRUE(network.until([&] { return result.has_value(); })
+        );
         ASSERT_FALSE(*result);
         EXPECT_EQ(result->error(), arena::rpc::INTERNAL);
     }
@@ -736,8 +753,8 @@ TEST(
         context(),
         [&](auto reply) { held = std::move(reply); }
     ));
-    ASSERT_TRUE(network.until([&]
-                              { return network.held.size() == 1; }));
+    ASSERT_TRUE(network.until([&] { return network.held.size() == 1; }
+    ));
     bool unexpected = false;
     const auto overloaded = network.client->execute(
         command(),
@@ -766,8 +783,8 @@ TEST(
             context(),
             [&](auto reply) { result = std::move(reply); }
         ));
-        ASSERT_TRUE(network.until([&]
-                                  { return result.has_value(); }));
+        ASSERT_TRUE(network.until([&] { return result.has_value(); })
+        );
         if (scenario < 2)
         {
             EXPECT_FALSE(*result);
@@ -840,8 +857,8 @@ TEST(
         );
         accepted->cancel();
         accepted->cancel();
-        ASSERT_TRUE(network.until([&]
-                                  { return result.has_value(); }));
+        ASSERT_TRUE(network.until([&] { return result.has_value(); })
+        );
         ASSERT_FALSE(*result);
         EXPECT_EQ(result->error(), arena::rpc::CANCELLED);
         network.client->stop();
@@ -1080,8 +1097,10 @@ TEST(
                                     input.correlation_id()
                                 );
                                 legacy.set_protocol_version(0);
-                                const auto payload =
-                                    legacy.SerializeAsString();
+                                const auto
+                                    payload = legacy
+                                                  .SerializeAsString(
+                                                  );
                                 auto frame = std::make_shared<
                                     std::string>(4, '\0');
                                 for (unsigned i = 0; i != 4; ++i)
@@ -1144,5 +1163,271 @@ TEST(
     io.restart();
     io.poll();
     acceptNext = {};
+}
+TEST(
+    RemoteLobbyClient,
+    TypedCachesNegotiateOnlyWhenEnabledAndStopDrainsIdleAndBusy
+)
+{
+    for (const bool enabled : {false, true})
+    {
+        Network n(
+            4,
+            600,
+            false,
+            {},
+            true,
+            [enabled](auto& config)
+            {
+                const arena::internal_rpc::Client::Config cache{
+                    enabled ? 1u : 0u,
+                    500ms};
+                config.businessCache = config.heartbeatCache =
+                    config.probeCache = cache;
+                config.heartbeatInterval = 20ms;
+            }
+        );
+        ASSERT_TRUE(n.until([&] { return n.healthCalls >= 2; }));
+        for (unsigned id = 1; id <= 2; ++id)
+        {
+            auto reply = std::make_shared<
+                std::optional<LobbyClient::ExecuteResult>>();
+            ASSERT_TRUE(n.client->execute(
+                command(wire::MSG_ROOM_STATUS_REQUEST, id),
+                context(),
+                [reply](auto value)
+                { reply->emplace(std::move(value)); }
+            ));
+            ASSERT_TRUE(n.until(
+                [&]
+                {
+                    return reply->has_value() &&
+                           n.client->stats()
+                                   .businessRpc.physicalCalls == 0;
+                }
+            ));
+            ASSERT_TRUE(**reply);
+            auto heartbeat = std::make_shared<
+                std::optional<LobbyClient::HeartbeatResult>>();
+            arena::lobby::HeartbeatRequest input;
+            input.add_connection_ids(id);
+            ASSERT_TRUE(n.client->heartbeat(
+                std::move(input),
+                context(),
+                [heartbeat](auto value)
+                { heartbeat->emplace(std::move(value)); }
+            ));
+            ASSERT_TRUE(n.until(
+                [&]
+                {
+                    return heartbeat->has_value() &&
+                           n.client->stats()
+                                   .heartbeatRpc.physicalCalls == 0;
+                }
+            ));
+            ASSERT_TRUE(**heartbeat);
+        }
+        const auto before = n.client->stats();
+        EXPECT_EQ(before.businessRpc.opened, enabled ? 1u : 2u);
+        EXPECT_EQ(before.businessRpc.reused, enabled ? 1u : 0u);
+        EXPECT_EQ(before.heartbeatRpc.opened, enabled ? 1u : 2u);
+        EXPECT_EQ(before.heartbeatRpc.reused, enabled ? 1u : 0u);
+        if (enabled)
+        {
+            EXPECT_EQ(before.probeRpc.opened, 1u);
+            EXPECT_GT(before.probeRpc.reused, 0u);
+        }
+        else
+            EXPECT_EQ(before.probeRpc.reused, 0u);
+        n.hold = true;
+        auto replies = std::make_shared<unsigned>(0);
+        ASSERT_TRUE(n.client->execute(
+            command(wire::MSG_ROOM_STATUS_REQUEST, 3),
+            context(),
+            [replies](auto) { ++*replies; }
+        ));
+        ASSERT_TRUE(n.until([&] { return n.held.size() == 1; }));
+        if (enabled)
+            EXPECT_EQ(
+                n.client->stats().heartbeatRpc.idleConnections,
+                1u
+            );
+        n.client->stop();
+        EXPECT_FALSE(n.client->stats().stopped);
+        n.release();
+        ASSERT_TRUE(n.until([&] { return n.client->stats().stopped; })
+        );
+        EXPECT_EQ(*replies, 1u);
+        const auto ended = n.client->stats();
+        for (const auto& rpc :
+             {ended.businessRpc, ended.heartbeatRpc, ended.probeRpc})
+        {
+            EXPECT_TRUE(rpc.stopped);
+            EXPECT_EQ(rpc.physicalCalls, 0u);
+            EXPECT_EQ(rpc.physicalConnections, 0u);
+            EXPECT_EQ(rpc.pendingIdleHandlers, 0u);
+        }
+        EXPECT_EQ(n.received.size(), 3u);
+    }
+}
+
+TEST(
+    RemoteLobbyClient,
+    RejectedHeartbeatAdmissionDoesNotSkipItsRoundRobinBatch
+)
+{
+    Network n(
+        2,
+        600,
+        false,
+        {},
+        false,
+        [](auto& config) { config.heartbeatInterval = 20ms; }
+    );
+    for (std::uint64_t id = 1; id <= 600; ++id)
+        ASSERT_TRUE(n.client->track(
+            {arena::domain::PlayerId{id}, id, id},
+            futureExpiry(),
+            [] {}
+        ));
+    n.holdHeartbeat = true;
+    arena::lobby::HeartbeatRequest manual;
+    manual.add_connection_ids(600);
+    ASSERT_TRUE(
+        n.client->heartbeat(std::move(manual), context(), [](auto) {})
+    );
+    ASSERT_TRUE(n.until([&] { return n.heldHeartbeats.size() == 1; })
+    );
+    ASSERT_TRUE(n.until([&] { return n.healthCalls >= 4; }));
+    ASSERT_EQ(n.batches.size(), 1u);
+    n.holdHeartbeat = false;
+    n.releaseHeartbeats();
+    ASSERT_TRUE(n.until([&] { return n.batches.size() >= 2; }));
+    ASSERT_EQ(n.batches[1].size(), 512u);
+    for (std::size_t index = 0; index != 512; ++index)
+        EXPECT_EQ(n.batches[1][index], index + 1);
+    EXPECT_TRUE(n.received.empty());
+}
+
+TEST(
+    RemoteLobbyClient,
+    HeartbeatPhysicalCapacityAndBudgetAreIndependentOfBusiness
+)
+{
+    Network n(
+        1,
+        600,
+        false,
+        {},
+        true,
+        [](auto& config)
+        {
+            config.heartbeatInterval = 1000ms;
+            config.heartbeatMaxInflight = 2;
+            config.heartbeatTimeout = 200ms;
+            config.heartbeatCache = {1, 500ms};
+        }
+    );
+    n.hold = n.holdHeartbeat = true;
+    auto business = std::make_shared<unsigned>(0);
+    ASSERT_TRUE(n.client->execute(
+        command(wire::MSG_ROOM_STATUS_REQUEST),
+        context(),
+        [business](auto) { ++*business; }
+    ));
+    auto callbacks = std::make_shared<unsigned>(0);
+    for (unsigned id = 1; id <= 2; ++id)
+    {
+        arena::lobby::HeartbeatRequest request;
+        request.add_connection_ids(id);
+        ASSERT_TRUE(n.client->heartbeat(
+            std::move(request),
+            context(),
+            [callbacks](auto result)
+            {
+                EXPECT_FALSE(result);
+                if (!result)
+                    EXPECT_EQ(
+                        result.error(),
+                        arena::rpc::DEADLINE_EXCEEDED
+                    );
+                ++*callbacks;
+            }
+        ));
+    }
+    arena::lobby::HeartbeatRequest extra;
+    extra.add_connection_ids(3);
+    const auto refused = n.client->heartbeat(
+        std::move(extra),
+        context(),
+        [](auto)
+        { ADD_FAILURE() << "rejected heartbeat queued a callback"; }
+    );
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error(), arena::rpc::OVERLOADED);
+    ASSERT_TRUE(n.until([&] { return n.heldHeartbeats.size() == 2; })
+    );
+    EXPECT_EQ(n.client->stats().heartbeatRpc.physicalCalls, 2u);
+    ASSERT_EQ(n.heartbeatParents.size(), 2u);
+    const auto observed = Clock::now();
+    for (const auto& parent : n.heartbeatParents)
+        EXPECT_LE(parent.deadline, observed + 201ms);
+    ASSERT_TRUE(n.until([&] { return *callbacks == 2; }));
+    EXPECT_EQ(*business, 0u);
+    EXPECT_EQ(n.client->stats().businessInflight, 1u);
+    n.releaseHeartbeats();
+    n.release();
+    ASSERT_TRUE(n.until([&] { return *business == 1; }));
+    EXPECT_EQ(n.batches.size(), 2u);
+    EXPECT_EQ(n.received.size(), 1u);
+}
+
+TEST(
+    RemoteLobbyClient,
+    NewCacheAndHeartbeatBoundsRejectBeforeRpcAdmission
+)
+{
+    Network n;
+    LobbyClient::Config base;
+    base.endpoint.port(n.server->port());
+    base.serviceToken = std::string(32, 'g');
+    base.gatewayInstance = std::string(32, 'a');
+    base.maxInflight = 2;
+    const std::vector<std::function<void(LobbyClient::Config&)>>
+        invalid{
+            [](auto& c) {
+                c.businessCache = {3, 100ms};
+            },
+            [](auto& c) {
+                c.heartbeatCache = {2, 100ms};
+            },
+            [](auto& c) {
+                c.probeCache = {2, 100ms};
+            },
+            [](auto& c) {
+                c.businessCache = {1, 0ms};
+            },
+            [](auto& c) {
+                c.probeCache = {1, 1001ms};
+            },
+            [](auto& c) { c.heartbeatMaxInflight = 0; },
+            [](auto& c) { c.heartbeatMaxInflight = 65; },
+            [](auto& c) { c.heartbeatInterval = 0ms; },
+            [](auto& c) { c.heartbeatInterval = 1001ms; },
+            [](auto& c) { c.heartbeatTimeout = 0ms; },
+            [](auto& c) { c.heartbeatTimeout = 1001ms; }};
+    for (const auto& mutate : invalid)
+    {
+        auto config = base;
+        mutate(config);
+        EXPECT_THROW(
+            LobbyClient(n.io.get_executor(), std::move(config)),
+            std::invalid_argument
+        );
+    }
+    EXPECT_EQ(base.heartbeatInterval, 250ms);
+    EXPECT_EQ(base.heartbeatTimeout, 1000ms);
+    EXPECT_EQ(base.heartbeatMaxInflight, 1u);
+    EXPECT_EQ(base.businessCache.maxIdleConnections, 0u);
 }
 } // namespace
