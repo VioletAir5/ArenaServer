@@ -330,6 +330,8 @@ class RunSpec:
     operations_port: int
 
     def __post_init__(self):
+        require(self.fixture.storage_workers >= 2,
+                "public setup requires a reserved Storage worker")
         f, p = self.fixture, self.producer
         require(f.repository == ROOT and f.max_run_seconds == 300 and
                 p.repository == f.repository and p.root == f.root
@@ -542,11 +544,12 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         fixture.start()
         require(set(fixture.roles) == {"storage", "auth", "room-a", "room-b", "lobby", "gateway"},
                 "fixture does not own exactly six service roles")
-        # Password work keeps the configured Auth bound. The normal profile
-        # has Gateway1000/Room128/Control128 slots for 32 Ready/status workers.
-        # Two join slots leave two Storage workers for health and ID work;
-        # the independent outbox borrower may still use the finite pool queue.
-        setup_workers = min(32, int(spec.fixture.capacity_environment.get("ARENA_AUTH_WORKERS", "4")))
+        # Each password login performs sequential account/player SQL work.
+        # Keep one physical Storage worker free for its own SQL health probe;
+        # the ready initial ID block is not consumed until matching begins.
+        # The normal profile keeps Playing32/Join2; this fixture has no outbox.
+        setup_workers = min(32, spec.fixture.storage_workers - 1,
+                            int(spec.fixture.capacity_environment.get("ARENA_AUTH_WORKERS", "4")))
         cohort = cohort_factory(fixture.seed, spec.fixture.ports["gateway"],
                                 workers=setup_workers, playing_workers=32, match_join_slots=2,
                                 deadline_monotonic=deadline / SECOND)

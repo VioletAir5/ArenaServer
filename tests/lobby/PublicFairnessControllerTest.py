@@ -312,6 +312,8 @@ class Harness:
         self.unknown = self.monitor_bad = self.monitor_invalid = self.late = self.retime = self.warm_poll = False
         self.fixture = self.cohort = self.producer = None
         self.arm_count = self.go_count = self.read_count = 0
+        self.expected_login_workers = 3
+        self.cohort_arguments = None
 
     def sleep(self, seconds):
         self.clock += max(1, int(seconds*S))
@@ -342,8 +344,9 @@ class Harness:
 
     def cohort_factory(self, seed, port, *, workers, playing_workers, match_join_slots,
                        deadline_monotonic):
-        self.test.assertEqual(workers, 4)
+        self.test.assertEqual(workers, self.expected_login_workers)
         self.test.assertEqual((playing_workers, match_join_slots), (32, 2))
+        self.cohort_arguments = (workers, playing_workers, match_join_slots, deadline_monotonic)
         self.test.assertEqual(deadline_monotonic, 302)
         h = self
         class Cohort:
@@ -473,6 +476,40 @@ class OwnershipTest(GuardedCase):
         private = self.spec.fixture.root/"public-fairness-result.json"
         self.assertEqual(private.stat().st_mode&0o7777,0o600)
         self.assertNotIn(b"private-unit-credential",private.read_bytes())
+
+    def test_default_storage_four_reserves_health_without_changing_windows(self):
+        h = Harness(self)
+        self.assertEqual(self.spec.fixture.storage_workers, 4)
+        result = h.run()
+        self.assertEqual(h.cohort_arguments, (3, 32, 2, 302))
+        self.assertTrue(result["original_load_gates"])
+        self.assertEqual((h.arm_count, h.go_count), (1, 1))
+
+    def test_explicit_storage_five_preserves_four_auth_login_slots(self):
+        self.spec = controller.RunSpec(replace(self.spec.fixture, storage_workers=5),
+                                       self.spec.producer, 31003)
+        h = Harness(self)
+        h.expected_login_workers = 4
+        result = h.run()
+        self.assertEqual(h.cohort_arguments, (4, 32, 2, 302))
+        self.assertTrue(result["original_load_gates"])
+        self.assertEqual((h.arm_count, h.go_count), (1, 1))
+
+    def test_auth_capacity_still_limits_logins_with_a_larger_storage_pool(self):
+        environment = dict(self.spec.fixture.capacity_environment, ARENA_AUTH_WORKERS="2")
+        self.spec = controller.RunSpec(replace(self.spec.fixture, storage_workers=5,
+                                              capacity_environment=environment),
+                                       self.spec.producer, 31003)
+        h = Harness(self)
+        h.expected_login_workers = 2
+        h.run()
+        self.assertEqual(h.cohort_arguments, (2, 32, 2, 302))
+
+    def test_single_storage_worker_profile_rejects_before_any_fixture_io(self):
+        single = replace(self.spec.fixture, storage_workers=1)
+        with self.assertRaisesRegex(controller.ControllerError, "reserved Storage worker"):
+            controller.RunSpec(single, self.spec.producer, 31003)
+        self.assertFalse(single.root.exists())
 
     def test_actual_armed_status_can_enable_go_without_cohort_complete(self):
         h = Harness(self)

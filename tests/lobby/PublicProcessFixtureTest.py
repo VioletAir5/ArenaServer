@@ -137,6 +137,26 @@ class PublicProcessFixtureTest(unittest.TestCase):
             c.ports["gateway"] = 1
         self.assertEqual(len(c.ports), 13)
 
+    def test_storage_worker_bound_is_typed_finite_and_default_compatible(self):
+        self.assertEqual(config(self.root).storage_workers, 4)
+        for value in (False, True, 0, 17, -1, "5", 5.0, None):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    fixture.FixtureError, "Storage worker bound"):
+                config(self.root, storage_workers=value)
+        self.assertFalse((self.root / "run").exists())
+
+    def test_storage_worker_capacity_is_explicit_in_launcher_and_manifest(self):
+        for workers in (1, 4, 5, 16):
+            with self.subTest(workers=workers):
+                instance = self.make(config=config(self.root, storage_workers=workers))
+                command = instance.launcher_command()
+                self.assertEqual(command.count("--storage-workers"), 1)
+                self.assertEqual(command[command.index("--storage-workers") + 1], str(workers))
+                self.assertEqual(instance.manifest["storage_workers"], workers)
+                self.assertNotIn("--publish", command)
+                instance._popen.assert_not_called()
+                self.assertFalse(instance.root_owned)
+
     def test_seed_has_2002_unique_parameterized_account_player_pairs(self):
         connection = FakeConnection()
         credentials = fixture.seed_players(connection, "f" * 32, "private-fixture-password")
@@ -188,6 +208,7 @@ class PublicProcessFixtureTest(unittest.TestCase):
         command = instance.launcher_command()
         self.assertEqual(command[1], str(instance.config.repository / "tools/runtime/RunServices.py"))
         self.assertEqual(command[command.index("--restart-attempts") + 1], "0")
+        self.assertEqual(command[command.index("--storage-workers") + 1], "4")
         self.assertEqual([command[i + 1] for i, value in enumerate(command) if value == "--room-node"],
                          ["room-a:20002", "room-b:20003"])
         for role in ("storage", "auth", "lobby", "gateway"):
