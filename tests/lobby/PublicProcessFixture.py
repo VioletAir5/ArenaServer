@@ -272,7 +272,12 @@ class PublicProcessFixture:
         record.update(identity.__dict__, identity_status="verified")
         if role in ("launcher", "postgres"):
             details = self._details(identity.pid)
-            self._require_process_details(details, tuple(map(str, command)))
+            # PostgreSQL may enter its private data directory before Popen
+            # returns; every other child must stay in the source checkout.
+            cwd = self.config.repository
+            if role == "postgres" and Path(details["cwd"]).resolve() == (self.config.root / "data").resolve():
+                cwd = self.config.root / "data"
+            self._require_process_details(details, tuple(map(str, command)), cwd=cwd)
             owned["details"] = details
             self.manifest.setdefault("owner_runtime", {})[role] = dict(
                 executable=details["executable"], command=list(details["command"]), cwd=details["cwd"])
@@ -309,10 +314,11 @@ class PublicProcessFixture:
                        dbname=database, user="arena_test", connect_timeout=1,
                        autocommit=True, application_name="arena-day35-fixture")
 
-    def _require_process_details(self, actual, command):
+    def _require_process_details(self, actual, command, *, cwd=None):
+        expected_cwd = self.config.repository if cwd is None else cwd
         require(actual["command"] == tuple(command) and
                 Path(actual["executable"]).resolve() == Path(command[0]).resolve() and
-                Path(actual["cwd"]).resolve() == self.config.repository.resolve(),
+                Path(actual["cwd"]).resolve() == expected_cwd.resolve(),
                 "process differs from bound executable/argv/source directory")
 
     def _record_binding(self, path, expected=None, maximum=512 * 1024 * 1024):
@@ -339,13 +345,13 @@ class PublicProcessFixture:
             self.attestation_failed = True
             raise FixtureError("fixture file attestation changed") from None
 
-    def _attest_live(self, identity, command):
+    def _attest_live(self, identity, command, *, cwd=None):
         try:
             current = self._inspect(identity.pid)
             require((current.pid, current.birth, current.parent, current.group, current.session) ==
                     (identity.pid, identity.birth, identity.parent, identity.group, identity.session)
                     and current.state != "Z", "process birth/session changed or exited")
-            self._require_process_details(self._details(identity.pid), command)
+            self._require_process_details(self._details(identity.pid), command, cwd=cwd)
         except Exception:
             self.attestation_failed = True
             raise FixtureError("fixture live process attestation changed") from None
@@ -424,6 +430,9 @@ class PublicProcessFixture:
             except Exception:
                 return False
         self._until(database_ready, 15, "private PostgreSQL readiness")
+        self._attest_live(self.postgres["identity"], self.postgres["details"]["command"],
+                          cwd=c.root / "data")
+        self.manifest["postgres_ready_cwd"] = str(c.root / "data")
         with self._connection("postgres") as connection:
             connection.execute("CREATE DATABASE arena_day35_fixture")
         self._tool("migration", (c.python, c.repository / "services/storage/migrate.py", "up"),
@@ -640,7 +649,8 @@ class PublicProcessFixture:
             command = next(child.command for child in self.launcher_plan.specs if child.role == role)
             self._attest_live(expected, command)
         for owned in (self.launcher, self.postgres):
-            self._attest_live(owned["identity"], owned["details"]["command"])
+            cwd = self.config.root / "data" if owned is self.postgres else self.config.repository
+            self._attest_live(owned["identity"], owned["details"]["command"], cwd=cwd)
         self.manifest["last_live_attestation_monotonic"] = self._now()
         return dict(nonce=self.nonce, roles={role: value.__dict__.copy() for role, value in self.roles.items()},
                     postgres=self.postgres["identity"].__dict__.copy(),

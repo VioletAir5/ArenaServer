@@ -108,6 +108,7 @@ class PublicProcessFixtureTest(unittest.TestCase):
                  900: "launcher", 800: "postgres"}
         details = {pid: dict(executable="/usr/bin/python3", command=("/usr/bin/python3", role),
                             cwd=str(instance.config.repository)) for pid, role in names.items()}
+        details[800]["cwd"] = str(instance.config.root / "data")
         instance.roles = {role: identities[1000 + index] for index, role in enumerate(roles)}
         instance.launcher_plan = types.SimpleNamespace(specs=tuple(types.SimpleNamespace(
             role=role, command=("/usr/bin/python3", role)) for role in roles))
@@ -365,7 +366,9 @@ class PublicProcessFixtureTest(unittest.TestCase):
         instance = self.make(popen=popen, connect=connect,
             inspect=lambda pid: fixture.ProcessIdentity(pid, pid * 2, os.getpid(), pid, pid, "S"),
             details=lambda pid: dict(executable=processes[pid - 500][0][0],
-                command=processes[pid - 500][0], cwd=str(processes[pid - 500][1]["cwd"])))
+                command=processes[pid - 500][0], cwd=str(self.root / "run/data"
+                    if Path(processes[pid - 500][0][0]).name == "postgres"
+                    else processes[pid - 500][1]["cwd"])))
         instance._bind = Mock()
         instance._validate_launcher = Mock()
         seed = instance.prepare()
@@ -632,6 +635,57 @@ class PublicProcessFixtureTest(unittest.TestCase):
             instance._validate_launcher()
         instance._popen.assert_not_called()
 
+
+    def test_pg_spawn_accepts_only_checkout_or_owned_data_directory(self):
+        for index, location in enumerate(("repository", "data", "foreign")):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as temporary:
+                c = config(Path(temporary))
+                cwd = c.repository if location == "repository" else c.root / location
+                process = FakeProcess(500)
+                identity = fixture.ProcessIdentity(500, 123, os.getpid(), 500, 500, "S")
+                command = (str(c.pg_bin / "postgres"), "-D", str(c.root / "data"))
+                instance = self.make(config=c, popen=Mock(return_value=process),
+                    inspect=Mock(return_value=identity), details=Mock(return_value=dict(
+                        executable=command[0], command=command, cwd=str(cwd))))
+                self.directories(instance)
+                if location == "foreign":
+                    with self.assertRaises(fixture.FixtureError):
+                        instance._spawn("postgres", command, {})
+                else:
+                    owned = instance._spawn("postgres", command, {})
+                    self.assertEqual(owned["details"]["cwd"], str(cwd))
+                self.assertEqual(len(instance.owned), 1)
+
+    def test_live_pg_must_have_entered_private_data_directory(self):
+        instance, identities, details = self.running()
+        self.assertEqual(instance.snapshot()["postgres"]["birth"], identities[800].birth)
+        details[800]["cwd"] = str(instance.config.repository)
+        with self.assertRaises(fixture.FixtureError):
+            instance.snapshot()
+        self.assertTrue(instance.attestation_failed)
+
+    def test_data_directory_does_not_relax_service_or_launcher_identity(self):
+        instance, identities, details = self.running()
+        for pid in (900, 1000):
+            original = details[pid]["cwd"]
+            details[pid]["cwd"] = str(instance.config.root / "data")
+            with self.assertRaises(fixture.FixtureError):
+                instance.snapshot()
+            details[pid]["cwd"] = original
+
+    def test_pg_data_directory_keeps_exact_executable_argv_and_birth_checks(self):
+        instance, identities, details = self.running()
+        original = dict(details[800])
+        for field, value in (("command", ("/foreign/postgres",)),
+                             ("executable", "/foreign/postgres"),
+                             ("cwd", str(instance.config.root / "foreign"))):
+            details[800] = dict(original, **{field: value})
+            with self.assertRaises(fixture.FixtureError):
+                instance.snapshot()
+        details[800] = original
+        identities[800] = fixture.ProcessIdentity(800, 102, os.getpid(), 800, 800, "S")
+        with self.assertRaises(fixture.FixtureError):
+            instance.snapshot()
 
 if __name__ == "__main__":
     unittest.main()
