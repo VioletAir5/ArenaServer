@@ -42,7 +42,9 @@ enum class Mode
     UnknownStatus,
     RemoteError,
     AckThenClose,
-    AckExtra
+    AckExtra,
+    ReusableEcho,
+    ReusableThenLoseSecond
 };
 
 struct Peer : std::enable_shared_from_this<Peer>
@@ -107,7 +109,10 @@ struct Peer : std::enable_shared_from_this<Peer>
         {
             if (mode == Mode::Silent)
                 return;
-            if (mode == Mode::CloseAfterRead)
+            const auto peer = owner.lock();
+            if (mode == Mode::CloseAfterRead ||
+                (mode == Mode::ReusableThenLoseSecond && peer &&
+                 peer->requests.size() == 2))
             {
                 boost::system::error_code ignored;
                 socket.close(ignored);
@@ -118,7 +123,10 @@ struct Peer : std::enable_shared_from_this<Peer>
             response.set_correlation_id(request.correlation_id());
             response.set_payload(request.payload());
             response.set_keep_alive(
-                mode == Mode::AckThenClose || mode == Mode::AckExtra
+                mode == Mode::AckThenClose ||
+                mode == Mode::AckExtra ||
+                mode == Mode::ReusableEcho ||
+                mode == Mode::ReusableThenLoseSecond
             );
             if (mode == Mode::WrongId)
                 response.set_request_id(request.request_id() + 1);
@@ -159,9 +167,13 @@ struct Peer : std::enable_shared_from_this<Peer>
                     socket,
                     boost::asio::buffer(output),
                     [self = shared_from_this(),
-                     mode](auto, std::size_t)
+                     mode](auto error, std::size_t)
                     {
-                        if (mode != Mode::ShortHeader)
+                        if (!error &&
+                            (mode == Mode::ReusableEcho ||
+                             mode == Mode::ReusableThenLoseSecond))
+                            self->read();
+                        else if (mode != Mode::ShortHeader)
                         {
                             boost::system::error_code ignored;
                             self->socket.close(ignored);
@@ -1070,6 +1082,154 @@ TEST_F(
     EXPECT_EQ(client->stats().physicalCalls, 0);
     EXPECT_EQ(client->stats().physicalConnections, 0);
     EXPECT_EQ(client->stats().pendingIdleHandlers, 0);
+}
+
+TEST_F(
+    RpcClientTest,
+    QueuedCallPastIdleExpiryOpensFreshWithoutPoisoningTheNewOperation
+)
+{
+    open(Mode::ReusableEcho, 2, Client::Config{1, 10ms});
+    int callbacks = 0;
+    ASSERT_TRUE(client->call(
+        request("first"),
+        Options{1s, {}},
+        [&](auto response)
+        {
+            EXPECT_EQ(response.status(), arena::rpc::OK);
+            ++callbacks;
+            ASSERT_EQ(client->stats().idleConnections, 1u);
+            // This callback owns the Client strand. Queue the next
+            // start BEFORE expiry, then keep the owner occupied until
+            // after expiry. Neither canceled-handler scheduling nor
+            // observing a transient physical tail is an oracle.
+            const auto cached = Clock::now();
+            ASSERT_TRUE(client->call(
+                request("second"),
+                Options{1s, {}},
+                [&](auto next)
+                {
+                    EXPECT_EQ(next.status(), arena::rpc::OK);
+                    EXPECT_EQ(next.payload(), "second");
+                    ++callbacks;
+                }
+            ));
+            std::this_thread::sleep_until(cached + 30ms);
+        }
+    ));
+    ASSERT_TRUE(until([&] { return callbacks == 2; }));
+    ASSERT_EQ(peer->requests.size(), 2u);
+    EXPECT_EQ(peer->requests[0].payload(), "first");
+    EXPECT_EQ(peer->requests[1].payload(), "second");
+    EXPECT_NE(
+        peer->requests[0].request_id(),
+        peer->requests[1].request_id()
+    );
+    // Old code either fails the second callback on queued expiry or
+    // writes on the expired lease. Both violate this real-wire
+    // oracle.
+    EXPECT_EQ(client->stats().opened, 2u);
+    EXPECT_EQ(client->stats().reused, 0u);
+    EXPECT_LE(client->stats().physicalConnections, 3u); // N + I.
+    client->stop();
+    ASSERT_TRUE(until([&] { return client->stats().stopped; }));
+    EXPECT_EQ(client->stats().physicalCalls, 0u);
+    EXPECT_EQ(client->stats().physicalConnections, 0u);
+    EXPECT_EQ(client->stats().pendingIdleHandlers, 0u);
+    EXPECT_EQ(callbacks, 2);
+}
+
+TEST_F(
+    RpcClientTest,
+    ExpiredParentWhileQueuedNeverOpensAnIdleReplacementOrRefreshesDeadline
+)
+{
+    open(Mode::ReusableEcho, 2, Client::Config{1, 10ms});
+    int callbacks = 0;
+    Clock::time_point parent, completed;
+    ASSERT_TRUE(client->call(
+        request("first"),
+        Options{1s, {}},
+        [&](auto response)
+        {
+            EXPECT_EQ(response.status(), arena::rpc::OK);
+            ++callbacks;
+            const auto cached = Clock::now();
+            parent = cached + 20ms;
+            Options options{
+                1s,
+                Context{parent, "queued-original-parent"}};
+            ASSERT_TRUE(client->call(
+                request("must-not-be-written"),
+                options,
+                [&](auto next)
+                {
+                    completed = Clock::now();
+                    EXPECT_EQ(
+                        next.status(),
+                        arena::rpc::DEADLINE_EXCEEDED
+                    );
+                    EXPECT_FALSE(next.retryable());
+                    ++callbacks;
+                }
+            ));
+            std::this_thread::sleep_until(cached + 40ms);
+        }
+    ));
+    ASSERT_TRUE(until([&] { return callbacks == 2; }));
+    EXPECT_GE(completed, parent);
+    ASSERT_EQ(peer->requests.size(), 1u);
+    EXPECT_EQ(client->stats().opened, 1u);
+    EXPECT_EQ(client->stats().reused, 0u);
+    client->stop();
+    ASSERT_TRUE(until([&] { return client->stats().stopped; }));
+    EXPECT_EQ(client->stats().physicalConnections, 0u);
+    EXPECT_EQ(client->stats().pendingIdleHandlers, 0u);
+    EXPECT_EQ(callbacks, 2);
+}
+
+TEST_F(
+    RpcClientTest,
+    ReusedRequestLostAfterWriteIsUnknownAndNeverReplayedOnAnotherSocket
+)
+{
+    open(Mode::ReusableThenLoseSecond, 2, Client::Config{1, 1000ms});
+    int callbacks = 0;
+    ASSERT_TRUE(client->call(
+        request("first"),
+        Options{1s, {}},
+        [&](auto response)
+        {
+            EXPECT_EQ(response.status(), arena::rpc::OK);
+            ++callbacks;
+            ASSERT_TRUE(client->call(
+                request("non-idempotent-second"),
+                Options{1s, {}},
+                [&](auto next)
+                {
+                    EXPECT_EQ(
+                        next.status(),
+                        arena::rpc::OUTCOME_UNKNOWN
+                    );
+                    EXPECT_FALSE(next.retryable());
+                    ++callbacks;
+                }
+            ));
+        }
+    ));
+    ASSERT_TRUE(until([&] { return callbacks == 2; }));
+    ASSERT_EQ(peer->requests.size(), 2u);
+    EXPECT_EQ(peer->requests[1].payload(), "non-idempotent-second");
+    EXPECT_EQ(client->stats().opened, 1u);
+    EXPECT_EQ(client->stats().reused, 1u);
+    pump(2ms);
+    EXPECT_EQ(peer->requests.size(), 2u);
+    client->stop();
+    ASSERT_TRUE(until([&] { return client->stats().stopped; }));
+    EXPECT_EQ(client->stats().physicalCalls, 0u);
+    EXPECT_EQ(client->stats().physicalConnections, 0u);
+    EXPECT_EQ(client->stats().pendingIdleHandlers, 0u);
+    EXPECT_EQ(callbacks, 2);
 }
 
 } // namespace

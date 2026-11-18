@@ -239,6 +239,7 @@ struct ClientConnection
     /// At most one operation waits for this socket's own canceled
     /// idle callbacks.
     std::weak_ptr<Operation> waiting;
+    Clock::time_point idleExpiresAt{};
     std::size_t idlePending{0};
     bool idle{false}, closed{false};
 };
@@ -358,20 +359,28 @@ struct Operation : std::enable_shared_from_this<Operation>
                 const auto owner = state.lock();
                 if (!owner)
                     return finish(arena::rpc::CANCELLED);
-                for (auto it = owner->idle.rbegin();
-                     it != owner->idle.rend();
-                     ++it)
-                    if ((*it)->matches(
+                for (auto index = owner->idle.size(); index; --index)
+                {
+                    const auto pooled = owner->idle[index - 1];
+                    // Selection on this strand grants the lease.
+                    // A queued idle timer cannot decide eligibility.
+                    if (Clock::now() >= pooled->idleExpiresAt)
+                    {
+                        pooled->close();
+                        continue;
+                    }
+                    if (pooled->matches(
                             endpoint,
                             version,
                             caller,
                             target
                         ))
                     {
-                        connection = *it;
+                        connection = pooled;
                         connection->checkout(shared_from_this());
                         return;
                     }
+                }
                 if (owner->config.maxIdleConnections &&
                     counters->connections.load() >=
                         owner->maximum +
@@ -642,13 +651,20 @@ void ClientConnection::cache()
     state->idle.push_back(shared_from_this());
     idle = true;
     ++counters->idle;
-    timer.expires_after(state->config.idleTimeout);
+    idleExpiresAt = Clock::now() + state->config.idleTimeout;
+    timer.expires_at(idleExpiresAt);
     ++idlePending;
     ++counters->idleHandlers;
     try
     {
-        timer.async_wait([self = shared_from_this()](auto error)
-                         { self->retired(!error); });
+        timer.async_wait(
+            [self = shared_from_this()](auto error)
+            {
+                // TTL bounds idle eligibility, not a new call's
+                // deadline after its lease has already been granted.
+                self->retired(!error && self->idle);
+            }
+        );
     }
     catch (...)
     {
