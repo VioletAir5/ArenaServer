@@ -73,7 +73,7 @@ class PublicPeer(Bot):
                     part = self.socket.recv(size - len(data))
                     require(part, "public setup connection closed")
                     data.extend(part)
-                return data
+                return bytes(data)
 
             remaining()
             self.socket.sendall(outgoing)

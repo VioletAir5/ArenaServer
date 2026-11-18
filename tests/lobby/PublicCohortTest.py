@@ -150,6 +150,21 @@ class PublicCohortTests(unittest.TestCase):
         self.denied_process.stop()
         self.denied_socket.stop()
 
+    def test_actual_peer_fragmented_login_keeps_immutable_token_and_proto3_defaults(self):
+        transport = FakeSocket()
+        grant = (unsigned_field(1, 1) + text(2, b"signed-fixture-token") +
+                 unsigned_field(4, 1) + unsigned_field(5, 20001) + unsigned_field(6, 30001))
+        transport.incoming.extend(packet(envelope(11, 1, 11, grant), 2))
+        def factory(port, register):
+            return PublicPeer(port, register, connect=lambda *_args, **_kwargs: transport)
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        signed = cohort._login(0)
+        self.assertEqual((signed.player, signed.epoch, signed.session), (1, 20001, 30001))
+        self.assertIs(type(signed.token), bytes)
+        self.assertEqual(signed.token, b"signed-fixture-token")
+        cohort.close()
+        self.assertEqual(transport.closes, 1)
+
     def test_original_fixture_deadline_is_absolute_and_checked_before_new_io(self):
         clock = [100.0]
         factory = Factory()
