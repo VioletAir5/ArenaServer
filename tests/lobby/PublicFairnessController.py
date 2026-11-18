@@ -542,10 +542,14 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         fixture.start()
         require(set(fixture.roles) == {"storage", "auth", "room-a", "room-b", "lobby", "gateway"},
                 "fixture does not own exactly six service roles")
-        # Bootstrap uses the configured Auth CPU slots; load concurrency stays 2002.
+        # Password work keeps the configured Auth bound. The normal profile
+        # has Gateway1000/Room128/Control128 slots for 32 Ready/status workers.
+        # Two join slots leave two Storage workers for health and ID work;
+        # the independent outbox borrower may still use the finite pool queue.
         setup_workers = min(32, int(spec.fixture.capacity_environment.get("ARENA_AUTH_WORKERS", "4")))
         cohort = cohort_factory(fixture.seed, spec.fixture.ports["gateway"],
-                                workers=setup_workers, deadline_monotonic=deadline / SECOND)
+                                workers=setup_workers, playing_workers=32, match_join_slots=2,
+                                deadline_monotonic=deadline / SECOND)
         phase("public-cohort")
         rooms = tuple(cohort.start())
         require(len(rooms) == 1001 and len(cohort.players) == 2002,
