@@ -150,6 +150,38 @@ class PublicCohortTests(unittest.TestCase):
         self.denied_process.stop()
         self.denied_socket.stop()
 
+    def test_original_fixture_deadline_is_absolute_and_checked_before_new_io(self):
+        clock = [100.0]
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory,
+                              monotonic=lambda: clock[0], deadline_monotonic=101.0)
+        cohort._check()
+        clock[0] = 101.0
+        with self.assertRaisesRegex(CohortError, "original fixture deadline"):
+            cohort._login(0)
+        self.assertFalse(factory.created)
+        cohort.close()
+
+    def test_invalid_absolute_deadlines_never_create_peers(self):
+        factory = Factory()
+        for deadline in (float("nan"), float("inf"), True, 99):
+            with self.subTest(deadline=deadline), self.assertRaises(CohortError):
+                PublicCohort(seed(), 12345, peer_factory=factory,
+                             monotonic=lambda: 100, deadline_monotonic=deadline)
+        self.assertFalse(factory.created)
+
+    def test_expired_setup_cancels_and_joins_all_owners(self):
+        clock = [100.0]
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory, workers=4,
+                             monotonic=lambda: clock[0], deadline_monotonic=101.0)
+        clock[0] = 101.0
+        with self.assertRaises(CohortError):
+            cohort.start()
+        self.assertTrue(cohort.closed)
+        self.assertFalse(factory.created)
+        self.assertFalse(cohort._maintenance.is_alive())
+
     def test_exact_2002_fixture_credentials_form_1001_disjoint_public_rooms(self):
         factory = Factory()
         cohort = PublicCohort(seed(), 12345, peer_factory=factory)

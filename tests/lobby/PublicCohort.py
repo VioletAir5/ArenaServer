@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 import socket
+import math
 import struct
 import sys
 import threading
@@ -139,7 +140,7 @@ class PublicCohort:
     setup stops queued work, joins workers and closes all registered peers.
     """
     def __init__(self, seed, port, *, peer_factory=PublicPeer, workers=32,
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, deadline_monotonic=None):
         accounts = tuple(seed.accounts)
         require(len(accounts) == PLAYERS and len({x.player_id for x in accounts}) == PLAYERS
                 and len({x.account_name for x in accounts}) == PLAYERS,
@@ -151,6 +152,10 @@ class PublicCohort:
                 "invalid private seed credential")
         require(type(port) is int and 0 < port <= 65535 and type(workers) is int
                 and 1 <= workers <= 32, "invalid public setup bounds")
+        require(deadline_monotonic is None or
+                (type(deadline_monotonic) in (int, float) and math.isfinite(deadline_monotonic)
+                 and deadline_monotonic > monotonic()), "invalid original cohort deadline")
+        self.deadline = deadline_monotonic
         self.accounts, self.password, self.port = accounts, seed.password, port
         self.factory, self.workers, self.now = peer_factory, workers, monotonic
         self.peers, self.players, self.rooms = {}, {}, ()
@@ -162,6 +167,8 @@ class PublicCohort:
         self._started = self.ready = self.closed = False
 
     def _check(self):
+        require(self.deadline is None or self.now() < self.deadline,
+                "public cohort exceeded original fixture deadline")
         require(not self._stop.is_set() and self._failure is None,
                 "public cohort stopped or maintenance failed")
 
