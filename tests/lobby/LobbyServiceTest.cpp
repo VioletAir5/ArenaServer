@@ -3547,5 +3547,66 @@ TEST(
     EXPECT_EQ(h.dependencies.authCalls, 1u);
 }
 
+TEST(
+    LobbyServiceTest,
+    HeartbeatIndexUsesExactGatewayAndFrozenLeaseWithoutReordering
+)
+{
+    auto now = Clock::time_point{};
+    Harness h(false);
+    h.config.authority.now = [&] { return now; };
+    h.config.authority.autoTicks = false;
+    h.config.transportLease = 1000ms;
+    h.start();
+    h.login("alice", 1, "heartbeat-index-alice-01");
+    h.login("bob", 2, "heartbeat-index-bob-0001");
+    const auto original = durableMetadata(h);
+    ASSERT_EQ(original.transports_size(), 2);
+    h.start();
+    now += 200ms;
+    const auto renewed = h.heartbeat({99, 2, 88});
+    ASSERT_EQ(renewed.revoked_connection_ids_size(), 2);
+    EXPECT_EQ(renewed.revoked_connection_ids(0), 99u);
+    EXPECT_EQ(renewed.revoked_connection_ids(1), 88u);
+    const auto current = durableMetadata(h);
+    ASSERT_EQ(current.transports_size(), original.transports_size());
+    for (int index = 0; index != original.transports_size(); ++index)
+    {
+        auto expected = original.transports(index);
+        if (expected.connection_id() == 2)
+            expected.set_lease_deadline_nanos(1'200'000'000LL);
+        EXPECT_EQ(
+            current.transports(index).SerializeAsString(),
+            expected.SerializeAsString()
+        );
+    }
+    EXPECT_EQ(current.receipts().size(), original.receipts().size());
+    for (int index = 0; index != original.receipts_size(); ++index)
+        EXPECT_EQ(
+            current.receipts(index).SerializeAsString(),
+            original.receipts(index).SerializeAsString()
+        );
+    h.start();
+    arena::lobby::HeartbeatRequest foreign;
+    foreign.set_gateway_instance(std::string(32, '2'));
+    foreign.add_connection_ids(2);
+    std::optional<LobbyService::Result<arena::lobby::HeartbeatReply>>
+        response;
+    ASSERT_TRUE(h.service->heartbeat(
+        foreign,
+        Harness::context(),
+        [&](auto reply) { response.emplace(std::move(reply)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return response.has_value(); }));
+    ASSERT_TRUE(*response);
+    ASSERT_EQ((**response).revoked_connection_ids_size(), 1);
+    EXPECT_EQ((**response).revoked_connection_ids(0), 2u);
+    const auto unchanged = durableMetadata(h);
+    EXPECT_EQ(
+        unchanged.SerializeAsString(),
+        current.SerializeAsString()
+    );
+}
+
 } // namespace
 } // namespace service::lobby

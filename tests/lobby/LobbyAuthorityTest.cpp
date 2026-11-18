@@ -21,6 +21,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -9711,5 +9712,256 @@ TEST_F(
     EXPECT_EQ(
         authority->snapshot()->roomImages.at(id)->managed->phase,
         service::room::RuntimePhase::Settling
+    );
+}
+
+namespace
+{
+struct CountedMetadataKey
+{
+    std::string_view value;
+    static inline std::size_t comparisons{0};
+    friend bool
+    operator<(CountedMetadataKey left, CountedMetadataKey right)
+    {
+        ++comparisons;
+        return left.value < right.value;
+    }
+    friend bool
+    operator==(CountedMetadataKey left, CountedMetadataKey right)
+    {
+        ++comparisons;
+        return left.value == right.value;
+    }
+};
+} // namespace
+
+TEST(
+    MetadataFirstIndexTest,
+    RepeatedStringRowsKeepFirstAndLogarithmicLookup
+)
+{
+    constexpr std::size_t count = 2002;
+    arena::lobby_meta::Metadata metadata;
+    for (std::size_t index = 0; index != count; ++index)
+    {
+        auto* receipt = metadata.add_receipts();
+        receipt->set_key("receipt-" + std::to_string(count - index));
+        receipt->set_expires_nanos(
+            static_cast<std::int64_t>(index + 1)
+        );
+    }
+    auto* duplicate = metadata.add_receipts();
+    duplicate->set_key(metadata.receipts(777).key());
+    duplicate->set_expires_nanos(999999);
+    const auto unchanged = metadata.SerializeAsString();
+    using Index = service::lobby::detail::MetadataFirstIndex<
+        arena::lobby_meta::Receipt,
+        CountedMetadataKey>;
+    CountedMetadataKey::comparisons = 0;
+    const Index index(
+        metadata.receipts(),
+        [](const auto& row) { return CountedMetadataKey{row.key()}; }
+    );
+    const auto
+        preparationComparisons = CountedMetadataKey::comparisons;
+    CountedMetadataKey::comparisons = 0;
+    for (std::size_t ordinal = 0; ordinal != count; ++ordinal)
+    {
+        const auto found = index.find({metadata.receipts(ordinal).key(
+        )});
+        ASSERT_NE(found, index.end());
+        EXPECT_EQ(found->ordinal, ordinal);
+        EXPECT_EQ(found->second, &metadata.receipts(ordinal));
+        EXPECT_EQ(
+            found->second->expires_nanos(),
+            metadata.receipts(ordinal).expires_nanos()
+        );
+    }
+    EXPECT_EQ(index.find({"absent"}), index.end());
+    const auto lookupComparisons = CountedMetadataKey::comparisons;
+    // This bound scales with binary search, not all-pairs
+    // comparisons.
+    EXPECT_LT(preparationComparisons, count * 64);
+    EXPECT_LT(lookupComparisons, count * 32);
+    EXPECT_EQ(metadata.SerializeAsString(), unchanged);
+    testing::Test::RecordProperty(
+        "retained_receipt_rows",
+        std::to_string(count)
+    );
+    testing::Test::RecordProperty(
+        "lookup_comparisons",
+        std::to_string(lookupComparisons)
+    );
+}
+
+TEST(
+    MetadataFirstIndexTest,
+    RepeatedTransportPairsRetainOriginalPositions
+)
+{
+    arena::lobby_meta::Metadata metadata;
+    const std::array<std::pair<std::string, std::uint64_t>, 7> keys{
+        {{"gateway-b", 9},
+         {"gateway-a", 9},
+         {"gateway-b", 2},
+         {"gateway-a", 9},
+         {"gateway-a", 2},
+         {"gateway-aa", 9},
+         {std::string("gateway-a\0tail", 14), 9}}};
+    for (std::size_t ordinal = 0; ordinal != keys.size(); ++ordinal)
+    {
+        auto* row = metadata.add_transports();
+        row->set_gateway_instance(keys[ordinal].first);
+        row->set_connection_id(keys[ordinal].second);
+        row->set_lease_deadline_nanos(
+            static_cast<std::int64_t>(ordinal)
+        );
+    }
+    using Key = std::pair<std::string_view, std::uint64_t>;
+    const service::lobby::detail::MetadataFirstIndex<
+        arena::lobby_meta::Transport,
+        Key>
+        index(
+            metadata.transports(),
+            [](const auto& row) -> Key {
+                return {row.gateway_instance(), row.connection_id()};
+            }
+        );
+    std::map<Key, std::size_t> oracle;
+    for (std::size_t ordinal = 0; ordinal != keys.size(); ++ordinal)
+        oracle.emplace(
+            Key{keys[ordinal].first, keys[ordinal].second},
+            ordinal
+        );
+    for (const auto& [key, ordinal] : oracle)
+    {
+        const auto found = index.find(key);
+        ASSERT_NE(found, index.end());
+        EXPECT_EQ(found->ordinal, ordinal);
+        EXPECT_EQ(found->second, &metadata.transports(ordinal));
+        metadata.mutable_transports(static_cast<int>(found->ordinal))
+            ->set_lease_deadline_nanos(
+                100 + static_cast<std::int64_t>(ordinal)
+            );
+        EXPECT_EQ(
+            index.find(key)->second->lease_deadline_nanos(),
+            100 + static_cast<std::int64_t>(ordinal)
+        );
+    }
+    EXPECT_EQ(metadata.transports(3).lease_deadline_nanos(), 3);
+    EXPECT_EQ(index.find({"gateway-c", 9}), index.end());
+    EXPECT_EQ(index.find({"gateway-a", 1}), index.end());
+    for (std::size_t ordinal = 0; ordinal != keys.size(); ++ordinal)
+    {
+        EXPECT_EQ(
+            metadata.transports(ordinal).gateway_instance(),
+            keys[ordinal].first
+        );
+        EXPECT_EQ(
+            metadata.transports(ordinal).connection_id(),
+            keys[ordinal].second
+        );
+    }
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    ReceiptRetentionIndexPreservesReorderedExpiryFenceAndMissingRows
+)
+{
+    open();
+    const auto session = login(9);
+    call(
+        [&](auto& work, auto capture)
+        {
+            for (std::size_t index = 0; index != 2002; ++index)
+            {
+                auto* receipt = work.meta.add_receipts();
+                receipt->set_key(
+                    "login-receipt-" + std::to_string(2002 - index)
+                );
+                receipt->set_method(arena::protocol::MSG_LOGIN_REQUEST
+                );
+                receipt->set_request_fingerprint(std::string(32, 'f')
+                );
+                receipt->set_player_id(session.player_id());
+                receipt->set_session_id(session.session_id());
+                receipt->set_epoch(session.session_epoch());
+                receipt->set_expires_nanos(
+                    10'000'000'000LL +
+                    static_cast<std::int64_t>(index)
+                );
+                receipt->set_reply(pong(index + 1).SerializeAsString()
+                );
+            }
+            capture(pong());
+        }
+    );
+    const auto original = authority->snapshot();
+    ASSERT_EQ(original->meta.receipts_size(), 2002);
+    const auto
+        reordered = call(
+                        [](auto& work, auto capture)
+                        {
+                            auto* receipts = work.meta
+                                                 .mutable_receipts();
+                            for (int first = 0,
+                                     last = receipts->size() - 1;
+                                 first < last;
+                                 ++first, --last)
+                                receipts->SwapElements(first, last);
+                            receipts->DeleteSubrange(17, 1);
+                            capture(pong());
+                        }
+        ).committed;
+    ASSERT_EQ(reordered->meta.receipts_size(), 2001);
+    for (const auto& row : reordered->meta.receipts())
+    {
+        const auto before = std::find_if(
+            original->meta.receipts().begin(),
+            original->meta.receipts().end(),
+            [&](const auto& saved)
+            { return saved.key() == row.key(); }
+        );
+        ASSERT_NE(before, original->meta.receipts().end());
+        EXPECT_EQ(
+            row.SerializeAsString(),
+            before->SerializeAsString()
+        );
+    }
+    const auto metadata = reordered->meta.SerializeAsString();
+    auto renewed = submit(
+        [](auto& work, auto capture)
+        {
+            auto* receipt = work.meta.mutable_receipts(1500);
+            receipt->set_expires_nanos(receipt->expires_nanos() + 1);
+            capture(pong());
+        }
+    );
+    const auto denied = await(renewed);
+    ASSERT_FALSE(denied);
+    EXPECT_EQ(denied.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), reordered);
+    EXPECT_EQ(
+        authority->snapshot()->meta.SerializeAsString(),
+        metadata
+    );
+    auto duplicate = submit(
+        [](auto& work, auto capture)
+        {
+            *work.meta.add_receipts() = work.meta.receipts(100);
+            capture(pong());
+        }
+    );
+    const auto invalid = await(duplicate);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), Authority::Error::InvalidState);
+    EXPECT_EQ(authority->snapshot(), reordered);
+    close();
+    open();
+    EXPECT_EQ(
+        authority->snapshot()->meta.SerializeAsString(),
+        metadata
     );
 }

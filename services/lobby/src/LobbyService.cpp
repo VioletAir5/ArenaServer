@@ -23,6 +23,7 @@
 
 #include "HotOfferAudit.h"
 #include "HotReceiptSweep.h"
+#include "MetadataFirstIndex.h"
 #include "NormalAckObserver.h"
 #include "RoomCapacityPlan.h"
 #include "RoomIngress.h"
@@ -2975,17 +2976,33 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             if (job->kind == Job::Kind::Heartbeat)
             {
                 job->revoked.clear();
+                using TransportKey = std::
+                    pair<std::string_view, std::uint64_t>;
+                // This closed batch changes only lease scalars;
+                // borrowed gateway keys and original protobuf
+                // positions stay valid.
+                const detail::
+                    MetadataFirstIndex<meta::Transport, TransportKey>
+                        transports(
+                            work.meta.transports(),
+                            [](const auto& value) -> TransportKey {
+                                return {
+                                    value.gateway_instance(),
+                                    value.connection_id()};
+                            }
+                        );
                 for (const auto id : job->heartbeat.connection_ids())
                 {
-                    const auto index = transport(
-                        work.meta,
-                        job->heartbeat.gateway_instance(),
-                        id
+                    const auto found = transports.find(
+                        {job->heartbeat.gateway_instance(), id}
                     );
-                    if (index < 0)
+                    if (found == transports.end())
                         job->revoked.push_back(id);
                     else
-                        work.meta.mutable_transports(index)
+                        work.meta
+                            .mutable_transports(
+                                static_cast<int>(found->ordinal)
+                            )
                             ->set_lease_deadline_nanos(
                                 expiry(work.now, lease)
                             );
