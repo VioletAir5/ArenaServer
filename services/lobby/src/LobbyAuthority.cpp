@@ -2094,12 +2094,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             );
         }
     }
-    bool scheduledRoomWork(const Snapshot& source) const
+    bool scheduledCutoffWork(const Snapshot& source) const
     {
-        if (schedulingBlockedRevision == source.revision)
-            return false;
-        if (maintenanceRequested != maintenanceCommitted)
-            return true;
         for (const auto& [id, cell] : schedules)
         {
             const auto* route = source.directory->find(id);
@@ -3244,7 +3240,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         else
             resume();
     }
-    void transact(std::vector<std::shared_ptr<Job>> jobs, bool tick)
+    void transact(
+        std::vector<std::shared_ptr<Job>> jobs,
+        bool tick,
+        bool shareCutoffs
+    )
     {
         const auto maintenanceThrough = tick ? maintenanceRequested
                                              : 0;
@@ -3299,6 +3299,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                               frozen.wall,
                                               !tick && !jobs.empty()
                                           );
+            // A control batch can reuse the same authorization as a
+            // cutoff-only turn. Expiry or matchmaking debt can change
+            // those facts, so let the next tick handle that case.
+            const bool appendCutoffs = tick ||
+                                       (shareCutoffs &&
+                                        roomBuildersOnly &&
+                                        (!queuedTickets ||
+                                         maintenanceRequested ==
+                                             maintenanceCommitted));
             const bool ingressBatch = !jobs.empty() &&
                                       std::all_of(
                                           jobs.begin(),
@@ -3531,13 +3540,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             std::vector<ScheduledAdmission> scheduled;
             std::vector<RoomIdentity> blocked;
             std::optional<RoomIdentity> after;
-            if (tick)
+            if (appendCutoffs)
             {
                 scheduled.reserve(config.directoryLimits.maxCommands);
                 blocked.reserve(schedules.size());
-                if (maintenance && !queueLocalMaintenance)
-                    advance(*candidate);
             }
+            if (maintenance && !queueLocalMaintenance)
+                advance(*candidate);
             std::optional<RegistryCheckpoint> capturedRegistry;
             if (!roomOnly)
                 capturedRegistry = candidate->online->checkpoint();
@@ -3621,7 +3630,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 mutations = encode(frozenView, candidate.get());
                 next = std::move(frozenView.snapshot);
             }
-            if (tick)
+            if (appendCutoffs)
             {
                 // Freeze and encode the existing overlay exactly
                 // once. Tick Accepts alter only directory
@@ -3827,9 +3836,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         refreshSchedules(*source, Clock::now());
         if (tickRequested.exchange(false))
             signalRound(true);
-        const bool roomWork = scheduledRoomWork(*source);
+        const bool schedulingOpen = schedulingBlockedRevision !=
+                                    source->revision;
+        const bool cutoffWork = schedulingOpen &&
+                                scheduledCutoffWork(*source);
+        const bool roomWork = schedulingOpen &&
+                              (maintenanceRequested !=
+                                   maintenanceCommitted ||
+                               cutoffWork);
         std::vector<std::shared_ptr<Job>> jobs;
         bool tick = false;
+        bool shareCutoffs = false;
         {
             std::lock_guard lock(mutex);
             if (!counts.ready)
@@ -3838,8 +3855,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                       roomJobs.front()
                                               ->roomSequence <=
                                           roomDueThrough &&
-                                      schedulingBlockedRevision !=
-                                          source->revision;
+                                      schedulingOpen;
             if ((roomWork || eligibleJobs) &&
                 (controlJobs.empty() || !lastWasTick))
             {
@@ -3917,6 +3933,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         );
                         controlJobs.pop_front();
                     }
+                    // Do not jump ahead of a due ingress prefix.
+                    // The control reservation and maintenance debt
+                    // still belong to their original lanes.
+                    shareCutoffs = !eligibleJobs && cutoffWork;
                 }
             }
         }
@@ -3948,7 +3968,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 return;
             }
         }
-        transact(std::move(jobs), tick);
+        transact(std::move(jobs), tick, shareCutoffs);
     }
     catch (...)
     {

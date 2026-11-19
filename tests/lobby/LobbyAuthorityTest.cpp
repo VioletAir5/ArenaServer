@@ -2912,6 +2912,108 @@ TEST_F(
         );
 }
 
+TEST_F(LobbyAuthorityTest, DisjointApplyAndCutoffShareOneDurableWrite)
+{
+    open();
+    const auto applying = manual(55);
+    login(9, applying.room);
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->snapshot()
+                       ->directory->find(applying)
+                       ->admittedTick == 1;
+        }
+    ));
+    const auto apply = prepareAcceptedCutoff(applying);
+    const auto due = manual(56);
+
+    // This tick changes the due room in its prefix. Its cutoff must
+    // wait for a turn that sees the committed route.
+    Pending tick{std::make_shared<std::optional<Result>>(), {}};
+    const auto lifetime = std::make_shared<int>(0);
+    holdWal();
+    auto admittedTick = authority->submit(
+        [due](auto& work, auto capture)
+        {
+            work.roomChanges.push_back(RoomPruneReceipts{due});
+            capture(pong());
+        },
+        Authority::Clock::now() + 3s,
+        [this,
+         result = tick.result,
+         arm = std::weak_ptr<int>(lifetime)](Result value)
+        {
+            if (value && !arm.expired())
+                holdWal();
+            result->emplace(std::move(value));
+        },
+        true
+    );
+    ASSERT_TRUE(admittedTick);
+    tick.cancel = std::move(*admittedTick);
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+
+    Pending applied{std::make_shared<std::optional<Result>>(), {}};
+    auto admittedApply = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [apply](const auto&, auto, auto) {
+            return Authority::RoomDelta{{apply}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = applied.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(admittedApply);
+    applied.cancel = std::move(*admittedApply);
+    unblockSync();
+
+    const auto first = await(tick);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), first->committed);
+    EXPECT_EQ(
+        first->committed->directory->find(due)->admittedTick,
+        0u
+    );
+    EXPECT_EQ(
+        first->committed->directory->find(applying)
+            ->image.logicalTick,
+        0u
+    );
+    EXPECT_FALSE(applied.result->has_value());
+    unblockSync();
+
+    const auto result = await(applied);
+    ASSERT_TRUE(result) << static_cast<int>(result.error());
+    const auto combined = result->committed;
+    EXPECT_EQ(combined->revision, first->committed->revision + 1);
+    EXPECT_EQ(&combined->core, &first->committed->core);
+    EXPECT_EQ(&combined->meta, &first->committed->meta);
+    const auto appliedRoute = *combined->directory->find(applying);
+    const auto dueRoute = *combined->directory->find(due);
+    EXPECT_EQ(appliedRoute.image, apply.image);
+    EXPECT_EQ(appliedRoute.admittedTick, 1u);
+    EXPECT_TRUE(appliedRoute.inbox.empty());
+    EXPECT_EQ(dueRoute.admittedTick, 1u);
+    ASSERT_EQ(dueRoute.inbox.size(), 1u);
+    EXPECT_EQ(
+        dueRoute.inbox.front().operation.kind,
+        RoomIngressKind::Tick
+    );
+    EXPECT_EQ(dueRoute.image.logicalTick, 0u);
+
+    close();
+    open();
+    EXPECT_EQ(
+        *authority->snapshot()->directory->find(applying),
+        appliedRoute
+    );
+    EXPECT_EQ(*authority->snapshot()->directory->find(due), dueRoute);
+}
+
 TEST_F(
     LobbyAuthorityTest,
     CutoffSamplesCurrentAuthorizationAfterMembershipChanges
