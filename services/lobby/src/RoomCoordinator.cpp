@@ -380,6 +380,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::string target;
         /// Weak identity cannot keep an old route payload alive.
         std::weak_ptr<const RoomRouteRecord> record;
+        /// A prefix must run before a parked Ready can finish.
+        bool pendingReady{false};
     };
     /** @brief Summarizes only applied receipts over one time
      * interval. */
@@ -428,6 +430,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Control candidates remain runnable when all Data RPCs are
         /// full.
         bool hasControlWork{false};
+        bool hasReadyData{false};
     };
     static_assert(
         sizeof(WorkView) <= 384,
@@ -831,12 +834,22 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                         route->owner &&
                                     grant->second.epoch ==
                                         route->ownerEpoch;
+                const bool pendingReady = std::any_of(
+                    route->inbox.begin(),
+                    route->inbox.end(),
+                    [](const auto& input) {
+                        return input.operation.kind ==
+                               RoomIngressKind::Ready;
+                    }
+                );
                 next->items.push_back(
                     {id,
                      active ? WorkKind::Execute : WorkKind::Activate,
                      {},
-                     record}
+                     record,
+                     pendingReady}
                 );
+                next->hasReadyData |= pendingReady;
                 const auto nodeIndex = static_cast<std::size_t>(
                     observed - next->qualified.nodes.data()
                 );
@@ -3023,22 +3036,66 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const bool dataAvailable = dataRpcAvailable(*view);
         if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
-            auto start = routeAfter ? std::upper_bound(
-                                          items.begin(),
-                                          items.end(),
-                                          *routeAfter,
-                                          [](RoomIdentity id,
-                                             const WorkItem& item)
-                                          { return id < item.room; }
-                                      )
-                                    : items.begin();
-            if (start == items.end())
-                start = items.begin();
-            auto current = start;
-            do
+            const auto startAfter = [&](const auto& cursor)
             {
-                const auto& item = *current;
-                if (++current == items.end())
+                if (!cursor)
+                    return items.begin();
+                const auto start = std::upper_bound(
+                    items.begin(),
+                    items.end(),
+                    *cursor,
+                    [](RoomIdentity id, const WorkItem& item)
+                    { return id < item.room; }
+                );
+                return start == items.end() ? items.begin() : start;
+            };
+            auto promoted = items.end();
+            if (dataAvailable && view->hasReadyData &&
+                readyDispatchMayAdvance)
+            {
+                const auto candidate = [&](const auto& item)
+                {
+                    if (!item.pendingReady)
+                        return false;
+                    const auto route = item.record.lock();
+                    const auto method = item.kind == WorkKind::Execute
+                                            ? RpcClass::Execute
+                                            : RpcClass::Control;
+                    return route &&
+                           rpcAvailable(route->owner, method) &&
+                           available(
+                               {item.room,
+                                route->owner,
+                                route->ownerEpoch,
+                                Lane::Data}
+                           );
+                };
+                const auto first = startAfter(readyDispatchAfter);
+                promoted = std::find_if(
+                    first,
+                    items.end(),
+                    candidate
+                );
+                if (promoted == items.end())
+                {
+                    const auto wrapped = std::find_if(
+                        items.begin(),
+                        first,
+                        candidate
+                    );
+                    if (wrapped != first)
+                        promoted = wrapped;
+                }
+            }
+            const auto steps = items.size() +
+                               (promoted != items.end());
+            auto current = startAfter(routeAfter);
+            for (std::size_t step = 0; step < steps; ++step)
+            {
+                const bool early = step == 0 &&
+                                   promoted != items.end();
+                const auto& item = early ? *promoted : *current;
+                if (!early && ++current == items.end())
                     current = items.begin();
                 const bool data = item.kind == WorkKind::Activate ||
                                   item.kind == WorkKind::Execute;
@@ -3125,7 +3182,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                 currentJob,
                                 std::move(loan)
                             );
-                            routeAfter = item.room;
+                            // A promoted room consumes its normal
+                            // credits and leaves the ordinary cursor
+                            // intact.
+                            readyDispatchMayAdvance = !early;
+                            if (early)
+                                readyDispatchAfter = item.room;
+                            else
+                                routeAfter = item.room;
                             run(*route,
                                 snapshot->revision,
                                 std::move(admission),
@@ -3139,7 +3203,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     break;
                 }
                 }
-            } while (current != start);
+            }
         }
         // Full Data lanes must not hide newly due Control pruning
         // work.
@@ -3560,6 +3624,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
     std::optional<RoomIdentity> routeAfter;
+    std::optional<RoomIdentity> readyDispatchAfter;
+    /// An ordinary Data admission separates promoted Worker starts.
+    bool readyDispatchMayAdvance{true};
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;
