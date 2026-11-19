@@ -275,13 +275,14 @@ class PublicProcessFixture:
         owned["identity"] = identity
         record.update(identity.__dict__, identity_status="verified")
         if role in ("launcher", "postgres"):
-            details = self._details(identity.pid)
+            details = self._read_process_details(identity.pid, stage="initial_spawn")
             # PostgreSQL may enter its private data directory before Popen
             # returns; every other child must stay in the source checkout.
             cwd = self.config.repository
             if role == "postgres" and Path(details["cwd"]).resolve() == (self.config.root / "data").resolve():
                 cwd = self.config.root / "data"
-            self._require_process_details(details, tuple(map(str, command)), cwd=cwd)
+            self._require_process_details(details, tuple(map(str, command)), cwd=cwd,
+                                          stage="initial_spawn")
             owned["details"] = details
             self.manifest.setdefault("owner_runtime", {})[role] = dict(
                 executable=details["executable"], command=list(details["command"]), cwd=details["cwd"])
@@ -318,12 +319,75 @@ class PublicProcessFixture:
                        dbname=database, user="arena_test", connect_timeout=1,
                        autocommit=True, application_name="arena-day35-fixture")
 
-    def _require_process_details(self, actual, command, *, cwd=None):
+    def _record_process_failure(self, stage, category, error=None, **summary):
+        # Diagnostics cannot change ownership, admission or the original error.
+        try:
+            manifest = getattr(self, "manifest", None)
+            if not getattr(self, "root_owned", False) or not isinstance(manifest, dict):
+                return
+            number = getattr(error, "errno", None)
+            number = number if type(number) is int and 0 <= number <= 4095 else None
+            record = dict(stage=stage if stage in ("initial_spawn", "live_capture") else "live_capture",
+                          category=category, errno=number)
+            record.update(summary)
+            manifest.setdefault("process_attestation_failure", record)
+        except Exception:
+            pass
+
+    def _read_process_details(self, pid, *, stage):
+        try:
+            return self._details(pid)
+        except Exception as error:
+            category = ("invalid_evidence" if isinstance(error, FixtureError) else
+                        "os_error" if isinstance(error, OSError) else "unexpected_error")
+            self._record_process_failure(stage, category, error)
+            raise
+
+    @staticmethod
+    def _command_summary(command):
+        # Bound diagnostic preparation independently of malformed direct callers.
+        try:
+            if not isinstance(command, (tuple, list)):
+                return None, None
+            count = len(command)
+            if count > 128 or any(not isinstance(part, str) for part in command):
+                return count, None
+            if sum(len(os.fsencode(part)) + 1 for part in command) > 16384:
+                return count, None
+            raw = json.dumps(command, ensure_ascii=True, separators=(",", ":")).encode()
+            return count, hashlib.sha256(raw).hexdigest()
+        except Exception:
+            return None, None
+
+    def _require_process_details(self, actual, command, *, cwd=None, stage="live_capture"):
         expected_cwd = self.config.repository if cwd is None else cwd
-        require(actual["command"] == tuple(command) and
-                Path(actual["executable"]).resolve() == Path(command[0]).resolve() and
-                Path(actual["cwd"]).resolve() == expected_cwd.resolve(),
-                "process differs from bound executable/argv/source directory")
+        try:
+            # Keep the original exact, short-circuit admission expression.
+            qualified = (actual["command"] == tuple(command) and
+                         Path(actual["executable"]).resolve() == Path(command[0]).resolve() and
+                         Path(actual["cwd"]).resolve() == expected_cwd.resolve())
+        except Exception as error:
+            category = "os_error" if isinstance(error, OSError) else "unexpected_error"
+            self._record_process_failure(stage, category, error)
+            raise
+        if not qualified:
+            def equal(check):
+                try:
+                    return bool(check())
+                except Exception:
+                    return None
+            try:
+                actual_count, actual_hash = self._command_summary(actual.get("command"))
+                expected_count, expected_hash = self._command_summary(command)
+                self._record_process_failure(stage, "bound_mismatch",
+                    argv_equal=equal(lambda: actual["command"] == tuple(command)),
+                    exe_equal=equal(lambda: Path(actual["executable"]).resolve() == Path(command[0]).resolve()),
+                    cwd_equal=equal(lambda: Path(actual["cwd"]).resolve() == expected_cwd.resolve()),
+                    actual_argc=actual_count, expected_argc=expected_count,
+                    actual_argv_sha256=actual_hash, expected_argv_sha256=expected_hash)
+            except Exception:
+                pass
+        require(qualified, "process differs from bound executable/argv/source directory")
 
     def _record_binding(self, path, expected=None, maximum=512 * 1024 * 1024):
         # Full hashes are setup/phase-boundary work, never readiness-loop work.
@@ -355,7 +419,8 @@ class PublicProcessFixture:
             require((current.pid, current.birth, current.parent, current.group, current.session) ==
                     (identity.pid, identity.birth, identity.parent, identity.group, identity.session)
                     and current.state != "Z", "process birth/session changed or exited")
-            self._require_process_details(self._details(identity.pid), command, cwd=cwd)
+            self._require_process_details(
+                self._read_process_details(identity.pid, stage="live_capture"), command, cwd=cwd)
         except Exception:
             self.attestation_failed = True
             raise FixtureError("fixture live process attestation changed") from None
@@ -614,7 +679,7 @@ class PublicProcessFixture:
                         identity.state != "Z", "service is not a live child owned by launcher")
                 require(self.launcher_plan is not None, "missing bound launcher role plan")
                 expected = next(child for child in self.launcher_plan.specs if child.role == role)
-                actual = self._details(identity.pid)
+                actual = self._read_process_details(identity.pid, stage="live_capture")
                 self._require_process_details(actual, expected.command)
                 self.manifest.setdefault("role_runtime", {})[role] = dict(
                     executable=actual["executable"], command=list(actual["command"]), cwd=actual["cwd"])
