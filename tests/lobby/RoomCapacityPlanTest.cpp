@@ -107,6 +107,26 @@ TEST(
 
 TEST(
     RoomCapacityPlan,
+    BufferedDataCanSetABatchLargerThanWorkerConcurrency
+)
+{
+    const std::vector profiles{
+        profile("room-a", 64),
+        profile("room-b", 64)};
+    const auto plan = Plan::derive(profiles, 512, 256 * 1024 * 1024);
+    ASSERT_TRUE(plan);
+    EXPECT_EQ(plan->batch, 128U);
+    EXPECT_EQ(plan->inflight, 128U);
+    EXPECT_EQ(plan->data, 256U);
+    EXPECT_EQ(plan->control, 128U);
+    EXPECT_EQ(plan->dataBytes, 256U * 1024 * 1024);
+    EXPECT_EQ(Plan::batchLimit(plan->data, 512), 256U);
+    EXPECT_EQ(Plan::batchLimit(plan->data, 255), 127U);
+    EXPECT_EQ(Plan::batchLimit(plan->data, 1), 1U);
+}
+
+TEST(
+    RoomCapacityPlan,
     ConfigurationExtremesStayFiniteAndRefuseOversizedDeployment
 )
 {

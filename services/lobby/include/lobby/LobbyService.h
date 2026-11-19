@@ -60,6 +60,9 @@ public:
         RoomClient::Config rooms;
         /// Explicit Coordinator Data capture budget, at most one GiB.
         std::size_t coordinatorDataBytes{512 * 1024 * 1024};
+        /// Optional override within the Coordinator's derived command
+        /// and Data limits.
+        std::size_t coordinatorBatch{0};
         /// Business jobs, including cancelled physical operations
         /// awaiting cleanup.
         std::size_t maxJobs{128};

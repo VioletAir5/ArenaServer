@@ -509,6 +509,7 @@ struct Stack
     std::chrono::milliseconds coordinatorProbe{20ms};
     std::size_t coordinatorInflight{32};
     std::size_t coordinatorBatch{32};
+    std::size_t coordinatorBatchOverride{0};
     std::size_t workerMaxInflight{32};
     arena::internal_rpc::Client::Config coordinatorCache{};
     std::vector<RoomClient::WorkerProfile> coordinatorProfiles;
@@ -630,6 +631,7 @@ struct Stack
         config.client.workerProfiles = coordinatorProfiles;
         config.maxInflight = coordinatorInflight;
         config.maxBatch = coordinatorBatch;
+        config.maxBatchOverride = coordinatorBatchOverride;
         config.poll = coordinatorPoll;
         config.probe = coordinatorProbe;
         config.now = [this] { return now(); };
@@ -3414,7 +3416,7 @@ namespace
 {
 void exerciseReadyApply(std::size_t batch)
 {
-    Stack s(32, authorityCodecMaxBytes, 32, batch);
+    Stack s(32, authorityCodecMaxBytes, 32, batch == 1 ? 1 : 4);
     const auto ordinary = s.manual(7, 1);
     const auto ready = s.manual(8, 2);
     const auto admin = s.manual(9, 3);
@@ -3486,7 +3488,8 @@ void exerciseReadyApply(std::size_t batch)
     s.proxyA = a.port();
     s.proxyB = b.port();
     s.reload();
-    s.coordinatorBatch = batch;
+    s.coordinatorBatch = 1;
+    s.coordinatorBatchOverride = batch;
     s.openCoordinator();
     auto held = [&](RoomIdentity id, bool send = false)
     {

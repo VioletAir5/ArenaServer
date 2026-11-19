@@ -500,6 +500,11 @@ try
         512 * 1024 * 1024,
         1024 * 1024 * 1024
     );
+    config.coordinatorBatch = setting(
+        "ARENA_LOBBY_COORDINATOR_BATCH",
+        0,
+        service::lobby::detail::CapacityPlan::maxBatch
+    );
     config.authority.directoryLimits.maxCommands = setting(
         "ARENA_LOBBY_ROOM_COMMANDS",
         128,

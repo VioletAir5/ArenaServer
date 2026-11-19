@@ -64,6 +64,17 @@ struct CapacityPlan
     {
         return std::clamp(inflight, std::size_t{2}, maxSubmissions);
     }
+    /** @brief Bounds a batch by retained Data slots and Authority
+     * commands. */
+    static constexpr std::size_t
+    batchLimit(std::size_t dataSlots, std::size_t commands) noexcept
+    {
+        return std::min(
+            {dataSlots,
+             std::max<std::size_t>(1, commands / 2),
+             maxBatch}
+        );
+    }
     /** @brief Checks addition without exposing a wrapped partial
      * result.
      * @param[in] left First bounded term.
@@ -190,9 +201,8 @@ struct CapacityPlan
         // Preserve the existing degenerate C=1 single-command
         // progress path.
         plan.batch = std::min(
-            {plan.inflight,
-             std::max<std::size_t>(1, commands / 2),
-             maxBatch}
+            plan.inflight,
+            batchLimit(plan.data, commands)
         );
         plan.dataBytes = bytes;
         return plan;

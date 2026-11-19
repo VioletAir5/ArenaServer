@@ -47,6 +47,9 @@ public:
         /// batch. Authority may compose multiple batches into one
         /// durable write.
         std::size_t maxBatch{128};
+        /// Optional batch size bounded by the configured Data and
+        /// Authority limits.
+        std::size_t maxBatchOverride{0};
         /// Physical Data captures across RPC, queue, WAL and callback
         /// return. At most one GiB; this is an application credit,
         /// not an RSS claim.

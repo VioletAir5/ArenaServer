@@ -279,6 +279,18 @@ capacityConfig(RoomCoordinator::Config config, std::size_t commands)
         config.maxBatch > detail::CapacityPlan::maxBatch)
         throw std::invalid_argument("invalid Coordinator count budget"
         );
+    if (config.maxBatchOverride)
+    {
+        const auto limit = detail::CapacityPlan::batchLimit(
+            2 * config.maxInflight,
+            commands
+        );
+        if (config.maxBatchOverride > limit)
+            throw std::invalid_argument("Coordinator batch exceeds "
+                                        "the Data or Authority limit"
+            );
+        config.maxBatch = config.maxBatchOverride;
+    }
     return config;
 }
 } // namespace

@@ -1070,6 +1070,7 @@ coordinatorConfig(const LobbyService::Config& config)
     RoomCoordinator::Config result;
     result.client = config.rooms;
     result.maxDataBytes = config.coordinatorDataBytes;
+    result.maxBatchOverride = config.coordinatorBatch;
     result.policy.actor = config.authority.rooms.actor;
     result.policy.maxCommands = config.authority.rooms
                                     .maxPendingPerRoom;
