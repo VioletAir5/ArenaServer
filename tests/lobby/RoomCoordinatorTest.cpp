@@ -526,7 +526,8 @@ struct Stack
     explicit Stack(
         std::size_t maxRooms = 32,
         std::size_t maxRecordBytes = authorityCodecMaxBytes,
-        std::size_t workerJobs = 32
+        std::size_t workerJobs = 32,
+        std::optional<std::size_t> maxCommands = std::nullopt
     )
     {
         workerMaxInflight = workerJobs;
@@ -545,6 +546,8 @@ struct Stack
         config.journal.directory = directory / "lobby";
         config.journal.maxRecordBytes = maxRecordBytes;
         config.autoTicks = false;
+        if (maxCommands)
+            config.directoryLimits.maxCommands = *maxCommands;
         config.rooms.maxPendingPerRoom = 256;
         config.rooms.maxRooms = maxRooms;
         config.now = [this] { return now(); };
@@ -3405,6 +3408,190 @@ TEST(
     );
     ASSERT_TRUE(*result->migrated);
     EXPECT_TRUE(result->roomPublished);
+}
+
+namespace
+{
+void exerciseReadyApply(std::size_t batch)
+{
+    Stack s(32, authorityCodecMaxBytes, 32, batch);
+    const auto ordinary = s.manual(7, 1);
+    const auto ready = s.manual(8, 2);
+    const auto admin = s.manual(9, 3);
+    s.stopCoordinator();
+    s.transact(
+        [ready](auto& work, auto complete)
+        {
+            const auto& entries = work.base->core.registry.entries;
+            const auto entry = std::find_if(
+                entries.begin(),
+                entries.end(),
+                [](const auto& value)
+                { return value.snapshot.playerId.value() == 2; }
+            );
+            if (entry == entries.end())
+                throw std::runtime_error("missing Ready test session"
+                );
+            const auto& session = entry->snapshot;
+            service::room::RuntimeCommand command;
+            command.kind = service::room::RuntimeCommandKind::Ready;
+            command.caller = service::room::RuntimeAuthorization{
+                {session.playerId,
+                 session.sessionId,
+                 session.roomEpoch},
+                session.epoch,
+                session.connectionId,
+                true};
+            command.incarnation = ready.incarnation;
+            command.ready = true;
+            const auto encoded = rw::encodeCommand(command);
+            if (!encoded)
+                throw std::runtime_error("Ready test encoding failed"
+                );
+            const auto* route = work.base->directory->find(ready);
+            work.roomChanges.push_back(RoomAccept{
+                ready,
+                route->ownerEpoch,
+                {"ready/2", RoomIngressKind::Ready, 0, *encoded}});
+            Stack::capture(complete);
+        }
+    );
+
+    s.elapsed += 50;
+    s.authority->requestTick();
+    const auto hasCutoff = [&](RoomIdentity id)
+    {
+        const auto* route = s.authority->snapshot()->directory->find(
+            id
+        );
+        return !route->inbox.empty() &&
+               route->inbox.back().operation.kind ==
+                   RoomIngressKind::Tick;
+    };
+    ASSERT_TRUE(s.until(
+        [&] { return hasCutoff(ordinary) && hasCutoff(ready); }
+    ));
+
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdMethod = b.holdMethod = "room.execute";
+    a.holdAllMatching = b.holdAllMatching = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.coordinatorBatch = batch;
+    s.openCoordinator();
+    auto held = [&](RoomIdentity id, bool send = false)
+    {
+        for (auto* proxy : {&a, &b})
+            for (auto it = proxy->heldMatching.begin();
+                 it != proxy->heldMatching.end();
+                 ++it)
+            {
+                const auto peer = *it;
+                arena::rpc::Response envelope;
+                arena::room::ExecuteReply reply;
+                if (envelope.ParseFromString(peer->response) &&
+                    envelope.status() == arena::rpc::OK &&
+                    reply.ParseFromString(envelope.payload()) &&
+                    reply.image().room_id() == id.room &&
+                    reply.image().incarnation() == id.incarnation)
+                {
+                    if (send)
+                    {
+                        proxy->heldMatching.erase(it);
+                        peer->send();
+                    }
+                    return peer;
+                }
+            }
+        return decltype(a.heldMatching)::value_type{};
+    };
+    ASSERT_TRUE(s.until(
+        [&] { return bool(held(ordinary)) && bool(held(ready)); }
+    ));
+    const auto before = s.authority->snapshot();
+    const auto oldTick = before->directory->find(ordinary)
+                             ->image.logicalTick;
+    const auto* adminRoute = before->directory->find(admin);
+    const std::string target = RoomClient::nodeOf(adminRoute->owner
+                               ) == "room-a"
+                                   ? "room-b"
+                                   : "room-a";
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    ASSERT_TRUE(s.coordinator->startMigration(
+        admin,
+        adminRoute->ownerEpoch,
+        1,
+        target,
+        s.now() + 1s,
+        [](auto) {}
+    ));
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    ASSERT_EQ(s.coordinator->stats().walInflight, 1U);
+
+    ASSERT_TRUE(held(ordinary, true));
+    ASSERT_TRUE(s.until(
+        [&] { return s.coordinator->stats().queuedDataActions == 1; }
+    ));
+    ASSERT_TRUE(held(ready, true));
+    ASSERT_TRUE(s.until(
+        [&] { return s.coordinator->stats().queuedDataActions == 2; }
+    ));
+
+    ASSERT_TRUE(pause.releaseAndRearm());
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    if (batch == 1)
+    {
+        ASSERT_TRUE(pause.releaseAndRearm());
+        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+        const auto middle = s.authority->snapshot();
+        EXPECT_TRUE(middle->directory->find(ready)
+                        ->receipts.at("ready/2")
+                        .applied);
+        EXPECT_EQ(
+            middle->directory->find(ordinary)->image.logicalTick,
+            oldTick
+        );
+    }
+    else
+    {
+        EXPECT_EQ(s.coordinator->stats().walInflight, 1U);
+        EXPECT_EQ(s.coordinator->stats().queuedDataActions, 0U);
+    }
+
+    pause.release();
+    a.holdAllMatching = b.holdAllMatching = false;
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto current = s.authority->snapshot();
+            return current->directory->find(ready)
+                       ->receipts.at("ready/2")
+                       .applied &&
+                   current->directory->find(ordinary)
+                           ->image.logicalTick > oldTick;
+        }
+    ));
+}
+} // namespace
+
+TEST(RoomCoordinator, ReadyApplyGetsNextDataTurnBeforeOlderTick)
+{
+    exerciseReadyApply(1);
+}
+TEST(
+    RoomCoordinator, ReadyApplySharesOneFullDataBatchWithOrdinaryTick
+)
+{
+    exerciseReadyApply(2);
 }
 
 namespace
