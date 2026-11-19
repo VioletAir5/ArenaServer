@@ -1580,6 +1580,147 @@ TEST(
     ASSERT_FALSE(*arm);
     EXPECT_EQ(arm->error(), rpc::CONFLICT);
 }
+TEST(LobbyServiceTest, MatchStatusBatchesAStableFifoPrefixOnRealWal)
+{
+    std::array<std::optional<Execute>, 8> results;
+    std::function<void()> cancelLast;
+    Harness h(false);
+    h.config.authority.autoTicks = false;
+    h.start();
+    const auto alice = h.login("alice", 1, "status-batch-alice-01");
+    const auto bob = h.login("bob", 2, "status-batch-bob-0001");
+    auto join = h.request(1, &alice);
+    join.mutable_message()
+        ->mutable_match_join_request()
+        ->set_join_key(19);
+    const auto joined = h.execute(std::move(join));
+    ASSERT_TRUE(joined);
+    ASSERT_TRUE(joined->message().has_match_join_response());
+    const auto ticket = joined->message()
+                            .match_join_response()
+                            .state()
+                            .ticket_id();
+    ASSERT_NE(ticket, 0u);
+    const auto oldRevision = joined->committed_revision();
+
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncMarker.clear();
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    using Heartbeat = LobbyService::Result<
+        arena::lobby::HeartbeatReply>;
+    auto first = std::make_shared<std::optional<Heartbeat>>();
+    arena::lobby::HeartbeatRequest heartbeat;
+    heartbeat.set_gateway_instance(gatewayId);
+    heartbeat.add_connection_ids(1);
+    ASSERT_TRUE(h.service->heartbeat(
+        std::move(heartbeat),
+        Harness::context(),
+        [first](auto value) { first->emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    for (std::size_t i = 0; i < results.size(); ++i)
+    {
+        auto request = i == 1 || i == results.size() - 1
+                           ? h.request(2, &bob)
+                           : h.request(1, &alice);
+        if (i == 5)
+            request.mutable_message()->mutable_session_state_request(
+            );
+        else
+            request.mutable_message()
+                ->mutable_match_status_request()
+                ->set_ticket_id(i == 2 ? 0 : ticket);
+        auto submitted = h.service->execute(
+            std::move(request),
+            Harness::context(),
+            [&, i](auto value)
+            { results[i].emplace(std::move(value)); }
+        );
+        ASSERT_TRUE(submitted);
+        if (i == results.size() - 1)
+            cancelLast = std::move(*submitted);
+    }
+    ASSERT_TRUE(h.until(
+        [&] {
+            return h.service->stats().authority.pending >=
+                   results.size() + 1;
+        }
+    ));
+    EXPECT_EQ(h.service->stats().committedRevision, oldRevision);
+    EXPECT_FALSE(first->has_value());
+    for (const auto& result : results)
+        EXPECT_FALSE(result.has_value());
+    ASSERT_TRUE(cancelLast);
+    cancelLast();
+    const auto resumed = Clock::now();
+    unblockLobbySync();
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            return first->has_value() &&
+                   std::all_of(
+                       results.begin(),
+                       results.end(),
+                       [](const auto& r) { return r.has_value(); }
+                   );
+        }
+    ));
+    ASSERT_TRUE(**first);
+    for (std::size_t i = 0; i + 1 < results.size(); ++i)
+        ASSERT_TRUE(*results[i]);
+    ASSERT_FALSE(*results.back());
+    EXPECT_EQ(results.back()->error(), rpc::CANCELLED);
+    for (const auto i : {0u, 3u, 4u, 6u})
+    {
+        const auto& reply = (**results[i]).message();
+        ASSERT_TRUE(reply.has_match_status_response());
+        EXPECT_EQ(
+            reply.match_status_response().state().ticket_id(),
+            ticket
+        );
+    }
+    EXPECT_EQ(
+        (**results[1]).message().error().code(),
+        wire::ERR_BUSINESS_FAILURE
+    );
+    EXPECT_EQ(
+        (**results[2]).message().error().code(),
+        wire::ERR_INVALID_REQUEST
+    );
+    EXPECT_TRUE((**results[5]).message().has_session_state_response()
+    );
+    const auto revision = [&](std::size_t i)
+    { return (**results[i]).committed_revision(); };
+    EXPECT_GT(revision(0), (***first).committed_revision());
+    for (const auto i : {1u, 2u, 3u})
+        EXPECT_EQ(revision(i), revision(0));
+    EXPECT_GT(revision(4), revision(3));
+    EXPECT_GT(revision(5), revision(4));
+    EXPECT_GT(revision(6), revision(5));
+
+    DurableRooms durable;
+    const auto meta = durableMetadata(h, &durable);
+    EXPECT_EQ(durable.core.queue.metrics.queued, 1u);
+    ASSERT_TRUE(durable.core.queue.lastNow);
+    EXPECT_GE(*durable.core.queue.lastNow, resumed);
+    EXPECT_EQ(durable.core.queue.metrics.rejected, 1u);
+    ASSERT_EQ(meta.transports_size(), 2);
+    for (const auto& transport : meta.transports())
+    {
+        EXPECT_GE(
+            transport.lease_deadline_nanos(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                (resumed + h.config.transportLease).time_since_epoch()
+            )
+                .count()
+        );
+    }
+}
+
 TEST(
     LobbyServiceTest,
     NormalAckExactCohortRetainsRealAckTailsUntilPhysicalWalDrain

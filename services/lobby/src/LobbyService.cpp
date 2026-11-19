@@ -1953,7 +1953,12 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             }
             mutation(work, std::move(capture));
         };
-        auto accepted = authority.submit(
+        auto mode = tick ? LobbyAuthority::MutationMode::Tick
+                         : LobbyAuthority::MutationMode::Control;
+        if (!tick && job->kind == Job::Kind::Execute &&
+            job->execute.message().has_match_status_request())
+            mode = LobbyAuthority::MutationMode::MatchStatus;
+        auto accepted = authority.submitMutation(
             std::move(checked),
             job->context.deadline,
             guarded(
@@ -1980,7 +1985,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                     complete(std::move(*result));
                 }
             ),
-            tick
+            mode
         );
         if (!accepted)
         {
@@ -2948,6 +2953,9 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             Capture capture
         )
         {
+            // A cancelled peer can make Authority replay this
+            // mutation from the previous committed snapshot.
+            admitted->kind = Job::RoomWait::None;
             if (job->kind == Job::Kind::Detach)
             {
                 const auto& request = job->detach;

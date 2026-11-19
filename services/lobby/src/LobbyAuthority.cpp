@@ -1112,6 +1112,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         Clock::time_point deadline;
         std::shared_ptr<std::atomic<bool>> cancelled;
         bool atTick;
+        bool batchMatchStatus{false};
         std::uint64_t roomSequence{0};
         RoomBuilder roomBuilder;
         RoomBudget roomBudget;
@@ -3859,7 +3860,24 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             else if (!controlJobs.empty())
             {
-                if (!controlJobs.front()->roomBuilder)
+                if (controlJobs.front()->batchMatchStatus)
+                {
+                    // Take only statuses already waiting at the
+                    // FIFO head. Leave the next control as a barrier.
+                    constexpr std::size_t statusBatchLimit = 4;
+                    jobs.reserve(
+                        std::min(statusBatchLimit, controlJobs.size())
+                    );
+                    while (jobs.size() < statusBatchLimit &&
+                           !controlJobs.empty() &&
+                           controlJobs.front()->batchMatchStatus)
+                    {
+                        jobs.push_back(std::move(controlJobs.front())
+                        );
+                        controlJobs.pop_front();
+                    }
+                }
+                else if (!controlJobs.front()->roomBuilder)
                 {
                     jobs.reserve(1);
                     jobs.push_back(std::move(controlJobs.front()));
@@ -4653,6 +4671,21 @@ LobbyAuthority::submit(
     Completion completion,
     bool atTick
 )
+{
+    return submitMutation(
+        std::move(mutation),
+        deadline,
+        std::move(completion),
+        atTick ? MutationMode::Tick : MutationMode::Control
+    );
+}
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::submitMutation(
+    Mutation mutation,
+    Clock::time_point deadline,
+    Completion completion,
+    MutationMode mode
+)
 try
 {
     if (!mutation || !completion)
@@ -4663,7 +4696,9 @@ try
         std::move(completion),
         deadline,
         cancelled,
-        atTick});
+        mode == MutationMode::Tick,
+        mode == MutationMode::MatchStatus});
+    const bool atTick = job->atTick;
     Cancellation cancel = [cancelled]
     { cancelled->store(true, std::memory_order_release); };
     auto state = m_state;

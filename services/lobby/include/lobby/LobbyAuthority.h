@@ -425,6 +425,19 @@ public:
     Stats stats() const noexcept;
 
 private:
+    friend class LobbyService;
+    enum class MutationMode
+    {
+        Control,
+        Tick,
+        MatchStatus
+    };
+    /** @brief Allows the service's MatchStatus mutations to share a
+     * bounded FIFO transaction. The mutation may execute again from
+     * the committed snapshot after cancellation of a sibling. */
+    std::expected<Cancellation, Error> submitMutation(
+        Mutation, Clock::time_point, Completion, MutationMode
+    );
     /// Owner posts and real journal completions retain shutdown
     /// state.
     std::shared_ptr<State> m_state;
