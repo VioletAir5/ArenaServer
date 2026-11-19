@@ -1454,7 +1454,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             !current.m_domain || !current.core.distributedRooms ||
             !current.core.rooms.actors.empty() ||
             !current.core.rooms.matches.empty() ||
-            current.core.queue.metrics.queued ||
             (current.core.queue.lastNow &&
              now < *current.core.queue.lastNow))
             return false;
@@ -3274,7 +3273,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 throw std::invalid_argument(
                     "invalid authority wall clock"
                 );
-            const bool roomBuildersOnly = std::all_of(
+            const bool queuedTickets = source->core.queue.metrics
+                                           .queued != 0;
+            // A non-tick RoomBuilder only changes room state. The
+            // next maintenance turn owns matchmaking.
+            const bool roomBuildersOnly = (!tick || !queuedTickets) &&
+                                          std::all_of(
                                               jobs.begin(),
                                               jobs.end(),
                                               [](const auto& job) {
@@ -3300,6 +3304,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                       );
             const bool tryQueueLocalMaintenance = tick &&
                                                   maintenance &&
+                                                  !queuedTickets &&
                                                   (jobs.empty() ||
                                                    ingressBatch) &&
                                                   canUseRoomOnly(
@@ -3309,7 +3314,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                                       true
                                                   );
             bool queueLocalMaintenance = tryQueueLocalMaintenance;
-            bool ingressOnly = ingressBatch &&
+            bool ingressOnly = ingressBatch && !queuedTickets &&
                                (queueLocalMaintenance ||
                                 canUseRoomOnly(
                                     *source,

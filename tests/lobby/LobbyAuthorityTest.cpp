@@ -6437,6 +6437,75 @@ TEST_F(
 
 TEST_F(
     QueueLocalMaintenanceTest,
+    ClosedRoomApplyRetainsCoreWithLiveMatchTicket
+)
+{
+    open();
+    const auto id = match();
+    const auto session = login(9);
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto snapshot = authority->snapshot();
+            return !snapshot->directory->find(id)->inbox.empty();
+        }
+    ));
+    call(
+        [session](auto& work, auto capture)
+        {
+            if (!work.queue->join(
+                    PlayerId{9},
+                    arena::domain::SessionId{session.session_id()},
+                    17,
+                    1500,
+                    work.now
+                ))
+                throw std::runtime_error(
+                    "live ticket admission failed"
+                );
+            capture(pong());
+        }
+    );
+    const auto before = authority->snapshot();
+    ASSERT_EQ(before->core.queue.metrics.queued, 1u);
+    const auto apply = prepareAcceptedCutoff(id);
+    Pending work{std::make_shared<std::optional<Result>>(), {}};
+    holdWal();
+    auto admitted = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [apply](const auto&, auto, auto) {
+            return Authority::RoomDelta{{apply}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = work.result](Result commit)
+        { result->emplace(std::move(commit)); }
+    );
+    ASSERT_TRUE(admitted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(work.result->has_value());
+    unblockSync();
+
+    const auto result = await(work);
+    ASSERT_TRUE(result);
+    const auto after = result->committed;
+    EXPECT_EQ(&after->core, &before->core);
+    EXPECT_EQ(&after->meta, &before->meta);
+    EXPECT_EQ(after->core.queue.metrics.queued, 1u);
+    EXPECT_EQ(
+        after->directory->find(id)->image.cursor,
+        apply.image.cursor
+    );
+    const auto keys = lastWalKeys(directory / "authority.wal");
+    EXPECT_FALSE(keys.contains("authority/core"));
+    EXPECT_FALSE(keys.contains("authority/meta"));
+    recordWitnessAndRecover(after);
+}
+
+TEST_F(
+    QueueLocalMaintenanceTest,
     QueuedGenericPulseStillRunsExternalMutationOnce
 )
 {
