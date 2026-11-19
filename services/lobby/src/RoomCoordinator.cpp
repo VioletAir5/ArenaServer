@@ -493,6 +493,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// False only when every producer explicitly permits parallel
         /// submission.
         bool exclusive{true};
+        /// Every action attempts to publish a Worker-validated
+        /// Create.
+        bool publishesCreates{false};
         /// 0 pending, 1 publishing scalar result, 2 ready for owner
         /// delivery.
         std::atomic<unsigned> resultState{0};
@@ -1617,10 +1620,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             return action->parallelSafe && action->build &&
                    !action->isolated;
         };
-        if (submissionCount &&
-            (submissions[submissionHead]->exclusive ||
-             !safe(actions.front())))
-            return;
+        if (submissionCount)
+        {
+            const auto& oldest = *submissions[submissionHead];
+            // Create remains exclusive. A disjoint typed Apply can
+            // queue behind it in Authority order and build on the
+            // later committed snapshot. Other exclusive batches
+            // retain the barrier.
+            if (!safe(actions.front()) ||
+                (oldest.exclusive &&
+                 !(data && oldest.publishesCreates)))
+                return;
+        }
         auto first = actions.begin();
         const bool blockedHead = submittedRoom((*first)->room);
         if (blockedHead)
@@ -1745,6 +1756,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             return;
         }
         batch->exclusive = !parallel;
+        batch->publishesCreates = selected == &createActions;
         batch->accepted.resize(batch->actions.size(), false);
         Authority::Completion completion =
             [self = shared_from_this(), batch](auto result)

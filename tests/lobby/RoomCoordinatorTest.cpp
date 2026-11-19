@@ -3658,6 +3658,109 @@ void exercisePriorityApply(
 }
 } // namespace
 
+TEST(RoomCoordinator, DisjointApplyQueuesBehindCreateBeforeItsAck)
+{
+    Stack s;
+    const auto applying = s.manual(7, 1);
+    s.stopCoordinator();
+    const auto creating = s.reserve(8);
+    const auto input = s.input(applying, 1);
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto* route = s.authority->snapshot()
+                                    ->directory->find(applying);
+            return !route->inbox.empty() &&
+                   route->inbox.back().operation.kind ==
+                       RoomIngressKind::Tick;
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    ASSERT_FALSE(before->directory->find(creating));
+    ASSERT_FALSE(
+        before->directory->find(applying)->receipts.at(input).applied
+    );
+
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdAllMatching = b.holdAllMatching = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return lobbySyncEntered.load() &&
+                   a.heldMatching.size() + b.heldMatching.size() == 1;
+        }
+    ));
+    ASSERT_EQ(s.coordinator->stats().walInflight, 1u);
+    EXPECT_EQ(s.authority->snapshot(), before);
+
+    auto* proxy = a.heldMatching.empty() ? &b : &a;
+    auto peer = std::move(proxy->heldMatching.front());
+    proxy->heldMatching.erase(proxy->heldMatching.begin());
+    arena::rpc::Response response;
+    arena::room::ExecuteReply execution;
+    ASSERT_TRUE(response.ParseFromString(peer->response));
+    ASSERT_EQ(response.status(), arena::rpc::OK);
+    ASSERT_TRUE(execution.ParseFromString(response.payload()));
+    ASSERT_EQ(execution.image().room_id(), applying.room);
+    peer->send();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto co = s.coordinator->stats();
+            return co.walInflight == 2 && co.queuedDataActions == 0;
+        },
+        500ms
+    ));
+    EXPECT_EQ(s.authority->snapshot(), before);
+
+    ASSERT_TRUE(pause.releaseAndRearm());
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    const auto created = s.authority->snapshot();
+    EXPECT_EQ(created->revision, before->revision + 1);
+    ASSERT_TRUE(created->directory->find(creating));
+    EXPECT_EQ(
+        created->directory->find(applying)->image,
+        before->directory->find(applying)->image
+    );
+    EXPECT_FALSE(
+        created->directory->find(applying)->receipts.at(input).applied
+    );
+
+    pause.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto current = s.authority->snapshot();
+            return current->directory->find(applying)
+                       ->receipts.at(input)
+                       .applied &&
+                   s.coordinator->stats().walInflight == 0;
+        }
+    ));
+    const auto result = s.authority->snapshot();
+    EXPECT_EQ(result->revision, created->revision + 1);
+    EXPECT_EQ(
+        result->directory->find(applying)->image.logicalTick,
+        before->directory->find(applying)->image.logicalTick + 1
+    );
+    EXPECT_TRUE(result->directory->find(creating));
+}
+
 TEST(RoomCoordinator, FirstRosterApplyGetsNextDataTurnBeforeOlderTick)
 {
     exercisePriorityApply(1, ProjectionCase::FirstCutoff);
