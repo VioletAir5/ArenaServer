@@ -451,6 +451,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// A validated fresh Worker image is waiting for its first
         /// canonical room publication and assignment release.
         bool finalizesCreate{false};
+        /// This cutoff applies or precedes a queued Ready command.
+        bool advancesReady{false};
         /// Only ordinary Apply and receipt Prune may overlap another
         /// batch.
         bool parallelSafe{false};
@@ -903,6 +905,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         counts.stopped = counts.stopping && stopEntered &&
                          !timerPending && !submissionCount &&
                          dataActions.empty() &&
+                         readyActions.empty() &&
                          controlActions.empty() &&
                          createActions.empty() && running.empty() &&
                          !transports && !counts.migrations &&
@@ -1369,7 +1372,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     void refreshQueuedActions()
     {
         std::lock_guard lock(mutex);
-        counts.queuedDataActions = dataActions.size();
+        counts.queuedDataActions = dataActions.size() +
+                                   readyActions.size();
         counts.queuedControlActions = controlActions.size() +
                                       createActions.size();
     }
@@ -1397,10 +1401,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         // worker generation. Unindexed migration callers use Control.
         const auto* job = running.find(currentJob);
         const bool data = job && job->lane == Lane::Data;
-        auto& actions = data                      ? dataActions
-                        : action->finalizesCreate ? createActions
-                                                  : controlActions;
-        const auto pending = data ? dataActions.size()
+        auto& actions = data ? (action->advancesReady ? readyActions
+                                                      : dataActions)
+                             : (action->finalizesCreate
+                                    ? createActions
+                                    : controlActions);
+        const auto pending = data ? dataActions.size() +
+                                        readyActions.size()
                                   : controlActions.size() +
                                         createActions.size();
         const auto limit = data ? 2 * config.maxInflight
@@ -1584,40 +1591,51 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
      * any FIFO item. */
     void flush()
     {
+        if (submissionCount == submissionLimit)
+            return;
         auto* control = nextControlCreates ? &createActions
                                            : &controlActions;
         if (control->empty())
             control = nextControlCreates ? &controlActions
                                          : &createActions;
-        if (submissionCount == submissionLimit ||
-            (dataActions.empty() && control->empty()))
+        auto* data = nextDataReadiness ? &readyActions : &dataActions;
+        auto* otherData = nextDataReadiness ? &dataActions
+                                            : &readyActions;
+        if (data->empty())
+            std::swap(data, otherData);
+        if (data->empty() && control->empty())
             return;
-        auto* selected = nextActionLane == Lane::Data ? &dataActions
-                                                      : control;
-        if (selected->empty())
-            selected = selected == &dataActions ? control
-                                                : &dataActions;
-        const auto recordTurn = [this, selected]
-        {
-            const bool data = selected == &dataActions;
-            nextActionLane = data ? Lane::Control : Lane::Data;
-            if (!data)
-                nextControlCreates = selected == &controlActions;
-        };
-        auto& actions = *selected;
+
         const auto safe = [](const auto& action)
         {
             return action->parallelSafe && action->build &&
                    !action->isolated;
         };
-        if (submissionCount &&
-            (submissions[submissionHead]->exclusive ||
-             !safe(actions.front())))
+        const auto canSubmit = [&](const auto& actions)
+        {
+            return !actions.empty() &&
+                   (!submissionCount ||
+                    (!submissions[submissionHead]->exclusive &&
+                     safe(actions.front()))) &&
+                   !submittedRoom(actions.front()->room);
+        };
+        const bool dataTurn = control->empty() ||
+                              (nextActionLane == Lane::Data &&
+                               !data->empty());
+        if (dataTurn && !canSubmit(*data))
+            data = otherData;
+        auto* selected = dataTurn ? data : control;
+        if (!canSubmit(*selected))
             return;
-        // A conflicting front is waiting for its earlier ACK, not
-        // overloaded.
-        if (submittedRoom(actions.front()->room))
-            return;
+        const auto recordTurn = [this, selected, dataTurn]
+        {
+            nextActionLane = dataTurn ? Lane::Control : Lane::Data;
+            if (dataTurn)
+                nextDataReadiness = selected == &dataActions;
+            else
+                nextControlCreates = selected == &controlActions;
+        };
+        auto& actions = *selected;
         auto batch = std::make_shared<Submission>();
         batch->actions.reserve(
             std::min(actions.size(), config.maxBatch)
@@ -2597,6 +2615,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto action = std::make_shared<Action>();
         action->cost = retire ? 2 : 1;
         action->room = id;
+        action->advancesReady = std::any_of(
+            before.inbox.begin(),
+            before.inbox.end(),
+            [](const auto& input)
+            { return input.operation.kind == RoomIngressKind::Ready; }
+        );
         action->deadline = config.now() + std::chrono::seconds(1);
         const bool
             localApply = !release && !retire &&
@@ -3415,7 +3439,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             if (stopping.load())
             {
                 for (auto* actions :
-                     {&dataActions, &controlActions, &createActions})
+                     {&dataActions,
+                      &readyActions,
+                      &controlActions,
+                      &createActions})
                     while (!actions->empty())
                     {
                         auto action = std::move(actions->front());
@@ -3509,7 +3536,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::optional<RoomIdentity> routeAfter;
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
-    std::deque<std::shared_ptr<Action>> dataActions;
+    /// Ready and normal Data actions share the same count and byte
+    /// limits.
+    std::deque<std::shared_ptr<Action>> dataActions, readyActions;
+    bool nextDataReadiness{true};
     /// Room creation and other Control work share I queued slots.
     /// Alternate between these two FIFO queues on Control turns.
     std::deque<std::shared_ptr<Action>> controlActions, createActions;
