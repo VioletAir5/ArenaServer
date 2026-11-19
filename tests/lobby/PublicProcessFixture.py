@@ -252,9 +252,10 @@ class PublicProcessFixture:
         require(self.root_owned, "spawn log directory is not fixture-owned")
         if role in ("launcher", "postgres"):
             require(getattr(self, role) is None, "primary owner may start only once")
+        command = tuple(map(str, command))
         log = self.logs / (role + ".log")
         with private_file(log) as output:
-            process = self._popen(tuple(map(str, command)), cwd=self.config.repository,
+            process = self._popen(command, cwd=self.config.repository,
                 env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                 close_fds=True, start_new_session=True)
         # Retain the Popen even if /proc evidence is unavailable; close will reap
@@ -275,14 +276,21 @@ class PublicProcessFixture:
         owned["identity"] = identity
         record.update(identity.__dict__, identity_status="verified")
         if role in ("launcher", "postgres"):
-            details = self._read_process_details(identity.pid, stage="initial_spawn")
-            # PostgreSQL may enter its private data directory before Popen
-            # returns; every other child must stay in the source checkout.
-            cwd = self.config.repository
-            if role == "postgres" and Path(details["cwd"]).resolve() == (self.config.root / "data").resolve():
-                cwd = self.config.root / "data"
-            self._require_process_details(details, tuple(map(str, command)), cwd=cwd,
-                                          stage="initial_spawn")
+            for attempt in range(3):
+                details = self._read_process_details(identity.pid, stage="initial_spawn")
+                # PostgreSQL can enter its private data directory during startup.
+                cwd = self.config.repository
+                actual_cwd = Path(details["cwd"]).resolve()
+                if role == "postgres" and actual_cwd == (self.config.root / "data").resolve():
+                    cwd = self.config.root / "data"
+                # /proc can expose the new executable before argv is visible.
+                # Only re-read a matching executable and cwd on the same live child.
+                if (details["command"] or attempt == 2 or actual_cwd != cwd.resolve() or
+                        Path(details["executable"]).resolve() != Path(command[0]).resolve()):
+                    break
+                self._sleep(.001)
+                self._require_live_identity(identity)
+            self._require_process_details(details, command, cwd=cwd, stage="initial_spawn")
             owned["details"] = details
             self.manifest.setdefault("owner_runtime", {})[role] = dict(
                 executable=details["executable"], command=list(details["command"]), cwd=details["cwd"])
@@ -413,12 +421,15 @@ class PublicProcessFixture:
             self.attestation_failed = True
             raise FixtureError("fixture file attestation changed") from None
 
+    def _require_live_identity(self, identity):
+        current = self._inspect(identity.pid)
+        require((current.pid, current.birth, current.parent, current.group, current.session) ==
+                (identity.pid, identity.birth, identity.parent, identity.group, identity.session)
+                and current.state != "Z", "process birth/session changed or exited")
+
     def _attest_live(self, identity, command, *, cwd=None):
         try:
-            current = self._inspect(identity.pid)
-            require((current.pid, current.birth, current.parent, current.group, current.session) ==
-                    (identity.pid, identity.birth, identity.parent, identity.group, identity.session)
-                    and current.state != "Z", "process birth/session changed or exited")
+            self._require_live_identity(identity)
             self._require_process_details(
                 self._read_process_details(identity.pid, stage="live_capture"), command, cwd=cwd)
         except Exception:

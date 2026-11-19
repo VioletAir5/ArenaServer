@@ -195,6 +195,43 @@ class PublicProcessFixtureTest(unittest.TestCase):
         self.assertEqual(instance.manifest["processes"][0]["birth"], 123)
         self.assertNotIn("process_attestation_failure", instance.manifest)
 
+    def test_spawn_waits_for_transient_empty_argv_on_the_same_child(self):
+        command = ("/bound/python3", "RunServices.py")
+        process = FakeProcess(500)
+        identity = fixture.ProcessIdentity(500, 123, os.getpid(), 500, 500, "S")
+        actual = dict(command=command, executable=command[0], cwd=str(self.root / "repo"))
+        snapshots = Mock(side_effect=[dict(actual, command=()), actual])
+        sleeper = Mock()
+        instance = self.make(popen=Mock(return_value=process),
+                             inspect=Mock(return_value=identity), details=snapshots, sleep=sleeper)
+        self.directories(instance)
+
+        owned = instance._spawn("launcher", command, {})
+
+        self.assertEqual(owned["details"], actual)
+        self.assertEqual(snapshots.call_count, 2)
+        sleeper.assert_called_once()
+        self.assertNotIn("process_attestation_failure", instance.manifest)
+
+    def test_spawn_rejects_a_changed_birth_after_an_empty_snapshot(self):
+        command = ("/bound/python3", "RunServices.py")
+        process = FakeProcess(500)
+        identity = fixture.ProcessIdentity(500, 123, os.getpid(), 500, 500, "S")
+        replaced = fixture.ProcessIdentity(500, 124, os.getpid(), 500, 500, "S")
+        snapshots = Mock(return_value=dict(command=(), executable=command[0],
+                                           cwd=str(self.root / "repo")))
+        instance = self.make(popen=Mock(return_value=process),
+                             inspect=Mock(side_effect=[identity, replaced]),
+                             details=snapshots, sleep=Mock())
+        self.directories(instance)
+
+        with self.assertRaisesRegex(fixture.FixtureError, "process birth/session changed or exited"):
+            instance._spawn("launcher", command, {})
+
+        snapshots.assert_called_once_with(500)
+        self.assertEqual(instance.launcher["identity"], identity)
+        self.assertNotIn("details", instance.launcher)
+
     def test_spawn_bad_command_evidence_stays_rejected_with_private_diagnostics(self):
         secret = "private-process-marker"
         command = ("/bound/python3", "RunServices.py")
@@ -221,7 +258,8 @@ class PublicProcessFixtureTest(unittest.TestCase):
                           "process differs from bound executable/argv/source directory"
                 with self.assertRaisesRegex(fixture.FixtureError, message):
                     instance._spawn("launcher", command, {"PRIVATE_TEST_TOKEN": secret})
-                details.assert_called_once_with(500)
+                self.assertEqual(details.call_args_list,
+                                 [unittest.mock.call(500)] * (3 if kind == "empty" else 1))
                 self.assertIs(instance.launcher, instance.owned[0])
                 self.assertEqual(instance.launcher["identity"], identity)
                 self.assertEqual(instance.manifest["processes"][0]["identity_status"], "verified")
