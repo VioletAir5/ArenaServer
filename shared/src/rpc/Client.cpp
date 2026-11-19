@@ -239,6 +239,7 @@ struct ClientConnection
     /// At most one operation waits for this socket's own canceled
     /// idle callbacks.
     std::weak_ptr<Operation> waiting;
+    char idleProbe{};
     Clock::time_point idleExpiresAt{};
     std::size_t idlePending{0};
     bool idle{false}, closed{false};
@@ -676,13 +677,16 @@ void ClientConnection::cache()
     ++counters->idleHandlers;
     try
     {
-        // Readiness consumes no bytes. Success, including already
-        // queued EOF/data, poisons checkout rather than silently
-        // discarding an early frame byte.
-        socket.async_wait(
-            Tcp::socket::wait_read,
-            [self = shared_from_this()](auto error) {
+        // A read-ready notification can outlive the frame that
+        // triggered it. Peek until data, EOF, error or cancellation.
+        socket.async_receive(
+            boost::asio::buffer(&idleProbe, 1),
+            Tcp::socket::message_peek,
+            [self = shared_from_this()](auto error, std::size_t bytes)
+            {
+                self->idleProbe = 0;
                 self->retired(
+                    bytes != 0 ||
                     error != boost::asio::error::operation_aborted
                 );
             }
