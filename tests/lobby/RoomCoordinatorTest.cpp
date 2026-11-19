@@ -3414,17 +3414,40 @@ TEST(
 
 namespace
 {
-void exerciseReadyApply(std::size_t batch, bool lateReady = false)
+enum class ProjectionCase
+{
+    Ready,
+    LateReady,
+    FirstCutoff
+};
+
+void exercisePriorityApply(
+    std::size_t batch, ProjectionCase scenario = ProjectionCase::Ready
+)
 {
     Stack s(32, authorityCodecMaxBytes, 32, batch == 1 ? 1 : 4);
     const auto ordinary = s.manual(7, 1);
-    const auto ready = s.manual(8, 2);
     const auto admin = s.manual(9, 3);
+    RoomIdentity priority;
+    if (scenario == ProjectionCase::FirstCutoff)
+    {
+        priority = s.reserve(8);
+        ASSERT_TRUE(s.until(
+            [&] {
+                return s.authority->snapshot()->directory->find(
+                    priority
+                );
+            }
+        ));
+        s.join(priority, 2);
+    }
+    else
+        priority = s.manual(8, 2);
     s.stopCoordinator();
     const auto acceptReady = [&]
     {
         s.transact(
-            [ready](auto& work, auto complete)
+            [priority](auto& work, auto complete)
             {
                 const auto& entries = work.base->core.registry
                                           .entries;
@@ -3449,16 +3472,18 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
                     session.epoch,
                     session.connectionId,
                     true};
-                command.incarnation = ready.incarnation;
+                command.incarnation = priority.incarnation;
                 command.ready = true;
                 const auto encoded = rw::encodeCommand(command);
                 if (!encoded)
                     throw std::runtime_error(
                         "Ready test encoding failed"
                     );
-                const auto* route = work.base->directory->find(ready);
+                const auto* route = work.base->directory->find(
+                    priority
+                );
                 work.roomChanges.push_back(RoomAccept{
-                    ready,
+                    priority,
                     route->ownerEpoch,
                     {"ready/2", RoomIngressKind::Ready, 0, *encoded}}
                 );
@@ -3466,7 +3491,7 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
             }
         );
     };
-    if (!lateReady)
+    if (scenario == ProjectionCase::Ready)
         acceptReady();
 
     s.elapsed += 50;
@@ -3481,7 +3506,7 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
                    RoomIngressKind::Tick;
     };
     ASSERT_TRUE(s.until(
-        [&] { return hasCutoff(ordinary) && hasCutoff(ready); }
+        [&] { return hasCutoff(ordinary) && hasCutoff(priority); }
     ));
 
     ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
@@ -3528,15 +3553,15 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
         return decltype(a.heldMatching)::value_type{};
     };
     ASSERT_TRUE(s.until(
-        [&] { return bool(held(ordinary)) && bool(held(ready)); }
+        [&] { return bool(held(ordinary)) && bool(held(priority)); }
     ));
-    if (lateReady)
+    if (scenario == ProjectionCase::LateReady)
         acceptReady();
     const auto before = s.authority->snapshot();
     const auto oldTick = before->directory->find(ordinary)
                              ->image.logicalTick;
-    const auto oldReadyTick = before->directory->find(ready)
-                                  ->image.logicalTick;
+    const auto oldPriorityTick = before->directory->find(priority)
+                                     ->image.logicalTick;
     const auto* adminRoute = before->directory->find(admin);
     const std::string target = RoomClient::nodeOf(adminRoute->owner
                                ) == "room-a"
@@ -3558,7 +3583,7 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
     ASSERT_TRUE(s.until(
         [&] { return s.coordinator->stats().queuedDataActions == 1; }
     ));
-    ASSERT_TRUE(held(ready, true));
+    ASSERT_TRUE(held(priority, true));
     ASSERT_TRUE(s.until(
         [&] { return s.coordinator->stats().queuedDataActions == 2; }
     ));
@@ -3570,9 +3595,26 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
         ASSERT_TRUE(pause.releaseAndRearm());
         ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
         const auto middle = s.authority->snapshot();
-        const auto* route = middle->directory->find(ready);
-        EXPECT_EQ(route->receipts.at("ready/2").applied, !lateReady);
-        EXPECT_GT(route->image.logicalTick, oldReadyTick);
+        const auto* route = middle->directory->find(priority);
+        if (scenario == ProjectionCase::FirstCutoff)
+        {
+            ASSERT_EQ(oldPriorityTick, 0u);
+            EXPECT_EQ(route->image.logicalTick, 1u);
+            const auto image = middle->roomImages.at(priority);
+            ASSERT_EQ(image->actor.players.size(), 1u);
+            EXPECT_EQ(
+                image->actor.players.front().member.playerId.value(),
+                2u
+            );
+        }
+        else
+        {
+            EXPECT_EQ(
+                route->receipts.at("ready/2").applied,
+                scenario == ProjectionCase::Ready
+            );
+            EXPECT_GT(route->image.logicalTick, oldPriorityTick);
+        }
         EXPECT_EQ(
             middle->directory->find(ordinary)->image.logicalTick,
             oldTick
@@ -3586,7 +3628,7 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
 
     pause.release();
     a.holdAllMatching = b.holdAllMatching = false;
-    if (lateReady)
+    if (scenario == ProjectionCase::LateReady)
     {
         ASSERT_TRUE(s.until(
             [&]
@@ -3594,8 +3636,8 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
                 const auto snap = s.authority->snapshot();
                 return snap->directory->find(ordinary)
                                ->image.logicalTick > oldTick &&
-                       snap->directory->find(ready)
-                               ->image.logicalTick > oldReadyTick;
+                       snap->directory->find(priority)
+                               ->image.logicalTick > oldPriorityTick;
             }
         ));
         s.elapsed += 50;
@@ -3605,9 +3647,10 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
         [&]
         {
             const auto current = s.authority->snapshot();
-            return current->directory->find(ready)
-                       ->receipts.at("ready/2")
-                       .applied &&
+            const auto* route = current->directory->find(priority);
+            return (scenario == ProjectionCase::FirstCutoff
+                        ? route->image.logicalTick > oldPriorityTick
+                        : route->receipts.at("ready/2").applied) &&
                    current->directory->find(ordinary)
                            ->image.logicalTick > oldTick;
         }
@@ -3615,19 +3658,24 @@ void exerciseReadyApply(std::size_t batch, bool lateReady = false)
 }
 } // namespace
 
+TEST(RoomCoordinator, FirstRosterApplyGetsNextDataTurnBeforeOlderTick)
+{
+    exercisePriorityApply(1, ProjectionCase::FirstCutoff);
+}
+
 TEST(RoomCoordinator, ReadyApplyGetsNextDataTurnBeforeOlderTick)
 {
-    exerciseReadyApply(1);
+    exercisePriorityApply(1);
 }
 TEST(
     RoomCoordinator, ReadyApplySharesOneFullDataBatchWithOrdinaryTick
 )
 {
-    exerciseReadyApply(2);
+    exercisePriorityApply(2);
 }
 TEST(RoomCoordinator, PendingReadyAdvancesAnAlreadyDispatchedCutoff)
 {
-    exerciseReadyApply(1, true);
+    exercisePriorityApply(1, ProjectionCase::LateReady);
 }
 
 namespace

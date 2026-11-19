@@ -1634,37 +1634,39 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     return;
             } while (submittedRoom((*first)->room));
         }
-        if (!blockedHead && data && readyMayAdvance &&
+        if (!blockedHead && data && mayAdvanceApply &&
             actions.size() > 1 && safe(*first))
         {
-            // A Ready can become durable after the Worker received
-            // this cutoff. Its prerequisite uses the same bounded
-            // promotion as a cutoff that directly applies a Ready.
+            // The first Apply projects membership for RoomStatus.
+            // A committed Ready may also wait behind an already
+            // dispatched cutoff. Both share one bounded advance.
             const auto snapshot = authority.snapshot();
-            const auto awaitingReady = [&](const auto& action)
+            const auto awaitingProjection = [&](const auto& action)
             {
                 const auto* route = snapshot && snapshot->directory
                                         ? snapshot->directory->find(
                                               action->room
                                           )
                                         : nullptr;
-                return route && std::any_of(
-                                    route->inbox.begin(),
-                                    route->inbox.end(),
-                                    [](const auto& input) {
-                                        return input.operation.kind ==
-                                               RoomIngressKind::Ready;
-                                    }
-                                );
+                return route &&
+                       (!route->image.logicalTick ||
+                        std::any_of(
+                            route->inbox.begin(),
+                            route->inbox.end(),
+                            [](const auto& input) {
+                                return input.operation.kind ==
+                                       RoomIngressKind::Ready;
+                            }
+                        ));
             };
-            if (!awaitingReady(*first))
+            if (!awaitingProjection(*first))
             {
                 for (auto it = std::next(first); it != actions.end();
                      ++it)
                 {
                     if (!safe(*it) || submittedRoom((*it)->room))
                         break;
-                    if (awaitingReady(*it))
+                    if (awaitingProjection(*it))
                     {
                         first = it;
                         break;
@@ -1678,7 +1680,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         {
             nextActionLane = data ? Lane::Control : Lane::Data;
             if (data)
-                readyMayAdvance = !advances;
+                mayAdvanceApply = !advances;
             else
                 nextControlCreates = selected == &controlActions;
         };
@@ -1719,7 +1721,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 roomBytes += action->roomBudget.bytes;
             }
             deadline = std::min(deadline, action->deadline);
-            // Visit a promoted Ready once. Keep FIFO order for
+            // Visit the promoted Apply once. Keep FIFO order for
             // the remaining portion of this batch.
             if (next == first)
                 ++next;
@@ -1733,7 +1735,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             // well.
             if (submissionCount)
                 return;
-            // A Ready promotion only considers safe actions that
+            // An Apply promotion only considers safe actions that
             // fit alone. This branch handles the unpromoted head.
             auto item = actions.front();
             actions.pop_front();
@@ -3598,7 +3600,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;
     /// At most one out-of-order Ready per two Data submissions.
-    bool readyMayAdvance{true};
+    bool mayAdvanceApply{true};
     /// Room creation and other Control work share I queued slots.
     /// Alternate between these two FIFO queues on Control turns.
     std::deque<std::shared_ptr<Action>> controlActions, createActions;
