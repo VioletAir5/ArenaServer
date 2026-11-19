@@ -1147,32 +1147,25 @@ RoomMigration::acceptCost(
             return result;
         if (!validRoom(room, m_limits))
             return std::unexpected(Error::Invalid);
-        if (roomWireSize(room) > wireLimit)
+        // A new Accept advances nextSequence beyond this seed and
+        // its durable predecessor. The room value will be replaced.
+        // The final planner checks the exact size against its
+        // encoding.
+        const auto bytes = roomWireSize(room);
+        if (bytes > wireLimit)
             return std::unexpected(Error::Capacity);
-        const auto bytes = encodeRoom(room);
-        if (bytes.size() > wireLimit)
-            return std::unexpected(Error::Capacity);
-        if (bytes.size() != roomWireSize(room))
-            return std::unexpected(Error::Invalid);
-        const auto old = seeded.m_durable->values.find(result.roomKey
+        result.roomValueBytes = bytes;
+        const auto oldMeta = seeded.m_durable->values.find(
+            std::string(metaKey)
         );
-        if (old == seeded.m_durable->values.end() ||
-            old->second != bytes)
-            result.roomValueBytes = bytes.size();
-        if (result.roomValueBytes)
-        {
-            const auto oldMeta = seeded.m_durable->values.find(
-                std::string(metaKey)
+        const auto meta = metadata(m_boot);
+        if (oldMeta == seeded.m_durable->values.end())
+            result.metadataWrite.emplace(
+                std::string(metaKey),
+                meta.size()
             );
-            const auto meta = metadata(m_boot);
-            if (oldMeta == seeded.m_durable->values.end())
-                result.metadataWrite.emplace(
-                    std::string(metaKey),
-                    meta.size()
-                );
-            else if (oldMeta->second != meta)
-                return std::unexpected(Error::BootMismatch);
-        }
+        else if (oldMeta->second != meta)
+            return std::unexpected(Error::BootMismatch);
         return result;
     }
     catch (const std::bad_alloc&)

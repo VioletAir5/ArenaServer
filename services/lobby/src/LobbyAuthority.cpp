@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
@@ -2399,6 +2400,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 value.connectionId,
                 value.presence == Presence::Online};
         };
+        const bool hasManualPending = std::any_of(
+            meta.pending_rooms().begin(),
+            meta.pending_rooms().end(),
+            [](const auto& pending) { return !pending.match_id(); }
+        );
         const auto& views = base->roomImages;
         auto first = cutoffAfter ? views.upper_bound(*cutoffAfter)
                                  : views.begin();
@@ -2422,21 +2428,24 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 continue;
             // Qualification belongs to this disposable candidate.
             blocked.push_back(id);
-            const bool manualPending = std::any_of(
-                meta.pending_rooms().begin(),
-                meta.pending_rooms().end(),
-                [&](const auto& pending)
-                {
-                    return !pending.match_id() &&
-                           pending.room_id() == id.room &&
-                           pending.incarnation() == id.incarnation;
-                }
-            );
+            const bool
+                manualPending = hasManualPending &&
+                                std::any_of(
+                                    meta.pending_rooms().begin(),
+                                    meta.pending_rooms().end(),
+                                    [&](const auto& pending)
+                                    {
+                                        return !pending.match_id() &&
+                                               pending.room_id() ==
+                                                   id.room &&
+                                               pending.incarnation(
+                                               ) == id.incarnation;
+                                    }
+                                );
             if (manualPending)
                 continue;
-            const auto* route = base->directory->find(id);
-            if (!route ||
-                route->lifecycle == RoomRouteLifecycle::Retired ||
+            const auto* route = admittedRoute;
+            if (route->lifecycle == RoomRouteLifecycle::Retired ||
                 route->admittedTick == UINT64_MAX ||
                 route->nextSequence == UINT64_MAX ||
                 route->inbox.size() >=
@@ -2451,11 +2460,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     RoomMigrationPhase::Committed &&
                 route->handoff->phase != RoomMigrationPhase::Aborted)
                 continue;
+            if (!route->inbox.empty() &&
+                route->inbox.front().operation.kind ==
+                    RoomIngressKind::Tick)
+                continue;
             bool hasTick = false, changed = false;
             std::vector<const RoomOperation*> pending;
             for (const auto& ingress : route->inbox)
                 pending.push_back(&ingress.operation);
-            for (const auto& change : roomChanges)
+            // Generated suffix entries belong to rooms already
+            // visited.
+            for (const auto& change :
+                 std::span(roomChanges).first(prefix))
             {
                 if (const auto* accepted = std::get_if<RoomAccept>(
                         &change
