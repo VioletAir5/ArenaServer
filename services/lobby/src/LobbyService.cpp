@@ -3811,19 +3811,24 @@ void LobbyService::State::reserveIds()
 {
     const auto snapshot = authority.snapshot();
     const auto& values = snapshot->meta;
+    constexpr std::uint32_t blockSize = 256;
+    constexpr auto refillAt = blockSize / 4;
+    const auto next = values.ticket_next(),
+               currentLast = values.ticket_last();
+    // Leave a runway for Storage RPC and the canonical WAL commit.
     if (idPending ||
         !readyForRuntime(
             storageReadyVersion,
             config.storage.runtime
         ) ||
         Clock::now() < nextIds ||
-        (values.ticket_next() &&
-         values.ticket_next() <= values.ticket_last()))
+        (next && next <= currentLast && currentLast - next >= refillAt
+        ))
         return;
     idPending = true;
     ++background;
     arena::storage::AllocateIdsRequest request;
-    request.set_count(256);
+    request.set_count(blockSize);
     auto finish = [self = shared_from_this()](bool success)
     {
         self->idPending = false;
@@ -3849,7 +3854,9 @@ void LobbyService::State::reserveIds()
         std::move(request),
         {Clock::now() + 1000ms, "lobby-id-block", {"lobby"}},
         backgroundGuard(
-            [self = shared_from_this(), finish](auto result)
+            [self = shared_from_this(),
+             finish,
+             currentLast](auto result)
             {
                 if (!result || self->stopping.load())
                 {
@@ -3859,17 +3866,17 @@ void LobbyService::State::reserveIds()
                 const auto first = result->first(),
                            last = result->last();
                 auto accepted = self->authority.submit(
-                    [first, last](Work& work, Capture capture)
+                    [first,
+                     last,
+                     currentLast](Work& work, Capture capture)
                     {
-                        if (work.meta.ticket_next() &&
-                            work.meta.ticket_next() <=
-                                work.meta.ticket_last())
+                        if (work.meta.ticket_last() != currentLast)
                         {
                             capture(internalReply());
                             return;
                         }
                         const auto highWater = std::max(
-                            work.meta.ticket_last(),
+                            currentLast,
                             work.queue->checkpoint().lastDurableId
                         );
                         if (first <= highWater)
@@ -3879,7 +3886,12 @@ void LobbyService::State::reserveIds()
                             ));
                             return;
                         }
-                        work.meta.set_ticket_next(first);
+                        // A contiguous range extends the remaining
+                        // runway. A gap advances to the new
+                        // reservation without reusing IDs.
+                        if (!work.meta.ticket_next() ||
+                            first - 1 != currentLast)
+                            work.meta.set_ticket_next(first);
                         work.meta.set_ticket_last(last);
                         capture(internalReply());
                     },

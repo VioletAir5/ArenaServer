@@ -122,7 +122,7 @@ struct Dependencies
     boost::asio::io_context& io;
     std::unique_ptr<Server> auth, storage;
     bool holdAuth{false}, holdAuthHealth{false}, authReady{true},
-        storageReady{true};
+        storageReady{true}, holdIdAllocation{false};
     rpc::Status authError{rpc::OK}, playerError{rpc::OK},
         saveError{rpc::OK};
     bool persistUnknown{false};
@@ -266,6 +266,15 @@ struct Dependencies
                 [this, method](auto request, auto, auto complete)
                 {
                     auto response = handle(method, request);
+                    if (holdIdAllocation && std::string_view(method
+                                            ) == "match.allocate_ids")
+                    {
+                        held.emplace_back(
+                            std::move(complete),
+                            std::move(response)
+                        );
+                        return Server::Cancellation{};
+                    }
                     complete(std::move(response));
                     return Server::Cancellation{};
                 }
@@ -878,6 +887,88 @@ durableMetadata(Harness& fixture, DurableRooms* rooms = nullptr)
     }
     return metadata;
 }
+
+TEST(LobbyService, RefillsTicketIdsWhileOldTicketsRemain)
+{
+    for (const std::uint64_t gap : {0u, 17u})
+    {
+        SCOPED_TRACE(gap);
+        Harness h(false);
+        h.config.authority.autoTicks = false;
+        h.start();
+        auto metadata = durableMetadata(h);
+        const auto oldLast = metadata.ticket_last();
+        ASSERT_GT(oldLast, 31U);
+        const auto oldNext = oldLast - 31;
+        metadata.set_ticket_next(oldNext);
+        {
+            AtomicJournal writer(
+                h.io.get_executor(),
+                h.config.authority.journal
+            );
+            const auto snapshot = writer.snapshot();
+            std::optional<AtomicJournal::Result> acknowledged;
+            ASSERT_TRUE(writer.commit(
+                snapshot->revision,
+                {{"authority/meta", metadata.SerializeAsString()}},
+                [&](auto result) { acknowledged.emplace(result); }
+            ));
+            ASSERT_TRUE(
+                h.until([&] { return acknowledged.has_value(); })
+            );
+            ASSERT_TRUE(*acknowledged);
+            writer.stop();
+            ASSERT_TRUE(h.until([&] { return writer.stats().closed; })
+            );
+        }
+
+        const auto replacement = h.dependencies.nextId + gap;
+        h.dependencies.nextId = replacement;
+        h.dependencies.holdIdAllocation = true;
+        h.start();
+        ASSERT_TRUE(h.until(
+            [&] { return !h.dependencies.held.empty(); },
+            700ms
+        ));
+        EXPECT_TRUE(h.service->stats().ready);
+        const auto session = h.login(
+            "alice",
+            1,
+            "refill-alice-000001"
+        );
+        auto request = h.request(1, &session);
+        request.mutable_message()
+            ->mutable_match_join_request()
+            ->set_join_key(1);
+        const auto joined = h.execute(std::move(request));
+        ASSERT_TRUE(joined);
+        ASSERT_TRUE(joined->message().has_match_join_response());
+        EXPECT_EQ(
+            joined->message().match_join_response().state().ticket_id(
+            ),
+            oldNext
+        );
+        EXPECT_TRUE(h.service->stats().ready);
+        const auto before = h.service->stats().authority.committed;
+
+        h.dependencies.holdIdAllocation = false;
+        h.dependencies.release();
+        ASSERT_TRUE(h.until(
+            [&] {
+                return h.service->stats().authority.committed >
+                       before;
+            }
+        ));
+        EXPECT_TRUE(h.service->stats().ready);
+        const auto after = durableMetadata(h);
+        EXPECT_EQ(after.ticket_last(), replacement + 255);
+        EXPECT_EQ(
+            after.ticket_next(),
+            gap ? replacement : oldNext + 1
+        );
+    }
+}
+
 /** @brief Recovers genuine public aggregate/codec/WAL values for the
  * exact production cohort. This is a seam test fixture, not a public
  * deployment run. */
