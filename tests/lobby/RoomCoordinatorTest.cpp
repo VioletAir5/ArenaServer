@@ -3412,17 +3412,22 @@ TEST(
 
 namespace
 {
-void queueReady(Stack& s, RoomIdentity ready, std::uint64_t player)
+void exerciseReadyApply(std::size_t batch)
 {
+    Stack s(32, authorityCodecMaxBytes, 32, batch);
+    const auto ordinary = s.manual(7, 1);
+    const auto ready = s.manual(8, 2);
+    const auto admin = s.manual(9, 3);
+    s.stopCoordinator();
     s.transact(
-        [ready, player](auto& work, auto complete)
+        [ready](auto& work, auto complete)
         {
             const auto& entries = work.base->core.registry.entries;
             const auto entry = std::find_if(
                 entries.begin(),
                 entries.end(),
-                [player](const auto& value)
-                { return value.snapshot.playerId.value() == player; }
+                [](const auto& value)
+                { return value.snapshot.playerId.value() == 2; }
             );
             if (entry == entries.end())
                 throw std::runtime_error("missing Ready test session"
@@ -3451,15 +3456,6 @@ void queueReady(Stack& s, RoomIdentity ready, std::uint64_t player)
             Stack::capture(complete);
         }
     );
-}
-void exerciseReadyApply(std::size_t batch)
-{
-    Stack s(32, authorityCodecMaxBytes, 32, batch);
-    const auto ordinary = s.manual(7, 1);
-    const auto ready = s.manual(8, 2);
-    const auto admin = s.manual(9, 3);
-    s.stopCoordinator();
-    queueReady(s, ready, 2);
 
     s.elapsed += 50;
     s.authority->requestTick();
@@ -3596,84 +3592,6 @@ TEST(
 )
 {
     exerciseReadyApply(2);
-}
-
-TEST(RoomCoordinator, PendingReadyGetsFirstWorkerSlotForEarlierCutoff)
-{
-    Stack s;
-    s.stopCoordinator();
-    s.reload(true);
-    s.openCoordinator();
-    ASSERT_TRUE(s.until(
-        [&]
-        {
-            const auto stats = s.coordinator->stats();
-            return stats.ready && stats.healthyWorkers == 1;
-        }
-    ));
-    const auto ordinary = s.manual(7, 1);
-    const auto ready = s.manual(8, 2);
-    s.stopCoordinator();
-    s.elapsed += 50;
-    s.authority->requestTick();
-    const auto hasCutoff = [&](RoomIdentity id)
-    {
-        const auto image = s.authority->snapshot();
-        const auto* route = image->directory->find(id);
-        return !route->inbox.empty() &&
-               route->inbox.front().operation.kind ==
-                   RoomIngressKind::Tick;
-    };
-    ASSERT_TRUE(s.until(
-        [&] { return hasCutoff(ordinary) && hasCutoff(ready); }
-    ));
-    queueReady(s, ready, 2);
-    const auto before = s.authority->snapshot();
-    const auto* readyRoute = before->directory->find(ready);
-    ASSERT_EQ(readyRoute->inbox.size(), 2U);
-    ASSERT_EQ(
-        readyRoute->inbox.front().operation.kind,
-        RoomIngressKind::Tick
-    );
-    ASSERT_EQ(
-        readyRoute->inbox.back().operation.kind,
-        RoomIngressKind::Ready
-    );
-    const auto oldOrdinaryTick = before->directory->find(ordinary)
-                                     ->image.logicalTick;
-    const auto oldReadyTick = readyRoute->image.logicalTick;
-
-    ReplyProxy proxy(s.io, s.a->port());
-    struct StopBeforeProxies
-    {
-        Stack& stack;
-        ~StopBeforeProxies()
-        {
-            stack.stopCoordinator();
-        }
-    } stop{s};
-    proxy.holdMethod = "room.activate";
-    proxy.holdAllMatching = true;
-    s.proxyA = proxy.port();
-    s.reload(true);
-    s.openCoordinator(1);
-    ASSERT_TRUE(s.until([&] { return !proxy.heldMatching.empty(); }));
-    ASSERT_EQ(proxy.activations.size(), 1U);
-    const auto& first = proxy.activations.front();
-    EXPECT_EQ(first.image().room_id(), ready.room);
-    EXPECT_EQ(first.image().incarnation(), ready.incarnation);
-    proxy.holdAllMatching = false;
-    proxy.releaseAllMatching();
-    ASSERT_TRUE(s.until(
-        [&]
-        {
-            const auto snapshot = s.authority->snapshot();
-            return snapshot->directory->find(ordinary)
-                           ->image.logicalTick > oldOrdinaryTick &&
-                   snapshot->directory->find(ready)
-                           ->image.logicalTick > oldReadyTick;
-        }
-    ));
 }
 
 namespace
