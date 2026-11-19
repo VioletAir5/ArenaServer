@@ -3321,6 +3321,92 @@ TEST(RoomCoordinator, PendingTickDoesNotWaitForExpiredReceiptControl)
     s.stopCoordinator();
 }
 
+TEST(
+    RoomCoordinator,
+    ValidatedCreateGetsNextControlTurnBeforeOlderAdmin
+)
+{
+    Stack s;
+    const auto first = s.manual(7, 1);
+    const auto second = s.manual(8, 2);
+    s.stopCoordinator();
+    const auto creating = s.reserve(9);
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdMethod = b.holdMethod = "room.create";
+    a.holdNext = b.holdNext = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.openCoordinator();
+    ASSERT_TRUE(s.until([&] { return bool(a.held) || bool(b.held); })
+    );
+
+    const auto migrate = [&](RoomIdentity id, auto complete)
+    {
+        const auto image = s.authority->snapshot();
+        const auto* route = image->directory->find(id);
+        const std::string target = RoomClient::nodeOf(route->owner) ==
+                                           "room-a"
+                                       ? "room-b"
+                                       : "room-a";
+        return s.coordinator->startMigration(
+            id,
+            route->ownerEpoch,
+            1,
+            target,
+            s.now() + 1s,
+            std::move(complete)
+        );
+    };
+
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    ASSERT_TRUE(migrate(first, [](auto) {}));
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    ASSERT_EQ(s.coordinator->stats().walInflight, 1U);
+
+    struct Result
+    {
+        std::optional<std::expected<RoomHandoff, arena::rpc::Status>>
+            migrated;
+        bool roomPublished{false};
+    };
+    auto result = std::make_shared<Result>();
+    ASSERT_TRUE(migrate(
+        second,
+        [&s, creating, result](auto reply)
+        {
+            result->roomPublished = s.authority->snapshot()
+                                        ->directory->find(creating) !=
+                                    nullptr;
+            result->migrated.emplace(std::move(reply));
+        }
+    ));
+    ASSERT_TRUE(s.until(
+        [&]
+        { return s.coordinator->stats().queuedControlActions == 1; }
+    ));
+    a.release();
+    b.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        { return s.coordinator->stats().queuedControlActions == 2; }
+    ));
+    EXPECT_FALSE(s.authority->snapshot()->directory->find(creating));
+    pause.release();
+    ASSERT_TRUE(s.until([&] { return result->migrated.has_value(); })
+    );
+    ASSERT_TRUE(*result->migrated);
+    EXPECT_TRUE(result->roomPublished);
+}
+
 namespace
 {
 void exerciseQueuedPruneAfterRealApplyAck(bool changeHandoff)

@@ -448,6 +448,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::shared_ptr<detail::CapacityCredits::Loan> dataLoan;
         RoomIdentity room;
         bool isolated{false};
+        /// A validated fresh Worker image is waiting for its first
+        /// canonical room publication and assignment release.
+        bool finalizesCreate{false};
         /// Only ordinary Apply and receipt Prune may overlap another
         /// batch.
         bool parallelSafe{false};
@@ -900,7 +903,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         counts.stopped = counts.stopping && stopEntered &&
                          !timerPending && !submissionCount &&
                          dataActions.empty() &&
-                         controlActions.empty() && running.empty() &&
+                         controlActions.empty() &&
+                         createActions.empty() && running.empty() &&
                          !transports && !counts.migrations &&
                          !wakePosted.load() && !dataCredits->used() &&
                          rpcDeliveries.empty() &&
@@ -1366,7 +1370,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         std::lock_guard lock(mutex);
         counts.queuedDataActions = dataActions.size();
-        counts.queuedControlActions = controlActions.size();
+        counts.queuedControlActions = controlActions.size() +
+                                      createActions.size();
     }
     void enqueue(std::shared_ptr<Action> action)
     {
@@ -1392,10 +1397,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         // worker generation. Unindexed migration callers use Control.
         const auto* job = running.find(currentJob);
         const bool data = job && job->lane == Lane::Data;
-        auto& actions = data ? dataActions : controlActions;
+        auto& actions = data                      ? dataActions
+                        : action->finalizesCreate ? createActions
+                                                  : controlActions;
+        const auto pending = data ? dataActions.size()
+                                  : controlActions.size() +
+                                        createActions.size();
         const auto limit = data ? 2 * config.maxInflight
                                 : config.maxInflight;
-        if (actions.size() >= limit)
+        if (pending >= limit)
         {
             action->complete(false, arena::rpc::OVERLOADED);
             return;
@@ -1574,19 +1584,27 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
      * any FIFO item. */
     void flush()
     {
+        auto* control = nextControlCreates ? &createActions
+                                           : &controlActions;
+        if (control->empty())
+            control = nextControlCreates ? &controlActions
+                                         : &createActions;
         if (submissionCount == submissionLimit ||
-            (dataActions.empty() && controlActions.empty()))
+            (dataActions.empty() && control->empty()))
             return;
-        auto* selected = nextActionLane == Lane::Data
-                             ? &dataActions
-                             : &controlActions;
+        auto* selected = nextActionLane == Lane::Data ? &dataActions
+                                                      : control;
         if (selected->empty())
-            selected = selected == &dataActions ? &controlActions
+            selected = selected == &dataActions ? control
                                                 : &dataActions;
+        const auto recordTurn = [this, selected]
+        {
+            const bool data = selected == &dataActions;
+            nextActionLane = data ? Lane::Control : Lane::Data;
+            if (!data)
+                nextControlCreates = selected == &controlActions;
+        };
         auto& actions = *selected;
-        const auto following = selected == &dataActions
-                                   ? Lane::Control
-                                   : Lane::Data;
         const auto safe = [](const auto& action)
         {
             return action->parallelSafe && action->build &&
@@ -1645,7 +1663,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 return;
             auto item = std::move(actions.front());
             actions.pop_front();
-            nextActionLane = following;
+            recordTurn();
             refreshQueuedActions();
             item->complete(false, arena::rpc::OVERLOADED);
             return;
@@ -1725,7 +1743,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         for (std::size_t index = 0; index < batch->actions.size();
              ++index)
             actions.pop_front();
-        nextActionLane = following;
+        recordTurn();
         refreshQueuedActions();
         bool admissionFailed = false;
         try
@@ -2100,6 +2118,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 // private Stage behind.
                 auto action = std::make_shared<Action>();
                 action->room = id;
+                action->finalizesCreate = true;
                 action->deadline = self->config.now() +
                                    std::chrono::seconds(1);
                 action->mutate = [id,
@@ -3395,7 +3414,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             pruneWorkerRpcBudgets();
             if (stopping.load())
             {
-                for (auto* actions : {&dataActions, &controlActions})
+                for (auto* actions :
+                     {&dataActions, &controlActions, &createActions})
                     while (!actions->empty())
                     {
                         auto action = std::move(actions->front());
@@ -3490,9 +3510,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;
-    /// Control and independently admitted Admin work share I queued
-    /// slots.
-    std::deque<std::shared_ptr<Action>> controlActions;
+    /// Room creation and other Control work share I queued slots.
+    /// Alternate between these two FIFO queues on Control turns.
+    std::deque<std::shared_ptr<Action>> controlActions, createActions;
+    bool nextControlCreates{true};
     /// A consumed batch yields its next choice to the other nonempty
     /// lane.
     Lane nextActionLane{Lane::Data};
