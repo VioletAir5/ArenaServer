@@ -3414,50 +3414,60 @@ TEST(
 
 namespace
 {
-void exerciseReadyApply(std::size_t batch)
+void exerciseReadyApply(std::size_t batch, bool lateReady = false)
 {
     Stack s(32, authorityCodecMaxBytes, 32, batch == 1 ? 1 : 4);
     const auto ordinary = s.manual(7, 1);
     const auto ready = s.manual(8, 2);
     const auto admin = s.manual(9, 3);
     s.stopCoordinator();
-    s.transact(
-        [ready](auto& work, auto complete)
-        {
-            const auto& entries = work.base->core.registry.entries;
-            const auto entry = std::find_if(
-                entries.begin(),
-                entries.end(),
-                [](const auto& value)
-                { return value.snapshot.playerId.value() == 2; }
-            );
-            if (entry == entries.end())
-                throw std::runtime_error("missing Ready test session"
+    const auto acceptReady = [&]
+    {
+        s.transact(
+            [ready](auto& work, auto complete)
+            {
+                const auto& entries = work.base->core.registry
+                                          .entries;
+                const auto entry = std::find_if(
+                    entries.begin(),
+                    entries.end(),
+                    [](const auto& value)
+                    { return value.snapshot.playerId.value() == 2; }
                 );
-            const auto& session = entry->snapshot;
-            service::room::RuntimeCommand command;
-            command.kind = service::room::RuntimeCommandKind::Ready;
-            command.caller = service::room::RuntimeAuthorization{
-                {session.playerId,
-                 session.sessionId,
-                 session.roomEpoch},
-                session.epoch,
-                session.connectionId,
-                true};
-            command.incarnation = ready.incarnation;
-            command.ready = true;
-            const auto encoded = rw::encodeCommand(command);
-            if (!encoded)
-                throw std::runtime_error("Ready test encoding failed"
+                if (entry == entries.end())
+                    throw std::runtime_error(
+                        "missing Ready test session"
+                    );
+                const auto& session = entry->snapshot;
+                service::room::RuntimeCommand command;
+                command
+                    .kind = service::room::RuntimeCommandKind::Ready;
+                command.caller = service::room::RuntimeAuthorization{
+                    {session.playerId,
+                     session.sessionId,
+                     session.roomEpoch},
+                    session.epoch,
+                    session.connectionId,
+                    true};
+                command.incarnation = ready.incarnation;
+                command.ready = true;
+                const auto encoded = rw::encodeCommand(command);
+                if (!encoded)
+                    throw std::runtime_error(
+                        "Ready test encoding failed"
+                    );
+                const auto* route = work.base->directory->find(ready);
+                work.roomChanges.push_back(RoomAccept{
+                    ready,
+                    route->ownerEpoch,
+                    {"ready/2", RoomIngressKind::Ready, 0, *encoded}}
                 );
-            const auto* route = work.base->directory->find(ready);
-            work.roomChanges.push_back(RoomAccept{
-                ready,
-                route->ownerEpoch,
-                {"ready/2", RoomIngressKind::Ready, 0, *encoded}});
-            Stack::capture(complete);
-        }
-    );
+                Stack::capture(complete);
+            }
+        );
+    };
+    if (!lateReady)
+        acceptReady();
 
     s.elapsed += 50;
     s.authority->requestTick();
@@ -3520,9 +3530,13 @@ void exerciseReadyApply(std::size_t batch)
     ASSERT_TRUE(s.until(
         [&] { return bool(held(ordinary)) && bool(held(ready)); }
     ));
+    if (lateReady)
+        acceptReady();
     const auto before = s.authority->snapshot();
     const auto oldTick = before->directory->find(ordinary)
                              ->image.logicalTick;
+    const auto oldReadyTick = before->directory->find(ready)
+                                  ->image.logicalTick;
     const auto* adminRoute = before->directory->find(admin);
     const std::string target = RoomClient::nodeOf(adminRoute->owner
                                ) == "room-a"
@@ -3556,9 +3570,9 @@ void exerciseReadyApply(std::size_t batch)
         ASSERT_TRUE(pause.releaseAndRearm());
         ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
         const auto middle = s.authority->snapshot();
-        EXPECT_TRUE(middle->directory->find(ready)
-                        ->receipts.at("ready/2")
-                        .applied);
+        const auto* route = middle->directory->find(ready);
+        EXPECT_EQ(route->receipts.at("ready/2").applied, !lateReady);
+        EXPECT_GT(route->image.logicalTick, oldReadyTick);
         EXPECT_EQ(
             middle->directory->find(ordinary)->image.logicalTick,
             oldTick
@@ -3572,6 +3586,21 @@ void exerciseReadyApply(std::size_t batch)
 
     pause.release();
     a.holdAllMatching = b.holdAllMatching = false;
+    if (lateReady)
+    {
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto snap = s.authority->snapshot();
+                return snap->directory->find(ordinary)
+                               ->image.logicalTick > oldTick &&
+                       snap->directory->find(ready)
+                               ->image.logicalTick > oldReadyTick;
+            }
+        ));
+        s.elapsed += 50;
+        s.authority->requestTick();
+    }
     ASSERT_TRUE(s.until(
         [&]
         {
@@ -3595,6 +3624,10 @@ TEST(
 )
 {
     exerciseReadyApply(2);
+}
+TEST(RoomCoordinator, PendingReadyAdvancesAnAlreadyDispatchedCutoff)
+{
+    exerciseReadyApply(1, true);
 }
 
 namespace

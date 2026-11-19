@@ -464,8 +464,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// A validated fresh Worker image is waiting for its first
         /// canonical room publication and assignment release.
         bool finalizesCreate{false};
-        /// This cutoff applies or precedes a queued Ready command.
-        bool advancesReady{false};
         /// Only ordinary Apply and receipt Prune may overlap another
         /// batch.
         bool parallelSafe{false};
@@ -1425,10 +1423,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             action->complete(false, arena::rpc::OVERLOADED);
             return;
         }
-        const bool ready = data && action->advancesReady;
         actions.push_back(std::move(action));
-        if (ready)
-            ++queuedReady;
         refreshQueuedActions();
     }
     /** @brief Charges immutable source capacities before its first
@@ -1639,18 +1634,41 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     return;
             } while (submittedRoom((*first)->room));
         }
-        if (!blockedHead && data && readyMayAdvance && queuedReady &&
-            safe(*first) && !(*first)->advancesReady)
+        if (!blockedHead && data && readyMayAdvance &&
+            actions.size() > 1 && safe(*first))
         {
-            for (auto it = std::next(first); it != actions.end();
-                 ++it)
+            // A Ready can become durable after the Worker received
+            // this cutoff. Its prerequisite uses the same bounded
+            // promotion as a cutoff that directly applies a Ready.
+            const auto snapshot = authority.snapshot();
+            const auto awaitingReady = [&](const auto& action)
             {
-                if (!safe(*it) || submittedRoom((*it)->room))
-                    break;
-                if ((*it)->advancesReady)
+                const auto* route = snapshot && snapshot->directory
+                                        ? snapshot->directory->find(
+                                              action->room
+                                          )
+                                        : nullptr;
+                return route && std::any_of(
+                                    route->inbox.begin(),
+                                    route->inbox.end(),
+                                    [](const auto& input) {
+                                        return input.operation.kind ==
+                                               RoomIngressKind::Ready;
+                                    }
+                                );
+            };
+            if (!awaitingReady(*first))
+            {
+                for (auto it = std::next(first); it != actions.end();
+                     ++it)
                 {
-                    first = it;
-                    break;
+                    if (!safe(*it) || submittedRoom((*it)->room))
+                        break;
+                    if (awaitingReady(*it))
+                    {
+                        first = it;
+                        break;
+                    }
                 }
             }
         }
@@ -1663,12 +1681,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 readyMayAdvance = !advances;
             else
                 nextControlCreates = selected == &controlActions;
-        };
-        const auto pop = [&]
-        {
-            if (data && actions.front()->advancesReady)
-                --queuedReady;
-            actions.pop_front();
         };
         auto batch = std::make_shared<Submission>();
         batch->actions.reserve(
@@ -1724,7 +1736,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             // A Ready promotion only considers safe actions that
             // fit alone. This branch handles the unpromoted head.
             auto item = actions.front();
-            pop();
+            actions.pop_front();
             recordTurn();
             refreshQueuedActions();
             item->complete(false, arena::rpc::OVERLOADED);
@@ -1817,7 +1829,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             std::rotate(actions.begin(), first, std::next(first));
         for (std::size_t index = 0; index < batch->actions.size();
              ++index)
-            pop();
+            actions.pop_front();
         recordTurn();
         refreshQueuedActions();
         bool admissionFailed = false;
@@ -2672,12 +2684,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto action = std::make_shared<Action>();
         action->cost = retire ? 2 : 1;
         action->room = id;
-        action->advancesReady = std::any_of(
-            before.inbox.begin(),
-            before.inbox.end(),
-            [](const auto& input)
-            { return input.operation.kind == RoomIngressKind::Ready; }
-        );
         action->deadline = config.now() + std::chrono::seconds(1);
         const bool
             localApply = !release && !retire &&
@@ -3500,9 +3506,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     while (!actions->empty())
                     {
                         auto action = std::move(actions->front());
-                        if (actions == &dataActions &&
-                            action->advancesReady)
-                            --queuedReady;
                         actions->pop_front();
                         refreshQueuedActions();
                         try
@@ -3594,7 +3597,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;
-    std::size_t queuedReady{0};
     /// At most one out-of-order Ready per two Data submissions.
     bool readyMayAdvance{true};
     /// Room creation and other Control work share I queued slots.
