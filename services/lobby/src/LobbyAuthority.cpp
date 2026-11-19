@@ -2744,15 +2744,20 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         }
         normalizeLegacy(candidate.legacyRooms);
         core->core.rooms = candidate.legacyRooms;
-        auto result = makeSnapshot(
-            domain,
-            std::make_shared<const Snapshot::ImageBacking>(
-                projectImages(
-                    planned->planned(),
-                    candidate.base.get()
-                )
-            )
-        );
+        auto images = candidate.roomChanges.empty()
+                          ? imageBacking(
+                                planned->planned(),
+                                candidate.base.get(),
+                                candidate.roomChanges
+                            )
+                          : std::make_shared<
+                                const Snapshot::ImageBacking>(
+                                projectImages(
+                                    planned->planned(),
+                                    candidate.base.get()
+                                )
+                            );
+        auto result = makeSnapshot(domain, std::move(images));
         result->revision = revision;
         // Bound to the actual synced directory after ACK.
         result->directory = baseDirectory;

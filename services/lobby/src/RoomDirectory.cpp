@@ -16,19 +16,19 @@ std::uint64_t RoomDirectory::revision() const noexcept
 }
 std::size_t RoomDirectory::size() const noexcept
 {
-    return m_rooms.size();
+    return m_rooms->size();
 }
 const RoomRouteRecord* RoomDirectory::find(RoomIdentity id
 ) const noexcept
 {
-    const auto found = m_rooms.find(id);
-    return found == m_rooms.end() ? nullptr : found->second.get();
+    const auto found = m_rooms->find(id);
+    return found == m_rooms->end() ? nullptr : found->second.get();
 }
 std::weak_ptr<const RoomRouteRecord>
 RoomDirectory::weakRecord(RoomIdentity id) const noexcept
 {
-    const auto found = m_rooms.find(id);
-    if (found == m_rooms.end())
+    const auto found = m_rooms->find(id);
+    if (found == m_rooms->end())
         return {};
     return found->second;
 }
@@ -47,8 +47,8 @@ bool RoomDirectory::hasArchives() const noexcept
 std::vector<RoomIdentity> RoomDirectory::ids() const
 {
     std::vector<RoomIdentity> out;
-    out.reserve(m_rooms.size());
-    for (const auto& [id, room] : m_rooms)
+    out.reserve(m_rooms->size());
+    for (const auto& [id, room] : *m_rooms)
         out.push_back(id);
     return out;
 }

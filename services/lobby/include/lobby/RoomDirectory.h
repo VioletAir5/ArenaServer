@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "lobby/ReplayArchiveStore.h"
@@ -233,15 +234,21 @@ public:
 
 private:
     friend class RoomMigration;
-    RoomDirectory() = default;
+    using Routes = std::
+        map<RoomIdentity, std::shared_ptr<const RoomRouteRecord>>;
+    explicit RoomDirectory(std::shared_ptr<const Routes> rooms)
+        : m_rooms(std::move(rooms))
+    {
+    }
     std::uint64_t m_revision{0};
     /// Ephemeral scheduling index rebuilt from the durable revision
     /// on load.
     std::uint64_t m_controlRevision{0};
     std::string m_boot;
     RoomDirectoryLimits m_limits;
-    std::map<RoomIdentity, std::shared_ptr<const RoomRouteRecord>>
-        m_rooms;
+    /// Domain-only commits share this immutable index. A room plan
+    /// detaches it before the first record replacement.
+    std::shared_ptr<const Routes> m_rooms;
     /// One fixed-size head per room lifetime; no growing file list is
     /// retained.
     using ArchiveHeads = std::map<RoomIdentity, RoomArchiveHead>;

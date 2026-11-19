@@ -827,7 +827,10 @@ RoomMigration::load(const AtomicJournal& store) const
 {
     try
     {
-        auto out = std::shared_ptr<RoomDirectory>(new RoomDirectory);
+        auto rooms = std::make_shared<RoomDirectory::Routes>();
+        auto out = std::shared_ptr<RoomDirectory>(
+            new RoomDirectory(rooms)
+        );
         auto archives = std::make_shared<RoomDirectory::ArchiveHeads>(
         );
         if (store.stats().poisoned)
@@ -860,13 +863,13 @@ RoomMigration::load(const AtomicJournal& store) const
                     !validRoom(record, m_limits) ||
                     key != roomKey(record.identity))
                     return std::unexpected(Error::Invalid);
-                if (out->m_rooms.size() >= m_limits.maxRooms)
+                if (rooms->size() >= m_limits.maxRooms)
                     return std::unexpected(Error::Capacity);
                 if (record.lifecycle != RoomRouteLifecycle::Retired)
-                    for (auto existing = out->m_rooms.lower_bound(
+                    for (auto existing = rooms->lower_bound(
                              RoomIdentity{record.identity.room, 0}
                          );
-                         existing != out->m_rooms.end() &&
+                         existing != rooms->end() &&
                          existing->first.room == record.identity.room;
                          ++existing)
                         if (existing->second->lifecycle !=
@@ -875,8 +878,7 @@ RoomMigration::load(const AtomicJournal& store) const
                 auto saved = std::make_shared<const RoomRouteRecord>(
                     std::move(record)
                 );
-                if (!out->m_rooms.emplace(saved->identity, saved)
-                         .second)
+                if (!rooms->emplace(saved->identity, saved).second)
                     return std::unexpected(Error::Invalid);
             }
             else if (key.starts_with(replayPrefix))
@@ -925,7 +927,7 @@ RoomMigration::load(const AtomicJournal& store) const
                 return std::unexpected(Error::BootMismatch);
         }
         for (const auto& [id, spans] : extents)
-            if (!out->m_rooms.contains(id))
+            if (!rooms->contains(id))
                 return std::unexpected(Error::Invalid);
         for (const auto& [id, head] : *archives)
         {
@@ -936,7 +938,7 @@ RoomMigration::load(const AtomicJournal& store) const
         }
         if (!archives->empty())
             out->m_archives = std::move(archives);
-        for (const auto& [id, room] : out->m_rooms)
+        for (const auto& [id, room] : *rooms)
         {
             auto& spans = extents[id];
             std::sort(spans.begin(), spans.end());
@@ -991,16 +993,16 @@ RoomMigration::selectArchives(
     {
         ArchiveSelection result;
         result.after = after;
-        if (base.m_rooms.empty())
+        if (base.m_rooms->empty())
             return result;
         const auto visitLimit = std::min(
             budget.maxVisitedRooms,
-            base.m_rooms.size()
+            base.m_rooms->size()
         );
-        auto position = after ? base.m_rooms.upper_bound(*after)
-                              : base.m_rooms.begin();
-        if (position == base.m_rooms.end())
-            position = base.m_rooms.begin();
+        auto position = after ? base.m_rooms->upper_bound(*after)
+                              : base.m_rooms->begin();
+        if (position == base.m_rooms->end())
+            position = base.m_rooms->begin();
         for (std::size_t visited = 0; visited < visitLimit; ++visited)
         {
             if (result.groups.size() == budget.maxGroups ||
@@ -1008,8 +1010,8 @@ RoomMigration::selectArchives(
                 break;
             const auto id = position->first;
             const auto& route = *position->second;
-            if (++position == base.m_rooms.end())
-                position = base.m_rooms.begin();
+            if (++position == base.m_rooms->end())
+                position = base.m_rooms->begin();
             const auto previousAfter = result.after;
             result.after = id;
             ++result.visitedRooms;
@@ -1197,6 +1199,7 @@ RoomMigration::plan(
             new RoomDirectory(base)
         );
         std::map<std::string, std::optional<std::string>> writes;
+        std::shared_ptr<RoomDirectory::Routes> detachedRoutes;
         // Only this disposable plan owns mutable records. Repeated
         // commands use the preceding command's validated state
         // without copying its entire inbox and receipt history again.
@@ -1225,12 +1228,12 @@ RoomMigration::plan(
             );
             if (!identity(id))
                 return std::unexpected(Error::Invalid);
-            const auto found = next->m_rooms.find(id);
+            const auto found = next->m_rooms->find(id);
             const auto mutableRoom = mutableRooms.find(id);
             std::shared_ptr<RoomRouteRecord> room;
             if (mutableRoom != mutableRooms.end())
                 room = mutableRoom->second;
-            else if (found != next->m_rooms.end())
+            else if (found != next->m_rooms->end())
                 room = std::make_shared<RoomRouteRecord>(
                     *found->second
                 );
@@ -1256,10 +1259,10 @@ RoomMigration::plan(
                                        ? std::expected<void, Error>{}
                                        : reject(Error::Conflict);
                         for (auto existing =
-                                 next->m_rooms.lower_bound(
+                                 next->m_rooms->lower_bound(
                                      RoomIdentity{id.room, 0}
                                  );
-                             existing != next->m_rooms.end() &&
+                             existing != next->m_rooms->end() &&
                              existing->first.room == id.room;
                              ++existing)
                             if (existing->second->lifecycle !=
@@ -1837,7 +1840,13 @@ RoomMigration::plan(
             if (roomWireSize(*room) > wireLimit)
                 return std::unexpected(Error::Capacity);
             mutableRooms.insert_or_assign(id, room);
-            next->m_rooms[id] = std::move(room);
+            if (!detachedRoutes)
+            {
+                detachedRoutes = std::make_shared<
+                    RoomDirectory::Routes>(*base.m_rooms);
+                next->m_rooms = detachedRoutes;
+            }
+            detachedRoutes->insert_or_assign(id, std::move(room));
         }
         // No command reads room-key wire from writes; replay overlays
         // remain immediate. Every intermediate room already passed

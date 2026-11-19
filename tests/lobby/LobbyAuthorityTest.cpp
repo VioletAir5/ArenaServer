@@ -1398,6 +1398,59 @@ TEST_F(LobbyAuthorityTest, GenericMetadataOnlyPutOmitsUnchangedCore)
     );
 }
 
+TEST_F(
+    LobbyAuthorityTest,
+    DomainOnlyCommitRetainsThePublishedRoomProjection
+)
+{
+    open();
+    const auto id = match();
+    ready(id);
+    const auto before = authority->snapshot();
+    const auto* oldRoute = before->directory->find(id);
+    ASSERT_TRUE(oldRoute);
+    const auto image = before->roomImages.at(id);
+    const auto oldEpoch = before->meta.reserved_epoch();
+    holdWal();
+    auto pending = submit(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(pending.result->has_value());
+    unblockSync();
+
+    const auto result = await(pending);
+    ASSERT_TRUE(result);
+    const auto after = result->committed;
+    EXPECT_EQ(after->revision, before->revision + 1);
+    EXPECT_EQ(after->directory->revision(), after->revision);
+    EXPECT_EQ(
+        after->directory->controlRevision(),
+        before->directory->controlRevision()
+    );
+    EXPECT_EQ(after->meta.reserved_epoch(), oldEpoch + 1);
+    EXPECT_EQ(before->meta.reserved_epoch(), oldEpoch);
+    EXPECT_EQ(after->directory->find(id), oldRoute);
+    EXPECT_EQ(&after->roomImages, &before->roomImages);
+    EXPECT_EQ(after->roomImages.at(id), image);
+
+    close();
+    open();
+    const auto recovered = authority->snapshot();
+    EXPECT_EQ(recovered->revision, after->revision);
+    EXPECT_EQ(recovered->meta.reserved_epoch(), oldEpoch + 1);
+    const auto* recoveredRoute = recovered->directory->find(id);
+    ASSERT_TRUE(recoveredRoute);
+    EXPECT_EQ(recoveredRoute->image, oldRoute->image);
+}
+
 TEST_F(LobbyAuthorityTest, RoomOnlyNoopRetainsDomainAfterRealSync)
 {
     open();
