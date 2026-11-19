@@ -328,8 +328,11 @@ class RunSpec:
     fixture: FixtureConfig
     producer: ProducerConfig
     operations_port: int
+    playing_workers: int = 32
 
     def __post_init__(self):
+        require(type(self.playing_workers) is int and 2 <= self.playing_workers <= 32,
+                "invalid Playing setup workers")
         require(self.fixture.storage_workers >= 2,
                 "public setup requires a reserved Storage worker")
         f, p = self.fixture, self.producer
@@ -531,7 +534,8 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
     normal = hot = member = binding = produced = warm_status = None
     result = {"scope": "fully public load evidence; observer heap qualification is separate",
               "full_day35_acceptance": False, "observer_heap_qualified": False,
-              "original_load_gates": False, "phases": [], "cleanup_errors": []}
+              "original_load_gates": False, "phases": [], "cleanup_errors": [],
+               "setup_playing_workers": spec.playing_workers}
     failure = None
     def phase(name):
         require(now_ns() < deadline, "original whole fixture deadline expired")
@@ -547,11 +551,12 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         # Each password login performs sequential account/player SQL work.
         # Keep one physical Storage worker free for its own SQL health probe;
         # the ready initial ID block is not consumed until matching begins.
-        # The normal profile keeps Playing32/Join2; this fixture has no outbox.
+        # MatchJoin keeps two SQL permits independently of Playing concurrency.
         setup_workers = min(32, spec.fixture.storage_workers - 1,
                             int(spec.fixture.capacity_environment.get("ARENA_AUTH_WORKERS", "4")))
         cohort = cohort_factory(fixture.seed, spec.fixture.ports["gateway"],
-                                workers=setup_workers, playing_workers=32, match_join_slots=2,
+                                workers=setup_workers, playing_workers=spec.playing_workers,
+                                 match_join_slots=2,
                                 deadline_monotonic=deadline / SECOND)
         phase("public-cohort")
         rooms = tuple(cohort.start())
@@ -714,7 +719,9 @@ def main():
     from PublicProcessFixture import bounded_bytes
     raw = bounded_bytes(Path(args.spec), 1024 * 1024)
     value = json.loads(raw)
-    require(set(value) == {"fixture", "producer", "operations_port"}, "controller spec fields differ")
+    required = {"fixture", "producer", "operations_port"}
+    require(isinstance(value, dict) and required <= value.keys() <= required | {"playing_workers"},
+            "controller spec fields differ")
     f = value["fixture"]
     for key in ("repository", "build", "python", "pg_bin", "root", "pg_share", "pg_lib"):
         if f.get(key) is not None:
@@ -723,7 +730,8 @@ def main():
     for key in ("executable", "repository", "root"):
         p[key] = Path(p[key])
     p["nonce"], p["source_pin"] = bytes.fromhex(p["nonce"]), bytes.fromhex(p["source_pin"])
-    result = run(RunSpec(FixtureConfig(**f), ProducerConfig(**p), value["operations_port"]))
+    result = run(RunSpec(FixtureConfig(**f), ProducerConfig(**p), value["operations_port"],
+                         playing_workers=value.get("playing_workers", 32)))
     print(json.dumps({k: result[k] for k in ("scope", "original_load_gates", "full_day35_acceptance",
                                             "observer_heap_qualified")}, sort_keys=True))
     return 0 if result["original_load_gates"] else 1

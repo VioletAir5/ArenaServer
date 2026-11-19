@@ -345,7 +345,8 @@ class Harness:
     def cohort_factory(self, seed, port, *, workers, playing_workers, match_join_slots,
                        deadline_monotonic):
         self.test.assertEqual(workers, self.expected_login_workers)
-        self.test.assertEqual((playing_workers, match_join_slots), (32, 2))
+        self.test.assertEqual((playing_workers, match_join_slots),
+                              (self.test.spec.playing_workers, 2))
         self.cohort_arguments = (workers, playing_workers, match_join_slots, deadline_monotonic)
         self.test.assertEqual(deadline_monotonic, 302)
         h = self
@@ -494,6 +495,21 @@ class OwnershipTest(GuardedCase):
         self.assertEqual(h.cohort_arguments, (4, 32, 2, 302))
         self.assertTrue(result["original_load_gates"])
         self.assertEqual((h.arm_count, h.go_count), (1, 1))
+
+    def test_bounded_playing_workers_change_only_the_public_setup(self):
+        self.spec = replace(self.spec, playing_workers=16)
+        h = Harness(self)
+        result = h.run()
+        self.assertEqual(h.cohort_arguments, (3, 16, 2, 302))
+        self.assertEqual(result["setup_playing_workers"], 16)
+        self.assertTrue(result["original_load_gates"])
+        self.assertEqual((h.arm_count, h.go_count), (1, 1))
+
+    def test_playing_workers_rejects_out_of_range_and_nonintegers(self):
+        for value in (0, 1, 33, 16.0, "16", True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    controller.ControllerError, "invalid Playing setup workers"):
+                replace(self.spec, playing_workers=value)
 
     def test_auth_capacity_still_limits_logins_with_a_larger_storage_pool(self):
         environment = dict(self.spec.fixture.capacity_environment, ARENA_AUTH_WORKERS="2")
