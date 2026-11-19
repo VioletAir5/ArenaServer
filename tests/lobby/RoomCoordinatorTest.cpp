@@ -4231,44 +4231,65 @@ enum class SubmitWindowScenario
     Drain,
     Stop,
     RejectSecond,
-    SameRoomPrune
+    SameRoomPrune,
+    IndependentPrune
 };
 void exerciseRealSubmitWindow(SubmitWindowScenario scenario)
 {
     Stack s;
     const auto first = s.manual(7, 1), second = s.manual(8, 2);
-    const auto third = scenario == SubmitWindowScenario::RejectSecond
-                           ? RoomIdentity{}
-                           : s.manual(9, 3);
+    const bool
+        independentPrune = scenario ==
+                           SubmitWindowScenario::IndependentPrune;
+    const auto
+        third = scenario == SubmitWindowScenario::RejectSecond ||
+                        independentPrune
+                    ? RoomIdentity{}
+                    : s.manual(9, 3);
     s.stopCoordinator();
     const auto firstInput = s.input(first, 1, 1);
     const auto secondInput = s.input(second, 1, 2);
     const auto thirdInput = third.room ? s.input(third, 1, 3)
                                        : std::string{};
-    std::string expired;
-    if (scenario == SubmitWindowScenario::SameRoomPrune)
+    const auto earliestAppliedReceipt = [&](RoomIdentity id)
     {
-        const auto* route = s.authority->snapshot()->directory->find(
-            first
-        );
-        std::optional<std::int64_t> expiry;
+        const auto snapshot = s.authority->snapshot();
+        const auto* route = snapshot->directory->find(id);
+        std::pair<std::int64_t, std::string> earliest{INT64_MAX, {}};
         for (const auto& [key, receipt] : route->receipts)
-            if (receipt.applied &&
-                (!expiry || receipt.expiresAt < *expiry))
-            {
-                expiry = receipt.expiresAt;
-                expired = key;
-            }
-        ASSERT_TRUE(expiry);
-        s.elapsed = std::chrono::duration_cast<
-                        std::chrono::milliseconds>(
-                        Authority::Clock::time_point(
-                            std::chrono::nanoseconds(*expiry)
-                        ) -
-                        s.origin
-                    )
-                        .count() -
-                    1;
+            if (receipt.applied && receipt.expiresAt < earliest.first)
+                earliest = {receipt.expiresAt, key};
+        return earliest;
+    };
+    const auto elapsedAt = [&](std::int64_t expiry)
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   Authority::Clock::time_point(
+                       std::chrono::nanoseconds(expiry)
+                   ) -
+                   s.origin
+        )
+            .count();
+    };
+    std::string expired, independentExpired;
+    std::int64_t independentExpiry = 0;
+    if (scenario == SubmitWindowScenario::SameRoomPrune ||
+        independentPrune)
+    {
+        auto [expiry, key] = earliestAppliedReceipt(first);
+        ASSERT_FALSE(key.empty());
+        expired = std::move(key);
+        if (independentPrune)
+        {
+            auto [otherExpiry, otherKey] = earliestAppliedReceipt(
+                second
+            );
+            ASSERT_FALSE(otherKey.empty());
+            independentExpired = std::move(otherKey);
+            independentExpiry = std::max(expiry, otherExpiry);
+            expiry = std::min(expiry, otherExpiry);
+        }
+        s.elapsed = elapsedAt(expiry) - 1;
     }
     else
         s.elapsed += 50;
@@ -4400,8 +4421,57 @@ void exerciseRealSubmitWindow(SubmitWindowScenario scenario)
     };
     const auto rejectedBefore = s.coordinator->stats().rejected;
     LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
-    ASSERT_TRUE(releaseRoom(submittedFirst));
+    ASSERT_TRUE(releaseRoom(independentPrune ? first : submittedFirst)
+    );
     ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    if (independentPrune)
+    {
+        // Room 7 is first in the Control scan and still owns its
+        // Apply reservation. Room 8's Worker reply is still held.
+        s.elapsed = elapsedAt(independentExpiry) + 1;
+        s.coordinator->wake();
+        EXPECT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return stats.walInflight == 2 &&
+                       stats.queuedControlActions == 1 &&
+                       s.authority->stats().pending == 2;
+            },
+            300ms
+        )) << "An unrelated Prune should use the second slot";
+        EXPECT_FALSE(applied(first));
+        EXPECT_FALSE(applied(second));
+        EXPECT_TRUE(s.authority->snapshot()
+                        ->directory->find(first)
+                        ->receipts.contains(expired));
+        EXPECT_TRUE(s.authority->snapshot()
+                        ->directory->find(second)
+                        ->receipts.contains(independentExpired));
+        pause.release();
+        ASSERT_TRUE(releaseRoom(second));
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto snapshot = s.authority->snapshot();
+                return snapshot->directory->find(first)
+                               ->image.logicalTick >
+                           before->directory->find(first)
+                               ->image.logicalTick &&
+                       snapshot->directory->find(second)
+                               ->image.logicalTick >
+                           before->directory->find(second)
+                               ->image.logicalTick &&
+                       !snapshot->directory->find(first)
+                            ->receipts.contains(expired) &&
+                       !snapshot->directory->find(second)
+                            ->receipts.contains(independentExpired) &&
+                       s.coordinator->stats().walInflight == 0;
+            }
+        ));
+        EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
+        return;
+    }
     ASSERT_TRUE(releaseRoom(submittedSecond));
     const auto expectedAuthorityPending =
         scenario == SubmitWindowScenario::RejectSecond ? 1u : 2u;
@@ -4631,6 +4701,10 @@ TEST(
 )
 {
     exerciseRealSubmitWindow(SubmitWindowScenario::SameRoomPrune);
+}
+TEST(RoomCoordinator, IndependentPruneCanUseFreeSlotInSameLane)
+{
+    exerciseRealSubmitWindow(SubmitWindowScenario::IndependentPrune);
 }
 
 TEST(

@@ -1626,13 +1626,21 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             (submissions[submissionHead]->exclusive ||
              !safe(actions.front())))
             return;
-        // A conflicting front is waiting for its earlier ACK, not
-        // overloaded.
-        if (submittedRoom(actions.front()->room))
-            return;
         auto first = actions.begin();
-        if (data && readyMayAdvance && queuedReady && safe(*first) &&
-            !(*first)->advancesReady)
+        const bool blockedHead = submittedRoom((*first)->room);
+        if (blockedHead)
+        {
+            // Keep reserved rooms queued and stop at the first action
+            // that needs exclusive access to Authority.
+            do
+            {
+                ++first;
+                if (first == actions.end() || !safe(*first))
+                    return;
+            } while (submittedRoom((*first)->room));
+        }
+        if (!blockedHead && data && readyMayAdvance && queuedReady &&
+            safe(*first) && !(*first)->advancesReady)
         {
             for (auto it = std::next(first); it != actions.end();
                  ++it)
@@ -1646,7 +1654,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 }
             }
         }
-        const bool advances = first != actions.begin();
+        const bool advances = !blockedHead &&
+                              first != actions.begin();
         const auto recordTurn = [this, selected, data, advances]
         {
             nextActionLane = data ? Lane::Control : Lane::Data;
@@ -1667,12 +1676,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         );
         std::size_t cost = 0;
         auto deadline = config.now() + std::chrono::seconds(1);
-        const bool isolated = actions.front()->isolated;
-        const bool roomOnly = bool(actions.front()->build);
+        const bool isolated = (*first)->isolated;
+        const bool roomOnly = bool((*first)->build);
         const auto limits = authority.roomBudgetLimits();
         std::size_t roomCommands = 0, roomBytes = 0;
         bool parallel = true;
-        auto next = actions.begin();
+        auto next = advances ? actions.begin() : first;
         for (auto it = first; it != actions.end();)
         {
             const auto& action = *it;
@@ -1698,7 +1707,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 roomBytes += action->roomBudget.bytes;
             }
             deadline = std::min(deadline, action->deadline);
-            // Visit the promoted action once, then keep FIFO order.
+            // Visit a promoted Ready once. Keep FIFO order for
+            // the remaining portion of this batch.
             if (next == first)
                 ++next;
             it = next;
@@ -1792,9 +1802,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             [(submissionHead + submissionCount) %
              submissionLimit] = batch;
         ++submissionCount;
-        // Match the already prepared batch before retiring its
-        // prefix. The original Data queue and batch limit are shared.
-        if (advances)
+        // Retire the prepared range while preserving the order of
+        // the reserved actions still waiting in the queue.
+        if (blockedHead)
+            std::rotate(
+                actions.begin(),
+                first,
+                std::next(
+                    first,
+                    static_cast<std::ptrdiff_t>(batch->actions.size())
+                )
+            );
+        else if (advances)
             std::rotate(actions.begin(), first, std::next(first));
         for (std::size_t index = 0; index < batch->actions.size();
              ++index)
