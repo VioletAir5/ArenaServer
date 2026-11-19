@@ -473,6 +473,159 @@ walFrameHeaders(const std::filesystem::path& path)
 }
 
 TEST(
+    AtomicJournalTest,
+    SpliceUsesDurablePredecessorAndReadsWithoutWriterOptIn
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    const auto path = directory.root / "authority.wal";
+    const auto original = std::string(4096, 'x') + "old" +
+                          std::string(1024, 'y');
+    const auto updated = std::string(4096, 'x') + "replacement" +
+                         std::string(1024, 'y');
+    {
+        Harness legacy(config);
+        ASSERT_TRUE(legacy.commit(
+            0,
+            {{"meta", original}, {"other", "before"}}
+        ));
+    }
+    const auto firstSize = std::filesystem::file_size(path);
+    {
+        config.splicePutKey = "meta";
+        Harness writer(config);
+        const auto before = writer.store->snapshot();
+        const std::vector<Store::Mutation> changes{
+            {"meta", updated},
+            {"other", "after"}};
+        ASSERT_TRUE(writer.commit(1, changes));
+        EXPECT_TRUE(writer.store->snapshot()
+                        ->verifiesTransition(*before, changes));
+        std::ifstream wal(path, std::ios::binary);
+        wal.seekg(static_cast<std::streamoff>(firstSize));
+        std::array<char, 4> tag{};
+        wal.read(tag.data(), tag.size());
+        ASSERT_TRUE(wal);
+        EXPECT_EQ(std::string_view(tag.data(), tag.size()), "KVSP");
+        EXPECT_LT(std::filesystem::file_size(path) - firstSize, 128);
+        ASSERT_TRUE(writer.commit(2, {{"meta", original}}));
+    }
+    {
+        config.splicePutKey.clear();
+        Harness reader(config);
+        ASSERT_EQ(reader.store->snapshot()->revision, 3);
+        EXPECT_EQ(
+            reader.store->snapshot()->values.at("meta"),
+            original
+        );
+        EXPECT_EQ(
+            reader.store->snapshot()->values.at("other"),
+            "after"
+        );
+        ASSERT_TRUE(reader.commit(3, {{"meta", std::nullopt}}));
+    }
+    Harness restored(config);
+    EXPECT_EQ(restored.store->snapshot()->revision, 4);
+    EXPECT_FALSE(restored.store->snapshot()->values.contains("meta"));
+}
+
+TEST(
+    AtomicJournalTest, SpliceDoesNotBypassRecoveredLogicalRecordLimit
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    const auto initial = std::string(509, 'a');
+    config.splicePutKey = "meta";
+    {
+        Harness writer(config);
+        ASSERT_TRUE(writer.commit(0, {{"meta", initial}}));
+        ASSERT_TRUE(writer.commit(
+            1,
+            {{"meta", initial + std::string(200, 'b')}}
+        ));
+    }
+    // The seed's 526-byte payload fits 600; the compact splice fits
+    // too, but the resulting complete Put has a 726-byte payload.
+    config.maxRecordBytes = 600;
+    boost::asio::io_context io;
+    EXPECT_THROW(
+        Store(io.get_executor(), config),
+        std::runtime_error
+    );
+}
+
+TEST(
+    AtomicJournalTest,
+    SpliceAfterCheckpointRejectsCorruptionAndTruncatesPartialTail
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.splicePutKey = "meta";
+    config.maxBytes = 2048;
+    config.maxRecordBytes = 1400;
+    const auto wal = directory.root / "authority.wal";
+    std::string value(900, 'a');
+    {
+        Harness owner(config);
+        ASSERT_TRUE(owner.commit(0, {{"meta", value}}));
+        for (std::uint64_t revision = 1; revision <= 4; ++revision)
+        {
+            value[300] = static_cast<char>('a' + revision);
+            ASSERT_TRUE(owner.commit(revision, {{"meta", value}}));
+        }
+        ASSERT_EQ(owner.store->stats().compactions, 1);
+    }
+    const auto read = [&]
+    {
+        std::ifstream input(wal, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto replace = [&](const std::string& data)
+    {
+        std::ofstream output(wal, std::ios::binary | std::ios::trunc);
+        output.write(
+            data.data(),
+            static_cast<std::streamsize>(data.size())
+        );
+        return static_cast<bool>(output);
+    };
+    const auto original = read();
+    ASSERT_TRUE(original.starts_with("ARLOBBY2"));
+    ASSERT_EQ(original.substr(28, 4), "KVTX");
+    const auto append = original.find("KVSP", 28);
+    ASSERT_NE(append, std::string::npos);
+    {
+        Harness reopened(config);
+        ASSERT_EQ(reopened.store->snapshot()->revision, 5);
+        EXPECT_EQ(
+            reopened.store->snapshot()->values.at("meta"),
+            value
+        );
+    }
+
+    auto corrupt = original;
+    corrupt.back() ^= 1;
+    ASSERT_TRUE(replace(corrupt));
+    boost::asio::io_context io;
+    EXPECT_THROW(
+        Store(io.get_executor(), config),
+        std::runtime_error
+    );
+    EXPECT_EQ(read(), corrupt);
+
+    ASSERT_TRUE(replace(original));
+    std::filesystem::resize_file(wal, original.size() - 1);
+    Harness truncated(config);
+    value[300] = 'd';
+    EXPECT_EQ(truncated.store->snapshot()->revision, 4);
+    EXPECT_EQ(truncated.store->snapshot()->values.at("meta"), value);
+    EXPECT_EQ(std::filesystem::file_size(wal), append);
+}
+
+TEST(
     AtomicJournalTest, UnchangedPutFilteringIsOptInAndReducesWalBytes
 )
 {

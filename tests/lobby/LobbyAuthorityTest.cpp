@@ -223,7 +223,9 @@ std::set<std::string> lastWalKeys(const std::filesystem::path& path)
     std::set<std::string> keys;
     while (!data.empty())
     {
-        if (data.size() < 24 || data.substr(0, 4) != "KVTX" ||
+        const bool spliceFrame = data.substr(0, 4) == "KVSP";
+        if (data.size() < 24 ||
+            (!spliceFrame && data.substr(0, 4) != "KVTX") ||
             crc(data.substr(0, 20)) != number(data.substr(20)))
             throw std::runtime_error("invalid test WAL frame");
         const auto length = number(data.substr(4));
@@ -237,6 +239,7 @@ std::set<std::string> lastWalKeys(const std::filesystem::path& path)
         if (!count || count > 65536)
             throw std::runtime_error("invalid test WAL count");
         keys.clear();
+        bool splice = false;
         for (std::uint32_t i = 0; i < count; ++i)
         {
             if (payload.size() < 9)
@@ -245,14 +248,17 @@ std::set<std::string> lastWalKeys(const std::filesystem::path& path)
             const auto key = number(payload.substr(1)),
                        value = number(payload.substr(5));
             payload.remove_prefix(9);
-            if (tag > 1 || !key || key > 256 || (!tag && value) ||
+            if (tag > (spliceFrame ? 2 : 1) || !key || key > 256 ||
+                (!tag && value) ||
+                (tag == 2 && (splice || value < 12)) ||
                 key > payload.size() ||
                 value > payload.size() - key ||
                 !keys.emplace(payload.substr(0, key)).second)
                 throw std::runtime_error("invalid test WAL mutation");
+            splice = splice || tag == 2;
             payload.remove_prefix(key + value);
         }
-        if (!payload.empty())
+        if (!payload.empty() || splice != spliceFrame)
             throw std::runtime_error("trailing test WAL payload");
         data.remove_prefix(24 + length);
     }

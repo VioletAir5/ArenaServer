@@ -80,6 +80,9 @@ public:
         /// mutation would be omitted, keep the first configured key
         /// present in that batch as its nonempty durable anchor.
         std::array<std::string, 2> unchangedPutKeys{};
+        /// Exact key eligible for a smaller append record that reuses
+        /// unchanged bytes from the previous committed value.
+        std::string splicePutKey{};
     };
 
     struct Mutation

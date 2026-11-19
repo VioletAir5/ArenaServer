@@ -46,8 +46,9 @@ def read_journal_records(data):
         offset = 28
     while offset < len(data):
         remaining = len(data)-offset
-        require(data[offset:offset+min(4,remaining)] == b'KVTX'[:min(4,remaining)],
-                'authority frame magic')
+        magic = data[offset:offset+min(4, remaining)]
+        splice_frame = checkpoint_frames == 0 and b'KVSP'.startswith(magic)
+        require(b'KVTX'.startswith(magic) or splice_frame, 'authority frame magic')
         if remaining < 24:
             require(checkpoint_frames == 0, 'incomplete mandatory checkpoint frame')
             break
@@ -65,11 +66,13 @@ def read_journal_records(data):
         count, = struct.unpack('!I', payload[:4])
         require(0 < count <= 65536 and count <= (len(payload)-4)//10, 'authority mutation count')
         cursor, seen = 4, set()
+        expanded_bytes, has_splice = 4, False
         for _ in range(count):
             require(len(payload)-cursor >= 9, 'authority mutation header bounds')
             tag, key_size, value_size = struct.unpack('!BII', payload[cursor:cursor+9])
             cursor += 9
-            require(tag in (0,1) and 0 < key_size <= 256 and (tag or value_size == 0) and
+            require(tag <= (2 if splice_frame else 1) and 0 < key_size <= 256 and
+                    (tag or value_size == 0) and
                     key_size+value_size <= len(payload)-cursor, 'authority mutation bounds')
             key = payload[cursor:cursor+key_size].decode()
             cursor += key_size
@@ -80,11 +83,25 @@ def read_journal_records(data):
             if checkpoint_frames:
                 require(tag == 1 and key not in checkpoint_keys, 'authority invalid checkpoint mutation')
                 checkpoint_keys.add(key)
+            expanded_bytes += 9 + key_size
+            if tag == 2:
+                require(not has_splice and len(value) >= 12 and key in records,
+                        'authority invalid splice')
+                base, prefix, suffix = struct.unpack('!III', value[:12])
+                previous = records[key]
+                require(base == len(previous) and prefix + suffix <= base and
+                        len(value) < prefix + suffix + len(value) - 12 and
+                        expanded_bytes + prefix + suffix + len(value) - 12 <= 4*1024*1024,
+                        'authority splice bounds')
+                value = previous[:prefix] + value[12:] + previous[base-suffix:]
+                has_splice = True
+            expanded_bytes += len(value)
+            require(expanded_bytes <= 4*1024*1024, 'authority expanded frame bounds')
             if tag:
                 records[key] = value
             else:
                 records.pop(key, None)
-        require(cursor == len(payload), 'authority frame trailing data')
+        require(cursor == len(payload) and has_splice == splice_frame, 'authority frame shape')
         if checkpoint_frames:
             checkpoint_frames -= 1
         revision = sequence
