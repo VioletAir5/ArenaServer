@@ -4376,7 +4376,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             journalConfig.unchangedPutKeys = {
                 std::string(coreKey),
                 std::string(metadataKey)};
-            journalConfig.splicePutKey = metadataKey;
+            journalConfig.splicePutKeys = {
+                std::string(coreKey),
+                std::string(metadataKey)};
             auto opened = std::make_shared<AtomicJournal>(
                 owner,
                 std::move(journalConfig)

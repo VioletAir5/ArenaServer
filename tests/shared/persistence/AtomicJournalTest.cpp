@@ -493,7 +493,7 @@ TEST(
     }
     const auto firstSize = std::filesystem::file_size(path);
     {
-        config.splicePutKey = "meta";
+        config.splicePutKeys = {"meta"};
         Harness writer(config);
         const auto before = writer.store->snapshot();
         const std::vector<Store::Mutation> changes{
@@ -512,7 +512,7 @@ TEST(
         ASSERT_TRUE(writer.commit(2, {{"meta", original}}));
     }
     {
-        config.splicePutKey.clear();
+        config.splicePutKeys = {};
         Harness reader(config);
         ASSERT_EQ(reader.store->snapshot()->revision, 3);
         EXPECT_EQ(
@@ -530,6 +530,72 @@ TEST(
     EXPECT_FALSE(restored.store->snapshot()->values.contains("meta"));
 }
 
+TEST(AtomicJournalTest, TwoSplicesShareOneBoundedDurableFrame)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    const auto wal = directory.root / "authority.wal";
+    const std::string core(768, 'a');
+    const std::string meta(768, 'b');
+    const auto nextCore = core + std::string(128, 'c');
+    const auto nextMeta = meta + std::string(128, 'd');
+    std::uintmax_t seedSize = 0;
+    {
+        Harness legacy(config);
+        ASSERT_TRUE(legacy.commit(0, {{"core", core}, {"meta", meta}})
+        );
+        seedSize = std::filesystem::file_size(wal);
+    }
+    {
+        config.splicePutKeys = {"core", "meta"};
+        Harness writer(config);
+        const auto before = writer.store->snapshot();
+        const std::vector<Store::Mutation> changes{
+            {"core", nextCore},
+            {"meta", nextMeta}};
+        ASSERT_TRUE(writer.commit(1, changes));
+        EXPECT_TRUE(writer.store->snapshot()
+                        ->verifiesTransition(*before, changes));
+    }
+    std::ifstream walInput(wal, std::ios::binary);
+    const std::string bytes(
+        std::istreambuf_iterator<char>(walInput),
+        {}
+    );
+    ASSERT_GT(bytes.size(), seedSize + 24);
+    EXPECT_EQ(bytes.substr(seedSize, 4), "KVDS");
+    EXPECT_LT(bytes.size() - seedSize, 350u);
+    walInput.close();
+
+    config.splicePutKeys = {};
+    {
+        Harness reader(config);
+        const auto committed = reader.store->snapshot();
+        EXPECT_EQ(committed->revision, 2);
+        EXPECT_EQ(committed->values.at("core"), nextCore);
+        EXPECT_EQ(committed->values.at("meta"), nextMeta);
+    }
+
+    // The initial frame and compact append fit; their expanded
+    // logical second frame exceeds this limit.
+    auto limited = config;
+    limited.maxRecordBytes = 1700;
+    boost::asio::io_context io;
+    EXPECT_THROW(
+        Store(io.get_executor(), limited),
+        std::runtime_error
+    );
+
+    // A torn dual-splice header must discard the whole revision.
+    std::filesystem::resize_file(wal, seedSize + 3);
+    Harness restored(config);
+    const auto predecessor = restored.store->snapshot();
+    EXPECT_EQ(predecessor->revision, 1);
+    EXPECT_EQ(predecessor->values.at("core"), core);
+    EXPECT_EQ(predecessor->values.at("meta"), meta);
+    EXPECT_EQ(std::filesystem::file_size(wal), seedSize);
+}
+
 TEST(
     AtomicJournalTest, SpliceDoesNotBypassRecoveredLogicalRecordLimit
 )
@@ -537,7 +603,7 @@ TEST(
     Directory directory;
     Store::Config config{directory.root};
     const auto initial = std::string(509, 'a');
-    config.splicePutKey = "meta";
+    config.splicePutKeys = {"meta"};
     {
         Harness writer(config);
         ASSERT_TRUE(writer.commit(0, {{"meta", initial}}));
@@ -563,7 +629,7 @@ TEST(
 {
     Directory directory;
     Store::Config config{directory.root};
-    config.splicePutKey = "meta";
+    config.splicePutKeys = {"meta"};
     config.maxBytes = 2048;
     config.maxRecordBytes = 1400;
     const auto wal = directory.root / "authority.wal";
