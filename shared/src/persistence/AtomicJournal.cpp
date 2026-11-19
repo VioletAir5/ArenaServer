@@ -227,10 +227,27 @@ decode(std::string_view payload)
     return result;
 }
 
-std::string
-encode(const std::vector<AtomicJournal::Mutation>& mutations)
+std::size_t
+payloadSize(const std::vector<AtomicJournal::Mutation>& mutations
+) noexcept
+{
+    std::size_t result = 4;
+    for (const auto& mutation : mutations)
+    {
+        result += 9 + mutation.key.size();
+        if (mutation.value)
+            result += mutation.value->size();
+    }
+    return result;
+}
+
+std::string encode(
+    const std::vector<AtomicJournal::Mutation>& mutations,
+    std::size_t bytes
+)
 {
     std::string result;
+    result.reserve(bytes);
     put32(result, static_cast<std::uint32_t>(mutations.size()));
     for (const auto& mutation : mutations)
     {
@@ -255,6 +272,7 @@ encode(const std::vector<AtomicJournal::Mutation>& mutations)
 std::string frame(std::uint64_t revision, std::string_view payload)
 {
     std::string result(frameMagic);
+    result.reserve(frameHeaderBytes + payload.size());
     put32(result, static_cast<std::uint32_t>(payload.size()));
     put64(result, revision);
     put32(result, checksum(payload));
@@ -280,7 +298,7 @@ std::optional<std::string> checkpoint(
     {
         if (chunk.empty())
             return true;
-        auto bytes = frame(snapshot.revision, encode(chunk));
+        auto bytes = frame(snapshot.revision, encode(chunk, encoded));
         if (bytes.size() > config.maxBytes - total)
             return false;
         total += bytes.size();
@@ -899,8 +917,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         if (!apply(*next, job.mutations, config, &stateBytes))
             return std::unexpected(Error::Capacity);
         next->revision = current->revision + 1;
-        auto payload = encode(job.mutations);
-        auto bytes = frame(next->revision, payload);
+        const auto originalPayloadSize = payloadSize(job.mutations);
+        const auto originalFrameSize = frameHeaderBytes +
+                                       originalPayloadSize;
         // Own the original admitted write set before preflight.
         // Publication after fdatasync performs no allocation and
         // creates no strong history.
@@ -916,9 +935,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             offset = counts.fileBytes;
         }
         std::optional<std::string> image;
-        if (bytes.size() > config.maxBytes - offset)
+        if (originalFrameSize > config.maxBytes - offset)
         {
-            image = checkpoint(*current, config, bytes.size());
+            image = checkpoint(*current, config, originalFrameSize);
             if (!image)
                 return std::unexpected(Error::Capacity);
         }
@@ -926,14 +945,20 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         // precede filtering. Preserve this job's rollover decision
         // against the actual current prefix, even if fewer wire
         // bytes would fit without it. Job::charge stays unchanged.
+        auto encoded = originalPayloadSize;
         if (suppressUnchangedPuts(next->m_writes, *current))
         {
-            payload = encode(next->m_writes);
-            bytes = frame(next->revision, payload);
+            encoded = payloadSize(next->m_writes);
             next->m_reclaimCharge = reclaimCharge(*next, stateBytes);
             if (!next->m_reclaimCharge)
                 return std::unexpected(Error::Capacity);
         }
+        // Serialize and checksum only the mutations that reach disk.
+        // Complete all allocations before replacing or appending.
+        const auto bytes = frame(
+            next->revision,
+            encode(next->m_writes, encoded)
+        );
         if (image)
         {
             if (!replaceJournal(*image))
