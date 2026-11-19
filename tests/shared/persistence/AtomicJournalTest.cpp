@@ -412,6 +412,515 @@ struct HeldWalSync
     }
 };
 
+struct WalFrameHeader
+{
+    std::uint32_t payloadBytes, mutations;
+    std::uint64_t revision;
+};
+
+// Synthetic test journals only: inspect structural headers and seek
+// over every key/value. Reopening separately checks complete
+// recovery.
+std::vector<WalFrameHeader>
+walFrameHeaders(const std::filesystem::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    std::array<char, 24> header{};
+    file.read(header.data(), 16);
+    if (!file || std::string_view(header.data(), 8) != "ARLOBBY1")
+        throw std::runtime_error("unexpected test WAL header");
+    const auto number = [](const char* data)
+    {
+        std::uint32_t result = 0;
+        for (std::size_t index = 0; index < 4; ++index)
+            result = (result << 8) |
+                     static_cast<unsigned char>(data[index]);
+        return result;
+    };
+    std::vector<WalFrameHeader> result;
+    while (file.peek() != std::char_traits<char>::eof())
+    {
+        file.read(header.data(), header.size());
+        if (!file || std::string_view(header.data(), 4) != "KVTX")
+            throw std::runtime_error("invalid test WAL frame");
+        WalFrameHeader frame{
+            number(header.data() + 4),
+            0,
+            (std::uint64_t(number(header.data() + 8)) << 32) |
+                number(header.data() + 12)};
+        file.read(header.data(), 4);
+        frame.mutations = number(header.data());
+        std::size_t consumed = 4;
+        if (!frame.mutations || frame.mutations > 65536)
+            throw std::runtime_error("invalid test mutation count");
+        for (std::uint32_t index = 0; index < frame.mutations;
+             ++index)
+        {
+            file.read(header.data(), 9);
+            const auto key = number(header.data() + 1);
+            const auto value = number(header.data() + 5);
+            consumed += 9 + key + value;
+            file.seekg(
+                static_cast<std::streamoff>(key) + value,
+                std::ios::cur
+            );
+        }
+        if (!file || consumed != frame.payloadBytes)
+            throw std::runtime_error("short test WAL payload");
+        result.push_back(frame);
+    }
+    return result;
+}
+
+TEST(
+    AtomicJournalTest, UnchangedPutFilteringIsOptInAndReducesWalBytes
+)
+{
+    std::array<std::uintmax_t, 2> sizes{};
+    std::array<std::vector<WalFrameHeader>, 2> headers;
+    for (std::size_t enabled = 0; enabled < 2; ++enabled)
+    {
+        Directory directory;
+        Store::Config config{directory.root};
+        if (enabled)
+            config.unchangedPutKeys = {
+                "authority/core",
+                "authority/meta"};
+        const std::vector<Store::Mutation> initial{
+            {"authority/core", std::string(4096, 'c')},
+            {"authority/meta", std::string(8192, 'm')},
+            {"outside", "old"}};
+        auto changed = initial;
+        changed.back().value = "new";
+        {
+            Harness owner(config);
+            ASSERT_TRUE(owner.commit(0, initial));
+            const auto before = owner.store->snapshot();
+            ASSERT_TRUE(owner.commit(1, changed));
+            const auto after = owner.store->snapshot();
+            EXPECT_TRUE(after->verifiesTransition(*before, changed));
+            EXPECT_EQ(after->revision, 2);
+            EXPECT_EQ(owner.store->stats().committed, 2);
+            headers[enabled] = walFrameHeaders(
+                directory.root / "authority.wal"
+            );
+            sizes[enabled] = std::filesystem::file_size(
+                directory.root / "authority.wal"
+            );
+            EXPECT_EQ(owner.store->stats().fileBytes, sizes[enabled]);
+        }
+        Harness recovered(config);
+        EXPECT_EQ(recovered.store->snapshot()->revision, 2);
+        for (const auto& mutation : changed)
+            EXPECT_EQ(
+                recovered.store->snapshot()->values.at(mutation.key),
+                *mutation.value
+            );
+    }
+    ASSERT_EQ(headers[0].size(), 2);
+    ASSERT_EQ(headers[1].size(), 2);
+    EXPECT_EQ(headers[0][0].payloadBytes, headers[1][0].payloadBytes);
+    EXPECT_EQ(headers[0][1].mutations, 3);
+    EXPECT_EQ(headers[1][1].mutations, 1);
+    EXPECT_EQ(headers[0][1].revision, 2);
+    EXPECT_EQ(headers[1][1].revision, 2);
+    EXPECT_EQ(sizes[0] - sizes[1], 2 * (9 + 14) + 4096 + 8192);
+}
+
+TEST(AtomicJournalTest, UnchangedPutAnchorRetainsCoreAndWaitsForSync)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.unchangedPutKeys = {"authority/core", "authority/meta"};
+    Harness owner(config);
+    const std::vector<Store::Mutation> initial{
+        {"authority/core", "stable"},
+        {"authority/meta", std::string(2048, 'm')}};
+    ASSERT_TRUE(owner.commit(0, initial));
+    const auto before = owner.store->snapshot();
+    const auto bytesBefore = owner.store->stats().fileBytes;
+    auto result = std::make_shared<std::promise<Store::Result>>();
+    auto delivered = result->get_future();
+    HeldWalSync held;
+    // Input order must not select the much larger metadata anchor.
+    ASSERT_TRUE(owner.store->commit(
+        1,
+        {initial[1], initial[0]},
+        [result](auto value) { result->set_value(value); }
+    ));
+    ASSERT_TRUE(until([] { return walSyncHeld.load(); }));
+    EXPECT_EQ(owner.store->snapshot(), before);
+    EXPECT_EQ(delivered.wait_for(0ms), std::future_status::timeout);
+    releaseWalSync = true;
+    ASSERT_EQ(delivered.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(delivered.get());
+    const auto after = owner.store->snapshot();
+    EXPECT_EQ(after->revision, 2);
+    EXPECT_TRUE(after->verifiesTransition(*before, initial));
+    const auto headers = walFrameHeaders(
+        directory.root / "authority.wal"
+    );
+    ASSERT_EQ(headers.size(), 2);
+    EXPECT_EQ(headers.back().mutations, 1);
+    EXPECT_EQ(headers.back().payloadBytes, 4 + 9 + 14 + 6);
+    EXPECT_EQ(
+        owner.store->stats().fileBytes - bytesBefore,
+        24 + headers.back().payloadBytes
+    );
+    // Even an unchanged one-key anchor still needs a real sync ACK.
+    failNextWalSync = true;
+    const auto failed = owner.commit(2, {initial[0]});
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), Store::Error::OutcomeUnknown);
+    EXPECT_EQ(owner.store->snapshot(), after);
+    EXPECT_TRUE(owner.store->stats().poisoned);
+}
+
+TEST(AtomicJournalTest, UnchangedPutQueuedRevertUsesSerialPredecessor)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.unchangedPutKeys = {"authority/core", "authority/meta"};
+    std::vector<std::uint64_t> delivered;
+    {
+        boost::asio::io_context io;
+        Store store(io.get_executor(), config);
+        const auto completion = [&](Store::Result result)
+        {
+            ASSERT_TRUE(result);
+            delivered.push_back(*result);
+        };
+        ASSERT_TRUE(store.commit(
+            0,
+            {{"authority/core", "original"},
+             {"authority/meta", "stable"},
+             {"outside", "initial"}},
+            completion
+        ));
+        ASSERT_TRUE(until([&] { return store.stats().committed == 1; }
+        ));
+        {
+            HeldWalSync held;
+            ASSERT_TRUE(store.commit(
+                1,
+                {{"authority/core", "changed"},
+                 {"authority/meta", "stable"},
+                 {"outside", "changed"}},
+                completion
+            ));
+            ASSERT_TRUE(until([] { return walSyncHeld.load(); }));
+            ASSERT_EQ(
+                store.snapshot()->values.at("authority/core"),
+                "original"
+            );
+            ASSERT_TRUE(store.commit(
+                2,
+                {{"authority/core", "original"},
+                 {"authority/meta", "stable"},
+                 {"outside", "reverted"}},
+                completion
+            ));
+        }
+        ASSERT_TRUE(until([&] { return store.stats().committed == 3; }
+        ));
+        EXPECT_TRUE(delivered.empty());
+        EXPECT_EQ(store.stats().pending, 3);
+        EXPECT_EQ(
+            store.snapshot()->values.at("authority/core"),
+            "original"
+        );
+        const auto headers = walFrameHeaders(
+            directory.root / "authority.wal"
+        );
+        ASSERT_EQ(headers.size(), 3);
+        EXPECT_EQ(headers[1].mutations, 2);
+        EXPECT_EQ(headers[2].mutations, 2);
+        EXPECT_EQ(headers[2].revision, 3);
+        store.stop();
+        ASSERT_TRUE(until([&] { return store.stats().writerStopped; })
+        );
+        io.run();
+        EXPECT_TRUE(store.stats().closed);
+        EXPECT_EQ(store.stats().pendingBytes, 0);
+    }
+    EXPECT_EQ(delivered, (std::vector<std::uint64_t>{1, 2, 3}));
+    Harness recovered(config);
+    const auto state = recovered.store->snapshot();
+    EXPECT_EQ(state->revision, 3);
+    EXPECT_EQ(
+        state->values,
+        (std::map<std::string, std::string>{
+            {"authority/core", "original"},
+            {"authority/meta", "stable"},
+            {"outside", "reverted"}})
+    );
+}
+
+TEST(AtomicJournalTest, UnchangedPutPreservesOriginalAdmissionBounds)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.unchangedPutKeys = {"authority/core", "authority/meta"};
+    const std::vector<Store::Mutation> initial{
+        {"authority/core", std::string(64, 'c')},
+        {"authority/meta", std::string(64, 'm')}};
+    {
+        Harness owner(config);
+        // Keep every seed frame valid under the later 128-byte record
+        // bound.
+        ASSERT_TRUE(owner.commit(0, {initial[0]}));
+        ASSERT_TRUE(owner.commit(1, {initial[1]}));
+    }
+    std::atomic<unsigned> callbacks{0};
+    const auto completion = [&](auto) { ++callbacks; };
+    config.maxRecordBytes = 128;
+    {
+        Harness owner(config);
+        const auto bytes = owner.store->stats().fileBytes;
+        // The retained core anchor would fit the record bound, but
+        // the original two-Put payload must still be rejected.
+        EXPECT_FALSE(owner.store->commit(2, initial, completion));
+        EXPECT_EQ(owner.store->snapshot()->revision, 2);
+        EXPECT_EQ(owner.store->stats().fileBytes, bytes);
+    }
+    config.maxRecordBytes = 512;
+    config.maxPendingBytes = 1024;
+    {
+        Harness owner(config);
+        auto oversized = initial;
+        oversized[1].value->reserve(4096);
+        EXPECT_FALSE(
+            owner.store->commit(2, std::move(oversized), completion)
+        );
+        EXPECT_EQ(owner.store->snapshot()->revision, 2);
+        EXPECT_EQ(owner.store->stats().pendingBytes, 0);
+    }
+    EXPECT_EQ(callbacks, 0);
+}
+
+TEST(AtomicJournalTest, UnchangedPutRetainsOriginalPendingCharge)
+{
+    std::array<std::size_t, 2> charges{};
+    for (std::size_t enabled = 0; enabled < 2; ++enabled)
+    {
+        Directory directory;
+        Store::Config config{directory.root};
+        if (enabled)
+            config.unchangedPutKeys = {
+                "authority/core",
+                "authority/meta"};
+        boost::asio::io_context io;
+        Store store(io.get_executor(), config);
+        const auto completion = [](Store::Result result)
+        { EXPECT_TRUE(result); };
+        const std::vector<Store::Mutation> initial{
+            {"authority/core", std::string(4096, 'c')},
+            {"authority/meta", std::string(4096, 'm')}};
+        ASSERT_TRUE(store.commit(0, initial, completion));
+        ASSERT_TRUE(until([&] { return store.stats().committed == 1; }
+        ));
+        ASSERT_TRUE(until(
+            [&]
+            {
+                io.restart();
+                io.poll();
+                return store.stats().pendingBytes == 0;
+            }
+        ));
+        ASSERT_TRUE(store.commit(1, initial, completion));
+        charges[enabled] = store.stats().pendingBytes;
+        ASSERT_TRUE(until([&] { return store.stats().committed == 2; }
+        ));
+        EXPECT_EQ(store.stats().pendingBytes, charges[enabled]);
+        EXPECT_EQ(store.stats().pending, 1);
+        store.stop();
+        ASSERT_TRUE(until([&] { return store.stats().writerStopped; })
+        );
+        io.restart();
+        io.run();
+        EXPECT_EQ(store.stats().pendingBytes, 0);
+        EXPECT_TRUE(store.stats().closed);
+    }
+    EXPECT_EQ(charges[0], charges[1]);
+    EXPECT_GT(charges[1], 8192);
+}
+
+TEST(
+    AtomicJournalTest,
+    UnchangedPutCannotBypassOriginalCheckpointCapacity
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.maxBytes = 256;
+    config.maxRecordBytes = 160;
+    config.unchangedPutKeys = {"authority/core", "authority/meta"};
+    Harness owner(config);
+    std::vector<Store::Mutation> writes{
+        {"authority/core", std::string(40, 'c')},
+        {"authority/meta", std::string(40, 'm')},
+        {"other", "1"}};
+    ASSERT_TRUE(owner.commit(0, writes));
+    const auto before = owner.store->snapshot();
+    const auto bytes = owner.store->stats().fileBytes;
+    writes.back().value = "2";
+    const auto rejected = owner.commit(1, writes);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), Store::Error::Capacity);
+    EXPECT_EQ(owner.store->snapshot(), before);
+    EXPECT_EQ(owner.store->stats().compactions, 0);
+    EXPECT_EQ(owner.store->stats().fileBytes, bytes);
+    EXPECT_EQ(
+        std::filesystem::file_size(directory.root / "authority.wal"),
+        bytes
+    );
+    // A filtered single Put would have fit the actual append prefix.
+    EXPECT_LE(bytes + 24 + 4 + 9 + 5 + 1, config.maxBytes);
+}
+
+TEST(AtomicJournalTest, UnchangedPutRetainsOriginalRolloverDecision)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.maxBytes = 512;
+    config.maxRecordBytes = 256;
+    config.unchangedPutKeys = {"authority/core", "authority/meta"};
+    {
+        Harness owner(config);
+        std::vector<Store::Mutation> writes{
+            {"authority/core", std::string(60, 'c')},
+            {"authority/meta", std::string(60, 'm')},
+            {"other", "0"}};
+        ASSERT_TRUE(owner.commit(0, writes));
+        const auto originalFrame = owner.store->stats().fileBytes -
+                                   16;
+        for (std::uint64_t revision = 1; revision < 3; ++revision)
+        {
+            writes.back().value = std::to_string(revision);
+            ASSERT_TRUE(owner.commit(revision, writes));
+        }
+        ASSERT_EQ(owner.store->stats().compactions, 0);
+        const auto before = owner.store->stats().fileBytes;
+        const std::size_t reducedFrame = 24 + 4 + 9 + 5 + 1;
+        ASSERT_GT(before + originalFrame, config.maxBytes);
+        ASSERT_LE(before + reducedFrame, config.maxBytes);
+        writes.back().value = "3";
+        ASSERT_TRUE(owner.commit(3, writes));
+        EXPECT_EQ(owner.store->stats().compactions, 1);
+        EXPECT_EQ(
+            owner.store->stats().fileBytes,
+            28 + originalFrame + reducedFrame
+        );
+        EXPECT_EQ(owner.store->snapshot()->revision, 4);
+    }
+    Harness recovered(config);
+    EXPECT_EQ(recovered.store->snapshot()->revision, 4);
+    EXPECT_EQ(recovered.store->snapshot()->values.at("other"), "3");
+    EXPECT_EQ(
+        recovered.store->snapshot()->values.at("authority/core"),
+        std::string(60, 'c')
+    );
+    EXPECT_EQ(
+        recovered.store->snapshot()->values.at("authority/meta"),
+        std::string(60, 'm')
+    );
+}
+
+TEST(
+    AtomicJournalTest,
+    UnchangedPutPreservesEraseAndDuplicateValidation
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.unchangedPutKeys = {"authority/core", "authority/meta"};
+    {
+        Harness owner(config);
+        const std::vector<Store::Mutation> initial{
+            {"authority/core", "stable"},
+            {"authority/meta", ""},
+            {"outside", "same"}};
+        ASSERT_TRUE(owner.commit(0, initial));
+        std::atomic<unsigned> callbacks{0};
+        const auto completion = [&](auto) { ++callbacks; };
+        EXPECT_FALSE(owner.store->commit(
+            1,
+            {{"authority/core", "stable"},
+             {"authority/core", "stable"}},
+            completion
+        ));
+        EXPECT_FALSE(owner.store->commit(
+            1,
+            {{"authority/meta", ""},
+             {"authority/meta", std::nullopt}},
+            completion
+        ));
+        EXPECT_FALSE(
+            owner.store->commit(1, {{"", "stable"}}, completion)
+        );
+        EXPECT_EQ(callbacks, 0);
+        ASSERT_TRUE(owner.commit(1, initial));
+        ASSERT_TRUE(owner.commit(
+            2,
+            {{"authority/core", std::nullopt},
+             {"authority/meta", std::nullopt}}
+        ));
+        const auto headers = walFrameHeaders(
+            directory.root / "authority.wal"
+        );
+        ASSERT_EQ(headers.size(), 3);
+        EXPECT_EQ(
+            headers[1].mutations,
+            1
+        ); // Unconfigured same-value Put stays.
+        EXPECT_EQ(headers[2].mutations, 2); // Erases always stay.
+        ASSERT_TRUE(owner.commit(
+            3,
+            {{"authority/core", ""}, {"authority/meta", ""}}
+        ));
+    }
+    Harness recovered(config);
+    EXPECT_EQ(recovered.store->snapshot()->revision, 4);
+    EXPECT_EQ(
+        recovered.store->snapshot()->values.at("authority/core"),
+        ""
+    );
+    EXPECT_EQ(
+        recovered.store->snapshot()->values.at("authority/meta"),
+        ""
+    );
+    EXPECT_EQ(
+        recovered.store->snapshot()->values.at("outside"),
+        "same"
+    );
+}
+
+TEST(
+    AtomicJournalTest,
+    UnchangedPutConfigurationOwnsOnlyBoundedUniqueKeys
+)
+{
+    Directory directory;
+    boost::asio::io_context io;
+    Store::Config config{directory.root};
+    config.unchangedPutKeys[0] = std::string(257, 'k');
+    EXPECT_THROW(
+        Store(io.get_executor(), config),
+        std::invalid_argument
+    );
+    config.unchangedPutKeys = {"same", "same"};
+    EXPECT_THROW(
+        Store(io.get_executor(), config),
+        std::invalid_argument
+    );
+    config.unchangedPutKeys = {"core", ""};
+    config.unchangedPutKeys[0].reserve(4096);
+    EXPECT_THROW(
+        Store(io.get_executor(), std::move(config)),
+        std::invalid_argument
+    );
+}
+
 TEST(AtomicJournalTest, WholeProofRejectsForeignChangedNamespaces)
 {
     Directory directory;

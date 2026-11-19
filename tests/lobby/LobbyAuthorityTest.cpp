@@ -1257,6 +1257,141 @@ TEST_F(
     );
 }
 
+TEST_F(
+    LobbyAuthorityTest,
+    GenericUnchangedPutsRetainCoreAnchorWithCaptureOffAndOn
+)
+{
+    open();
+    const auto baseline = authority->snapshot();
+    const auto core = encodeCoreCheckpoint(baseline->core).value();
+    const auto metadata = baseline->meta.SerializeAsString();
+    close();
+    const auto original = directory / "authority.wal";
+    std::array<std::uintmax_t, 2> finalBytes{};
+    std::atomic<unsigned> captured{0};
+    for (std::size_t capture = 0; capture < 2; ++capture)
+    {
+        config.journal.directory = directory /
+                                   std::to_string(capture);
+        std::filesystem::create_directory(config.journal.directory);
+        std::filesystem::copy_file(
+            original,
+            config.journal.directory / "authority.wal"
+        );
+        config.onAutoAck = {};
+        if (capture)
+            config.onAutoAck = [&](const auto&) { ++captured; };
+        open();
+        const auto before = authority->snapshot();
+        ASSERT_EQ(before->revision, baseline->revision);
+        ASSERT_EQ(encodeCoreCheckpoint(before->core).value(), core);
+        ASSERT_EQ(before->meta.SerializeAsString(), metadata);
+        holdWal();
+        auto pending = submit([](auto&, auto captureReply)
+                              { captureReply(pong()); });
+        ASSERT_TRUE(until([] { return syncHeld.load(); }));
+        EXPECT_FALSE(pending.result->has_value());
+        EXPECT_EQ(authority->snapshot(), before);
+        unblockSync();
+        const auto committed = await(pending);
+        ASSERT_TRUE(committed);
+        EXPECT_EQ(
+            committed->committed->revision,
+            before->revision + 1
+        );
+        EXPECT_EQ(
+            encodeCoreCheckpoint(committed->committed->core).value(),
+            core
+        );
+        EXPECT_EQ(
+            committed->committed->meta.SerializeAsString(),
+            metadata
+        );
+        const auto path = config.journal.directory / "authority.wal";
+        EXPECT_EQ(
+            lastWalKeys(path),
+            (std::set<std::string>{"authority/core"})
+        );
+        finalBytes[capture] = std::filesystem::file_size(path);
+        const auto revision = committed->committed->revision;
+        close();
+        open();
+        EXPECT_EQ(authority->snapshot()->revision, revision);
+        EXPECT_EQ(
+            encodeCoreCheckpoint(authority->snapshot()->core).value(),
+            core
+        );
+        EXPECT_EQ(
+            authority->snapshot()->meta.SerializeAsString(),
+            metadata
+        );
+        close();
+    }
+    EXPECT_EQ(finalBytes[0], finalBytes[1]);
+    EXPECT_EQ(captured, 0);
+    config.onAutoAck = {};
+}
+
+TEST_F(LobbyAuthorityTest, GenericMetadataOnlyPutOmitsUnchangedCore)
+{
+    open();
+    const auto initial = authority->snapshot();
+    login(7);
+    const auto before = authority->snapshot();
+    ASSERT_NE(
+        encodeCoreCheckpoint(before->core),
+        encodeCoreCheckpoint(initial->core)
+    );
+    EXPECT_EQ(
+        lastWalKeys(directory / "authority.wal"),
+        (std::set<std::string>{"authority/core", "authority/meta"})
+    );
+    const auto core = encodeCoreCheckpoint(before->core).value();
+    ASSERT_EQ(before->meta.transports_size(), 1);
+    const auto oldDeadline = before->meta.transports(0)
+                                 .lease_deadline_nanos();
+    holdWal();
+    auto pending = submit(
+        [oldDeadline](auto& work, auto capture)
+        {
+            work.meta.mutable_transports(0)->set_lease_deadline_nanos(
+                oldDeadline + 1'000'000
+            );
+            capture(pong());
+        }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(pending.result->has_value());
+    unblockSync();
+    const auto committed = await(pending);
+    ASSERT_TRUE(committed);
+    const auto after = committed->committed;
+    EXPECT_EQ(after->revision, before->revision + 1);
+    EXPECT_EQ(encodeCoreCheckpoint(after->core).value(), core);
+    EXPECT_EQ(
+        after->meta.transports(0).lease_deadline_nanos(),
+        oldDeadline + 1'000'000
+    );
+    EXPECT_EQ(
+        lastWalKeys(directory / "authority.wal"),
+        (std::set<std::string>{"authority/meta"})
+    );
+    const auto metadata = after->meta.SerializeAsString();
+    close();
+    open();
+    EXPECT_EQ(authority->snapshot()->revision, after->revision);
+    EXPECT_EQ(
+        encodeCoreCheckpoint(authority->snapshot()->core).value(),
+        core
+    );
+    EXPECT_EQ(
+        authority->snapshot()->meta.SerializeAsString(),
+        metadata
+    );
+}
+
 TEST_F(LobbyAuthorityTest, RoomOnlyNoopRetainsDomainAfterRealSync)
 {
     open();
@@ -5865,7 +6000,7 @@ protected:
         if (expiredTransport)
         {
             EXPECT_NE(&controlled->core, &first->core);
-            EXPECT_TRUE(controlKeys->contains("authority/core"));
+            EXPECT_FALSE(controlKeys->contains("authority/core"));
         }
         else
         {
@@ -6202,7 +6337,7 @@ TEST_F(
     EXPECT_TRUE(before->core.queue.search.anchor);
     const auto keys = lastWalKeys(directory / "authority.wal");
     EXPECT_TRUE(keys.contains("authority/core"));
-    EXPECT_TRUE(keys.contains("authority/meta"));
+    EXPECT_FALSE(keys.contains("authority/meta"));
     recordWitnessAndRecover(after);
 }
 
@@ -8088,7 +8223,7 @@ TEST_F(
     EXPECT_EQ(encodeCoreCheckpoint(recovered->core), shuffledCore);
     const auto keys = lastWalKeys(directory / "authority.wal");
     EXPECT_TRUE(keys.contains("authority/core"));
-    EXPECT_TRUE(keys.contains("authority/meta"));
+    EXPECT_FALSE(keys.contains("authority/meta"));
     close();
     open();
     EXPECT_EQ(

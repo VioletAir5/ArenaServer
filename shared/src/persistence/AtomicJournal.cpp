@@ -576,6 +576,15 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             throw std::invalid_argument(
                 "invalid atomic journal limits"
             );
+        for (const auto& key : config.unchangedPutKeys)
+            if (key.size() > 256 || key.capacity() > 256)
+                throw std::invalid_argument(
+                    "invalid unchanged Put key"
+                );
+        if (!config.unchangedPutKeys[0].empty() &&
+            config.unchangedPutKeys[0] == config.unchangedPutKeys[1])
+            throw std::invalid_argument("duplicate unchanged Put key"
+            );
         std::filesystem::create_directories(config.directory);
         directory = FileDescriptor(::open(
             config.directory.c_str(),
@@ -813,6 +822,58 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         return std::unexpected(Error::OutcomeUnknown);
     }
 
+    /** @brief Compares only on the serial writer, including earlier
+     * queued commits whose owner completion has not run yet. Erases
+     * never qualify. The anchor is an existing, already charged Put;
+     * no empty frame or extra mutation is introduced.
+     */
+    bool suppressUnchangedPuts(
+        std::vector<Mutation>& mutations, const Snapshot& current
+    ) const
+    {
+        if (config.unchangedPutKeys[0].empty() &&
+            config.unchangedPutKeys[1].empty())
+            return false;
+        const auto unchanged = [&](const Mutation& mutation)
+        {
+            if (!mutation.value ||
+                std::none_of(
+                    config.unchangedPutKeys.begin(),
+                    config.unchangedPutKeys.end(),
+                    [&](const auto& key)
+                    { return !key.empty() && key == mutation.key; }
+                ))
+                return false;
+            const auto before = current.values.find(mutation.key);
+            return before != current.values.end() &&
+                   before->second == *mutation.value;
+        };
+        std::string_view anchor;
+        if (std::all_of(
+                mutations.begin(),
+                mutations.end(),
+                unchanged
+            ))
+            for (const auto& key : config.unchangedPutKeys)
+                if (std::any_of(
+                        mutations.begin(),
+                        mutations.end(),
+                        [&](const auto& mutation)
+                        { return mutation.key == key; }
+                    ))
+                {
+                    anchor = key;
+                    break;
+                }
+        return std::erase_if(
+                   mutations,
+                   [&](const auto& mutation) {
+                       return mutation.key != anchor &&
+                              unchanged(mutation);
+                   }
+               ) != 0;
+    }
+
     Result process(Job& job)
     {
         {
@@ -838,9 +899,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         if (!apply(*next, job.mutations, config, &stateBytes))
             return std::unexpected(Error::Capacity);
         next->revision = current->revision + 1;
-        const auto payload = encode(job.mutations);
-        const auto bytes = frame(next->revision, payload);
-        // Own the exact admitted write set before any physical I/O.
+        auto payload = encode(job.mutations);
+        auto bytes = frame(next->revision, payload);
+        // Own the original admitted write set before preflight.
         // Publication after fdatasync performs no allocation and
         // creates no strong history.
         next->m_predecessor = current;
@@ -854,15 +915,27 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             std::lock_guard gate(mutex);
             offset = counts.fileBytes;
         }
+        std::optional<std::string> image;
         if (bytes.size() > config.maxBytes - offset)
         {
-            const auto image = checkpoint(
-                *current,
-                config,
-                bytes.size()
-            );
+            image = checkpoint(*current, config, bytes.size());
             if (!image)
                 return std::unexpected(Error::Capacity);
+        }
+        // Original admission, state, frame and checkpoint bounds
+        // precede filtering. Preserve this job's rollover decision
+        // against the actual current prefix, even if fewer wire
+        // bytes would fit without it. Job::charge stays unchanged.
+        if (suppressUnchangedPuts(next->m_writes, *current))
+        {
+            payload = encode(next->m_writes);
+            bytes = frame(next->revision, payload);
+            next->m_reclaimCharge = reclaimCharge(*next, stateBytes);
+            if (!next->m_reclaimCharge)
+                return std::unexpected(Error::Capacity);
+        }
+        if (image)
+        {
             if (!replaceJournal(*image))
                 return uncertain();
             offset = image->size();

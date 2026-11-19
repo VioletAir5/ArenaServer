@@ -4308,9 +4308,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 close();
                 return;
             }
+            auto journalConfig = config.journal;
+            journalConfig.unchangedPutKeys = {
+                std::string(coreKey),
+                std::string(metadataKey)};
             auto opened = std::make_shared<AtomicJournal>(
                 owner,
-                config.journal
+                std::move(journalConfig)
             );
             {
                 std::lock_guard lock(mutex);
