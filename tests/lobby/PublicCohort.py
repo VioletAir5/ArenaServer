@@ -26,7 +26,7 @@ from WebSocketIntegrationTest import packet
 
 PLAYERS = 2002
 ROOMS = 1001
-RETRYABLE_SETUP_ROUTES = {44: "match_status", 54: "ready"}
+RETRYABLE_SETUP_ROUTES = {44: "match_status", 54: "ready", 56: "room_status"}
 SETUP_TIMEOUT_CODE = 1004
 SETUP_TIMEOUT_RETRIES = 2
 SETUP_ERROR_DRAIN_SECONDS = .1
@@ -63,7 +63,7 @@ class PublicPeer(Bot):
         with self.lock:
             require(not self.closed and self.initialized and not self.handed_off,
                     "public peer is not available")
-            # The service keeps its one-second budget. Allow the two
+            # The service keeps its one-second budget. Allow the
             # repeatable setup commands time to read the correlated frame
             # after the service has selected its result.
             deadline = time.monotonic() + 1
@@ -296,7 +296,7 @@ class PublicCohort:
         room, match = scalar(ticket, 13), scalar(ticket, 9)
         require(room > 0 and match > 0 and scalar(ticket, 1) == signed.player,
                 "public assigned ticket identity mismatch")
-        state = signed.peer.status()
+        state = self._repeatable_setup(deadline, "room_status", signed.peer.status)
         require(state["snapshot"]["room"] == room and state["match"] == match,
                 "public ticket and room disagree")
         deadline = self.now() + 9
@@ -308,7 +308,7 @@ class PublicCohort:
         while True:
             self._check()
             require(self.now() < deadline, "public Ready/Playing exceeded 9s")
-            state = signed.peer.status()
+            state = self._repeatable_setup(deadline, "room_status", signed.peer.status)
             require(self.now() < deadline, "public Ready/Playing exceeded 9s")
             if state["phase"] == 3:
                 break

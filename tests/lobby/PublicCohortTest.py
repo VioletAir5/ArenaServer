@@ -166,7 +166,7 @@ class PublicCohortTests(unittest.TestCase):
         self.assertEqual(transport.closes, 1)
 
     def test_correlated_setup_timeout_retries_without_altering_the_request_body(self):
-        for operation, route in (("match_status", 44), ("ready", 54)):
+        for operation, route in (("match_status", 44), ("ready", 54), ("room_status", 56)):
             with self.subTest(operation=operation):
                 clock = [0.0]
 
