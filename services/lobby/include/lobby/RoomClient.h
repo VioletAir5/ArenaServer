@@ -114,12 +114,20 @@ public:
         stage(arena::room::StageRequest, arena::internal_rpc::Context, Completion<arena::room::StageReceipt>);
     /** @brief Installs the image already acknowledged by Lobby; it
      * cannot publish canonical state. */
-    Admission
-        activate(arena::room::ActivateRequest, arena::internal_rpc::Context, Completion<arena::room::CacheReceipt>);
+    Admission activate(
+        arena::room::ActivateRequest,
+        arena::internal_rpc::Context,
+        Completion<arena::room::CacheReceipt>,
+        std::shared_ptr<const void> physicalLifetime = {}
+    );
     /** @brief Computes an isolated ordered-prefix proposal without
      * advancing canonical authority. */
-    Admission
-        execute(arena::room::ExecuteRequest, arena::internal_rpc::Context, Completion<arena::room::ExecuteReply>);
+    Admission execute(
+        arena::room::ExecuteRequest,
+        arena::internal_rpc::Context,
+        Completion<arena::room::ExecuteReply>,
+        std::shared_ptr<const void> physicalLifetime = {}
+    );
     /** @brief Fences the exact cached owner epoch while preserving
      * newer staged transfers. */
     Admission
@@ -153,13 +161,20 @@ private:
         bool requireReady,
         arena::rpc::Request,
         arena::internal_rpc::Context,
-        arena::internal_rpc::Client::Completion
+        arena::internal_rpc::Client::Completion,
+        std::shared_ptr<const void> physicalLifetime = {}
     );
     /** @brief Encodes one request and verifies the complete typed
      * reply identity. */
     template <class Request, class Reply, class Verify>
-    Admission
-        typed(arena::rpc::Request, Request, arena::internal_rpc::Context, Verify, Completion<Reply>);
+    Admission typed(
+        arena::rpc::Request,
+        Request,
+        arena::internal_rpc::Context,
+        Verify,
+        Completion<Reply>,
+        std::shared_ptr<const void> physicalLifetime = {}
+    );
     /** @brief Shares exact cache-receipt validation for freeze and
      * retirement. */
     Admission

@@ -5825,7 +5825,7 @@ TEST(
 
 TEST(
     RoomCoordinator,
-    DataByteCreditsSurviveRpcWalAndStopUntilEveryCaptureDrains
+    DataRetainsCompactApplyAfterPhysicalRpcAndThroughWal
 )
 {
     Stack s;
@@ -5947,63 +5947,65 @@ TEST(
                    s.coordinator->stats().walInflight == 1;
         }
     ));
-    EXPECT_EQ(s.coordinator->stats().dataBytes, retained.dataBytes);
-    EXPECT_EQ(a.heldMatching.size() + b.heldMatching.size(), 0u);
+    ASSERT_TRUE(s.until(
+        [&]
+        { return a.heldMatching.size() + b.heldMatching.size() == 1; }
+    ));
+    auto& next = a.heldMatching.empty() ? b : a;
+    ASSERT_TRUE(
+        response.ParseFromString(next.heldMatching.front()->response)
+    );
+    ASSERT_EQ(response.status(), arena::rpc::OK);
+    ASSERT_TRUE(reply.ParseFromString(response.payload()));
+    EXPECT_EQ(reply.image().room_id(), deferred.room);
+    EXPECT_EQ(reply.image().incarnation(), deferred.incarnation);
+    const auto mixed = s.coordinator->stats();
+    EXPECT_GT(mixed.dataBytes, frame * 4);
+    EXPECT_LE(mixed.dataBytes, budget);
+    EXPECT_EQ(s.authority->snapshot(), before);
+
+    // Both successful RPCs retire while the first real WAL is still
+    // waiting. Each Apply still reserves its own retained payload.
+    next.releaseMatching();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return stats.rpcPhysicalCalls == 0 &&
+                   stats.walInflight == 2 && stats.dataBytes > 0 &&
+                   stats.dataBytes < frame * 4;
+        }
+    ));
+    const auto compact = s.coordinator->stats();
+    EXPECT_GE(compact.dataBytes, 2 * 4096u);
+    EXPECT_LE(compact.dataBytesPeak, budget);
     EXPECT_EQ(s.authority->snapshot(), before);
     s.coordinator->stop();
     EXPECT_FALSE(s.coordinator->stats().stopped);
-    EXPECT_EQ(s.coordinator->stats().dataBytes, retained.dataBytes);
+    EXPECT_EQ(s.coordinator->stats().dataBytes, compact.dataBytes);
     pause.release();
     ASSERT_TRUE(s.until([&] { return s.coordinator->stats().stopped; }
     ));
-    EXPECT_EQ(s.coordinator->stats().dataBytes, 0u);
-    EXPECT_LE(s.coordinator->stats().dataBytesPeak, budget);
-    EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
-    EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
     const auto stopped = s.authority->snapshot();
     EXPECT_TRUE(stopped->directory->find(admitted)
                     ->receipts.at(acceptedInput)
                     .applied);
-    EXPECT_FALSE(stopped->directory->find(deferred)
-                     ->receipts.at(deferredInput)
-                     .applied);
-    EXPECT_TRUE(hasTick(stopped, deferred));
+    EXPECT_TRUE(stopped->directory->find(deferred)
+                    ->receipts.at(deferredInput)
+                    .applied);
     EXPECT_EQ(
-        stopped->directory->find(deferred)->image,
-        before->directory->find(deferred)->image
-    );
-    s.stopCoordinator();
-    a.holdAllMatching = b.holdAllMatching = false;
-    s.elapsed = std::max<std::int64_t>(
-        s.elapsed.load(),
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            Authority::Clock::now() - s.origin
-        )
-                .count() +
-            200
-    );
-    open(16 * 1024 * 1024);
-    ASSERT_TRUE(s.until(
-        [&]
-        {
-            return s.authority->snapshot()
-                ->directory->find(deferred)
-                ->receipts.at(deferredInput)
-                .applied;
-        }
-    ));
-    EXPECT_EQ(
-        s.authority->snapshot()
-            ->directory->find(deferred)
-            ->image.logicalTick,
+        stopped->directory->find(deferred)->image.logicalTick,
         before->directory->find(deferred)->image.logicalTick + 1
     );
     EXPECT_EQ(
-        s.authority->snapshot()
-            ->directory->find(admitted)
-            ->image.logicalTick,
+        stopped->directory->find(admitted)->image.logicalTick,
         before->directory->find(admitted)->image.logicalTick + 1
     );
+    EXPECT_EQ(s.coordinator->stats().dataBytes, 0u);
+    EXPECT_LE(s.coordinator->stats().dataBytesPeak, budget);
+    EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().rpcPhysicalCalls, 0u);
+    s.stopCoordinator();
 }
 
 namespace

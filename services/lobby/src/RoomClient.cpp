@@ -173,7 +173,8 @@ RoomClient::Admission RoomClient::exchange(
     bool ready,
     arena::rpc::Request request,
     arena::internal_rpc::Context context,
-    arena::internal_rpc::Client::Completion completion
+    arena::internal_rpc::Client::Completion completion,
+    std::shared_ptr<const void> physicalLifetime
 )
 {
     if (!completion)
@@ -195,7 +196,8 @@ RoomClient::Admission RoomClient::exchange(
     return m_client.call(
         std::move(request),
         std::move(options),
-        std::move(completion)
+        std::move(completion),
+        std::move(physicalLifetime)
     );
 }
 template <class Request, class Reply, class Verify>
@@ -204,7 +206,8 @@ RoomClient::Admission RoomClient::typed(
     Request request,
     arena::internal_rpc::Context context,
     Verify verify,
-    Completion<Reply> completion
+    Completion<Reply> completion,
+    std::shared_ptr<const void> physicalLifetime
 )
 {
     const auto node = nodeOf(request.worker_id());
@@ -239,7 +242,8 @@ RoomClient::Admission RoomClient::typed(
                 return;
             }
             completion(std::move(reply));
-        }
+        },
+        std::move(physicalLifetime)
     );
 }
 RoomClient::Admission RoomClient::probe(
@@ -343,7 +347,8 @@ RoomClient::Admission RoomClient::stage(
 RoomClient::Admission RoomClient::activate(
     proto::ActivateRequest request,
     arena::internal_rpc::Context context,
-    Completion<proto::CacheReceipt> completion
+    Completion<proto::CacheReceipt> completion,
+    std::shared_ptr<const void> physicalLifetime
 )
 {
     const auto expected = request.image();
@@ -369,13 +374,15 @@ RoomClient::Admission RoomClient::activate(
                    r.logical_tick() == expected.logical_tick() &&
                    r.fingerprint() == expected.fingerprint();
         },
-        std::move(completion)
+        std::move(completion),
+        std::move(physicalLifetime)
     );
 }
 RoomClient::Admission RoomClient::execute(
     proto::ExecuteRequest request,
     arena::internal_rpc::Context context,
-    Completion<proto::ExecuteReply> completion
+    Completion<proto::ExecuteReply> completion,
+    std::shared_ptr<const void> physicalLifetime
 )
 {
     if (!request.owner_epoch() || !request.has_base() ||
@@ -429,7 +436,8 @@ RoomClient::Admission RoomClient::execute(
             return tick && tick->tick == r.image().physical_tick() &&
                    tick->checksum == r.image().checksum();
         },
-        std::move(completion)
+        std::move(completion),
+        std::move(physicalLifetime)
     );
 }
 RoomClient::Admission RoomClient::hint(

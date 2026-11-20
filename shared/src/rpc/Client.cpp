@@ -253,9 +253,11 @@ struct Operation : std::enable_shared_from_this<Operation>
         Tcp::endpoint target,
         Clock::time_point deadline,
         Client::Completion completion,
-        RpcTrace trace
+        RpcTrace trace,
+        std::shared_ptr<const void> physicalLifetime
     )
-        : state(owner)
+        : physicalLifetime(std::move(physicalLifetime))
+        , state(owner)
         , executor(owner->executor)
         , counters(owner->counters)
         , timer(executor)
@@ -615,6 +617,9 @@ struct Operation : std::enable_shared_from_this<Operation>
         }
     }
 
+    /// Declared first so every Operation member is destroyed before
+    /// this caller-owned physical credit is released.
+    const std::shared_ptr<const void> physicalLifetime;
     /// Weak back-reference prevents registry/operation retention
     /// cycles.
     std::weak_ptr<ClientState> state;
@@ -811,6 +816,21 @@ std::expected<Call, arena::rpc::Status> Client::call(
     Completion completion
 )
 {
+    return call(
+        std::move(request),
+        std::move(options),
+        std::move(completion),
+        {}
+    );
+}
+
+std::expected<Call, arena::rpc::Status> Client::call(
+    arena::rpc::Request request,
+    Options options,
+    Completion completion,
+    std::shared_ptr<const void> physicalLifetime
+)
+{
     struct RequestCleanup
     {
         arena::rpc::Request& request;
@@ -912,7 +932,8 @@ std::expected<Call, arena::rpc::Status> Client::call(
         endpoint,
         deadline,
         std::move(completion),
-        std::move(trace)
+        std::move(trace),
+        std::move(physicalLifetime)
     );
     owner->operations.emplace(id, operation);
     try

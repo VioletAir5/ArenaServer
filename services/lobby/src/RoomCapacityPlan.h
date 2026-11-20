@@ -222,9 +222,7 @@ public:
     {
         /// Shared scalar ledger, never a Coordinator container.
         const std::shared_ptr<CapacityCredits> ledger;
-        /// Immutable caller-defined reservation units.
-        const std::size_t amount;
-        /** @brief Retains immutable units until all owning captures
+        /** @brief Retains reserved units until all owning captures
          * die.
          * @param[in] owner Shared scalar ledger, without Coordinator
          * ownership.
@@ -234,18 +232,47 @@ public:
             std::shared_ptr<CapacityCredits> owner, std::size_t amount
         ) noexcept
             : ledger(std::move(owner))
-            , amount(amount)
+            , m_amount(amount)
         {
         }
         ~Loan() noexcept
         {
             ledger->m_used.fetch_sub(
-                amount,
+                amount(),
                 std::memory_order_release
             );
         }
         Loan(const Loan&) = delete;
         Loan& operator=(const Loan&) = delete;
+        std::size_t amount() const noexcept
+        {
+            return m_amount.load(std::memory_order_relaxed);
+        }
+        /** @brief Releases units whose physical owners have retired.
+         * A zero or larger request leaves the reservation unchanged.
+         */
+        void reduceTo(std::size_t retained) noexcept
+        {
+            auto before = amount();
+            while (retained && retained < before)
+                if (m_amount.compare_exchange_weak(
+                        before,
+                        retained,
+                        std::memory_order_relaxed
+                    ))
+                {
+                    ledger->m_used.fetch_sub(
+                        before - retained,
+                        std::memory_order_release
+                    );
+                    return;
+                }
+        }
+
+    private:
+        /// Only decreases after the owner proves a smaller physical
+        /// payload lifetime.
+        std::atomic<std::size_t> m_amount;
     };
     /** @brief Owns a validated application scalar-credit ceiling.
      * @param[in] limit Positive ceiling no greater than one GiB.

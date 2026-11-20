@@ -454,10 +454,35 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Only an explicit credits-first payload bundle is captured.
         std::function<void()> consume;
     };
+    /** @brief Hands off the original byte charge after every wire
+     * capture and native operation for this Data job retires. */
+    struct DataWireReservation
+    {
+        const std::shared_ptr<detail::CapacityCredits::Loan> loan;
+        /// Zero preserves the original reservation.
+        std::atomic<std::size_t> retainedBytes{0};
+        explicit DataWireReservation(
+            std::shared_ptr<detail::CapacityCredits::Loan> bytes
+        ) noexcept
+            : loan(std::move(bytes))
+        {
+        }
+        ~DataWireReservation()
+        {
+            loan->reduceTo(
+                retainedBytes.load(std::memory_order_acquire)
+            );
+        }
+    };
+    struct DataReservation
+    {
+        std::shared_ptr<detail::CapacityCredits::Loan> bytes;
+        std::shared_ptr<DataWireReservation> wire;
+    };
     struct Action
     {
-        /// One pre-copy Data reservation shared with its original
-        /// RPC/job.
+        /// A conservative Apply charge remains through publication
+        /// and the action callback.
         std::shared_ptr<detail::CapacityCredits::Loan> dataLoan;
         RoomIdentity room;
         bool isolated{false};
@@ -1186,10 +1211,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         const auto token = currentJob;
         const auto foundLoan = dataLoans.find(token);
-        const auto loan = foundLoan == dataLoans.end()
-                              ? std::shared_ptr<
-                                    detail::CapacityCredits::Loan>{}
-                              : foundLoan->second;
+        const auto wire = foundLoan == dataLoans.end()
+                              ? std::shared_ptr<DataWireReservation>{}
+                              : foundLoan->second.wire;
         /** @brief Reverse member destruction releases credits last.
          */
         struct Capture
@@ -1200,8 +1224,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             /// reservation.
             const std::shared_ptr<detail::CapacityCredits::Loan>
                 tailLoan;
-            const std::shared_ptr<detail::CapacityCredits::Loan>
-                dataLoan;
+            const std::shared_ptr<DataWireReservation> dataWire;
             /// Its joint loan is released after its method loan.
             const std::shared_ptr<RpcPermit> rpcPermit;
             const std::shared_ptr<State> owner;
@@ -1214,7 +1237,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             /** @brief Builds one explicit credit-last callback owner.
              * @param[in] tail Lifetime reservation for every actual
              * RPC class.
-             * @param[in] bytes Existing Data capture reservation.
+             * @param[in] bytes Data charge through this capture's
+             * physical wire lifetime.
              * @param[in] transport Independent Worker RPC slot.
              * @param[in] state Original Coordinator owner.
              * @param[in] id Exact room lifetime.
@@ -1224,7 +1248,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
              */
             Capture(
                 std::shared_ptr<detail::CapacityCredits::Loan> tail,
-                std::shared_ptr<detail::CapacityCredits::Loan> bytes,
+                std::shared_ptr<DataWireReservation> bytes,
                 std::shared_ptr<RpcPermit> transport,
                 std::shared_ptr<State> state,
                 RoomIdentity id,
@@ -1232,7 +1256,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 Completion fn
             )
                 : tailLoan(std::move(tail))
-                , dataLoan(std::move(bytes))
+                , dataWire(std::move(bytes))
                 , rpcPermit(std::move(transport))
                 , owner(std::move(state))
                 , room(id)
@@ -1243,13 +1267,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         };
         static_assert(
             2 * sizeof(Capture) + sizeof(Action) +
-                    2 * sizeof(RpcDelivery) <=
+                    2 * sizeof(RpcDelivery) +
+                    sizeof(DataReservation) +
+                    sizeof(DataWireReservation) <=
                 4096,
             "Data fixed capture reservation must be increased"
         );
         auto capture = std::make_shared<Capture>(
             std::move(admission.tail),
-            loan,
+            wire,
             std::move(admission.permit),
             shared_from_this(),
             id,
@@ -1393,7 +1419,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         if (const auto loan = dataLoans.find(currentJob);
             loan != dataLoans.end())
-            action->dataLoan = loan->second;
+            action->dataLoan = loan->second.bytes;
         auto completion = std::move(action->complete);
         action->complete = [self = shared_from_this(),
                             token = currentJob,
@@ -1429,21 +1455,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         actions.push_back(std::move(action));
         refreshQueuedActions();
     }
-    /** @brief Charges immutable source capacities before its first
-     * Data copy.
-     * @param[in] route Exact committed source record, borrowed for
-     * this call.
-     */
-    static std::optional<std::size_t>
-    dataCharge(const RoomRouteRecord& route) noexcept
+    /** @brief Charges the owned source record and, when present,
+     * the retained Apply. The Apply budget includes a bounded
+     * builder copy while the action still owns its source. */
+    static std::optional<std::size_t> retainedDataCharge(
+        const RoomRouteRecord& route, const RoomApply* apply = nullptr
+    ) noexcept
     {
         using Plan = detail::CapacityPlan;
-        // Future raw request/response and bounded
-        // Apply/replay/receipt captures.
-        auto total = Plan::add(
-            sizeof(RoomRouteRecord) + 4096,
-            4 * arena::internal_rpc::Client::maxFrame
-        );
+        auto total = Plan::add(sizeof(RoomRouteRecord), 4096);
         const auto add = [&](std::size_t amount)
         { total = total ? Plan::add(*total, amount) : std::nullopt; };
         const auto text = [&](const std::string& value)
@@ -1454,32 +1474,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             else
                 add(*capacity);
         };
-        std::size_t replies = 0;
-        for (const auto& input : route.inbox)
-        {
-            if (input.operation.kind == RoomIngressKind::Tick)
-                break;
-            ++replies;
-        }
-        // publicReply already rejects above 16KiB. Reserve capacity
-        // growth and result-vector slots before any response is
-        // built.
-        const auto responses = Plan::multiply(replies, 2 * 16 * 1024);
-        const auto replyCount = Plan::add(replies, 1);
-        const auto
-            replySlots = replyCount
-                             ? Plan::multiply(
-                                   *replyCount,
-                                   2 * sizeof(
-                                           decltype(RoomApply::replies
-                                           )::value_type
-                                       )
-                               )
-                             : std::nullopt;
-        if (!responses || !replySlots)
-            return {};
-        add(*responses);
-        add(*replySlots);
         text(route.owner);
         text(route.image.checkpoint);
         const auto inbox = Plan::multiply(
@@ -1508,6 +1502,70 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             text(route.handoff->target);
             text(route.handoff->frozenFingerprint);
         }
+        if (apply)
+        {
+            const auto start = total;
+            text(apply->owner);
+            text(apply->image.checkpoint);
+            const auto replies = Plan::multiply(
+                apply->replies.capacity(),
+                sizeof(RoomAppliedReply)
+            );
+            if (!replies)
+                return {};
+            add(*replies);
+            for (const auto& reply : apply->replies)
+                text(reply.response);
+            if (apply->replay)
+                text(apply->replay->bytes);
+            if (!start || !total)
+                return {};
+            add(*total - *start);
+        }
+        return total;
+    }
+
+    /** @brief Reserves the original pre-copy charge, including
+     * native frames and worst-case public replies. */
+    static std::optional<std::size_t>
+    dataCharge(const RoomRouteRecord& route) noexcept
+    {
+        using Plan = detail::CapacityPlan;
+        auto total = retainedDataCharge(route);
+        if (!total)
+            return {};
+        total = Plan::add(
+            *total,
+            4 * arena::internal_rpc::Client::maxFrame
+        );
+        const auto add = [&](std::size_t amount)
+        { total = total ? Plan::add(*total, amount) : std::nullopt; };
+        std::size_t replies = 0;
+        for (const auto& input : route.inbox)
+        {
+            if (input.operation.kind == RoomIngressKind::Tick)
+                break;
+            ++replies;
+        }
+        // publicReply already rejects above 16KiB. Reserve capacity
+        // growth and result-vector slots before any response is
+        // built.
+        const auto responses = Plan::multiply(replies, 2 * 16 * 1024);
+        const auto replyCount = Plan::add(replies, 1);
+        const auto
+            replySlots = replyCount
+                             ? Plan::multiply(
+                                   *replyCount,
+                                   2 * sizeof(
+                                           decltype(RoomApply::replies
+                                           )::value_type
+                                       )
+                               )
+                             : std::nullopt;
+        if (!responses || !replySlots)
+            return {};
+        add(*responses);
+        add(*replySlots);
         return total;
     }
     static std::size_t
@@ -2514,6 +2572,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             execute(route, std::move(admission));
             return;
         }
+        const auto wire = dataLoans.at(currentJob).wire;
         pb::ActivateRequest request;
         request.set_version(1);
         request.set_worker_id(route.owner);
@@ -2530,9 +2589,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         rpc<pb::CacheReceipt>(
             id,
             std::move(admission),
-            [&](auto cb) {
-                return jobClient()
-                    .activate(request, context(), std::move(cb));
+            [&](auto cb)
+            {
+                return jobClient().activate(
+                    request,
+                    context(),
+                    std::move(cb),
+                    wire
+                );
             },
             [self = shared_from_this(),
              route = route](auto result) mutable
@@ -2590,6 +2654,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             done(id, true);
             return;
         }
+        const auto wire = dataLoans.at(currentJob).wire;
         pb::ExecuteRequest request;
         request.set_version(1);
         request.set_worker_id(route.owner);
@@ -2633,9 +2698,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         rpc<pb::ExecuteReply>(
             id,
             std::move(admission),
-            [&](auto cb) {
+            [&](auto cb)
+            {
                 return jobClient()
-                    .execute(request, context(), std::move(cb));
+                    .execute(request, context(), std::move(cb), wire);
             },
             [self = shared_from_this(),
              route = std::move(route),
@@ -2727,9 +2793,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                          (image->managed ||
                           apply.image.tick > before.image.tick);
         const auto captureBytes = applyBudget(before, apply);
-        if (const auto loan = dataLoans.find(currentJob);
-            loan != dataLoans.end() &&
-            captureBytes > loan->second->amount)
+        const auto loan = dataLoans.find(currentJob);
+        if (loan != dataLoans.end() &&
+            captureBytes > loan->second.bytes->amount())
         {
             // Decode expansion is separate. No oversized retained
             // Action escapes this pre-copy application reservation.
@@ -2746,6 +2812,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         if (localApply && limits.commands >= 1 &&
             reservedBytes <= limits.bytes)
         {
+            const auto retained = retainedDataCharge(before, &apply);
             action->parallelSafe = true;
             action->roomBudget = {1, reservedBytes};
             action->build =
@@ -2772,6 +2839,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 changes.push_back(apply);
                 return true;
             };
+            if (loan != dataLoans.end() && loan->second.wire &&
+                retained && *retained < loan->second.bytes->amount())
+            {
+                // The RPC callback and native operation each keep
+                // this charge alive until their own payloads die.
+                // Only the retained Apply then owns the smaller loan.
+                loan->second.wire->retainedBytes.store(
+                    *retained,
+                    std::memory_order_release
+                );
+                loan->second.wire.reset();
+            }
         }
         else
         {
@@ -3188,9 +3267,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     {
                         try
                         {
+                            auto wire = std::make_shared<
+                                DataWireReservation>(loan);
                             dataLoans.emplace(
                                 currentJob,
-                                std::move(loan)
+                                DataReservation{
+                                    std::move(loan),
+                                    std::move(wire)}
                             );
                             routeAfter = item.room;
                             run(*route,
@@ -3599,8 +3682,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     const std::shared_ptr<detail::CapacityCredits> rpcTails;
     /// Owner-only exact-token anchors; RPC/Action copies retain final
     /// callbacks.
-    std::map<Token, std::shared_ptr<detail::CapacityCredits::Loan>>
-        dataLoans;
+    std::map<Token, DataReservation> dataLoans;
     /// Owner-only registry; producers publish no container mutations.
     std::map<std::uint64_t, std::shared_ptr<RpcDelivery>>
         rpcDeliveries;

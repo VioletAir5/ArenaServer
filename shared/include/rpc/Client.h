@@ -160,6 +160,18 @@ public:
         Completion completion
     );
 
+    /** @brief Retains caller credit through actual Operation member
+     * destruction, after its buffers, completion and timer retire.
+     * An idle cached connection or caller-retained reply may outlive
+     * this token.
+     */
+    std::expected<Call, arena::rpc::Status> call(
+        arena::rpc::Request request,
+        Options options,
+        Completion completion,
+        std::shared_ptr<const void> physicalLifetime
+    );
+
     /** @brief Closes admission immediately, then cancels accepted
      * work. */
     void stop();

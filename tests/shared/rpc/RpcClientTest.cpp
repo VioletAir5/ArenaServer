@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
@@ -1230,6 +1231,116 @@ TEST_F(
     EXPECT_EQ(client->stats().physicalConnections, 0u);
     EXPECT_EQ(client->stats().pendingIdleHandlers, 0u);
     EXPECT_EQ(callbacks, 2);
+}
+
+TEST_F(
+    RpcClientTest,
+    PhysicalLifetimeRetiresAfterHealthyUnaryAndReuseCallbacks
+)
+{
+    struct Observation
+    {
+        unsigned callbacks{0};
+        bool captureDestroyed{false};
+        bool released{false};
+        bool releasedAfterCapture{false};
+    };
+    struct CompletionCapture
+    {
+        explicit CompletionCapture(std::shared_ptr<Observation> value)
+            : observed(std::move(value))
+        {
+        }
+        ~CompletionCapture()
+        {
+            observed->captureDestroyed = true;
+        }
+        std::shared_ptr<Observation> observed;
+    };
+    struct PhysicalLifetime
+    {
+        explicit PhysicalLifetime(std::shared_ptr<Observation> value)
+            : observed(std::move(value))
+        {
+        }
+        ~PhysicalLifetime()
+        {
+            observed->releasedAfterCapture = observed
+                                                 ->captureDestroyed;
+            observed->released = true;
+        }
+        std::shared_ptr<Observation> observed;
+    };
+    const std::string payload(64 * 1024, 'p');
+    for (const bool reuse : {false, true})
+    {
+        open(
+            reuse ? Mode::ReusableEcho : Mode::Echo,
+            2,
+            reuse ? Client::Config{1, 1000ms} : Client::Config{}
+        );
+        for (unsigned index = 0; index < 2; ++index)
+        {
+            auto observed = std::make_shared<Observation>();
+            auto capture = std::make_shared<CompletionCapture>(
+                observed
+            );
+            auto
+                physicalLifetime = std::make_shared<PhysicalLifetime>(
+                    observed
+                );
+            const std::weak_ptr<const void>
+                lifetime = physicalLifetime;
+            const auto accepted = client->call(
+                request(payload),
+                {},
+                [capture = std::move(capture),
+                 observed,
+                 lifetime,
+                 expected = payload](auto reply)
+                {
+                    ++observed->callbacks;
+                    EXPECT_EQ(reply.status(), arena::rpc::OK);
+                    EXPECT_EQ(reply.payload(), expected);
+                    EXPECT_FALSE(lifetime.expired());
+                    EXPECT_FALSE(observed->released);
+                    EXPECT_FALSE(capture->observed->captureDestroyed);
+                },
+                std::move(physicalLifetime)
+            );
+            ASSERT_TRUE(accepted);
+            EXPECT_FALSE(lifetime.expired());
+            EXPECT_FALSE(observed->released);
+            ASSERT_TRUE(until([&] { return observed->released; }));
+            EXPECT_EQ(observed->callbacks, 1U);
+            EXPECT_TRUE(observed->captureDestroyed);
+            EXPECT_TRUE(observed->releasedAfterCapture);
+            EXPECT_TRUE(lifetime.expired());
+            EXPECT_EQ(client->stats().physicalCalls, 0U);
+            ASSERT_TRUE(until(
+                [&] {
+                    return client->stats().physicalConnections ==
+                           (reuse ? 1U : 0U);
+                }
+            ));
+            // Idle reuse is a separate bounded owner, not a reason to
+            // keep a retired operation's payload credit alive.
+            EXPECT_EQ(
+                client->stats().idleConnections,
+                reuse ? 1U : 0U
+            );
+        }
+        EXPECT_EQ(client->stats().opened, reuse ? 1U : 2U);
+        EXPECT_EQ(client->stats().reused, reuse ? 1U : 0U);
+        EXPECT_EQ(peer->requests.size(), 2U);
+        client->stop();
+        ASSERT_TRUE(until([&] { return client->stats().stopped; }));
+        client.reset();
+        peer->stop();
+        peer.reset();
+        pump(1ms);
+        EXPECT_EQ(Peer::Session::live.load(), 0);
+    }
 }
 
 } // namespace

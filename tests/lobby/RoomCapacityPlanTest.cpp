@@ -405,6 +405,31 @@ TEST(
     EXPECT_THROW(Credits(257), std::invalid_argument);
 }
 
+TEST(RoomCapacityPlan, ReducingRetainedLoanReturnsOnlyRetiredBytes)
+{
+    using Credits = service::lobby::detail::CapacityCredits;
+    auto budget = std::make_shared<Credits>(1024);
+    auto first = budget->acquire(1000);
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(budget->acquire(25));
+    auto retained = first;
+    first->reduceTo(100);
+    EXPECT_EQ(retained->amount(), 100u);
+    EXPECT_EQ(budget->used(), 100u);
+    EXPECT_EQ(budget->peak(), 1000u);
+    first->reduceTo(200);
+    first->reduceTo(0);
+    auto second = budget->acquire(924);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(budget->used(), 1024u);
+    first.reset();
+    EXPECT_EQ(budget->used(), 1024u);
+    retained.reset();
+    EXPECT_EQ(budget->used(), 924u);
+    second.reset();
+    EXPECT_EQ(budget->used(), 0u);
+}
+
 TEST(
     RoomCapacityPlan,
     RefusedMethodDoesNotBorrowJointCapacityOrShortenTheLastTail
