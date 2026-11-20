@@ -1445,12 +1445,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     /** @brief Checks whether a candidate can retain immutable Core.
      * @param[in] allowPendingMaintenance Preserves maintenance debt
      * for the next tick while admitting a pure control batch.
+     * @param[in] allowQueueReclaim Requires real maintenance for
+     * due inactive tickets in this candidate.
      */
     bool canUseRoomOnly(
         const Snapshot& current,
         Clock::time_point now,
         std::int64_t wall,
-        bool allowPendingMaintenance = false
+        bool allowPendingMaintenance = false,
+        bool allowQueueReclaim = false
     ) const
     {
         if ((!allowPendingMaintenance &&
@@ -1467,11 +1470,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                  now >= *entry.snapshot.graceDeadline))
                 return false;
         for (const auto& entry : current.core.queue.entries)
-            if (entry.reclaimFrom && elapsed(
-                                         now,
-                                         *entry.reclaimFrom,
-                                         config.queue.retention
-                                     ))
+            if (entry.reclaimFrom &&
+                (!allowQueueReclaim || entry.active) &&
+                elapsed(
+                    now,
+                    *entry.reclaimFrom,
+                    config.queue.retention
+                ))
                 return false;
         for (const auto& transport : current.meta.transports())
             if (transport.lease_deadline_nanos() <= nanos(now))
@@ -1653,10 +1658,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     /** @brief Advances an eligible queue while retaining validated
      * registry values.
      *
-     * No queued tickets or expired domain values may reach this
-     * helper. The real queue implementation still updates time,
-     * retention, search and metrics. Any unexpected eligibility
-     * lookup or assignment forces full preparation.
+     * The room-only preflight permits due inactive tickets and
+     * checks other domain expiry. The real queue updates retention,
+     * time and accounting. Any queued ticket, eligibility check or
+     * new assignment requires full preparation.
      * @param[in] source Validated immutable committed values.
      * @param[in,out] domain Owns the disposable metadata and
      * resulting Core leaf.
@@ -2394,7 +2399,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::optional<RoomIdentity>& after,
         const RoomDirectory& seeded,
         detail::CutoffBudget& budget,
-        std::span<const std::uint64_t> dueIngress
+        std::span<const std::uint64_t> dueIngress,
+        bool readySuccessorsOnly
     )
     {
         const auto prefix = roomChanges.size();
@@ -2507,10 +2513,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     },
                     change
                 );
-            // With an older ingress turn still queued, only reuse a
-            // predecessor Apply already in this batch. An unrelated
-            // cutoff remains in its original owner turn.
-            if (!dueIngress.empty() && !applied)
+            // Restricted sharing only reuses a predecessor Apply.
+            // Independent work remains in its original owner turn.
+            if (readySuccessorsOnly && !applied)
                 continue;
             const auto* route = admittedRoute;
             if (applied && !changed)
@@ -2549,7 +2554,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 // the original following-turn path.
                 if (acceptedHere)
                     continue;
-                if (!dueIngress.empty() &&
+                if (readySuccessorsOnly &&
                     std::none_of(
                         planned->inbox.begin(),
                         planned->inbox.end(),
@@ -3346,6 +3351,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::span<const std::uint64_t> dueIngress
     )
     {
+        struct ReclaimDoesNotShare
+        {
+        };
         const auto maintenanceThrough = tick ? maintenanceRequested
                                              : 0;
         const bool maintenance = tick && maintenanceThrough >
@@ -3381,33 +3389,38 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 );
             const bool queuedTickets = source->core.queue.metrics
                                            .queued != 0;
-            // A non-tick RoomBuilder only changes room state. The
-            // next maintenance turn owns matchmaking.
+            const bool allRoomBuilders = std::all_of(
+                jobs.begin(),
+                jobs.end(),
+                [](const auto& job) { return bool(job->roomBuilder); }
+            );
             const bool roomBuildersOnly = (!tick || !queuedTickets) &&
-                                          std::all_of(
-                                              jobs.begin(),
-                                              jobs.end(),
-                                              [](const auto& job) {
-                                                  return bool(
-                                                      job->roomBuilder
-                                                  );
-                                              }
-                                          ) &&
+                                          allRoomBuilders &&
                                           canUseRoomOnly(
                                               *source,
                                               frozen.now,
                                               frozen.wall,
                                               !tick && !jobs.empty()
                                           );
-            // A control batch can reuse the same authorization as a
-            // cutoff-only turn. Expiry or matchmaking debt can change
-            // those facts, so let the next tick handle that case.
-            const bool appendCutoffs = tick ||
-                                       (shareCutoffs &&
-                                        roomBuildersOnly &&
-                                        (!queuedTickets ||
-                                         maintenanceRequested ==
-                                             maintenanceCommitted));
+
+            // Fold terminal-ticket expiry when every other domain
+            // fact is still valid. The ACK covers the real queue
+            // maintenance prepared at this transaction's clock.
+            const bool
+                reclaimForReadySuccessor = !tick && shareCutoffs &&
+                                           !jobs.empty() &&
+                                           allRoomBuilders &&
+                                           !queuedTickets &&
+                                           !roomBuildersOnly &&
+                                           maintenanceRequested !=
+                                               maintenanceCommitted &&
+                                           canUseRoomOnly(
+                                               *source,
+                                               frozen.now,
+                                               frozen.wall,
+                                               true,
+                                               true
+                                           );
             const bool ingressBatch = !jobs.empty() &&
                                       std::all_of(
                                           jobs.begin(),
@@ -3417,17 +3430,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                               );
                                           }
                                       );
-            const bool tryQueueLocalMaintenance = tick &&
-                                                  maintenance &&
-                                                  !queuedTickets &&
-                                                  (jobs.empty() ||
-                                                   ingressBatch) &&
-                                                  canUseRoomOnly(
-                                                      *source,
-                                                      frozen.now,
-                                                      frozen.wall,
-                                                      true
-                                                  );
+            const bool
+                tryQueueLocalMaintenance = reclaimForReadySuccessor ||
+                                           (tick && maintenance &&
+                                            !queuedTickets &&
+                                            (jobs.empty() ||
+                                             ingressBatch) &&
+                                            canUseRoomOnly(
+                                                *source,
+                                                frozen.now,
+                                                frozen.wall,
+                                                true,
+                                                true
+                                            ));
             bool queueLocalMaintenance = tryQueueLocalMaintenance;
             bool ingressOnly = ingressBatch && !queuedTickets &&
                                (queueLocalMaintenance ||
@@ -3447,11 +3462,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         Snapshot::DomainBacking>();
                     ingressDomain->core = source->m_domain->core;
                     ingressDomain->meta = source->meta;
-                    ingressOutcomes.reserve(jobs.size());
-                    std::optional<detail::RoomIngressLookup>
-                        ingressLookup;
-                    if (!jobs.empty())
+                    if (ingressBatch)
                     {
+                        ingressOutcomes.reserve(jobs.size());
+                        std::optional<detail::RoomIngressLookup>
+                            ingressLookup;
                         try
                         {
                             std::vector<const RoomIngress*> requests;
@@ -3470,43 +3485,46 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             // linear interpreter.
                             ingressLookup.reset();
                         }
-                    }
-                    for (const auto& job : jobs)
-                    {
-                        const bool cancelled =
-                            job->externalCancellation &&
-                            job->externalCancellation->load(
-                                std::memory_order_acquire
-                            );
-                        auto outcome = detail::planRoomIngress(
-                            *job->ingress,
-                            *source,
-                            ingressDomain->meta,
-                            roomChanges,
-                            frozen.now,
-                            frozen.wall,
-                            config.directoryLimits,
-                            job->deadline,
-                            cancelled,
-                            ingressLookup ? &*ingressLookup : nullptr
-                        );
-                        if (outcome.needsFull)
+                        for (const auto& job : jobs)
                         {
-                            // No external callback ran. Replay only
-                            // these closed intents through the
-                            // original full interpreter.
-                            ingressOnly = false;
-                            queueLocalMaintenance = false;
-                            break;
+                            const bool cancelled =
+                                job->externalCancellation &&
+                                job->externalCancellation->load(
+                                    std::memory_order_acquire
+                                );
+                            auto outcome = detail::planRoomIngress(
+                                *job->ingress,
+                                *source,
+                                ingressDomain->meta,
+                                roomChanges,
+                                frozen.now,
+                                frozen.wall,
+                                config.directoryLimits,
+                                job->deadline,
+                                cancelled,
+                                ingressLookup ? &*ingressLookup
+                                              : nullptr
+                            );
+                            if (outcome.needsFull)
+                            {
+                                // No external callback ran. Replay
+                                // only these closed intents through
+                                // the original full interpreter.
+                                ingressOnly = false;
+                                queueLocalMaintenance = false;
+                                break;
+                            }
+                            // A proven post-authorization business
+                            // rejection is still a durable result of
+                            // this metadata candidate.
+                            ingressOutcomes.push_back(
+                                std::move(outcome)
+                            );
                         }
-                        // A proven post-authorization business
-                        // rejection is still a durable result of this
-                        // metadata candidate.
-                        ingressOutcomes.push_back(std::move(outcome));
+                        // Release positions before queue preparation
+                        // moves metadata.
+                        ingressLookup.reset();
                     }
-                    // Release positions before queue preparation
-                    // moves metadata.
-                    ingressLookup.reset();
                     if (queueLocalMaintenance)
                         prepareQueueMaintenance(
                             *source,
@@ -3534,6 +3552,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             const bool roomOnly = roomBuildersOnly || ingressOnly ||
                                   queueLocalMaintenance;
+            const bool sharedReclaim = reclaimForReadySuccessor &&
+                                       queueLocalMaintenance;
+            const bool appendCutoffs = tick ||
+                                       (shareCutoffs &&
+                                        (roomBuildersOnly ||
+                                         sharedReclaim) &&
+                                        (!queuedTickets ||
+                                         maintenanceRequested ==
+                                             maintenanceCommitted));
             std::unique_ptr<WorkingState> candidate;
             if (!roomOnly)
                 candidate = working(source, &frozen);
@@ -3743,6 +3770,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     mutations,
                     config.journal.maxRecordBytes
                 );
+                if (sharedReclaim &&
+                    budget.journalBytes() >
+                        config.journal.maxRecordBytes)
+                    throw ReclaimDoesNotShare{};
                 const auto priorChanges = changes.size();
                 const auto* validatedSnapshot = next.get();
                 const auto* validatedDomain = next->m_domain.get();
@@ -3759,8 +3790,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     after,
                     preparedDirectory->planned(),
                     budget,
-                    dueIngress
+                    dueIngress,
+                    sharedReclaim || !dueIngress.empty()
                 );
+                if (sharedReclaim && changes.size() == priorChanges)
+                    throw ReclaimDoesNotShare{};
                 if (!maintenance && jobs.empty() && changes.empty())
                 {
                     for (const auto id : blocked)
@@ -3856,7 +3890,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             batch->snapshot = next;
             batch->scheduled = std::move(scheduled);
             batch->cutoffAfter = after;
-            batch->maintenanceThrough = maintenanceThrough;
+            batch->maintenanceThrough = sharedReclaim
+                                            ? maintenanceRequested
+                                            : maintenanceThrough;
             batch->roomTurn = tick;
             batch->roomEvents = roomPublicationEvents(*source, *next);
             batch->directoryCandidate =
@@ -3914,6 +3950,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             closeSlots(slots);
             failJobs(jobs, Error::InvalidState);
             fail();
+        }
+        catch (const ReclaimDoesNotShare&)
+        {
+            // No successor fit. Drop all private queue work and
+            // rebuild the pure typed prefix with its original budget.
+            closeSlots(slots);
+            slots.clear();
+            transact(std::move(jobs), tick, false, {});
         }
         catch (const std::bad_alloc&)
         {

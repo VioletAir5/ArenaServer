@@ -3436,6 +3436,236 @@ TEST_F(
 
 TEST_F(
     SameRoomTickBatchTest,
+    ExpiredCancelledTicketMaintenanceJoinsReadySuccessorDurably
+)
+{
+    config.queue.retention = 100ms;
+    const auto id = start(true);
+    const auto unrelated = login(9);
+    std::optional<service::match::TicketSnapshot> cancelled;
+    call(
+        [unrelated, &cancelled](auto& work, auto complete)
+        {
+            const auto joined = work.queue->join(
+                PlayerId{9},
+                arena::domain::SessionId{unrelated.session_id()},
+                29,
+                1500,
+                work.now
+            );
+            if (!joined)
+                throw std::runtime_error("unrelated join rejected");
+            const auto result = work.queue->cancel(
+                joined->playerId,
+                joined->sessionId,
+                joined->ticketId,
+                work.now
+            );
+            if (!result)
+                throw std::runtime_error("unrelated cancel rejected");
+            cancelled = *result;
+            complete(pong());
+        }
+    );
+    ASSERT_TRUE(cancelled);
+    EXPECT_EQ(
+        cancelled->state,
+        service::match::TicketState::Cancelled
+    );
+    const auto seeded = authority->snapshot();
+    ASSERT_EQ(seeded->core.queue.metrics.queued, 0u);
+    ASSERT_EQ(seeded->core.queue.entries.size(), 1u);
+    ASSERT_EQ(
+        seeded->core.queue.entries.front().ticketId,
+        cancelled->ticketId
+    );
+    ASSERT_TRUE(seeded->core.queue.entries.front().reclaimFrom);
+    EXPECT_EQ(
+        *seeded->core.queue.entries.front().reclaimFrom +
+            config.queue.retention,
+        Authority::Clock::time_point{} + 877ms
+    );
+    const auto firstApply = prepareAcceptedCutoff(id);
+    auto ready = workerCommand(
+        id,
+        service::room::RuntimeCommandKind::Ready,
+        7
+    );
+    ready.ready = true;
+    const auto encoded = service::room::wire::encodeCommand(ready);
+    ASSERT_TRUE(encoded);
+    const auto epoch = seeded->directory->find(id)->ownerEpoch;
+    const auto nextWal = std::make_shared<int>(0);
+    auto barrier = blockedRound(
+        {RoomAccept{
+            id,
+            epoch,
+            {"late-ready/7", RoomIngressKind::Ready, 0, *encoded}}},
+        nextWal
+    );
+
+    // The accepted Ready precedes the retention deadline. Only the
+    // later typed Apply must perform genuine queue maintenance.
+    milliseconds = 888;
+    const auto maintainedAt = Authority::Clock::time_point{} + 888ms;
+    auto pending = queuedApply(firstApply);
+    unblockSync();
+    const auto prior = await(barrier);
+    ASSERT_TRUE(prior);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    ASSERT_EQ(prior->committed->core.queue.entries.size(), 1u);
+    EXPECT_EQ(prior->committed->core.queue.metrics.queued, 0u);
+    ASSERT_TRUE(prior->committed->core.queue.lastNow);
+    EXPECT_LT(*prior->committed->core.queue.lastNow, maintainedAt);
+    EXPECT_LE(
+        *prior->committed->core.queue.entries.front().reclaimFrom +
+            config.queue.retention,
+        maintainedAt
+    );
+    ASSERT_EQ(
+        prior->committed->directory->find(id)->inbox.size(),
+        2u
+    );
+    EXPECT_EQ(
+        prior->committed->directory->find(id)
+            ->inbox.back()
+            .operation.id,
+        "late-ready/7"
+    );
+    EXPECT_EQ(authority->snapshot(), prior->committed);
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(capture->count, 0u);
+    EXPECT_EQ(authority->stats().autoApplied, 0u);
+    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
+
+    // Compare with the real queue FSM, rather than reproducing its
+    // ticket deletion, clock, search or accounting implementation.
+    bool allocatedId = false, eligibilityUsed = false;
+    auto oracleConfig = config.queue;
+    oracleConfig.ticketIdSource =
+        [&allocatedId]() -> std::optional<std::uint64_t>
+    {
+        allocatedId = true;
+        return {};
+    };
+    auto oracle = service::match::MatchQueue::restore(
+        prior->committed->core.queue,
+        std::move(oracleConfig),
+        [&eligibilityUsed](auto, auto)
+        {
+            eligibilityUsed = true;
+            return service::match::Availability::Paused;
+        }
+    );
+    ASSERT_TRUE(oracle);
+    EXPECT_TRUE((*oracle)->advance(maintainedAt).empty());
+    EXPECT_FALSE(allocatedId);
+    EXPECT_FALSE(eligibilityUsed);
+    const auto expectedQueue = (*oracle)->checkpoint();
+    EXPECT_TRUE(expectedQueue.entries.empty());
+    EXPECT_EQ(expectedQueue.lastNow, maintainedAt);
+    EXPECT_EQ(expectedQueue.metrics.retained, 0u);
+    EXPECT_EQ(expectedQueue.metrics.cancelled, 1u);
+
+    unblockSync();
+    const auto combined = await(pending);
+    ASSERT_TRUE(combined);
+    EXPECT_EQ(
+        combined->committed->revision,
+        prior->committed->revision + 1
+    );
+    EXPECT_EQ(combined->committed->core.queue, expectedQueue);
+    EXPECT_EQ(prior->committed->core.queue.entries.size(), 1u);
+    const auto* route = combined->committed->directory->find(id);
+    ASSERT_TRUE(route);
+    EXPECT_EQ(route->image, firstApply.image);
+    EXPECT_EQ(route->admittedTick, 2u);
+    ASSERT_EQ(route->inbox.size(), 2u);
+    EXPECT_EQ(route->inbox[0].operation.id, "late-ready/7");
+    EXPECT_EQ(route->inbox[1].operation.id, "tick/2");
+    EXPECT_LT(route->inbox[0].sequence, route->inbox[1].sequence);
+    const auto cutoff = service::room::wire::decodeCutoff(
+        route->inbox[1].operation.payload
+    );
+    ASSERT_TRUE(cutoff);
+    EXPECT_EQ(cutoff->nowNanos, 888'000'000);
+    EXPECT_EQ(
+        cutoff->wallMillis,
+        static_cast<std::uint64_t>(wall.load()) * 1000
+    );
+    EXPECT_TRUE(route->receipts.at("tick/1").applied);
+    EXPECT_FALSE(route->receipts.at("tick/2").applied);
+    ASSERT_EQ(capture->count, 1u);
+    EXPECT_FALSE(capture->invalid);
+    EXPECT_EQ(capture->observations[0].ordinal, 1u);
+    EXPECT_EQ(
+        capture->observations[0].due,
+        capture->observations[0].firstDue
+    );
+    EXPECT_EQ(capture->revisions[0], combined->committed->revision);
+    EXPECT_EQ(capture->logical[0], 1u);
+
+    ASSERT_TRUE(until([&]
+                      { return !authority->stats().writeInFlight; }));
+    const auto beforeSecond = authority->snapshot();
+    const auto secondApply = prepareAcceptedCutoff(id);
+    holdWal();
+    Pending second{std::make_shared<std::optional<Result>>(), {}};
+    auto accepted = authority->submit(
+        [secondApply](auto& work, auto complete)
+        {
+            work.roomChanges.push_back(secondApply);
+            complete(pong());
+        },
+        Authority::Clock::now() + 3s,
+        [this, result = second.result](Result value)
+        {
+            authority->stop();
+            result->emplace(std::move(value));
+        }
+    );
+    ASSERT_TRUE(accepted);
+    second.cancel = std::move(*accepted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), beforeSecond);
+    EXPECT_FALSE(second.result->has_value());
+    EXPECT_EQ(capture->count, 1u);
+    unblockSync();
+    const auto final = await(second);
+    ASSERT_TRUE(final);
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    ASSERT_EQ(capture->count, 2u);
+    EXPECT_FALSE(capture->invalid);
+    EXPECT_EQ(capture->observations[1].ordinal, 2u);
+    EXPECT_EQ(
+        capture->observations[1].firstDue,
+        capture->observations[0].firstDue
+    );
+    EXPECT_EQ(
+        capture->observations[1].due,
+        capture->observations[0].due + 50ms
+    );
+    EXPECT_EQ(capture->revisions[1], final->committed->revision);
+    const auto expectedRoute = *final->committed->directory->find(id);
+    EXPECT_TRUE(expectedRoute.receipts.at("late-ready/7").applied);
+    EXPECT_TRUE(expectedRoute.receipts.at("tick/2").applied);
+    EXPECT_EQ(expectedRoute.admittedTick, 2u);
+    EXPECT_TRUE(expectedRoute.inbox.empty());
+    EXPECT_EQ(authority->stats().autoApplied, 2u);
+    EXPECT_EQ(authority->stats().autoAckObservationFailures, 0u);
+    close();
+    config.autoTicks = false;
+    open();
+    EXPECT_EQ(
+        *authority->snapshot()->directory->find(id),
+        expectedRoute
+    );
+    EXPECT_EQ(authority->snapshot()->core.queue, expectedQueue);
+    EXPECT_EQ(capture->count, 2u);
+}
+
+TEST_F(
+    SameRoomTickBatchTest,
     FullCommandFrameCommitsApplyWithoutAdmittingAnotherTick
 )
 {
