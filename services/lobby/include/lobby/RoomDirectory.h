@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <boost/container/flat_map.hpp>
 
 #include "lobby/ReplayArchiveStore.h"
 #include "persistence/AtomicJournal.h"
@@ -78,9 +81,11 @@ struct RoomOrderedInput
  * retry horizon. */
 struct RoomReceipt
 {
+    using Fingerprint = std::array<char, 32>;
+
     std::uint64_t sequence{0};
-    std::string
-        fingerprint; ///< SHA-256 of the full logical operation.
+    Fingerprint
+        fingerprint{}; ///< SHA-256 of the full logical operation.
     std::int64_t expiresAt{0}; ///< Same-boot monotonic nanoseconds.
     bool applied{
         false}; ///< Pending receipts cannot be garbage-collected.
@@ -142,7 +147,8 @@ struct RoomRouteRecord
     std::uint64_t initialTick{
         0}; ///< First opaque replay-history anchor.
     std::vector<RoomOrderedInput> inbox;
-    std::map<std::string, RoomReceipt> receipts;
+    /// Sorted contiguous storage for small per-room retry histories.
+    boost::container::flat_map<std::string, RoomReceipt> receipts;
     std::uint64_t migrationWatermark{0};
     std::optional<RoomHandoff> handoff;
     /// Retired routes remain bounded fencing and archive anchors.

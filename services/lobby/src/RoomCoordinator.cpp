@@ -1630,12 +1630,16 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             text(input.operation.id);
             text(input.operation.payload);
         }
+        const auto receipts = Plan::multiply(
+            route.receipts.capacity(),
+            sizeof(decltype(route.receipts)::value_type)
+        );
+        if (!receipts)
+            return {};
+        add(*receipts);
         for (const auto& [key, receipt] : route.receipts)
         {
-            add(sizeof(decltype(route.receipts)::value_type) +
-                4 * sizeof(void*));
             text(key);
-            text(receipt.fingerprint);
             text(receipt.response);
         }
         if (route.handoff)
@@ -1742,7 +1746,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         {
             add(sizeof(RoomReceipt));
             add(key.capacity());
-            add(receipt.fingerprint.capacity());
+            add(receipt.fingerprint.size());
             add(receipt.response.capacity());
         }
         add(apply.owner.capacity());

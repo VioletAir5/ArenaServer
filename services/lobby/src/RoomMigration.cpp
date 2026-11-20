@@ -157,12 +157,17 @@ RoomOperation decodeOperation(const wire::DirectoryOperation& op)
         op.tick(),
         op.payload()};
 }
-std::string operationFingerprint(const RoomOperation& operation)
+static_assert(
+    RoomReceipt::Fingerprint{}.size() == SHA256_DIGEST_LENGTH
+);
+
+RoomReceipt::Fingerprint
+operationFingerprint(const RoomOperation& operation)
 {
     wire::DirectoryOperation out;
     encodeOperation(operation, &out);
     const auto bytes = out.SerializeAsString();
-    std::string hash(SHA256_DIGEST_LENGTH, '\0');
+    RoomReceipt::Fingerprint hash;
     if (!SHA256(
             reinterpret_cast<const unsigned char*>(bytes.data()),
             bytes.size(),
@@ -200,7 +205,7 @@ public:
         RoomIdentity room,
         std::uint64_t sequence,
         const RoomOperation& operation,
-        const std::string& expected
+        const RoomReceipt::Fingerprint& expected
     )
     {
         select(room);
@@ -212,12 +217,7 @@ public:
                 const auto&
                     digest = m_digests[static_cast<std::size_t>(offset
                     )];
-                return expected.size() == digest.size() &&
-                       std::equal(
-                           digest.begin(),
-                           digest.end(),
-                           expected.begin()
-                       );
+                return expected == digest;
             }
             if (offset != m_digests.size())
             {
@@ -239,13 +239,7 @@ public:
             // storage.
             if (m_digests.capacity() < m_limit)
                 m_digests.reserve(m_limit);
-            std::array<char, SHA256_DIGEST_LENGTH> digest;
-            std::copy_n(
-                actual.begin(),
-                digest.size(),
-                digest.begin()
-            );
-            m_digests.push_back(digest);
+            m_digests.push_back(actual);
         }
         return true;
     }
@@ -258,7 +252,7 @@ private:
     std::uint64_t m_firstSequence{0};
     /// Owns fixed-size digests, never operation or receipt
     /// references.
-    std::vector<std::array<char, SHA256_DIGEST_LENGTH>> m_digests;
+    std::vector<RoomReceipt::Fingerprint> m_digests;
     /// At most initial inbox capacity plus this plan's command count.
     const std::size_t m_limit;
 };
@@ -376,7 +370,7 @@ std::size_t roomWireSize(const RoomRouteRecord& room)
         RoomWireSize row;
         row.bytesField(id);
         row.uint64Field(receipt.sequence);
-        row.bytesField(receipt.fingerprint);
+        row.messageField(receipt.fingerprint.size());
         row.sint64Field(receipt.expiresAt);
         row.uint32Field(receipt.applied ? 1 : 0);
         row.bytesField(receipt.response);
@@ -426,7 +420,10 @@ encodeRoom(const RoomRouteRecord& room, wire::DirectoryRoom& out)
         auto* row = out.add_receipts();
         row->set_id(id);
         row->set_sequence(receipt.sequence);
-        row->set_fingerprint(receipt.fingerprint);
+        row->set_fingerprint(
+            receipt.fingerprint.data(),
+            receipt.fingerprint.size()
+        );
         row->set_expires_at(receipt.expiresAt);
         row->set_applied(receipt.applied);
         row->set_response(receipt.response);
@@ -480,19 +477,31 @@ bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
             {row.sequence(), decodeOperation(row.operation())}
         );
     }
+    room.receipts.reserve(static_cast<std::size_t>(in.receipts_size())
+    );
     for (const auto& row : in.receipts())
-        if (!room.receipts
-                 .emplace(
-                     row.id(),
-                     RoomReceipt{
-                         row.sequence(),
-                         row.fingerprint(),
-                         row.expires_at(),
-                         row.applied(),
-                         row.response()}
-                 )
-                 .second)
+    {
+        RoomReceipt::Fingerprint digest;
+        if (row.fingerprint().size() != digest.size() ||
+            (!room.receipts.empty() &&
+             room.receipts.rbegin()->first >= row.id()))
             return false;
+        std::copy(
+            row.fingerprint().begin(),
+            row.fingerprint().end(),
+            digest.begin()
+        );
+        room.receipts.emplace_hint(
+            room.receipts.end(),
+            row.id(),
+            RoomReceipt{
+                row.sequence(),
+                digest,
+                row.expires_at(),
+                row.applied(),
+                row.response()}
+        );
+    }
     if (in.has_handoff())
     {
         const auto& h = in.handoff();
@@ -590,10 +599,17 @@ std::expected<void, Error> applyAccept(
     return {};
 }
 
+enum class ReceiptValidation
+{
+    Full,
+    CheckedTransition
+};
+
 bool validRoom(
     const RoomRouteRecord& room,
     const RoomDirectoryLimits& limits,
     std::vector<std::uint64_t>& sequences,
+    ReceiptValidation receipts,
     OperationFingerprintCache* fingerprints = nullptr
 )
 {
@@ -612,27 +628,28 @@ bool validRoom(
         room.nextSequence - room.image.cursor - 1 !=
             room.inbox.size())
         return false;
-    // Directory limits bound this scratch to at most
-    // 65531 sequences. Reserve once before the allocation-free
-    // pushes.
-    sequences.clear();
-    sequences.reserve(room.receipts.size());
-    for (const auto& [id, r] : room.receipts)
+    if (receipts == ReceiptValidation::Full)
     {
-        if (!label(id) || !r.sequence ||
-            r.sequence >= room.nextSequence ||
-            r.fingerprint.size() != SHA256_DIGEST_LENGTH ||
-            r.expiresAt < 0 ||
-            r.response.size() > limits.maxOperationBytes ||
-            r.applied != (r.sequence <= room.image.cursor) ||
-            (!r.applied && !r.response.empty()))
+        // Validate all recovered or unrestricted receipt rows,
+        // including uniqueness by sequence even when their keys
+        // differ.
+        sequences.clear();
+        sequences.reserve(room.receipts.size());
+        for (const auto& [id, r] : room.receipts)
+        {
+            if (!label(id) || !r.sequence ||
+                r.sequence >= room.nextSequence || r.expiresAt < 0 ||
+                r.response.size() > limits.maxOperationBytes ||
+                r.applied != (r.sequence <= room.image.cursor) ||
+                (!r.applied && !r.response.empty()))
+                return false;
+            sequences.push_back(r.sequence);
+        }
+        std::sort(sequences.begin(), sequences.end());
+        if (std::adjacent_find(sequences.begin(), sequences.end()) !=
+            sequences.end())
             return false;
-        sequences.push_back(r.sequence);
     }
-    std::sort(sequences.begin(), sequences.end());
-    if (std::adjacent_find(sequences.begin(), sequences.end()) !=
-        sequences.end())
-        return false;
     if (fingerprints)
         fingerprints->select(room.identity);
     auto cursor = room.image.cursor;
@@ -703,7 +720,12 @@ bool validRoom(
 )
 {
     std::vector<std::uint64_t> sequences;
-    return validRoom(room, limits, sequences);
+    return validRoom(
+        room,
+        limits,
+        sequences,
+        ReceiptValidation::Full
+    );
 }
 std::string
 encodeReplay(RoomIdentity id, const RoomReplayExtent& extent)
@@ -1179,7 +1201,13 @@ RoomMigration::acceptCostImpl(
                              original->nextSequence;
         if (!result.changesRoom)
             return result;
-        if (!validRoom(room, m_limits))
+        std::vector<std::uint64_t> sequences;
+        if (!validRoom(
+                room,
+                m_limits,
+                sequences,
+                ReceiptValidation::CheckedTransition
+            ))
             return std::unexpected(Error::Invalid);
         // A new Accept advances nextSequence beyond this seed and
         // its durable predecessor. The room value will be replaced.
@@ -1810,14 +1838,16 @@ RoomMigration::planImpl(
                                                T,
                                                RoomPruneReceipts>)
                         {
-                            std::erase_if(
-                                room->receipts,
+                            auto& receipts = room->receipts;
+                            const auto remaining = std::remove_if(
+                                receipts.begin(),
+                                receipts.end(),
                                 [&](const auto& row) {
                                     return row.second.applied &&
-                                           row.second.expiresAt <=
-                                               now;
+                                           row.second.expiresAt <= now;
                                 }
                             );
+                            receipts.erase(remaining, receipts.end());
                             return {};
                         }
                         else
@@ -1955,10 +1985,22 @@ RoomMigration::planImpl(
             );
             if (!outcome)
                 return std::unexpected(outcome.error());
+            // The immutable predecessor was fully validated. Accept
+            // adds one fresh sequence, Apply changes only the verified
+            // inbox prefix and Prune removes only applied receipts.
+            const auto validation =
+                std::holds_alternative<RoomAccept>(command) ||
+                        std::holds_alternative<RoomApply>(command) ||
+                        std::holds_alternative<RoomPruneReceipts>(
+                            command
+                        )
+                    ? ReceiptValidation::CheckedTransition
+                    : ReceiptValidation::Full;
             if (!room || (!checked && !validRoom(
                                           *room,
                                           m_limits,
                                           receiptSequences,
+                                          validation,
                                           &fingerprints
                                       )))
                 return std::unexpected(Error::Invalid);
