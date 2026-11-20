@@ -1187,6 +1187,55 @@ RoomMigration::plan(
     std::int64_t now
 ) const
 {
+    return planImpl(base, commands, now, nullptr);
+}
+
+std::expected<RoomMigration::Candidate, RoomMigration::Error>
+RoomMigration::extendTicks(
+    Candidate&& prepared,
+    std::span<const RoomDirectoryCommand> suffix,
+    std::int64_t now
+) const
+try
+{
+    auto prefix = std::move(prepared);
+    if (!prefix.m_planned || prefix.m_now != now ||
+        !prefix.m_planned->m_durable ||
+        prefix.m_expected != prefix.m_planned->m_durable->revision ||
+        prefix.m_planned->m_boot != m_boot ||
+        prefix.m_planned->m_limits != m_limits)
+        return std::unexpected(Error::Invalid);
+    if (prefix.m_commandCount > m_limits.maxCommands ||
+        suffix.size() > m_limits.maxCommands - prefix.m_commandCount)
+        return std::unexpected(Error::Capacity);
+    for (const auto& command : suffix)
+    {
+        const auto* accepted = std::get_if<RoomAccept>(&command);
+        if (!accepted ||
+            accepted->operation.kind != RoomIngressKind::Tick)
+            return std::unexpected(Error::Invalid);
+    }
+    if (suffix.empty())
+        return std::move(prefix);
+    return planImpl(*prefix.m_planned, suffix, now, &prefix);
+}
+catch (const std::bad_alloc&)
+{
+    return std::unexpected(Error::Capacity);
+}
+catch (...)
+{
+    return std::unexpected(Error::Invalid);
+}
+
+std::expected<RoomMigration::Candidate, RoomMigration::Error>
+RoomMigration::planImpl(
+    const RoomDirectory& base,
+    std::span<const RoomDirectoryCommand> commands,
+    std::int64_t now,
+    Candidate* prefix
+) const
+{
     if (base.m_boot != m_boot || base.m_limits != m_limits ||
         !base.m_durable || now < 0)
         return std::unexpected(Error::Invalid);
@@ -1199,6 +1248,12 @@ RoomMigration::plan(
             new RoomDirectory(base)
         );
         std::map<std::string, std::optional<std::string>> writes;
+        if (prefix)
+            for (auto& mutation : prefix->m_mutations)
+                writes.emplace(
+                    std::move(mutation.key),
+                    std::move(mutation.value)
+                );
         std::shared_ptr<RoomDirectory::Routes> detachedRoutes;
         // Only this disposable plan owns mutable records. Repeated
         // commands use the preceding command's validated state
@@ -1877,12 +1932,17 @@ RoomMigration::plan(
         if (archiveChanges)
             next->m_archives = std::move(archiveChanges);
         Candidate candidate;
-        candidate.m_expected = base.revision();
+        candidate.m_expected = prefix ? prefix->m_expected
+                                      : base.revision();
+        candidate.m_commandCount = commands.size() +
+                                   (prefix ? prefix->m_commandCount
+                                           : 0);
+        candidate.m_now = now;
         if (!writes.empty())
         {
-            if (base.revision() == maximum)
+            if (candidate.m_expected == maximum)
                 return std::unexpected(Error::Exhausted);
-            next->m_revision = base.revision() + 1;
+            next->m_revision = candidate.m_expected + 1;
             const auto oldMeta = base.m_durable->values.find(
                 std::string(metaKey)
             );
@@ -1919,8 +1979,11 @@ RoomMigration::plan(
         auto replayRecords = base.m_replayRecords;
         if (replayRecords > itemLimit)
             return std::unexpected(Error::Capacity);
+        // A closed Tick suffix cannot add or remove replay records.
+        // Its prefix already accounted for every replay/archive
+        // write.
         for (const auto& [key, value] : writes)
-            if (key.starts_with(replayPrefix))
+            if (!prefix && key.starts_with(replayPrefix))
             {
                 const bool existed = base.m_durable->values.contains(
                     key

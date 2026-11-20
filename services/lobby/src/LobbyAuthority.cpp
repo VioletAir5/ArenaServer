@@ -3672,14 +3672,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 }
                 if (changes.size() != priorChanges)
                 {
-                    // One final directory plan retains every original
-                    // guard and validates the measured replacements
-                    // together.
-                    auto finalDirectory = migration.plan(
-                        *source->directory,
-                        changes,
-                        nanos(frozen.now)
-                    );
+                    // Check the borrowed proof before consuming its
+                    // immutable prefix candidate.
                     // Both freeze paths established metadata
                     // validity, by full validation or the closed
                     // inherited proof. Generated Tick Accepts only
@@ -3702,6 +3696,25 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                            priorChanges,
                                            nanos(frozen.now)
                                        );
+                    auto finalDirectory =
+                        reuse ? migration.extendTicks(
+                                    std::move(*preparedDirectory),
+                                    std::span(changes).subspan(
+                                        priorChanges
+                                    ),
+                                    nanos(frozen.now)
+                                )
+                              : migration.plan(
+                                    *source->directory,
+                                    changes,
+                                    nanos(frozen.now)
+                                );
+                    if (!finalDirectory && reuse)
+                        finalDirectory = migration.plan(
+                            *source->directory,
+                            changes,
+                            nanos(frozen.now)
+                        );
                     if (!finalDirectory ||
                         (!reuse && !validMetadata(
                                        *next,

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <expected>
+#include <span>
 #include <utility>
 #include <variant>
 
@@ -195,6 +196,11 @@ public:
         std::shared_ptr<RoomDirectory> m_planned;
         std::vector<AtomicJournal::Mutation> m_mutations;
         std::uint64_t m_expected{0};
+        /// Prefix operations already checked against maxCommands.
+        std::size_t m_commandCount{0};
+        /// One frozen clock shared by the prefix and generated
+        /// suffix.
+        std::int64_t m_now{0};
     };
 
     /** @brief Checks finite bounds and the same-Linux-boot identity.
@@ -254,6 +260,17 @@ public:
         const std::vector<RoomDirectoryCommand>&,
         std::int64_t nowNanos
     ) const;
+    /** @brief Consumes a validated prefix and interprets only a
+     * closed Tick Accept suffix at the same frozen time. The prefix
+     * is consumed even on failure; its original durable predecessor,
+     * command budget and canonical writes remain authoritative.
+     * Retained immutable records are never modified in place.
+     */
+    std::expected<Candidate, Error> extendTicks(
+        Candidate&&,
+        std::span<const RoomDirectoryCommand>,
+        std::int64_t nowNanos
+    ) const;
     /** @brief Validates the actual synced version and all owned bytes
      * on the owner. A no-op may share one authority CAS at base + 1.
      * Success consumes the candidate; failure preserves it for
@@ -266,6 +283,12 @@ public:
     ) const noexcept;
 
 private:
+    std::expected<Candidate, Error> planImpl(
+        const RoomDirectory&,
+        std::span<const RoomDirectoryCommand>,
+        std::int64_t,
+        Candidate* prefix
+    ) const;
     RoomDirectoryLimits m_limits;
     std::string m_boot;
     /// Borrowed through this planner lifetime. publish() never
