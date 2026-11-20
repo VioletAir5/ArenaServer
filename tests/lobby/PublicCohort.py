@@ -28,8 +28,7 @@ PLAYERS = 2002
 ROOMS = 1001
 RETRYABLE_SETUP_ROUTES = {44: "match_status", 54: "ready", 56: "room_status"}
 SETUP_TIMEOUT_CODE = 1004
-SETUP_TIMEOUT_RETRIES = 2
-SETUP_READY_TIMEOUT_RETRIES = 7
+SETUP_TIMEOUT_RETRIES = 7
 SETUP_STATUS_INTERVAL_SECONDS = .05
 SETUP_ERROR_DRAIN_SECONDS = .1
 
@@ -271,9 +270,8 @@ class PublicCohort:
         with self._mutex:
             return self._reconciled_ready
 
-    def _repeatable_setup(self, deadline, operation, action, *args,
-                          retries=SETUP_TIMEOUT_RETRIES):
-        for attempt in range(retries + 1):
+    def _repeatable_setup(self, deadline, operation, action, *args):
+        for attempt in range(SETUP_TIMEOUT_RETRIES + 1):
             self._check()
             require(self.now() < deadline, "public repeatable setup budget expired")
             if attempt:
@@ -282,7 +280,7 @@ class PublicCohort:
             try:
                 return action(*args)
             except PublicSetupTimeout as timeout:
-                if attempt == retries:
+                if attempt == SETUP_TIMEOUT_RETRIES:
                     timeout.operation = getattr(timeout, "operation", operation)
                     raise
 
@@ -334,7 +332,7 @@ class PublicCohort:
         # sets the same flag. A transport timeout has no matching response and
         # propagates without sending another request on that stream.
         self._repeatable_setup(deadline, "ready", self._ready_or_confirm,
-                               deadline, signed, state, retries=SETUP_READY_TIMEOUT_RETRIES)
+                               deadline, signed, state)
         require(self.now() < deadline, "public Ready/Playing exceeded 9s")
         while True:
             self._check()

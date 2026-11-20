@@ -488,6 +488,27 @@ class PublicCohortTests(unittest.TestCase):
         finally:
             cohort.close()
 
+    def test_read_only_setup_recovers_after_three_timeouts_within_existing_stage(self):
+        clock = [0.0]
+        cohort = PublicCohort(seed(), 12345, monotonic=lambda: clock[0])
+        self.addCleanup(cohort.close)
+        for operation in ("match_status", "room_status"):
+            with self.subTest(operation=operation):
+                attempts = 0
+
+                def read():
+                    nonlocal attempts
+                    attempts += 1
+                    clock[0] += 1.02
+                    if attempts < 4:
+                        raise PublicSetupTimeout("test server response selected timeout")
+                    return "committed state"
+
+                self.assertEqual(cohort._repeatable_setup(
+                    cohort.now() + 9, operation, read), "committed state")
+                self.assertEqual(attempts, 4)
+                self.assertEqual(cohort.setup_retries[operation], 3)
+
     def test_ready_timeout_uses_committed_matching_membership_before_resubmitting(self):
         factory = Factory()
         cohort = PublicCohort(seed(), 12345, peer_factory=factory)
