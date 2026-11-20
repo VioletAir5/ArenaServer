@@ -97,6 +97,9 @@ public:
         std::size_t dataBytes{0}, dataBytesPeak{0};
         /// Explicit pre-copy Data byte-credit refusals.
         std::uint64_t dataByteRejected{0};
+        /// Warm Ready cutoff jobs admitted ahead of the ordinary
+        /// cursor.
+        std::uint64_t readyDispatchAdvances{0};
         /// Qualified current process instances, never inferred from
         /// endpoints.
         std::size_t healthyWorkers{0};

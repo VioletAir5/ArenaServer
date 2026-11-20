@@ -4721,6 +4721,7 @@ LobbyService::Stats LobbyService::stats() const noexcept
     result.roomDataBytes = rooms.dataBytes;
     result.roomDataBytesPeak = rooms.dataBytesPeak;
     result.roomDataByteRejected = rooms.dataByteRejected;
+    result.readyDispatchAdvances = rooms.readyDispatchAdvances;
     if (state->normalAck)
     {
         std::lock_guard lock(state->mutex);

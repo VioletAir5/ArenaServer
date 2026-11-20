@@ -113,6 +113,9 @@ public:
         /// refusals.
         std::size_t roomDataBytes{0}, roomDataBytesPeak{0};
         std::uint64_t roomDataByteRejected{0};
+        /// Ready-associated warm cutoff admissions advanced by the
+        /// coordinator.
+        std::uint64_t readyDispatchAdvances{0};
         /// From first durable Ready receipt observed by Lobby through
         /// the final reply callback or abandonment on the service
         /// strand.

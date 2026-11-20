@@ -392,6 +392,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::string target;
         /// Weak identity cannot keep an old route payload alive.
         std::weak_ptr<const RoomRouteRecord> record;
+        /// An installed route must execute its pending cutoff before
+        /// any durable Ready in its inbox can become an applied
+        /// receipt.
+        bool readyWaiting{false};
     };
     /** @brief Summarizes only applied receipts over one time
      * interval. */
@@ -440,6 +444,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Control candidates remain runnable when all Data RPCs are
         /// full.
         bool hasControlWork{false};
+        /// A warm Data candidate can advance a pending Ready.
+        bool hasReadyWork{false};
     };
     static_assert(
         sizeof(WorkView) <= 384,
@@ -869,12 +875,27 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                         route->owner &&
                                     grant->second.epoch ==
                                         route->ownerEpoch;
+                // Older cutoffs still have to run before a Ready
+                // command that arrived behind them. Leave a route
+                // with due Control work in its normal per-room order.
+                const bool readyWaiting =
+                    active && !expired &&
+                    std::any_of(
+                        route->inbox.begin(),
+                        route->inbox.end(),
+                        [](const auto& input) {
+                            return input.operation.kind ==
+                                   RoomIngressKind::Ready;
+                        }
+                    );
                 next->items.push_back(
                     {id,
                      active ? WorkKind::Execute : WorkKind::Activate,
                      {},
-                     record}
+                     record,
+                     readyWaiting}
                 );
+                next->hasReadyWork |= readyWaiting;
                 const auto nodeIndex = static_cast<std::size_t>(
                     observed - next->qualified.nodes.data()
                 );
@@ -933,6 +954,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         counts.dataBytes = dataCredits->used();
         counts.dataBytesPeak = dataCredits->peak();
         counts.dataByteRejected = dataCredits->rejected();
+        counts.readyDispatchAdvances = readyDispatchAdvances;
         counts.cacheHintPending = pendingHints.size();
         counts.cacheHintInflight = hintTransports;
         counts.healthyWorkers = healthy;
@@ -3085,6 +3107,80 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         currentJob = nextToken = token;
         return true;
     }
+    /** @brief Admits a cutoff through the original shared worker,
+     * capture and Data job limits. A promoted dispatch keeps the
+     * regular cursor intact.
+     */
+    bool dispatchData(
+        const WorkItem& item,
+        const RoomRouteRecord& route,
+        std::uint64_t revision,
+        bool promoted
+    )
+    {
+        if (!dataClientAvailable())
+            return false;
+        const bool active = item.kind == WorkKind::Execute;
+        const auto method = active ? RpcClass::Execute
+                                   : RpcClass::Control;
+        if (!rpcAvailable(route.owner, method) ||
+            !available(
+                {item.room, route.owner, route.ownerEpoch, Lane::Data}
+            ))
+            return false;
+        auto admission = reserveRpc(route.owner, method);
+        if (!admission.allowed)
+            return false;
+        // A local byte refusal owns no job and installs no retry.
+        const auto charge = dataCharge(route);
+        if (!charge)
+        {
+            dataCredits->reject();
+            return false;
+        }
+        auto loan = dataCredits->acquire(*charge);
+        if (!loan || !eligible(
+                         item.room,
+                         Lane::Data,
+                         route.owner,
+                         route.ownerEpoch
+                     ))
+            return false;
+        try
+        {
+            auto wire = std::make_shared<DataWireReservation>(loan);
+            dataLoans.emplace(
+                currentJob,
+                DataReservation{std::move(loan), std::move(wire)}
+            );
+        }
+        catch (...)
+        {
+            done(item.room);
+            return false;
+        }
+        if (promoted)
+        {
+            readyAfter = item.room;
+            mayAdvanceReadyDispatch = false;
+            if (readyDispatchAdvances != UINT64_MAX)
+                ++readyDispatchAdvances;
+        }
+        else
+        {
+            routeAfter = item.room;
+            mayAdvanceReadyDispatch = true;
+        }
+        try
+        {
+            run(route, revision, std::move(admission), active);
+        }
+        catch (...)
+        {
+            done(item.room);
+        }
+        return true;
+    }
     void schedule(
         const std::shared_ptr<const Authority::Snapshot>& snapshot
     )
@@ -3172,124 +3268,91 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const bool dataAvailable = dataRpcAvailable(*view);
         if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
-            auto start = routeAfter ? std::upper_bound(
-                                          items.begin(),
-                                          items.end(),
-                                          *routeAfter,
-                                          [](RoomIdentity id,
-                                             const WorkItem& item)
-                                          { return id < item.room; }
-                                      )
-                                    : items.begin();
-            if (start == items.end())
-                start = items.begin();
-            auto current = start;
-            do
+            const auto walk =
+                [&](std::optional<RoomIdentity> after, bool readyOnly)
             {
-                const auto& item = *current;
-                if (++current == items.end())
-                    current = items.begin();
-                const bool data = item.kind == WorkKind::Activate ||
-                                  item.kind == WorkKind::Execute;
-                if (data && !dataAvailable)
-                    continue;
-                const auto lane = data ? Lane::Data : Lane::Control;
-                const auto limit = lane == Lane::Data
-                                       ? 2 * config.maxInflight
-                                       : config.maxInflight;
-                if (running.size(lane) >= limit)
-                    continue;
-                // An expiry or runtime change can invalidate a long
-                // pass. Admission still uses this pass's coherent
-                // Authority view.
-                if (!currentWorkView(*view, snapshot, config.now()))
+                auto start = after ? std::upper_bound(
+                                         items.begin(),
+                                         items.end(),
+                                         *after,
+                                         [](RoomIdentity id,
+                                            const WorkItem& item)
+                                         { return id < item.room; }
+                                     )
+                                   : items.begin();
+                if (start == items.end())
+                    start = items.begin();
+                auto current = start;
+                do
                 {
-                    invalidate();
-                    return;
-                }
-                const auto route = item.record.lock();
-                if (!route || route->identity != item.room)
-                {
-                    invalidate();
-                    return;
-                }
-                switch (item.kind)
-                {
-                case WorkKind::Progress:
-                    if (eligible(item.room))
-                        progress(*route);
-                    break;
-                case WorkKind::Recover:
-                    if (eligible(item.room))
-                        recoverOwner(*route, item.target);
-                    break;
-                case WorkKind::Prune:
-                    if (eligible(item.room))
-                        change(*route, RoomPruneReceipts{item.room});
-                    break;
-                case WorkKind::Activate:
-                case WorkKind::Execute:
-                {
-                    // A preceding item may have filled the native
-                    // client after this pass's total-demand peek.
-                    if (!dataClientAvailable())
-                        break;
-                    const bool active = item.kind ==
-                                        WorkKind::Execute;
-                    const auto method = active ? RpcClass::Execute
-                                               : RpcClass::Control;
-                    if (!rpcAvailable(route->owner, method) ||
-                        !available(
-                            {item.room,
-                             route->owner,
-                             route->ownerEpoch,
-                             Lane::Data}
+                    const auto& item = *current;
+                    if (++current == items.end())
+                        current = items.begin();
+                    if (readyOnly && !item.readyWaiting)
+                        continue;
+                    const bool data = item.kind ==
+                                          WorkKind::Activate ||
+                                      item.kind == WorkKind::Execute;
+                    if (data && !dataAvailable)
+                        continue;
+                    const auto lane = data ? Lane::Data
+                                           : Lane::Control;
+                    const auto limit = data ? 2 * config.maxInflight
+                                            : config.maxInflight;
+                    if (running.size(lane) >= limit)
+                        continue;
+                    // Admission still uses this pass's coherent view.
+                    // An expiry or runtime change can invalidate it.
+                    if (!currentWorkView(
+                            *view,
+                            snapshot,
+                            config.now()
                         ))
-                        break;
-                    auto admission = reserveRpc(route->owner, method);
-                    if (!admission.allowed)
-                        break;
-                    // A local byte refusal owns no job and does
-                    // not install the remote-failure retry interval.
-                    const auto charge = dataCharge(*route);
-                    if (!charge)
+                        return false;
+                    const auto route = item.record.lock();
+                    if (!route || route->identity != item.room)
+                        return false;
+                    switch (item.kind)
                     {
-                        dataCredits->reject();
+                    case WorkKind::Progress:
+                        if (eligible(item.room))
+                            progress(*route);
                         break;
-                    }
-                    auto loan = dataCredits->acquire(*charge);
-                    if (loan && eligible(
-                                    item.room,
-                                    Lane::Data,
-                                    route->owner,
-                                    route->ownerEpoch
-                                ))
-                    {
-                        try
-                        {
-                            auto wire = std::make_shared<
-                                DataWireReservation>(loan);
-                            dataLoans.emplace(
-                                currentJob,
-                                DataReservation{
-                                    std::move(loan),
-                                    std::move(wire)}
+                    case WorkKind::Recover:
+                        if (eligible(item.room))
+                            recoverOwner(*route, item.target);
+                        break;
+                    case WorkKind::Prune:
+                        if (eligible(item.room))
+                            change(
+                                *route,
+                                RoomPruneReceipts{item.room}
                             );
-                            routeAfter = item.room;
-                            run(*route,
+                        break;
+                    case WorkKind::Activate:
+                    case WorkKind::Execute:
+                        if (dispatchData(
+                                item,
+                                *route,
                                 snapshot->revision,
-                                std::move(admission),
-                                active);
-                        }
-                        catch (...)
-                        {
-                            done(item.room);
-                        }
+                                readyOnly
+                            ) &&
+                            readyOnly)
+                            return true;
+                        break;
                     }
-                    break;
-                }
-                }
-            } while (current != start);
+                } while (current != start);
+                return true;
+            };
+            const bool advance = dataAvailable &&
+                                 mayAdvanceReadyDispatch &&
+                                 view->hasReadyWork;
+            if ((advance && !walk(readyAfter, true)) ||
+                !walk(routeAfter, false))
+            {
+                invalidate();
+                return;
+            }
         }
         // Full Data lanes must not hide newly due Control pruning
         // work.
@@ -3705,7 +3768,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
-    std::optional<RoomIdentity> routeAfter;
+    std::optional<RoomIdentity> routeAfter, readyAfter;
+    /// One Ready dispatch may advance between ordinary Data
+    /// admissions.
+    bool mayAdvanceReadyDispatch{true};
+    std::uint64_t readyDispatchAdvances{0};
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;

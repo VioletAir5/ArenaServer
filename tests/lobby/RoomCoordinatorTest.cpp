@@ -6064,6 +6064,249 @@ struct ReleaseMethodRepliesAndStop
 
 TEST(
     RoomCoordinator,
+    WarmReadyDispatchAdvancesOnceThenOrdinaryKeepsNextDataTurn
+)
+{
+    Stack s(4);
+    s.stopCoordinator();
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct ReleaseRepliesAndStop
+    {
+        Stack& stack;
+        ReplyProxy& a;
+        ReplyProxy& b;
+        ~ReleaseRepliesAndStop()
+        {
+            a.holdAllMatching = b.holdAllMatching = false;
+            a.releaseAllMatching();
+            b.releaseAllMatching();
+            stack.stopCoordinator();
+        }
+    } cleanup{s, a, b};
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.coordinatorProbe = 1000ms;
+    constexpr auto budget = 8 * arena::internal_rpc::Client::maxFrame;
+    s.openCoordinator(64, budget);
+    qualifyMethodFixtureClock(s);
+    std::vector<RoomIdentity> rooms;
+    for (std::uint64_t index = 0; index != 4; ++index)
+        rooms.push_back(s.manual(7 + index, 1 + index));
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            const auto snapshot = s.authority->snapshot();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.rpcPhysicalCalls && !stats.walInflight &&
+                   !stats.dataBytes &&
+                   std::all_of(
+                       rooms.begin(),
+                       rooms.end(),
+                       [&](auto id)
+                       {
+                           const auto* route = snapshot->directory
+                                                   ->find(id);
+                           return route && route->inbox.empty() &&
+                                  route->image.logicalTick > 0;
+                       }
+                   );
+        }
+    ));
+    for (const auto id : rooms)
+        ASSERT_EQ(a.activationCount(id) + b.activationCount(id), 1u);
+    const auto activations = a.activations.size() +
+                             b.activations.size();
+    const auto attempts = a.executeAttempts + b.executeAttempts;
+    const auto before = s.coordinator->stats();
+    a.holdAllMatching = b.holdAllMatching = true;
+    const auto heldCount = [&]
+    { return a.heldMatching.size() + b.heldMatching.size(); };
+    const auto heldRoom = [&]
+    {
+        auto& proxy = a.heldMatching.empty() ? b : a;
+        arena::rpc::Response envelope;
+        arena::room::ExecuteReply reply;
+        if (envelope.ParseFromString(
+                proxy.heldMatching.front()->response
+            ) &&
+            envelope.status() == arena::rpc::OK &&
+            reply.ParseFromString(envelope.payload()))
+            return RoomIdentity{
+                reply.image().room_id(),
+                reply.image().incarnation()};
+        ADD_FAILURE() << "invalid real Execute response";
+        return RoomIdentity{};
+    };
+    const auto releaseHeld = [&]
+    {
+        auto& proxy = a.heldMatching.empty() ? b : a;
+        proxy.releaseMatching();
+    };
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return heldCount() == 1 &&
+                   s.coordinator->stats().dataByteRejected >
+                       before.dataByteRejected &&
+                   std::all_of(
+                       rooms.begin(),
+                       rooms.end(),
+                       [&](auto id) { return hasDurableTick(s, id); }
+                   );
+        }
+    ));
+    const auto gate = heldRoom();
+    const auto found = std::find(rooms.begin(), rooms.end(), gate);
+    ASSERT_NE(found, rooms.end());
+    const auto position = static_cast<std::size_t>(
+        std::distance(rooms.begin(), found)
+    );
+    // This real admission identifies the ordinary cursor without
+    // observing or setting private Coordinator state.
+    const auto ordinary = rooms[(position + 1) % rooms.size()];
+    const std::array ready{
+        rooms[(position + 2) % rooms.size()],
+        rooms[(position + 3) % rooms.size()]};
+    const auto blocked = s.authority->snapshot();
+    EXPECT_EQ(a.executeAttempts + b.executeAttempts, attempts + 1);
+    ASSERT_GT(s.coordinator->stats().dataBytes, budget / 2);
+    EXPECT_LE(s.coordinator->stats().dataBytesPeak, budget);
+    s.transact(
+        [ready, rooms](auto& work, auto complete)
+        {
+            for (const auto id : ready)
+            {
+                const auto index = std::distance(
+                    rooms.begin(),
+                    std::find(rooms.begin(), rooms.end(), id)
+                );
+                const auto player = static_cast<std::uint64_t>(index
+                                    ) +
+                                    1;
+                const auto& entries = work.base->core.registry
+                                          .entries;
+                const auto entry = std::find_if(
+                    entries.begin(),
+                    entries.end(),
+                    [&](const auto& value) {
+                        return value.snapshot.playerId.value() ==
+                               player;
+                    }
+                );
+                if (entry == entries.end())
+                    throw std::runtime_error("missing Ready session");
+                const auto& session = entry->snapshot;
+                service::room::RuntimeCommand command;
+                command
+                    .kind = service::room::RuntimeCommandKind::Ready;
+                command.caller = service::room::RuntimeAuthorization{
+                    {session.playerId,
+                     session.sessionId,
+                     session.roomEpoch},
+                    session.epoch,
+                    session.connectionId,
+                    true};
+                command.incarnation = id.incarnation;
+                command.ready = true;
+                const auto bytes = rw::encodeCommand(command);
+                if (!bytes)
+                    throw std::runtime_error("invalid Ready command");
+                work.roomChanges.push_back(RoomAccept{
+                    id,
+                    work.base->directory->find(id)->ownerEpoch,
+                    {"dispatch-ready",
+                     RoomIngressKind::Ready,
+                     0,
+                     *bytes}});
+            }
+            Stack::capture(complete);
+        }
+    );
+    const auto canonical = s.authority->snapshot();
+    for (const auto id : ready)
+    {
+        const auto& inbox = canonical->directory->find(id)->inbox;
+        const auto cutoff = std::find_if(
+            inbox.begin(),
+            inbox.end(),
+            [](const auto& input)
+            { return input.operation.kind == RoomIngressKind::Tick; }
+        );
+        ASSERT_NE(cutoff, inbox.end());
+        ASSERT_TRUE(std::any_of(
+            std::next(cutoff),
+            inbox.end(),
+            [](const auto& input)
+            { return input.operation.kind == RoomIngressKind::Ready; }
+        ));
+    }
+    releaseHeld();
+    ASSERT_TRUE(s.until([&] { return heldCount() == 1; }));
+    const auto promoted = heldRoom();
+    ASSERT_TRUE(promoted == ready[0] || promoted == ready[1]);
+    EXPECT_EQ(a.executeAttempts + b.executeAttempts, attempts + 2);
+    EXPECT_EQ(
+        s.coordinator->stats().readyDispatchAdvances,
+        before.readyDispatchAdvances + 1
+    );
+    EXPECT_GT(s.coordinator->stats().dataBytes, budget / 2);
+    const auto waitingReady = promoted == ready[0] ? ready[1]
+                                                   : ready[0];
+    ASSERT_TRUE(hasDurableTick(s, ordinary));
+    ASSERT_TRUE(hasDurableTick(s, waitingReady));
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(ordinary)->image,
+        blocked->directory->find(ordinary)->image
+    );
+    releaseHeld();
+    ASSERT_TRUE(s.until([&] { return heldCount() == 1; }));
+    EXPECT_EQ(heldRoom(), ordinary);
+    EXPECT_EQ(a.executeAttempts + b.executeAttempts, attempts + 3);
+    EXPECT_EQ(
+        s.coordinator->stats().readyDispatchAdvances,
+        before.readyDispatchAdvances + 1
+    );
+    EXPECT_GT(s.coordinator->stats().dataBytes, budget / 2);
+    EXPECT_TRUE(hasDurableTick(s, waitingReady));
+    EXPECT_EQ(
+        a.activations.size() + b.activations.size(),
+        activations
+    );
+    EXPECT_EQ(s.coordinator->stats().rejected, before.rejected);
+    EXPECT_LE(s.coordinator->stats().dataBytesPeak, budget);
+    a.holdAllMatching = b.holdAllMatching = false;
+    releaseHeld();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            const auto snapshot = s.authority->snapshot();
+            return !stats.inflight && !stats.rpcInflight &&
+                   !stats.rpcPhysicalCalls && !stats.walInflight &&
+                   !stats.dataBytes &&
+                   std::all_of(
+                       rooms.begin(),
+                       rooms.end(),
+                       [&](auto id)
+                       {
+                           return snapshot->directory->find(id)
+                                      ->image.logicalTick >
+                                  blocked->directory->find(id)
+                                      ->image.logicalTick;
+                       }
+                   );
+        }
+    ));
+    EXPECT_EQ(s.coordinator->stats().rejected, before.rejected);
+    EXPECT_LE(s.coordinator->stats().dataBytesPeak, budget);
+}
+
+TEST(
+    RoomCoordinator,
     ProfiledJ4ColdControlAndExecuteShareOnePhysicalWorkerBudget
 )
 {
