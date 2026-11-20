@@ -3681,12 +3681,10 @@ TEST(
     PhasedRoomInputResultCapacityRejectsAtRealAuthorityBoundary
 )
 {
-    constexpr std::size_t offered = 40;
-    std::optional<Execute> completed;
+    std::optional<Execute> rejected, completed;
     auto admission = std::make_shared<ResultAdmissionProbe>(false);
     Harness h(false);
-    h.config.maxJobs = 48;
-    h.config.reservedRoomInputJobs = offered;
+    h.config.reservedRoomInputJobs = 2;
     h.config.authority.rooms.battleDurationTicks = 1000;
     h.start();
     const auto match = h.match();
@@ -3716,56 +3714,22 @@ TEST(
         return input;
     };
     const auto before = h.service->stats();
-    std::vector<std::size_t> rejected;
-    rejected.reserve(offered);
-    auto queueInput = [&](std::size_t index)
-    {
-        auto context = Harness::context();
-        context.resultAdmission = admission;
-        return h.service->execute(
-            makeInput(),
-            std::move(context),
-            [&, index](auto response)
-            {
-                EXPECT_FALSE(response);
-                if (!response)
-                    EXPECT_EQ(response.error(), rpc::OVERLOADED);
-                rejected.push_back(index);
-            }
-        );
-    };
-    for (std::size_t i = 0; i != offered; ++i)
-        ASSERT_TRUE(queueInput(i));
-    const auto overflow = queueInput(offered);
-    ASSERT_FALSE(overflow);
-    EXPECT_EQ(overflow.error(), rpc::OVERLOADED);
-
-    std::optional<std::size_t> beforeUnary;
-    auto unary = h.service->execute(
+    auto context = Harness::context();
+    context.resultAdmission = admission;
+    ASSERT_TRUE(h.service->execute(
         makeInput(),
-        Harness::context(),
-        [&](auto response)
-        {
-            EXPECT_FALSE(response);
-            if (!response)
-                EXPECT_EQ(response.error(), rpc::CANCELLED);
-            beforeUnary = rejected.size();
-        }
-    );
-    ASSERT_TRUE(unary);
-    (*unary)();
-    ASSERT_TRUE(h.until([&] { return rejected.size() >= offered; }));
-    ASSERT_TRUE(beforeUnary);
-    EXPECT_EQ(*beforeUnary, 32u);
-    ASSERT_EQ(rejected.size(), offered);
-    for (std::size_t i = 0; i != offered; ++i)
-        EXPECT_EQ(rejected[i], i);
-    EXPECT_EQ(admission->reserved, offered);
+        std::move(context),
+        [&](auto response) { rejected.emplace(std::move(response)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return rejected.has_value(); }));
+    ASSERT_FALSE(*rejected);
+    EXPECT_EQ(rejected->error(), rpc::OVERLOADED);
+    EXPECT_EQ(admission->reserved, 1u);
     EXPECT_EQ(admission->admitted, 0u);
     const auto after = h.service->stats();
     EXPECT_EQ(
         after.authority.rejected,
-        before.authority.rejected + offered
+        before.authority.rejected + 1
     );
     EXPECT_EQ(
         after.authority.ingressQosRejected,
@@ -3773,11 +3737,11 @@ TEST(
     );
     EXPECT_EQ(
         after.roomInputServiceOverloaded,
-        before.roomInputServiceOverloaded + 1
+        before.roomInputServiceOverloaded
     );
 
     auto available = std::make_shared<ResultAdmissionProbe>();
-    auto context = Harness::context();
+    context = Harness::context();
     context.resultAdmission = available;
     ASSERT_TRUE(h.service->execute(
         makeInput(),

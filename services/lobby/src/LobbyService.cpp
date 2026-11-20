@@ -4,10 +4,8 @@
 #include "lobby/LobbyService.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <charconv>
-#include <deque>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -1575,120 +1573,19 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                                 jobCredits->phased.load()
                           : active.load();
     }
-    void dispatch(const std::shared_ptr<Job>& job)
-    {
-        try
-        {
-            const auto status = abandoned(job);
-            if (status != rpc::OK)
-            {
-                if (hotOffers && hotOffers->selected(job->execute))
-                    hotOffers->audit.preAhFailure(
-                        HotAudit::PreAhFailure::Rpc
-                    );
-                retire(job, status);
-                return;
-            }
-            if (!authority.stats().ready)
-            {
-                if (hotOffers && hotOffers->selected(job->execute))
-                    hotOffers->audit.preAhFailure(
-                        HotAudit::PreAhFailure::Readiness
-                    );
-                retire(job, rpc::UNAVAILABLE);
-                return;
-            }
-            if (job->kind == Job::Kind::Execute &&
-                job->execute.message().has_login_request())
-                reserveLogin(job);
-            else if (
-                job->kind == Job::Kind::Execute &&
-                job->execute.message()
-                    .has_match_join_request()
-            )
-                prepareMatch(job);
-            else if (
-                job->kind == Job::Kind::Execute &&
-                (job->execute.message()
-                     .has_room_snapshot_request() ||
-                 job->execute.message()
-                     .has_room_status_request() ||
-                 job->execute.message()
-                     .has_settlement_request())
-            )
-                readRoom(job);
-            else
-                mutate(job);
-        }
-        catch (...)
-        {
-            retire(job, rpc::INTERNAL);
-        }
-    }
-
-    /** @brief Posts at most one phased RoomInput owner wake.
-     * The caller holds the job admission mutex.
-     */
-    void postPhasedInputsLocked()
-    {
-        if (phasedInputPosted || phasedInputs.empty())
-            return;
-        boost::asio::post(
-            strand,
-            [self = shared_from_this()]
-            { self->drainPhasedInputs(true); }
-        );
-        phasedInputPosted = true;
-    }
-
-    /** @brief Dispatches one FIFO quantum before yielding to the
-     * owner. Unstarted jobs retain their original physical admission
-     * credit. The timer can recover a failed continuation post.
-     */
-    void drainPhasedInputs(bool posted)
-    {
-        std::array<std::shared_ptr<Job>, 32> batch;
-        std::size_t count;
-        {
-            std::lock_guard lock(mutex);
-            if (!posted && phasedInputPosted)
-                return;
-            phasedInputPosted = false;
-            count = std::min(batch.size(), phasedInputs.size());
-            for (std::size_t i = 0; i != count; ++i)
-            {
-                batch[i] = std::move(phasedInputs.front());
-                phasedInputs.pop_front();
-            }
-            try
-            {
-                postPhasedInputsLocked();
-            }
-            catch (...)
-            {
-                // The periodic owner poll can drain the remaining
-                // jobs.
-            }
-        }
-        for (std::size_t i = 0; i != count; ++i)
-        {
-            dispatch(batch[i]);
-            batch[i].reset();
-        }
-    }
-
     Admission admit(std::shared_ptr<Job> job)
     {
         if (job->context.deadline <= Clock::now())
             return std::unexpected(rpc::DEADLINE_EXCEEDED);
-        bool phased;
         {
             std::lock_guard lock(mutex);
             if (stopping.load())
                 return std::unexpected(rpc::UNAVAILABLE);
-            phased = jobCredits && job->context.resultAdmission &&
-                     job->kind == Job::Kind::Execute &&
-                     job->execute.message().has_room_input_request();
+            const bool phased = jobCredits &&
+                                job->context.resultAdmission &&
+                                job->kind == Job::Kind::Execute &&
+                                job->execute.message()
+                                    .has_room_input_request();
             const bool full =
                 jobCredits
                     ? (phased ? jobCredits->phased.load() >=
@@ -1725,46 +1622,75 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                 );
             job->id = ++nextJob;
             jobs.emplace(job->id, job);
-            if (phased)
-            {
-                try
+            active = jobs.size();
+        }
+        try
+        {
+            boost::asio::post(
+                strand,
+                [self = shared_from_this(), job]
                 {
-                    phasedInputs.push_back(job);
                     try
                     {
-                        postPhasedInputsLocked();
+                        const auto status = self->abandoned(job);
+                        if (status != rpc::OK)
+                        {
+                            if (self->hotOffers &&
+                                self->hotOffers->selected(job->execute
+                                ))
+                                self->hotOffers->audit.preAhFailure(
+                                    HotAudit::PreAhFailure::Rpc
+                                );
+                            self->retire(job, status);
+                            return;
+                        }
+                        if (!self->authority.stats().ready)
+                        {
+                            if (self->hotOffers &&
+                                self->hotOffers->selected(job->execute
+                                ))
+                                self->hotOffers->audit.preAhFailure(
+                                    HotAudit::PreAhFailure::Readiness
+                                );
+                            self->retire(job, rpc::UNAVAILABLE);
+                            return;
+                        }
+                        if (job->kind == Job::Kind::Execute &&
+                            job->execute.message().has_login_request(
+                            ))
+                            self->reserveLogin(job);
+                        else if (
+                            job->kind == Job::Kind::Execute &&
+                            job->execute.message()
+                                .has_match_join_request()
+                        )
+                            self->prepareMatch(job);
+                        else if (
+                            job->kind == Job::Kind::Execute &&
+                            (job->execute.message()
+                                 .has_room_snapshot_request() ||
+                             job->execute.message()
+                                 .has_room_status_request() ||
+                             job->execute.message()
+                                 .has_settlement_request())
+                        )
+                            self->readRoom(job);
+                        else
+                            self->mutate(job);
                     }
                     catch (...)
                     {
-                        phasedInputs.pop_back();
-                        throw;
+                        self->retire(job, rpc::INTERNAL);
                     }
                 }
-                catch (...)
-                {
-                    jobs.erase(job->id);
-                    return std::unexpected(rpc::OVERLOADED);
-                }
-            }
-            active = jobs.size();
+            );
         }
-        if (!phased)
+        catch (...)
         {
-            try
-            {
-                boost::asio::post(
-                    strand,
-                    [self = shared_from_this(), job]
-                    { self->dispatch(job); }
-                );
-            }
-            catch (...)
-            {
-                std::lock_guard lock(mutex);
-                jobs.erase(job->id);
-                active = jobs.size();
-                return std::unexpected(rpc::OVERLOADED);
-            }
+            std::lock_guard lock(mutex);
+            jobs.erase(job->id);
+            active = jobs.size();
+            return std::unexpected(rpc::OVERLOADED);
         }
         return Cancellation(
             [weak = weak_from_this(), held = std::weak_ptr<Job>(job)]
@@ -2442,9 +2368,6 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     arena::persistence::DurationStats readyWaitCompleted,
         readyWaitAbandoned;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs;
-    /// Phased jobs awaiting dispatch, bounded by their existing loan.
-    std::deque<std::shared_ptr<Job>> phasedInputs;
-    bool phasedInputPosted{false};
     /// Ready, room Query and MatchStatus waiters; non-owning index
     /// bounded by the same admitted jobs.
     std::map<std::uint64_t, std::weak_ptr<Job>>
@@ -4174,8 +4097,6 @@ void LobbyService::State::poll()
             beginStop();
             drainArchive();
         }
-        if (jobCredits)
-            drainPhasedInputs(false);
         std::vector<std::shared_ptr<Job>> pending;
         {
             std::lock_guard lock(mutex);
