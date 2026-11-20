@@ -28,6 +28,7 @@ using Tcp = boost::asio::ip::tcp;
 using Error = boost::system::error_code;
 using Clock = std::chrono::steady_clock;
 constexpr auto noDeadline = Clock::time_point::max();
+constexpr std::size_t maxWriteBuffers = 16, maxWriteBytes = 64 * 1024;
 using arena::security::eraseSecret;
 using boost::system::errc::make_error_code;
 using detail::multiplexHeaderBytes;
@@ -338,17 +339,44 @@ private:
 
     void writeLocked()
     {
-        if (!writeOffset && limits.writeTimeout.count())
-            writeDue = Clock::now() + limits.writeTimeout;
-        const auto& frame = outbox[firstFrame];
-        const auto buffer = boost::asio::buffer(
-            frame.storage.get() + writeOffset,
-            frame.bytes - writeOffset
-        );
+        const auto now = Clock::now();
+        std::size_t buffers = 0;
+        writeBytes = 0;
+        for (std::size_t i = 0;
+             i < frameCount && buffers < writeBuffers.size();
+             ++i)
+        {
+            auto& frame = outbox[(firstFrame + i) % outbox.size()];
+            const auto offset = i ? 0 : writeOffset;
+            const auto remaining = frame.bytes - offset;
+            const auto available = maxWriteBytes - writeBytes;
+            // Only an oversized head is split. Later frames remain
+            // FIFO and enter a batch only when their remainder fits.
+            if (i && remaining > available)
+                break;
+            const auto bytes = std::min(remaining, available);
+            writeBuffers[buffers++] = boost::asio::buffer(
+                frame.storage.get() + offset,
+                bytes
+            );
+            writeBytes += bytes;
+            // Every selected buffer is active in this operation,
+            // even if a partial completion stops in an earlier one.
+            // Its first-active deadline must survive later batches.
+            if (limits.writeTimeout.count() &&
+                frame.writeDue == noDeadline)
+                frame.writeDue = now + limits.writeTimeout;
+            if (bytes != remaining || writeBytes == maxWriteBytes)
+                break;
+        }
+        writeDue = outbox[firstFrame].writeDue;
         try
         {
             socket.async_write_some(
-                buffer,
+                std::span<const boost::asio::const_buffer>(
+                    writeBuffers.data(),
+                    buffers
+                ),
                 boost::asio::bind_executor(
                     strand,
                     [self = shared_from_this(
@@ -369,13 +397,16 @@ private:
 
     void writeDone(Error error, std::size_t count)
     {
-        std::shared_ptr<const void> retired;
+        std::array<std::shared_ptr<const void>, maxWriteBuffers>
+            retired;
+        std::size_t retiredCount = 0;
         {
             std::lock_guard lock(mutex);
             writing = false;
-            if (closing || error || !count)
+            const auto activeBytes = std::exchange(writeBytes, 0);
+            writeBuffers.fill({});
+            if (closing || error || !count || count > activeBytes)
             {
-                retired = popLocked();
                 if (!closing)
                     closeLocked(
                         error ? error
@@ -385,20 +416,30 @@ private:
                     );
             }
             else if (writeDue != noDeadline && Clock::now() >= writeDue)
-            {
-                retired = popLocked();
                 closeLocked(boost::asio::error::timed_out);
-            }
             else
             {
-                writeOffset += count;
-                if (writeOffset == outbox[firstFrame].bytes)
-                    retired = popLocked();
+                while (count)
+                {
+                    const auto remaining = outbox[firstFrame].bytes -
+                                           writeOffset;
+                    if (count < remaining)
+                    {
+                        writeOffset += count;
+                        break;
+                    }
+                    count -= remaining;
+                    retired[retiredCount++] = popLocked();
+                }
                 if (frameCount)
                     writeLocked();
             }
         }
-        retired.reset();
+        // Loan destructors can reenter admission and stats. The
+        // socket operation and its buffer descriptors are retired
+        // before any physical credit is released outside the lock.
+        for (auto& loan : retired)
+            loan.reset();
         finishClose();
     }
 
@@ -545,6 +586,7 @@ private:
         std::unique_ptr<char[]> storage;
         std::shared_ptr<const void> loan;
         std::size_t bytes{0};
+        Clock::time_point writeDue{noDeadline};
 
         void release() noexcept
         {
@@ -552,11 +594,14 @@ private:
                 eraseSecret(std::span(storage.get(), bytes));
             storage.reset();
             bytes = 0;
+            writeDue = noDeadline;
         }
     };
     std::vector<Outbound> outbox;
     std::size_t firstFrame{0}, frameCount{0}, frameBytes{0},
-        writeOffset{0};
+        writeOffset{0}, writeBytes{0};
+    std::array<boost::asio::const_buffer, maxWriteBuffers>
+        writeBuffers{};
     std::array<char, multiplexHeaderBytes> prefix{};
     std::optional<detail::MultiplexHeader> currentHeader;
     std::string body;

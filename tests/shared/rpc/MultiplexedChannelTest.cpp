@@ -450,6 +450,196 @@ TEST(
     }
 }
 
+TEST(MultiplexedChannel, BatchedFramesPreserveFifoAcrossRingWrap)
+{
+    ConnectedChannels pair({128, 23, 4096, 250ms, 250ms});
+    std::vector<MultiplexFrame> expected;
+    pair.start();
+    for (std::uint64_t round = 0; round < 6; ++round)
+    {
+        pair.onOwner(
+            [&]
+            {
+                std::size_t bytes = 0;
+                for (std::uint64_t i = 0; i < 19; ++i)
+                {
+                    const auto id = round * 32 + i + 1;
+                    const auto
+                        kind = i % 4 == 1
+                                   ? MultiplexFrameKind::Cancel
+                                   : MultiplexFrameKind::Request;
+                    const auto
+                        callId = kind == MultiplexFrameKind::Cancel
+                                     ? id - 1
+                                     : id;
+                    const auto
+                        payload = kind == MultiplexFrameKind::Cancel
+                                      ? std::string{}
+                                      : "ring/" + std::to_string(id);
+                    ASSERT_TRUE(
+                        pair.client->trySend(kind, callId, payload)
+                    );
+                    expected.push_back({kind, callId, payload});
+                    bytes += MultiplexedChannel::framePrefixBytes +
+                             payload.size();
+                }
+                EXPECT_EQ(pair.client->stats().pendingFrames, 19u);
+                EXPECT_EQ(pair.client->stats().pendingBytes, bytes);
+            }
+        );
+        ASSERT_TRUE(pair.until(
+            [&]
+            {
+                return pair.requests.size() == expected.size() &&
+                       !pair.client->stats().pendingFrames;
+            }
+        ));
+        EXPECT_EQ(pair.client->stats().pendingBytes, 0u);
+    }
+    ASSERT_EQ(pair.requests.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        EXPECT_EQ(pair.requests[i].kind, expected[i].kind) << i;
+        EXPECT_EQ(pair.requests[i].callId, expected[i].callId) << i;
+        EXPECT_EQ(pair.requests[i].payload, expected[i].payload) << i;
+    }
+}
+
+TEST(
+    MultiplexedChannel,
+    BatchedWritesRetireEveryPhysicalLoanOutsideLock
+)
+{
+    constexpr std::size_t count = 48;
+    std::array<unsigned, count> releases{};
+    std::array<std::weak_ptr<const void>, count> loans;
+    ConnectedChannels pair({128, 64, 9024, 250ms, 250ms});
+    struct Loan
+    {
+        std::function<void()> release;
+        explicit Loan(std::function<void()> callback)
+            : release(std::move(callback))
+        {
+        }
+        ~Loan()
+        {
+            release();
+        }
+    };
+    pair.start();
+    pair.onOwner(
+        [&]
+        {
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                auto loan = std::make_shared<Loan>(
+                    [&, i]
+                    {
+                        // stats takes the channel lock. Buffer
+                        // retirement must release the physical loan
+                        // outside that lock.
+                        const auto state = pair.client->stats();
+                        EXPECT_LE(state.pendingFrames, count);
+                        ++releases[i];
+                    }
+                );
+                loans[i] = loan;
+                ASSERT_TRUE(pair.client->trySend(
+                    MultiplexFrameKind::Request,
+                    i + 1,
+                    "loan/" + std::to_string(i),
+                    loan
+                ));
+                loan.reset();
+                EXPECT_FALSE(loans[i].expired());
+            }
+            EXPECT_EQ(pair.client->stats().pendingFrames, count);
+        }
+    );
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.requests.size() == count &&
+                   !pair.client->stats().pendingFrames &&
+                   std::all_of(
+                       loans.begin(),
+                       loans.end(),
+                       [](const auto& loan) { return loan.expired(); }
+                   );
+        }
+    ));
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        EXPECT_EQ(releases[i], 1u) << i;
+        EXPECT_EQ(pair.requests[i].callId, i + 1) << i;
+        EXPECT_EQ(
+            pair.requests[i].payload,
+            "loan/" + std::to_string(i)
+        ) << i;
+    }
+    EXPECT_EQ(pair.client->stats().pendingBytes, 0u);
+}
+
+TEST(
+    MultiplexedChannel, BatchedLargeHeadMakesProgressWithinByteBudget
+)
+{
+    for (const auto size :
+         {std::size_t{64 * 1024 - 13},
+          std::size_t{64 * 1024 - 12},
+          std::size_t{128 * 1024}})
+    {
+        SCOPED_TRACE(size);
+        ConnectedChannels pair(
+            {128 * 1024, 48, 256 * 1024, 250ms, 250ms}
+        );
+        std::vector<std::string> payloads{std::string(size, 'h')};
+        for (std::size_t i = 0; i < 24; ++i)
+            payloads.push_back("tail/" + std::to_string(i));
+        pair.receiveRequest = [&](const MultiplexFrame& frame)
+        {
+            EXPECT_TRUE(pair.server->trySend(
+                MultiplexFrameKind::Response,
+                frame.callId,
+                frame.payload
+            ));
+        };
+        pair.start();
+        pair.onOwner(
+            [&]
+            {
+                for (std::size_t i = 0; i < payloads.size(); ++i)
+                    ASSERT_TRUE(pair.client->trySend(
+                        MultiplexFrameKind::Request,
+                        i + 1,
+                        payloads[i]
+                    ));
+                EXPECT_EQ(
+                    pair.client->stats().pendingFrames,
+                    payloads.size()
+                );
+            }
+        );
+        ASSERT_TRUE(pair.until(
+            [&]
+            {
+                return pair.requests.size() == payloads.size() &&
+                       pair.responses.size() == payloads.size() &&
+                       !pair.client->stats().pendingFrames &&
+                       !pair.server->stats().pendingFrames;
+            }
+        ));
+        for (std::size_t i = 0; i < payloads.size(); ++i)
+        {
+            EXPECT_EQ(pair.requests[i].callId, i + 1) << i;
+            EXPECT_EQ(pair.requests[i].payload, payloads[i]) << i;
+            EXPECT_EQ(pair.responses[i].callId, i + 1) << i;
+            EXPECT_EQ(pair.responses[i].payload, payloads[i]) << i;
+        }
+        EXPECT_EQ(pair.client->stats().pendingBytes, 0u);
+        EXPECT_EQ(pair.server->stats().pendingBytes, 0u);
+    }
+}
 TEST(
     MultiplexedChannel,
     ConcurrentProducersPreserveEveryCallOnTwoIoWorkers
