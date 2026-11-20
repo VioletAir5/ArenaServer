@@ -27,7 +27,6 @@ using Error = RoomDirectoryError;
 constexpr std::size_t wireLimit = 4 * 1024 * 1024;
 constexpr std::size_t itemLimit = 65536;
 constexpr std::string_view prefix = "room-directory/";
-constexpr std::string_view roomPrefix = "room-directory/room/";
 constexpr std::string_view replayPrefix = "room-directory/replay/";
 constexpr std::string_view archivePrefix = "room-directory/archive/";
 constexpr std::string_view metaKey = "room-directory/meta";
@@ -65,7 +64,7 @@ std::string suffix(RoomIdentity id)
 }
 std::string roomKey(RoomIdentity id)
 {
-    return std::string(roomPrefix) + suffix(id);
+    return std::string(roomRecordKeyPrefix) + suffix(id);
 }
 std::string replayKey(RoomIdentity id, std::uint64_t first)
 {
@@ -856,7 +855,7 @@ RoomMigration::load(const AtomicJournal& store) const
             any = true;
             if (key == metaKey)
                 continue;
-            if (key.starts_with(roomPrefix))
+            if (key.starts_with(roomRecordKeyPrefix))
             {
                 RoomRouteRecord record;
                 if (!decodeRoom(bytes, record) ||

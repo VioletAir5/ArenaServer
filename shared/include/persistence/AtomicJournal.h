@@ -86,6 +86,9 @@ public:
         /// unchanged bytes from the previous committed values.
         /// Empty slots disable the corresponding key.
         std::array<std::string, 2> splicePutKeys{};
+        /// Optional key namespace eligible for the same predecessor
+        /// encoding. Empty disables prefix matching.
+        std::string splicePutPrefix{};
         /// Records bounded diagnostic durations without changing
         /// admission or durability. Disabled takes no clock readings.
         bool observeTimings{false};

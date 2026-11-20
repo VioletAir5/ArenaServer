@@ -49,6 +49,7 @@ constexpr std::string_view fileMagic = "ARLOBBY1";
 constexpr std::string_view frameMagic = "KVTX";
 constexpr std::string_view spliceFrameMagic = "KVSP";
 constexpr std::string_view dualSpliceFrameMagic = "KVDS";
+constexpr std::string_view multiSpliceFrameMagic = "KVMS";
 constexpr std::size_t spliceHeaderBytes = 12;
 constexpr std::size_t minimumSpliceSavings = 256;
 
@@ -207,7 +208,8 @@ std::optional<std::vector<AtomicJournal::Mutation>> decode(
         return std::nullopt;
     const auto count = get32(payload);
     payload.remove_prefix(4);
-    if (!count || count > 65536 || count > payload.size() / 10)
+    if (!count || count > 65536 || count > payload.size() / 10 ||
+        expectedSplices > count)
         return std::nullopt;
     std::vector<AtomicJournal::Mutation> result;
     result.reserve(count);
@@ -293,7 +295,6 @@ payloadSize(const std::vector<AtomicJournal::Mutation>& mutations
 
 struct ValueSplice
 {
-    const AtomicJournal::Mutation* mutation;
     std::uint32_t baseBytes, prefix, suffix;
     std::string_view middle;
 };
@@ -301,28 +302,20 @@ struct ValueSplice
 /** @brief Builds at most one replacement range against the actual
  * serial predecessor. Views borrow from the admitted mutation set. */
 std::optional<ValueSplice> chooseSplice(
-    const std::vector<AtomicJournal::Mutation>& mutations,
-    const AtomicJournal::Snapshot& predecessor,
-    const std::string& key
+    const AtomicJournal::Mutation& mutation,
+    const AtomicJournal::Snapshot& predecessor
 )
 {
-    if (key.empty())
-        return std::nullopt;
-    const auto mutation = std::find_if(
-        mutations.begin(),
-        mutations.end(),
-        [&](const auto& item) { return item.key == key; }
-    );
-    if (mutation == mutations.end() || !mutation->value ||
-        mutation->value->size() <
+    if (!mutation.value ||
+        mutation.value->size() <
             spliceHeaderBytes + minimumSpliceSavings)
         return std::nullopt;
-    const auto before = predecessor.values.find(key);
+    const auto before = predecessor.values.find(mutation.key);
     if (before == predecessor.values.end())
         return std::nullopt;
 
     const std::string_view oldValue = before->second;
-    const std::string_view newValue = *mutation->value;
+    const std::string_view newValue = *mutation.value;
     auto [prefixEnd, ignored] = std::mismatch(
         oldValue.begin(),
         oldValue.end(),
@@ -346,35 +339,50 @@ std::optional<ValueSplice> chooseSplice(
     if (prefix + suffix < spliceHeaderBytes + minimumSpliceSavings)
         return std::nullopt;
     return ValueSplice{
-        &*mutation,
         static_cast<std::uint32_t>(oldValue.size()),
         static_cast<std::uint32_t>(prefix),
         static_cast<std::uint32_t>(suffix),
         newTail.substr(0, newTail.size() - suffix)};
 }
 
-std::string encode(
+struct SpliceSource
+{
+    const AtomicJournal::Snapshot& predecessor;
+    const AtomicJournal::Config& config;
+};
+
+struct EncodedMutations
+{
+    std::string bytes;
+    std::size_t spliceCount{0};
+};
+
+EncodedMutations encode(
     const std::vector<AtomicJournal::Mutation>& mutations,
     std::size_t bytes,
-    std::span<const ValueSplice> splices = {}
+    std::optional<SpliceSource> source = std::nullopt
 )
 {
-    std::string result;
-    for (const auto& splice : splices)
-        bytes -= splice.mutation->value->size() - spliceHeaderBytes -
-                 splice.middle.size();
+    EncodedMutations encoded;
+    auto& result = encoded.bytes;
     result.reserve(bytes);
     put32(result, static_cast<std::uint32_t>(mutations.size()));
     for (const auto& mutation : mutations)
     {
-        const auto splice = std::find_if(
-            splices.begin(),
-            splices.end(),
-            [&](const auto& value)
-            { return value.mutation == &mutation; }
-        );
-        if (splice != splices.end())
+        std::optional<ValueSplice> splice;
+        if (source)
         {
+            const auto& keys = source->config.splicePutKeys;
+            const auto& prefix = source->config.splicePutPrefix;
+            if ((!prefix.empty() && mutation.key.starts_with(prefix)
+                ) ||
+                std::find(keys.begin(), keys.end(), mutation.key) !=
+                    keys.end())
+                splice = chooseSplice(mutation, source->predecessor);
+        }
+        if (splice)
+        {
+            ++encoded.spliceCount;
             result.push_back(2);
             put32(
                 result,
@@ -408,20 +416,30 @@ std::string encode(
         if (mutation.value)
             result += *mutation.value;
     }
-    return result;
+    if (encoded.spliceCount > 2)
+    {
+        // Each splice saved at least 256 bytes. The count fits within
+        // the original logical frame allowance.
+        put32(
+            result,
+            static_cast<std::uint32_t>(encoded.spliceCount)
+        );
+    }
+    return encoded;
 }
 
-std::string frame(
-    std::uint64_t revision,
-    std::string_view payload,
-    std::size_t spliceCount = 0
-)
+std::string
+frame(std::uint64_t revision, const EncodedMutations& encoded)
 {
     constexpr std::array magic{
         frameMagic,
         spliceFrameMagic,
-        dualSpliceFrameMagic};
-    std::string result(magic.at(spliceCount));
+        dualSpliceFrameMagic,
+        multiSpliceFrameMagic};
+    const auto& payload = encoded.bytes;
+    std::string result(
+        magic[std::min(encoded.spliceCount, std::size_t{3})]
+    );
     result.reserve(frameHeaderBytes + payload.size());
     put32(result, static_cast<std::uint32_t>(payload.size()));
     put64(result, revision);
@@ -749,6 +767,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         for (const auto& key : config.splicePutKeys)
             if (key.size() > 256 || key.capacity() > 256)
                 throw std::invalid_argument("invalid splice Put key");
+        if (config.splicePutPrefix.size() > 256 ||
+            config.splicePutPrefix.capacity() > 256)
+            throw std::invalid_argument("invalid splice Put prefix");
         if (!config.splicePutKeys[0].empty() &&
             config.splicePutKeys[0] == config.splicePutKeys[1])
             throw std::invalid_argument("duplicate splice Put key");
@@ -853,18 +874,22 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 0,
                 frameMagic.size()
             );
-            const bool canSplice = !checkpointFrames &&
-                                   (spliceFrameMagic.starts_with(magic
-                                    ) ||
-                                    dualSpliceFrameMagic.starts_with(
-                                        magic
-                                    ));
+            const bool
+                canSplice = !checkpointFrames &&
+                            (spliceFrameMagic.starts_with(magic) ||
+                             dualSpliceFrameMagic.starts_with(magic
+                             ) ||
+                             multiSpliceFrameMagic.starts_with(magic)
+                            );
             if (!frameMagic.starts_with(magic) && !canSplice)
                 invalidJournal();
-            const std::size_t
-                expectedSplices = magic == dualSpliceFrameMagic ? 2
-                                  : magic == spliceFrameMagic   ? 1
-                                                                : 0;
+            const bool multiSplice = magic == multiSpliceFrameMagic;
+            std::size_t expectedSplices = magic ==
+                                                  dualSpliceFrameMagic
+                                              ? 2
+                                          : magic == spliceFrameMagic
+                                              ? 1
+                                              : 0;
             if (remaining < frameHeaderBytes)
             {
                 if (checkpointFrames)
@@ -905,8 +930,20 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 ) ||
                 checksum(bytes) != crc)
                 invalidJournal();
+            std::string_view payload(bytes);
+            if (multiSplice)
+            {
+                if (payload.size() < 8)
+                    invalidJournal();
+                expectedSplices = get32(
+                    payload.substr(payload.size() - 4)
+                );
+                if (expectedSplices < 3)
+                    invalidJournal();
+                payload.remove_suffix(4);
+            }
             const auto mutations = decode(
-                bytes,
+                payload,
                 *current,
                 config.maxRecordBytes,
                 expectedSplices
@@ -1148,23 +1185,13 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         }
         // Serialize and checksum only the mutations that reach disk.
         // Complete all allocations before replacing or appending.
-        std::array<ValueSplice, 2> splices{};
-        std::size_t spliceCount = 0;
-        for (const auto& key : config.splicePutKeys)
-            if (auto splice = chooseSplice(
-                    next->m_writes,
-                    *current,
-                    key
-                ))
-                splices[spliceCount++] = *splice;
         const auto bytes = frame(
             next->revision,
             encode(
                 next->m_writes,
                 encoded,
-                std::span(splices).first(spliceCount)
-            ),
-            spliceCount
+                SpliceSource{*current, config}
+            )
         );
         const auto preparation = config.observeTimings
                                      ? TimingClock::now() - started -

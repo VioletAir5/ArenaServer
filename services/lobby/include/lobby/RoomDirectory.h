@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,9 @@
 namespace service::lobby
 {
 using arena::persistence::AtomicJournal;
+/// Existing durable key prefix for encoded room route records.
+inline constexpr std::string_view
+    roomRecordKeyPrefix = "room-directory/room/";
 /** @brief Identifies one room lifetime independently of its owner. */
 struct RoomIdentity
 {

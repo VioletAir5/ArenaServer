@@ -550,6 +550,67 @@ TEST(
     EXPECT_FALSE(restored.store->snapshot()->values.contains("meta"));
 }
 
+TEST(
+    AtomicJournalTest,
+    RoomNamespaceSplicesRecoverAnUnchangedLogicalBatch
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    const auto wal = directory.root / "authority.wal";
+    const std::string oldRoom(1024, 'r');
+    const std::string oldMeta(1024, 'm');
+    const std::string newRoom = std::string(8, 'n') + oldRoom;
+    const std::string newMeta = oldMeta + "new-meta";
+    const std::vector<Store::Mutation> initial{
+        {"meta", oldMeta},
+        {"other", oldRoom},
+        {"room/1", oldRoom},
+        {"room/2", oldRoom},
+        {"room/3", oldRoom}};
+    const std::vector<Store::Mutation> updated{
+        {"meta", newMeta},
+        {"other", newRoom},
+        {"room/1", newRoom},
+        {"room/2", newRoom},
+        {"room/3", newRoom}};
+    std::uintmax_t firstFrame;
+    {
+        Harness legacy(config);
+        ASSERT_TRUE(legacy.commit(0, initial));
+        firstFrame = std::filesystem::file_size(wal);
+    }
+    {
+        config.splicePutPrefix = "room/";
+        config.splicePutKeys = {"meta"};
+        Harness writer(config);
+        const auto before = writer.store->snapshot();
+        ASSERT_TRUE(writer.commit(1, updated));
+        EXPECT_TRUE(writer.store->snapshot()
+                        ->verifiesTransition(*before, updated));
+    }
+
+    std::ifstream stream(wal, std::ios::binary);
+    ASSERT_TRUE(stream.seekg(static_cast<std::streamoff>(firstFrame))
+    );
+    std::array<char, 4> magic{};
+    ASSERT_TRUE(stream.read(magic.data(), magic.size()));
+    EXPECT_EQ(std::string_view(magic.data(), magic.size()), "KVMS");
+    EXPECT_LT(std::filesystem::file_size(wal) - firstFrame, 1300u);
+    stream.close();
+
+    config.splicePutPrefix.clear();
+    config.splicePutKeys = {};
+    Harness restored(config);
+    const auto value = restored.store->snapshot();
+    EXPECT_EQ(value->revision, 2);
+    ASSERT_EQ(value->values.size(), updated.size());
+    for (const auto& operation : updated)
+        EXPECT_EQ(value->values.at(operation.key), *operation.value);
+    ASSERT_TRUE(restored.commit(2, {{"after-restart", "match"}}));
+    EXPECT_EQ(restored.store->snapshot()->revision, 3);
+}
+
 TEST(AtomicJournalTest, TwoSplicesShareOneBoundedDurableFrame)
 {
     Directory directory;
