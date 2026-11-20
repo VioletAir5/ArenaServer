@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "lobby/LobbyAuthority.h"
+#include "room/RoomWire.h"
 
 namespace service::lobby::detail
 {
@@ -41,12 +42,15 @@ public:
         Member member;
         /// Refunded only when physical admission is rolled back.
         bool tokenSpent{false};
+        /// Restored only if the same locked admission never queued.
+        std::uint64_t previousInput{0};
     };
     struct Decision
     {
         /// Retained until the admitted caller's callback returns.
         std::optional<Loan> loan;
-        /// This offer exceeded an already pressured member's quota.
+        /// Quota exhaustion or an unresolved real refusal blocked
+        /// this offer.
         bool rejected{false};
         /// Actual global pressure activated this member's policy.
         bool activated{false};
@@ -67,6 +71,19 @@ public:
     {
         Decision result;
         const auto* index = current(source);
+        if (!index && ingress.kind == Ingress::Kind::Input &&
+            std::any_of(
+                m_members.begin(),
+                m_members.end(),
+                [](const auto& row)
+                { return row.second.refusedInput != 0; }
+            ))
+        {
+            // Lost optional index storage cannot bypass an armed
+            // fence.
+            result.rejected = true;
+            return result;
+        }
         const auto member = index ? index->classify(ingress)
                                   : std::nullopt;
         if (!member)
@@ -75,6 +92,19 @@ public:
         if (found != m_members.end())
         {
             auto& bucket = found->second;
+            if (exactInput(ingress, *member) && bucket.refusedInput)
+            {
+                if (index->appliedInput(*member) >=
+                    bucket.refusedInput)
+                    bucket.refusedInput = 0;
+                else if (ingress.sequence > bucket.refusedInput)
+                {
+                    if (bucket.degraded)
+                        bucket.lastAttempt = now;
+                    result.rejected = true;
+                    return result;
+                }
+            }
             if (bucket.degraded && !bucket.pending &&
                 elapsed(now, bucket.lastAttempt, quietPeriod))
             {
@@ -126,13 +156,23 @@ public:
                 }
                 if (bucket.pending >= burst || !bucket.tokens)
                 {
+                    rememberRefusal(bucket, *index, *member, ingress);
                     result.rejected = true;
                     return result;
                 }
             }
         }
         if (globalFull)
+        {
+            if (found != m_members.end())
+                rememberRefusal(
+                    found->second,
+                    *index,
+                    *member,
+                    ingress
+                );
             return result;
+        }
         try
         {
             if (found == m_members.end())
@@ -142,7 +182,14 @@ public:
             if (spent)
                 --bucket.tokens;
             ++bucket.pending;
-            result.loan.emplace(Loan{*member, spent});
+            result.loan.emplace(
+                Loan{*member, spent, bucket.highestInput}
+            );
+            if (exactInput(ingress, *member))
+                bucket.highestInput = std::max(
+                    bucket.highestInput,
+                    ingress.sequence
+                );
         }
         catch (...)
         {
@@ -163,10 +210,14 @@ public:
             return;
         auto& bucket = found->second;
         --bucket.pending;
+        if (rollback)
+            bucket.highestInput = loan.previousInput;
         if (rollback && loan.tokenSpent && bucket.degraded)
             bucket.tokens = std::min(burst, bucket.tokens + 1);
-        if (!bucket.pending && (!bucket.degraded || !m_index ||
-                                !m_index->contains(loan.member)))
+        if (!bucket.pending &&
+            ((!bucket.degraded && !bucket.refusedInput) ||
+             (!m_index && !bucket.refusedInput) ||
+             (m_index && !m_index->contains(loan.member))))
             m_members.erase(found);
     }
 
@@ -175,6 +226,13 @@ public:
     std::size_t retainedMembers() const noexcept
     {
         return m_members.size();
+    }
+
+    /** @brief Counts bounded inbox scan attempts, including decode
+     * failure. */
+    std::uint64_t refusalInboxScans() const noexcept
+    {
+        return m_refusalInboxScans;
     }
 
 private:
@@ -190,6 +248,18 @@ private:
         Clock::time_point lastAttempt{};
         /// Last policy refill, independent of domain lease clocks.
         Clock::time_point refilled{};
+        /// Historical physical admissions, not an Applied watermark.
+        std::uint64_t highestInput{0};
+        /// Earliest real adjacent refusal; only durable actor
+        /// progress clears it.
+        std::uint64_t refusedInput{0};
+        /// One exact publication; weak storage retains no snapshot
+        /// payload.
+        std::weak_ptr<const Snapshot> inboxSource;
+        /// Conservative durable maximum, valid only for inboxSource.
+        std::uint64_t inboxInput{0};
+        /// Failed decoding is not retried for the same publication.
+        bool inboxKnown{false};
     };
     struct Index
     {
@@ -350,6 +420,67 @@ private:
                 value.roomEpoch};
         }
 
+        /** @brief Reads only exact committed membership progress.
+         * @param[in] member Current room lifetime and logical
+         * membership.
+         */
+        std::uint64_t appliedInput(const Member& member
+        ) const noexcept
+        {
+            const auto image = source->roomImages.find(
+                std::get<0>(member)
+            );
+            if (image == source->roomImages.end())
+                return 0;
+            for (const auto& player : image->second->actor.players)
+                if (player.member.playerId.value() ==
+                        std::get<1>(member) &&
+                    player.member.sessionId.value() ==
+                        std::get<2>(member) &&
+                    player.member.epoch == std::get<3>(member))
+                    return player.sequence;
+            return 0;
+        }
+
+        /** @brief Excludes already durable inbox admissions from a
+         * refusal.
+         * @param[in] member Exact room and logical membership.
+         */
+        std::uint64_t knownInput(const Member& member) const
+        {
+            auto highest = appliedInput(member);
+            const auto* route = source->directory
+                                    ? source->directory->find(
+                                          std::get<0>(member)
+                                      )
+                                    : nullptr;
+            if (!route)
+                return highest;
+            for (const auto& entry : route->inbox)
+            {
+                if (entry.operation.kind != RoomIngressKind::Input)
+                    continue;
+                const auto
+                    command = service::room::wire::decodeCommand(
+                        entry.operation.payload
+                    );
+                if (command &&
+                    command->kind ==
+                        service::room::RuntimeCommandKind::Input &&
+                    command->caller &&
+                    command->incarnation ==
+                        std::get<0>(member).incarnation &&
+                    command->caller->member.playerId.value() ==
+                        std::get<1>(member) &&
+                    command->caller->member.sessionId.value() ==
+                        std::get<2>(member) &&
+                    command->caller->member.epoch ==
+                        std::get<3>(member))
+                    highest = std::max(highest, command->sequence);
+            }
+            return highest;
+        }
+
         /** @brief Checks a logical generation without authorizing it.
          * @param[in] member Exact borrowed loan identity.
          */
@@ -362,6 +493,76 @@ private:
             );
         }
     };
+
+    /** @brief Restricts refusal state to the exact valid Input
+     * identity.
+     * @param[in] ingress Original intent, still subject to owner
+     * authorization.
+     * @param[in] member Committed identity classified by the existing
+     * index.
+     */
+    static bool
+    exactInput(const Ingress& ingress, const Member& member) noexcept
+    {
+        return ingress.kind == Ingress::Kind::Input &&
+               ingress.sequence &&
+               ingress.actorIncarnation ==
+                   std::get<0>(member).incarnation &&
+               ingress.membershipEpoch == std::get<3>(member) &&
+               ingress.dx >= -1 && ingress.dx <= 1 &&
+               ingress.dy >= -1 && ingress.dy <= 1;
+    }
+
+    /** @brief Records only an actual pre-admission resource refusal.
+     * @param[in,out] bucket Already tracked member; no new map
+     * allocation.
+     * @param[in] index Exact currently published identity source.
+     * @param[in] member Exact current logical generation.
+     * @param[in] ingress Original refused attempt.
+     */
+    void rememberRefusal(
+        Bucket& bucket,
+        const Index& index,
+        const Member& member,
+        const Ingress& ingress
+    ) noexcept
+    {
+        if (!exactInput(ingress, member))
+            return;
+        const auto applied = index.appliedInput(member);
+        if (ingress.sequence <= bucket.highestInput ||
+            ingress.sequence <= applied ||
+            (bucket.refusedInput &&
+             ingress.sequence >= bucket.refusedInput))
+            return;
+        try
+        {
+            if (bucket.inboxSource.lock() != index.source)
+            {
+                // Mark the attempt before optional decoding.
+                bucket.inboxSource = index.source;
+                bucket.inboxKnown = false;
+                if (m_refusalInboxScans != UINT64_MAX)
+                    ++m_refusalInboxScans;
+                bucket.inboxInput = index.knownInput(member);
+                bucket.inboxKnown = true;
+            }
+            if (!bucket.inboxKnown)
+                return;
+            const auto known = std::max(
+                {bucket.highestInput, bucket.inboxInput, applied}
+            );
+            if (known != UINT64_MAX &&
+                ingress.sequence == known + 1 &&
+                (!bucket.refusedInput ||
+                 ingress.sequence < bucket.refusedInput))
+                bucket.refusedInput = ingress.sequence;
+        }
+        catch (...)
+        {
+            // Optional decoding cannot manufacture a reservation.
+        }
+    }
 
     /** @brief Compares policy time without signed subtraction
      * overflow.
@@ -421,7 +622,7 @@ private:
             // Optional indexing fails back to the original global
             // bound. Keep only exact outstanding physical loans.
             for (auto it = m_members.begin(); it != m_members.end();)
-                if (!it->second.pending)
+                if (!it->second.pending && !it->second.refusedInput)
                     it = m_members.erase(it);
                 else
                     ++it;
@@ -451,5 +652,7 @@ private:
     /// Current logical members plus old generations with physical
     /// loans.
     std::map<Member, Bucket> m_members;
+    /// Fixed aggregate cost diagnostic, never a per-member history.
+    std::uint64_t m_refusalInboxScans{0};
 };
 } // namespace service::lobby::detail

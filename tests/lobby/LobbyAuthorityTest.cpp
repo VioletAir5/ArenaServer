@@ -33,6 +33,7 @@
 
 #include "lobby/AckLatencyHistogram.h"
 #include "lobby/LegacyRoomImport.h"
+#include "lobby/Protocol.h"
 #include "lobby/ReplayArchive.h"
 #include "lobby/ReplayArchiver.h"
 #include "lobby_state.pb.h"
@@ -9040,7 +9041,11 @@ TEST_F(
     ));
     const auto drained = authority->snapshot();
     auto first = enqueue(input(ids[0], 7, 65));
-    auto second = enqueue(input(ids[0], 7, 66));
+    // The actual refusal of 65 fences larger sequences. Exact retries
+    // remain possible, but cancelled 1..64 are never declared
+    // Applied.
+    auto second = enqueue(input(ids[0], 7, 65));
+    capacity(input(ids[0], 7, 66), callbacks);
     capacity(input(ids[0], 7, 67), callbacks);
     auto malformed = input(ids[0], 7, 68);
     malformed.actorIncarnation = malformed.membershipEpoch =
@@ -9134,6 +9139,335 @@ TEST_F(
                     ->receipts
                     .at(std::to_string(d->receipt->sequence))
                     .applied);
+}
+
+class IngressPrefixTest : public IngressQosTest
+{
+protected:
+    std::uint64_t sequence(RoomIdentity id, std::uint64_t player)
+    {
+        for (const auto& entry :
+             authority->snapshot()->roomImages.at(id)->actor.players)
+            if (entry.member.playerId.value() == player)
+                return entry.sequence;
+        throw std::runtime_error("prefix fixture member missing");
+    }
+
+    Pending typedApply(RoomIdentity id)
+    {
+        const auto source = authority->snapshot();
+        const auto* route = source->directory->find(id);
+        auto cutoff = std::find_if(
+            route->inbox.begin(),
+            route->inbox.end(),
+            [](const auto& entry)
+            { return entry.operation.kind == RoomIngressKind::Tick; }
+        );
+        if (cutoff == route->inbox.end())
+            throw std::runtime_error("prefix cutoff missing");
+        auto context = service::room::wire::decodeCutoff(
+            cutoff->operation.payload
+        );
+        if (!context)
+            throw std::runtime_error("prefix cutoff invalid");
+        for (auto it = route->inbox.begin(); it != cutoff; ++it)
+        {
+            auto command = service::room::wire::decodeCommand(
+                it->operation.payload
+            );
+            if (!command)
+                throw std::runtime_error("prefix command invalid");
+            context->commands.push_back(std::move(*command));
+        }
+        auto proposal = service::room::RoomRuntime::step(
+            *source->roomImages.at(id),
+            *context
+        );
+        if (!proposal)
+            throw std::runtime_error("prefix real runtime rejected");
+        auto applied = prepareAcceptedCutoff(id);
+        for (std::size_t i = 0; i < context->commands.size(); ++i)
+        {
+            const auto& actual = proposal->results[i];
+            if (actual.error || !actual.input)
+                throw std::runtime_error(
+                    "prefix expected real Input result"
+                );
+            arena::room::CommandResult result;
+            result.set_input(
+                static_cast<arena::room::InputStatus>(*actual.input)
+            );
+            auto reply = encodeRoomReply(
+                context->commands[i],
+                result,
+                proposal->image
+            );
+            if (!reply)
+                throw std::runtime_error(
+                    "prefix real public reply rejected"
+                );
+            applied.replies[i].response = reply->SerializeAsString();
+        }
+        return submit(
+            [applied](auto& work, auto capture)
+            {
+                work.roomChanges.push_back(applied);
+                capture(pong());
+            }
+        );
+    }
+
+    arena::protocol::RoomInputStatus result(
+        RoomIdentity id, const Authority::RoomIngressReceipt& receipt
+    )
+    {
+        const auto& saved = authority->snapshot()
+                                ->directory->find(id)
+                                ->receipts.at(
+                                    std::to_string(receipt.sequence)
+                                );
+        if (!saved.applied)
+            throw std::runtime_error("prefix receipt not durable");
+        arena::protocol::Envelope reply;
+        if (!reply.ParseFromString(saved.response) ||
+            !reply.has_room_input_response())
+            throw std::runtime_error(
+                "prefix actual Input reply missing"
+            );
+        return reply.room_input_response().result();
+    }
+};
+
+TEST_F(
+    IngressPrefixTest,
+    RealRefusalFencesSuccessorsUntilMissingInputIsDurablyApplied
+)
+{
+    config.maxRoomPending = 64;
+    const auto ids = populatedRooms();
+    holdWal();
+    ReleaseWal release;
+    auto writing = blocker();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    std::vector<PendingIngress> prefix;
+    for (unsigned n = 1; n <= 64; ++n)
+        prefix.push_back(enqueue(input(ids[0], 7, n)));
+    const auto callbacks = std::make_shared<unsigned>(0);
+    capacity(input(ids[0], 7, 65), callbacks);
+    capacity(input(ids[1], 9, 1), callbacks);
+    authority->requestTick();
+    unblockSync();
+    ASSERT_TRUE(await(writing));
+    for (auto& pending : prefix)
+    {
+        const auto accepted = awaitIngress(pending);
+        ASSERT_TRUE(accepted);
+        ASSERT_TRUE(accepted->receipt);
+    }
+    for (const auto id : ids)
+    {
+        auto applied = typedApply(id);
+        ASSERT_TRUE(await(applied));
+    }
+    ASSERT_EQ(sequence(ids[0], 7), 64u);
+    ASSERT_EQ(authority->stats().roomPending, 0u);
+    // Actual capacity has returned, but larger Inputs cannot
+    // repair 65.
+    capacity(input(ids[0], 7, 66), callbacks);
+    auto missing = enqueue(input(ids[0], 7, 65));
+    auto unrelated = enqueue(input(ids[1], 9, 1));
+    authority->requestTick();
+    auto accepted = awaitIngress(missing);
+    const auto other = awaitIngress(unrelated);
+    ASSERT_TRUE(accepted);
+    ASSERT_TRUE(accepted->receipt);
+    ASSERT_TRUE(other);
+    ASSERT_TRUE(other->receipt);
+    EXPECT_EQ(sequence(ids[0], 7), 64u);
+    capacity(input(ids[0], 7, 66), callbacks);
+    holdWal();
+    auto applied = typedApply(ids[0]);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(sequence(ids[0], 7), 64u);
+    capacity(input(ids[0], 7, 66), callbacks);
+    unblockSync();
+    ASSERT_TRUE(await(applied));
+    EXPECT_EQ(sequence(ids[0], 7), 65u);
+    EXPECT_EQ(
+        result(ids[0], *accepted->receipt),
+        arena::protocol::ROOM_INPUT_APPLIED
+    );
+    auto appliedOther = typedApply(ids[1]);
+    ASSERT_TRUE(await(appliedOther));
+    EXPECT_EQ(sequence(ids[1], 9), 1u);
+    EXPECT_EQ(
+        result(ids[1], *other->receipt),
+        arena::protocol::ROOM_INPUT_APPLIED
+    );
+    auto successor = enqueue(input(ids[0], 7, 66));
+    authority->requestTick();
+    auto final = awaitIngress(successor);
+    ASSERT_TRUE(final);
+    ASSERT_TRUE(final->receipt);
+    auto finalApply = typedApply(ids[0]);
+    ASSERT_TRUE(await(finalApply));
+    EXPECT_EQ(sequence(ids[0], 7), 66u);
+    EXPECT_EQ(
+        result(ids[0], *final->receipt),
+        arena::protocol::ROOM_INPUT_APPLIED
+    );
+    EXPECT_EQ(*callbacks, 0u);
+}
+
+TEST_F(
+    IngressPrefixTest,
+    RefusalInboxScanIsOncePerMemberAndExactCommittedPublication
+)
+{
+    const auto ids = populatedRooms();
+    auto two = enqueue(input(ids[0], 7, 2));
+    auto one = enqueue(input(ids[0], 7, 1));
+    authority->requestTick();
+    ASSERT_TRUE(awaitIngress(two));
+    ASSERT_TRUE(awaitIngress(one));
+    const auto source = authority->snapshot();
+    ASSERT_EQ(sequence(ids[0], 7), 0u);
+    const auto now = Authority::Clock::time_point{} + 10s;
+    Policy policy;
+    auto value = input(ids[0], 7, 1);
+    auto loans = own(policy, source, value, now);
+    ASSERT_TRUE(policy.admit(source, value, true, now).activated);
+    EXPECT_EQ(policy.refusalInboxScans(), 0u)
+        << "Already-reserved sequence must use the cheap comparison";
+    for (const auto& loan : loans)
+        policy.release(loan);
+    auto a = policy.admit(source, value, false, now);
+    auto b = policy.admit(source, value, false, now);
+    ASSERT_TRUE(a.loan);
+    ASSERT_TRUE(b.loan);
+    for (std::uint64_t n = 1000; n < 2000; ++n)
+        EXPECT_TRUE(
+            policy.admit(source, input(ids[0], 7, n), false, now)
+                .rejected
+        );
+    EXPECT_EQ(policy.refusalInboxScans(), 1u);
+    const auto published = call(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    ASSERT_NE(published.committed, source);
+    for (std::uint64_t n = 1000; n < 2000; ++n)
+        EXPECT_TRUE(policy
+                        .admit(
+                            published.committed,
+                            input(ids[0], 7, n),
+                            false,
+                            now
+                        )
+                        .rejected);
+    EXPECT_EQ(policy.refusalInboxScans(), 2u);
+    // The cached maximum still recognizes the exact missing sequence.
+    EXPECT_TRUE(policy
+                    .admit(
+                        published.committed,
+                        input(ids[0], 7, 3),
+                        false,
+                        now
+                    )
+                    .rejected);
+    policy.release(*a.loan);
+    policy.release(*b.loan);
+    EXPECT_TRUE(policy
+                    .admit(
+                        published.committed,
+                        input(ids[0], 7, 4),
+                        false,
+                        now + 2s
+                    )
+                    .rejected);
+    // Continuing fenced traffic must preserve the original quiet
+    // policy.
+    auto missing = policy.admit(
+        published.committed,
+        input(ids[0], 7, 3),
+        false,
+        now + 2s
+    );
+    auto retry = policy.admit(
+        published.committed,
+        input(ids[0], 7, 3),
+        false,
+        now + 2s
+    );
+    ASSERT_TRUE(missing.loan);
+    ASSERT_TRUE(retry.loan);
+    EXPECT_TRUE(policy
+                    .admit(
+                        published.committed,
+                        input(ids[0], 7, 3),
+                        false,
+                        now + 2s
+                    )
+                    .rejected);
+    EXPECT_EQ(policy.refusalInboxScans(), 2u);
+    policy.release(*missing.loan);
+    policy.release(*retry.loan);
+}
+
+TEST_F(
+    IngressPrefixTest,
+    HealthyOutOfOrderAndCanonicalGapKeepTheirOriginalRuntimeResults
+)
+{
+    const auto ids = populatedRooms();
+    auto second = enqueue(input(ids[0], 7, 2));
+    auto first = enqueue(input(ids[0], 7, 1));
+    authority->requestTick();
+    const auto a = awaitIngress(first), b = awaitIngress(second);
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(a->receipt);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(b->receipt);
+    auto both = typedApply(ids[0]);
+    ASSERT_TRUE(await(both));
+    EXPECT_EQ(sequence(ids[0], 7), 2u);
+    EXPECT_EQ(
+        result(ids[0], *a->receipt),
+        arena::protocol::ROOM_INPUT_APPLIED
+    );
+    EXPECT_EQ(
+        result(ids[0], *b->receipt),
+        arena::protocol::ROOM_INPUT_APPLIED
+    );
+    auto ahead = enqueue(input(ids[0], 7, 4));
+    authority->requestTick();
+    const auto gap = awaitIngress(ahead);
+    ASSERT_TRUE(gap);
+    ASSERT_TRUE(gap->receipt);
+    auto rejected = typedApply(ids[0]);
+    ASSERT_TRUE(await(rejected));
+    EXPECT_EQ(sequence(ids[0], 7), 2u);
+    EXPECT_EQ(
+        result(ids[0], *gap->receipt),
+        arena::protocol::ROOM_INPUT_GAP
+    );
+    auto missing = enqueue(input(ids[0], 7, 3));
+    authority->requestTick();
+    const auto accepted = awaitIngress(missing);
+    ASSERT_TRUE(accepted);
+    ASSERT_TRUE(accepted->receipt);
+    auto applied = typedApply(ids[0]);
+    ASSERT_TRUE(await(applied));
+    EXPECT_EQ(sequence(ids[0], 7), 3u);
+    EXPECT_EQ(
+        result(ids[0], *accepted->receipt),
+        arena::protocol::ROOM_INPUT_APPLIED
+    );
 }
 
 TEST_F(
