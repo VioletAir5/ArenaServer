@@ -166,13 +166,36 @@ const RoomRouteRecord* resolveRoute(
 {
     if (!snapshot.directory)
         return nullptr;
+    const bool settlement = message &&
+                            message->has_settlement_request();
+    if (!settlement && caller.roomId)
+    {
+        const auto room = caller.roomId->value();
+        for (auto entry =
+                 snapshot.roomImages.lower_bound(RoomIdentity{room, 0}
+                 );
+             entry != snapshot.roomImages.end() &&
+             entry->first.room == room;
+             ++entry)
+        {
+            const auto* route = snapshot.directory->find(entry->first
+            );
+            if (route &&
+                route->lifecycle == RoomRouteLifecycle::Active)
+                return route;
+        }
+    }
+    if (!message ||
+        (!settlement && !message->has_room_status_request()))
+        return nullptr;
+
     const RoomRouteRecord* retained = nullptr;
     for (const auto& [id, image] : snapshot.roomImages)
     {
         const auto* route = snapshot.directory->find(id);
         if (!route || route->lifecycle != RoomRouteLifecycle::Active)
             continue;
-        if (message && message->has_settlement_request())
+        if (settlement)
         {
             if (image->managed &&
                 image->managed->allocation.matchId ==
@@ -180,10 +203,7 @@ const RoomRouteRecord* resolveRoute(
                 return route;
             continue;
         }
-        if (caller.roomId && caller.roomId->value() == id.room)
-            return route;
-        if (message && message->has_room_status_request() &&
-            image->managed)
+        if (image->managed)
             for (const auto& member :
                  image->managed->allocation.members)
                 if (member.playerId == caller.playerId &&

@@ -2587,7 +2587,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::optional<RoomIdentity>& after,
         const RoomDirectory& seeded,
         detail::CutoffBudget& budget,
-        std::span<const std::uint64_t> dueIngress,
+        std::span<const std::uint64_t> dueIngressRooms,
         bool readySuccessorsOnly
     )
     {
@@ -2595,6 +2595,32 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (!base || base->roomImages.empty() ||
             roomChanges.size() >= config.directoryLimits.maxCommands)
             return {};
+        // Older ingress was fenced against the published registry.
+        // A candidate with different membership must take its own
+        // turn.
+        if (!dueIngressRooms.empty() &&
+            &base->core.registry != &registry)
+            return {};
+
+        // Keep offsets into the existing prefix because appending
+        // cutoffs may reallocate roomChanges. Sort by identity and
+        // offset to preserve each room's original command order.
+        std::vector<std::pair<RoomIdentity, std::size_t>>
+            prefixByRoom;
+        prefixByRoom.reserve(prefix);
+        for (std::size_t i = 0; i != prefix; ++i)
+            std::visit(
+                [&](const auto& value)
+                {
+                    if constexpr (!std::is_same_v<
+                                      std::decay_t<decltype(value)>,
+                                      RoomArchivePublish>)
+                        prefixByRoom.emplace_back(value.room, i);
+                },
+                roomChanges[i]
+            );
+        std::sort(prefixByRoom.begin(), prefixByRoom.end());
+
         std::map<std::uint64_t, const OnlineSnapshot*> current;
         std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
             rosters;
@@ -2634,9 +2660,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             if (++position == views.end())
                 position = views.begin();
             if (std::binary_search(
-                    dueIngress.begin(),
-                    dueIngress.end(),
-                    id.incarnation
+                    dueIngressRooms.begin(),
+                    dueIngressRooms.end(),
+                    id.room
                 ))
                 continue;
             auto selected = schedules.find(id);
@@ -2667,17 +2693,20 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                 );
             if (manualPending)
                 continue;
-            const RoomApply* applied = nullptr;
-            bool changed = false, acceptedHere = false;
+            bool applied = false, changed = false;
+            bool acceptedHere = false;
             std::vector<const RoomOperation*> pending;
-            for (const auto& change :
-                 std::span(roomChanges).first(prefix))
+            for (auto entry = std::lower_bound(
+                     prefixByRoom.begin(),
+                     prefixByRoom.end(),
+                     std::pair{id, std::size_t{0}}
+                 );
+                 entry != prefixByRoom.end() && entry->first == id;
+                 ++entry)
                 std::visit(
                     [&](const auto& value)
                     {
                         using T = std::decay_t<decltype(value)>;
-                        if (value.room != id)
-                            return;
                         if constexpr (std::is_same_v<
                                           T,
                                           RoomArchivePublish>)
@@ -2687,7 +2716,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                                RoomApply>)
                         {
                             changed = changed || applied;
-                            applied = &value;
+                            applied = true;
                         }
                         else if constexpr (std::is_same_v<
                                                T,
@@ -2699,11 +2728,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         else
                             changed = true;
                     },
-                    change
+                    roomChanges[entry->second]
                 );
-            // Restricted sharing only reuses a predecessor Apply.
-            // Independent work remains in its original owner turn.
-            if (readySuccessorsOnly && !applied)
+            // An older intake turn or a folded reclaim can share only
+            // a successor of a predecessor Apply in this same batch.
+            if ((readySuccessorsOnly || !dueIngressRooms.empty()) &&
+                !applied)
                 continue;
             const auto* route = admittedRoute;
             if (applied && !changed)
@@ -3552,7 +3582,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<std::shared_ptr<Job>> jobs,
         bool tick,
         bool shareCutoffs,
-        std::span<const std::uint64_t> dueIngress,
+        std::span<const std::uint64_t> dueIngressRooms,
         Clock::time_point timingBuildAt = {}
     )
     {
@@ -3596,7 +3626,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     "invalid authority wall clock"
                 );
             const bool heartbeatOnly =
-                !tick && !shareCutoffs && dueIngress.empty() &&
+                !tick && !shareCutoffs && dueIngressRooms.empty() &&
                 jobs.size() == 1 && jobs.front()->heartbeat &&
                 source->m_domain &&
                 source->m_domain->core->heartbeatStable &&
@@ -4058,9 +4088,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     after,
                     preparedDirectory->planned(),
                     budget,
-                    dueIngress,
-                    (reclaimForReadySuccessor && queueLocalMaintenance
-                    ) || !dueIngress.empty()
+                    dueIngressRooms,
+                    reclaimForReadySuccessor && queueLocalMaintenance
                 );
                 timingCutoffs = changes.size() != priorChanges;
                 if (sharedReclaim && changes.size() == priorChanges)
@@ -4329,7 +4358,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<std::shared_ptr<Job>> jobs;
         bool tick = false;
         bool shareCutoffs = false;
-        std::vector<std::uint64_t> dueIngress;
+        std::vector<std::uint64_t> dueIngressRooms;
         {
             std::lock_guard lock(mutex);
             if (!counts.ready)
@@ -4420,9 +4449,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                    scheduledCutoffWork(*source, true);
                     if (shareCutoffs && eligibleJobs)
                     {
-                        // A typed ingress can only append to its
-                        // validated actor incarnation. Keep every
-                        // affected incarnation in the older turn.
+                        // An older ingress resolves from committed
+                        // membership. Its payload may name a stale
+                        // incarnation. Fence all lifetimes of its
+                        // actual room or defer the optional batching.
                         try
                         {
                             for (const auto& job : roomJobs)
@@ -4434,12 +4464,21 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                     !job->ingress->actorIncarnation)
                                 {
                                     shareCutoffs = false;
-                                    dueIngress.clear();
+                                    dueIngressRooms.clear();
                                     break;
                                 }
-                                dueIngress.push_back(
-                                    job->ingress->actorIncarnation
-                                );
+                                const auto
+                                    room = ingressQos.pendingRoom(
+                                        source,
+                                        job->ingress->player
+                                    );
+                                if (!room)
+                                {
+                                    shareCutoffs = false;
+                                    dueIngressRooms.clear();
+                                    break;
+                                }
+                                dueIngressRooms.push_back(*room);
                             }
                         }
                         catch (const std::bad_alloc&)
@@ -4448,7 +4487,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             // commit if optional cutoff work cannot
                             // be prepared.
                             shareCutoffs = false;
-                            dueIngress.clear();
+                            dueIngressRooms.clear();
                         }
                     }
                 }
@@ -4483,12 +4522,20 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 return;
             }
         }
-        std::sort(dueIngress.begin(), dueIngress.end());
-        dueIngress.erase(
-            std::unique(dueIngress.begin(), dueIngress.end()),
-            dueIngress.end()
+        std::sort(dueIngressRooms.begin(), dueIngressRooms.end());
+        dueIngressRooms.erase(
+            std::unique(
+                dueIngressRooms.begin(),
+                dueIngressRooms.end()
+            ),
+            dueIngressRooms.end()
         );
-        transact(std::move(jobs), tick, shareCutoffs, dueIngress);
+        transact(
+            std::move(jobs),
+            tick,
+            shareCutoffs,
+            dueIngressRooms
+        );
     }
     catch (...)
     {
@@ -5444,18 +5491,10 @@ try
         (ingress.kind != RoomIngress::Kind::Input &&
          ingress.kind != RoomIngress::Kind::Ready))
         return std::unexpected(Error::InvalidState);
-    // Do not retain spare capacity supplied by a direct API caller.
-    ingress.gatewayInstance = std::string(ingress.gatewayInstance);
-    auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    auto job = std::make_shared<State::Job>();
-    job->deadline = deadline;
-    job->cancelled = cancelled;
-    job->atTick = true;
-    job->ingress = std::move(ingress);
-    job->ingressComplete = std::move(completion);
-    job->externalCancellation = std::move(externalCancellation);
-    Cancellation cancel = [cancelled]
-    { cancelled->store(true, std::memory_order_release); };
+    // A failed admission must release captured callbacks after the
+    // admission mutex unlocks.
+    std::shared_ptr<State::Job> job;
+    Cancellation cancel;
     const auto state = m_state;
     {
         std::lock_guard lock(state->mutex);
@@ -5465,7 +5504,7 @@ try
                           state->config.maxRoomPending;
         const auto decision = state->ingressQos.admit(
             state->published.load(std::memory_order_acquire),
-            *job->ingress,
+            ingress,
             full,
             Clock::now()
         );
@@ -5480,23 +5519,43 @@ try
             ++state->counts.rejected;
             return std::unexpected(Error::Capacity);
         }
-        job->ingressQosLoan = decision.loan;
+        const auto rollback = [&]
+        {
+            if (decision.loan)
+                state->ingressQos.release(*decision.loan, true);
+        };
         if (state->lastRoomSequence == UINT64_MAX)
         {
-            if (job->ingressQosLoan)
-                state->ingressQos.release(*job->ingressQosLoan, true);
+            rollback();
             return std::unexpected(Error::Capacity);
         }
         if (resultAdmission && !resultAdmission->reserve())
         {
-            if (job->ingressQosLoan)
-                state->ingressQos.release(*job->ingressQosLoan, true);
+            rollback();
             ++state->counts.rejected;
             return std::unexpected(Error::Capacity);
         }
-        job->roomSequence = state->lastRoomSequence + 1;
         try
         {
+            // Copy only admitted identities to avoid retaining spare
+            // capacity supplied by direct callers.
+            ingress.gatewayInstance = std::string(
+                ingress.gatewayInstance
+            );
+            auto cancelled = std::make_shared<std::atomic<bool>>(false
+            );
+            cancel = [cancelled]
+            { cancelled->store(true, std::memory_order_release); };
+            job = std::make_shared<State::Job>();
+            job->deadline = deadline;
+            job->cancelled = std::move(cancelled);
+            job->atTick = true;
+            job->ingress = std::move(ingress);
+            job->ingressComplete = std::move(completion);
+            job->externalCancellation = std::move(externalCancellation
+            );
+            job->ingressQosLoan = decision.loan;
+            job->roomSequence = state->lastRoomSequence + 1;
             if (state->config.observeTimings &&
                 State::timingJob(*job))
             {
@@ -5507,8 +5566,7 @@ try
         }
         catch (...)
         {
-            if (job->ingressQosLoan)
-                state->ingressQos.release(*job->ingressQosLoan, true);
+            rollback();
             throw;
         }
         state->lastRoomSequence = job->roomSequence;
@@ -5523,8 +5581,7 @@ try
             state->roomJobs.pop_back();
             --state->counts.pending;
             --state->counts.roomPending;
-            if (job->ingressQosLoan)
-                state->ingressQos.release(*job->ingressQosLoan, true);
+            rollback();
             return std::unexpected(Error::Capacity);
         }
     }

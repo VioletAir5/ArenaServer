@@ -221,6 +221,29 @@ public:
             m_members.erase(found);
     }
 
+    /** @brief Finds the public room of a pending Ready request.
+     * The scheduler fences every lifetime of this room. The
+     * committed registry lookup grants no authorization.
+     * @param[in] source Exact committed snapshot.
+     * @param[in] player Player named by the pending request.
+     */
+    std::optional<std::uint64_t> pendingRoom(
+        const std::shared_ptr<const Snapshot>& source,
+        std::uint64_t player
+    ) noexcept
+    {
+        const auto* index = current(source);
+        if (!index)
+            return std::nullopt;
+        const auto found = index->firstPlayer(player);
+        if (found == index->players.end() || found->first != player)
+            return std::nullopt;
+        const auto& roomId = source->core.registry
+                                 .entries[found->second]
+                                 .snapshot.roomId;
+        return roomId ? std::optional(roomId->value()) : std::nullopt;
+    }
+
     /** @brief Counts current or physically retained member buckets.
      */
     std::size_t retainedMembers() const noexcept
@@ -263,6 +286,8 @@ private:
     };
     struct Index
     {
+        using PlayerRow = std::pair<std::uint64_t, std::size_t>;
+
         struct Transport
         {
             /// Borrowed string belongs to the retained exact
@@ -281,71 +306,64 @@ private:
         /// result.
         std::vector<Transport> transports;
         /// Player and original registry ordinal.
-        std::vector<std::pair<std::uint64_t, std::size_t>> players;
-        /// Active room identities in canonical room/incarnation
-        /// order.
-        std::vector<RoomIdentity> rooms;
-        /// Current logical members used only for bounded reclamation.
-        std::vector<Member> members;
+        std::vector<PlayerRow> players;
 
-        /** @brief Builds one immutable identity-only publication
-         * index.
+        /** @brief Builds or reuses identity rows from immutable
+         * publication backing.
          * @param[in] snapshot Exact committed values retained by
          * rows.
+         * @param[in,out] previous Prior index being replaced. Rows
+         * move only when the new snapshot retains their backing.
          */
-        explicit Index(std::shared_ptr<const Snapshot> snapshot)
+        Index(
+            std::shared_ptr<const Snapshot> snapshot, Index* previous
+        )
             : source(std::move(snapshot))
         {
-            const auto& registry = source->core.registry.entries;
-            players.reserve(registry.size());
-            for (std::size_t i = 0; i < registry.size(); ++i)
-                players.emplace_back(
-                    registry[i].snapshot.playerId.value(),
-                    i
-                );
-            std::sort(players.begin(), players.end());
-            rooms.reserve(source->roomImages.size());
-            if (source->directory)
-                for (const auto& [id, image] : source->roomImages)
-                {
-                    (void)image;
-                    const auto* route = source->directory->find(id);
-                    if (route && route->lifecycle !=
-                                     RoomRouteLifecycle::Retired)
-                        rooms.push_back(id);
-                }
-            members.reserve(registry.size());
-            for (const auto& entry : registry)
-                if (entry.snapshot.roomId)
-                    if (const auto id = room(
-                            entry.snapshot.roomId->value()
-                        ))
-                        members.emplace_back(
-                            *id,
-                            entry.snapshot.playerId.value(),
-                            entry.snapshot.sessionId.value(),
-                            entry.snapshot.roomEpoch
-                        );
-            std::sort(members.begin(), members.end());
-            transports.reserve(source->meta.transports_size());
-            for (int i = 0; i < source->meta.transports_size(); ++i)
+            const bool sameCore = previous &&
+                                  &previous->source->core ==
+                                      &source->core;
+            const bool sameMetadata = previous &&
+                                      &previous->source->meta ==
+                                          &source->meta;
+            if (!sameCore)
             {
-                const auto& value = source->meta.transports(i);
-                transports.push_back(
-                    {{value.gateway_instance(),
-                      value.connection_id()},
-                     static_cast<std::size_t>(i)}
+                const auto& registry = source->core.registry.entries;
+                players.reserve(registry.size());
+                for (std::size_t i = 0; i < registry.size(); ++i)
+                    players.emplace_back(
+                        registry[i].snapshot.playerId.value(),
+                        i
+                    );
+                std::sort(players.begin(), players.end());
+            }
+            if (!sameMetadata)
+            {
+                transports.reserve(source->meta.transports_size());
+                for (int i = 0; i < source->meta.transports_size();
+                     ++i)
+                {
+                    const auto& value = source->meta.transports(i);
+                    transports.push_back(
+                        {{value.gateway_instance(),
+                          value.connection_id()},
+                         static_cast<std::size_t>(i)}
+                    );
+                }
+                std::sort(
+                    transports.begin(),
+                    transports.end(),
+                    [](const auto& left, const auto& right)
+                    {
+                        return std::tie(left.key, left.ordinal) <
+                               std::tie(right.key, right.ordinal);
+                    }
                 );
             }
-            std::sort(
-                transports.begin(),
-                transports.end(),
-                [](const auto& left, const auto& right)
-                {
-                    return std::tie(left.key, left.ordinal) <
-                           std::tie(right.key, right.ordinal);
-                }
-            );
+            if (sameCore)
+                players = std::move(previous->players);
+            if (sameMetadata)
+                transports = std::move(previous->transports);
         }
 
         /** @brief Finds the first non-Retired lifetime for a public
@@ -355,16 +373,36 @@ private:
         std::optional<RoomIdentity> room(std::uint64_t value
         ) const noexcept
         {
-            const auto found = std::lower_bound(
-                rooms.begin(),
-                rooms.end(),
+            if (!source->directory)
+                return std::nullopt;
+            const auto& images = source->roomImages;
+            for (auto it = images.lower_bound(RoomIdentity{value, 0});
+                 it != images.end() && it->first.room == value;
+                 ++it)
+            {
+                const auto* route = source->directory->find(it->first
+                );
+                if (route &&
+                    route->lifecycle != RoomRouteLifecycle::Retired)
+                    return it->first;
+            }
+            return std::nullopt;
+        }
+
+        /** @brief Starts at the first original registry row for the
+         * given player, or at the next key if absent.
+         * @param[in] value Player identifier.
+         */
+        std::vector<PlayerRow>::const_iterator
+        firstPlayer(std::uint64_t value) const noexcept
+        {
+            return std::lower_bound(
+                players.begin(),
+                players.end(),
                 value,
-                [](const auto& id, auto wanted)
-                { return id.room < wanted; }
+                [](const auto& row, auto wanted)
+                { return row.first < wanted; }
             );
-            return found != rooms.end() && found->room == value
-                       ? std::optional(*found)
-                       : std::nullopt;
         }
 
         /** @brief Resolves only the exact committed identity tuple.
@@ -391,13 +429,7 @@ private:
             if (transport.player_id() != ingress.player ||
                 transport.epoch() != ingress.sessionEpoch)
                 return std::nullopt;
-            const auto player = std::lower_bound(
-                players.begin(),
-                players.end(),
-                ingress.player,
-                [](const auto& row, auto wanted)
-                { return row.first < wanted; }
-            );
+            const auto player = firstPlayer(ingress.player);
             if (player == players.end() ||
                 player->first != ingress.player)
                 return std::nullopt;
@@ -486,11 +518,23 @@ private:
          */
         bool contains(const Member& member) const noexcept
         {
-            return std::binary_search(
-                members.begin(),
-                members.end(),
-                member
-            );
+            const auto& [identity, player, session, epoch] = member;
+            const auto currentRoom = room(identity.room);
+            if (!currentRoom || *currentRoom != identity)
+                return false;
+            const auto& entries = source->core.registry.entries;
+            for (auto it = firstPlayer(player);
+                 it != players.end() && it->first == player;
+                 ++it)
+            {
+                const auto& entry = entries[it->second].snapshot;
+                if (entry.roomId &&
+                    entry.roomId->value() == identity.room &&
+                    entry.sessionId.value() == session &&
+                    entry.roomEpoch == epoch)
+                    return true;
+            }
+            return false;
         }
     };
 
@@ -608,7 +652,10 @@ private:
             return nullptr;
         try
         {
-            auto next = std::make_unique<Index>(source);
+            auto next = std::make_unique<Index>(
+                source,
+                m_index.get()
+            );
             for (auto it = m_members.begin(); it != m_members.end();)
                 if (!it->second.pending && !next->contains(it->first))
                     it = m_members.erase(it);

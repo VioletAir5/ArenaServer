@@ -17,8 +17,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -383,6 +385,40 @@ struct ServiceLifetime
         }
     }
 };
+/** @brief Runs private RoomInput transport on its own I/O worker.
+ * InboundLifetime drains the listener while this executor remains
+ * live and Lobby still pumps durable business completions.
+ */
+class RoomInputExecutor final
+{
+public:
+    RoomInputExecutor()
+        : m_work(boost::asio::make_work_guard(m_io))
+        , m_worker([this] { m_io.run(); })
+    {
+    }
+
+    ~RoomInputExecutor()
+    {
+        m_work.reset();
+        m_worker.join();
+    }
+
+    boost::asio::io_context::executor_type executor() noexcept
+    {
+        return m_io.get_executor();
+    }
+
+private:
+    /// Outlives the private listener and all its asynchronous work.
+    boost::asio::io_context m_io{1};
+    /// Prevents an early exit before the listener posts startup.
+    boost::asio::executor_work_guard<
+        boost::asio::io_context::executor_type>
+        m_work;
+    /// Owns only private network callbacks.
+    std::thread m_worker;
+};
 /** @brief Drains both inbound listeners before the earlier Service
  * guard. Stack declaration order keeps every referenced owner alive
  * on exception.
@@ -421,7 +457,8 @@ struct InboundLifetime
         {
             if (io.stopped())
                 io.restart();
-            io.run_for(5ms);
+            if (io.run_for(5ms) == 0 && inputMux)
+                std::this_thread::sleep_for(5ms);
         }
         service.stop();
         while (!service.stats().stopped)
@@ -1061,6 +1098,8 @@ try
     );
     std::unique_ptr<service::lobby::app::NormalAckOperationsServer>
         normalOperations;
+    // The executor outlives both the listener and its drain guard.
+    std::optional<RoomInputExecutor> inputExecutor;
     std::unique_ptr<service::lobby::app::RoomInputMultiplexListener>
         inputMux;
     boost::asio::signal_set signals(io, SIGINT, SIGTERM, SIGHUP);
@@ -1103,9 +1142,10 @@ try
             throw std::invalid_argument(
                 "private RoomInput listener overlaps"
             );
+        inputExecutor.emplace();
         inputMux = std::make_unique<
             service::lobby::app::RoomInputMultiplexListener>(
-            io.get_executor(),
+            inputExecutor->executor(),
             static_cast<std::uint16_t>(*inputMuxPort),
             inputMuxWindow,
             std::move(*inputMuxRpcConfig),

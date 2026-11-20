@@ -3116,10 +3116,36 @@ protected:
         pending.cancel = std::move(*accepted);
         return pending;
     }
-    void checkReadySuccessorWithOlderIngress(bool sameRoom)
+    enum class OlderIngress
     {
+        Disjoint,
+        SameRoom,
+        StaleClaimingDisjoint
+    };
+
+    void checkSuccessorWithOlderIngress(
+        OlderIngress older,
+        bool pendingReady
+    )
+    {
+        const bool sameRoom = older != OlderIngress::Disjoint;
         open();
         const auto id = match();
+        if (!pendingReady)
+        {
+            ready(id);
+            const auto image = authority->snapshot()->roomImages.at(
+                id
+            );
+            ASSERT_TRUE(image->managed);
+            ASSERT_EQ(
+                image->managed->phase,
+                service::room::RuntimePhase::Playing
+            );
+        }
+        const auto previousTick = authority->snapshot()
+                                      ->directory->find(id)
+                                      ->admittedTick;
         const auto other = manual(55);
         login(9, other.room);
         call(
@@ -3144,7 +3170,7 @@ protected:
             {
                 const auto snapshot = authority->snapshot();
                 return snapshot->directory->find(id)->admittedTick ==
-                           1 &&
+                           previousTick + 1 &&
                        snapshot->directory->find(other)
                                ->admittedTick == 1 &&
                        !authority->stats().writeInFlight;
@@ -3152,37 +3178,41 @@ protected:
         ));
 
         const auto firstApply = prepareAcceptedCutoff(id);
-        auto ready = workerCommand(
-            id,
-            service::room::RuntimeCommandKind::Ready,
-            7
-        );
-        ready.ready = true;
-        const auto encoded = service::room::wire::encodeCommand(ready
-        );
-        ASSERT_TRUE(encoded);
-        const auto epoch = authority->snapshot()
-                               ->directory->find(id)
-                               ->ownerEpoch;
-        auto before = blockedRound(
-            {RoomAccept{
+        const auto appliedTick = firstApply.image.logicalTick;
+        std::vector<RoomDirectoryCommand> barrier;
+        if (pendingReady)
+        {
+            auto readyCommand = workerCommand(
+                id,
+                service::room::RuntimeCommandKind::Ready,
+                7
+            );
+            readyCommand.ready = true;
+            const auto encoded =
+                service::room::wire::encodeCommand(readyCommand);
+            ASSERT_TRUE(encoded);
+            const auto epoch = authority->snapshot()
+                                   ->directory->find(id)
+                                   ->ownerEpoch;
+            barrier.push_back(RoomAccept{
                 id,
                 epoch,
-                {"late-ready/7",
-                 RoomIngressKind::Ready,
-                 0,
-                 *encoded}}},
-            {}
-        );
+                {"late-ready/7", RoomIngressKind::Ready, 0, *encoded}});
+        }
+        else
+            barrier.push_back(RoomPruneReceipts{id});
+        auto before = blockedRound(std::move(barrier), {});
 
         const auto due = authority->stats().autoDue;
         const auto source = authority->snapshot();
         const auto player = sameRoom ? 8u : 9u;
         Authority::RoomIngress ingress;
-        ingress.kind = sameRoom ? Authority::RoomIngress::Kind::Ready
-                                : Authority::RoomIngress::Kind::Input;
-        ingress.actorIncarnation = sameRoom ? id.incarnation
-                                            : other.incarnation;
+        ingress.kind = sameRoom && pendingReady
+                           ? Authority::RoomIngress::Kind::Ready
+                           : Authority::RoomIngress::Kind::Input;
+        ingress.actorIncarnation = older == OlderIngress::SameRoom
+                                       ? id.incarnation
+                                       : other.incarnation;
         ingress.player = player;
         ingress.transportLease = 30s;
         ingress.ready = true;
@@ -3217,20 +3247,40 @@ protected:
         ASSERT_FALSE(accepted->has_value());
         unblockSync();
 
-        const auto barrier = await(before);
-        ASSERT_TRUE(barrier);
+        const auto beforeCommit = await(before);
+        ASSERT_TRUE(beforeCommit);
         const auto committed = await(apply);
         ASSERT_TRUE(committed);
         const auto* route = committed->committed->directory->find(id);
         ASSERT_TRUE(route);
         EXPECT_EQ(route->image, firstApply.image);
-        ASSERT_FALSE(route->inbox.empty());
         EXPECT_EQ(
-            route->inbox.front().operation.kind,
-            RoomIngressKind::Ready
+            route->admittedTick,
+            sameRoom ? appliedTick : appliedTick + 1
         );
-        EXPECT_EQ(route->admittedTick, sameRoom ? 1u : 2u);
-        EXPECT_EQ(route->inbox.size(), sameRoom ? 1u : 2u);
+        const auto expectedInboxSize =
+            static_cast<std::size_t>(pendingReady) +
+            static_cast<std::size_t>(!sameRoom);
+        ASSERT_EQ(
+            route->inbox.size(),
+            expectedInboxSize
+        );
+        if (pendingReady)
+            EXPECT_EQ(
+                route->inbox.front().operation.kind,
+                RoomIngressKind::Ready
+            );
+        if (!sameRoom)
+        {
+            EXPECT_EQ(
+                route->inbox.back().operation.kind,
+                RoomIngressKind::Tick
+            );
+            EXPECT_EQ(
+                route->inbox.back().operation.tick,
+                appliedTick + 1
+            );
+        }
 
         ASSERT_TRUE(until([&] { return accepted->has_value(); }));
         ASSERT_TRUE(**accepted);
@@ -3255,7 +3305,7 @@ protected:
                 }
             );
             ASSERT_NE(tick, next->inbox.end());
-            EXPECT_EQ(tick->operation.tick, 2u);
+            EXPECT_EQ(tick->operation.tick, appliedTick + 1);
             EXPECT_LT(received.sequence, tick->sequence);
         }
     }
@@ -3266,13 +3316,32 @@ TEST_F(
     OlderDisjointIngressAllowsReadySuccessorToShareWal
 )
 {
-    checkReadySuccessorWithOlderIngress(false);
+    checkSuccessorWithOlderIngress(OlderIngress::Disjoint, true);
 }
 TEST_F(
     SameRoomTickBatchTest, OlderSameRoomIngressKeepsItsCanonicalOrder
 )
 {
-    checkReadySuccessorWithOlderIngress(true);
+    checkSuccessorWithOlderIngress(OlderIngress::SameRoom, true);
+}
+
+TEST_F(
+    SameRoomTickBatchTest,
+    OlderDisjointIngressAllowsPlayingSuccessorToShareWal
+)
+{
+    checkSuccessorWithOlderIngress(OlderIngress::Disjoint, false);
+}
+
+TEST_F(
+    SameRoomTickBatchTest,
+    StaleClaimCannotMovePlayingSuccessorAheadOfActualRoomIngress
+)
+{
+    checkSuccessorWithOlderIngress(
+        OlderIngress::StaleClaimingDisjoint,
+        false
+    );
 }
 
 TEST_F(
