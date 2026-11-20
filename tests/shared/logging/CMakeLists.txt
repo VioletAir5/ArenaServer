@@ -16,3 +16,15 @@ add_test(NAME StructuredLogSchema COMMAND "${Python3_EXECUTABLE}"
     --report "${CMAKE_CURRENT_BINARY_DIR}/structured-log-report.json")
 set_tests_properties(StructuredLogSchema PROPERTIES TIMEOUT 20
     FIXTURES_REQUIRED structured_log_xml LABELS "unit;logging;contract")
+
+add_executable(arena_logging_sink_tests UnixDatagramSinkTest.cpp)
+target_link_libraries(arena_logging_sink_tests PRIVATE
+    arena_shared GTest::gtest_main)
+target_compile_options(arena_logging_sink_tests PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_logging_sink_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+add_test(NAME StructuredLogUnixDatagram COMMAND arena_logging_sink_tests)
+set_tests_properties(StructuredLogUnixDatagram PROPERTIES
+    TIMEOUT 20 LABELS "unit;logging;transport")
