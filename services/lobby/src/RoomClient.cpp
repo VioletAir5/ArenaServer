@@ -103,7 +103,7 @@ RoomClient::RoomClient(
           std::move(executor),
           m_config.nodes.front().endpoint,
           m_config.maxInflight,
-          nullptr,
+          m_config.diagnostics,
           m_config.cache
       )
 {

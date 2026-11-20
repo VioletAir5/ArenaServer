@@ -19,6 +19,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <openssl/crypto.h>
 
+#include "logging/ProcessStructuredLog.h"
 #include "room/RoomWorker.h"
 #include "runtime/RuntimeControl.h"
 
@@ -90,6 +91,9 @@ try
         }
     }();
     boost::asio::io_context io;
+    arena::logging::ProcessStructuredLog structuredLog(
+        arena::logging::Service::Room
+    );
     const auto port = setting("ARENA_ROOM_PORT", 7103, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
     if (port && port == healthPort)
@@ -140,6 +144,7 @@ try
         std::move(controlConfig)
     );
     RoomWorker::Config config;
+    config.diagnostics = structuredLog.logger();
     config.allowRpcConnectionReuse = allowRpcConnectionReuse;
     config.nodeId = nodeId;
     config.token = std::move(token);
@@ -259,6 +264,7 @@ try
     io.run();
     control->stop();
     const auto ended = worker->stats();
+    structuredLog.reportClose(std::cerr, "room");
     std::cout << "{\"service\":\"room\",\"state\":\"stopped\","
                  "\"worker_id\":\""
               << ended.workerId

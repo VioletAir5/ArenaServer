@@ -8,8 +8,11 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -18,6 +21,7 @@
 #include <boost/asio/post.hpp>
 #include <gtest/gtest.h>
 
+#include "logging/StructuredLog.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
 #include "rpc/Server.h"
@@ -43,7 +47,12 @@ struct Stack
     std::unique_ptr<Client> client;
     std::shared_ptr<arena::runtime::ConfigStore> config;
     std::thread runner;
-    Stack()
+    Stack(
+        std::shared_ptr<arena::logging::StructuredLog>
+            clientDiagnostics = {},
+        std::shared_ptr<arena::logging::StructuredLog>
+            workerDiagnostics = {}
+    )
     {
         std::array<char, 80> name{};
         const std::string pattern = "/tmp/arena-room-client-XXXXXX";
@@ -56,6 +65,7 @@ struct Stack
         c.nodeId = "room-a";
         c.token = std::string(32, 'r');
         c.directory = directory / "a";
+        c.diagnostics = std::move(workerDiagnostics);
         a = std::make_unique<service::room::RoomWorker>(
             io.get_executor(),
             c
@@ -83,6 +93,7 @@ struct Stack
              {boost::asio::ip::address_v4::loopback(), b->port()}}};
         cc.token = std::string(32, 'r');
         cc.runtime = config;
+        cc.diagnostics = std::move(clientDiagnostics);
         client = std::make_unique<Client>(io.get_executor(), cc);
         runner = std::thread([this] { io.run(); });
         if (!until([&]
@@ -268,6 +279,151 @@ struct Stack
         );
     }
 };
+TEST(
+    RoomClientTest,
+    KnownContextCorrelatesRealWorkerCreateActivateAndExecute
+)
+{
+    namespace logging = arena::logging;
+    std::string lobbyRecords, roomRecords;
+    const auto logger =
+        [](logging::Service service, std::string& records)
+    {
+        return std::make_shared<logging::StructuredLog>(
+            logging::StructuredLog::Config{service, 64, 1},
+            [&records](std::string_view record)
+            {
+                records.append(record);
+                return logging::WriteResult{
+                    record.size(),
+                    logging::WriteState::Progress};
+            }
+        );
+    };
+    auto lobby = logger(logging::Service::Lobby, lobbyRecords);
+    auto room = logger(logging::Service::Room, roomRecords);
+    const auto trace = logging::makeTraceId(1, 2, 4242);
+    ASSERT_TRUE(trace);
+    {
+        Stack s(lobby, room);
+        // A caller-supplied canonical context, not a Gateway parent.
+        const auto context = [&]
+        {
+            return arena::internal_rpc::Context{
+                std::chrono::steady_clock::now() + 1s,
+                std::string(trace->view()),
+                {"lobby"}};
+        };
+        const auto worker = s.a->stats().workerId;
+        const auto created = s.call<proto::CreateReply>(
+            [&](auto cb) {
+                return s.client
+                    ->create(s.createRequest(worker), context(), cb);
+            }
+        );
+        ASSERT_TRUE(created);
+        proto::ActivateRequest activate;
+        activate.set_version(1);
+        activate.set_worker_id(worker);
+        activate.set_owner_epoch(1);
+        activate.set_directory_revision(1);
+        *activate.mutable_image() = created->image();
+        ASSERT_TRUE(s.call<proto::CacheReceipt>(
+            [&](auto cb)
+            { return s.client->activate(activate, context(), cb); }
+        ));
+        const auto executed = s.call<proto::ExecuteReply>(
+            [&](auto cb)
+            {
+                return s.client->execute(
+                    s.execution(worker, 1, created->image(), false),
+                    context(),
+                    cb
+                );
+            }
+        );
+        ASSERT_TRUE(executed);
+        EXPECT_EQ(executed->image().physical_tick(), 1);
+    }
+    // Physical endpoint teardown precedes the final diagnostic drain.
+    for (const auto& log : {lobby, room})
+    {
+        log->close();
+        EXPECT_EQ(log->drain(4096).records, 3U);
+        const auto stats = log->stats();
+        EXPECT_EQ(stats.seen, 3U);
+        EXPECT_EQ(stats.emitted, 3U);
+        EXPECT_EQ(stats.pending, 0U);
+        EXPECT_EQ(stats.dropped, 0U);
+        EXPECT_EQ(stats.sinkFailures, 0U);
+    }
+    const auto check =
+        [&](std::string_view records, std::string_view service)
+    {
+        std::size_t begin = 0;
+        for (unsigned hop = 1; hop <= 3; ++hop)
+        {
+            const auto end = records.find('\n', begin);
+            ASSERT_NE(end, std::string_view::npos);
+            const auto line = records.substr(begin, end - begin);
+            EXPECT_NE(
+                line.find(
+                    "\"service\":\"" + std::string(service) + "\""
+                ),
+                std::string_view::npos
+            );
+            EXPECT_NE(
+                line.find(
+                    "\"trace_id\":\"" + std::string(trace->view()) +
+                    "\""
+                ),
+                std::string_view::npos
+            );
+            EXPECT_NE(
+                line.find("\"request_id\":4242,"),
+                std::string_view::npos
+            );
+            EXPECT_NE(
+                line.find(
+                    "\"rpc_request_id\":" + std::to_string(hop) + ","
+                ),
+                std::string_view::npos
+            );
+            EXPECT_NE(
+                line.find("\"error_code\":0,"),
+                std::string_view::npos
+            );
+            EXPECT_NE(
+                line.find("\"player_hash\":null,"),
+                std::string_view::npos
+            );
+            begin = end + 1;
+        }
+        EXPECT_EQ(begin, records.size());
+    };
+    check(lobbyRecords, "lobby");
+    check(roomRecords, "room");
+    const auto hex = [](std::string_view records)
+    {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(records.size() * 2);
+        for (const unsigned char byte : records)
+        {
+            encoded.push_back(digits[byte >> 4]);
+            encoded.push_back(digits[byte & 15]);
+        }
+        return encoded;
+    };
+    ::testing::Test::RecordProperty(
+        "known_context_lobby_ndjson_hex",
+        hex(lobbyRecords)
+    );
+    ::testing::Test::RecordProperty(
+        "known_context_room_ndjson_hex",
+        hex(roomRecords)
+    );
+}
 TEST(RoomClientTest, ResolvesExactNodeAndNeverFallsBackToReadySibling)
 {
     Stack s;

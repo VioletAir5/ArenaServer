@@ -30,9 +30,18 @@ public:
         const auto* path = std::getenv("ARENA_STRUCTURED_LOG_SOCKET");
         if (!path)
             return;
+        m_transport = std::make_shared<const StructuredLog::Write>(
+            unixDatagramWriter(path)
+        );
         m_log = std::make_shared<StructuredLog>(
             StructuredLog::Config{service},
-            unixDatagramWriter(path)
+            [transport = std::weak_ptr(m_transport
+             )](std::string_view record) noexcept -> WriteResult
+            {
+                if (const auto write = transport.lock())
+                    return (*write)(record);
+                return {0, WriteState::Failed};
+            }
         );
         m_drain = std::jthread(
             [log = m_log](std::stop_token stop)
@@ -71,6 +80,7 @@ public:
         m_log->close();
         m_log->drain(4096);
         const auto result = m_log->stats();
+        m_transport.reset();
         m_log.reset();
         return result;
     }
@@ -92,6 +102,8 @@ public:
     }
 
 private:
+    /// Owns the descriptor independently of borrowed logger handles.
+    std::shared_ptr<const StructuredLog::Write> m_transport;
     /// Shared by configured callers and the single drain thread.
     std::shared_ptr<StructuredLog> m_log;
     /// Stopped and joined before the final close-time drain.

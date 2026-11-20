@@ -27,6 +27,7 @@
 #include "RoomJobIndex.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/Protocol.h"
+#include "logging/StructuredLog.h"
 #include "room/RoomWire.h"
 
 namespace service::lobby
@@ -1034,10 +1035,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     arena::internal_rpc::Context context() const
     {
-        return {
-            Mono::now() + config.client.timeout,
-            "lobby-room-coordinator",
-            {"lobby"}};
+        const auto deadline = Mono::now() + config.client.timeout;
+        // A coordinator RPC starts from a published room work item.
+        // Give that work a local root so both physical ends agree.
+        if (config.client.diagnostics)
+        {
+            const auto trace = arena::logging::processTraceSource()
+                                   .next();
+            if (trace)
+                return {
+                    deadline,
+                    std::string(trace->view()),
+                    {"lobby"}};
+        }
+        return {deadline, "lobby-room-coordinator", {"lobby"}};
     }
     bool refreshRpc(Stats& target) const
     {
