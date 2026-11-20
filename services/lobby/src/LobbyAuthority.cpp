@@ -1153,6 +1153,106 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::uint64_t blockedRevision{0};
         std::optional<ScheduledAdmission> pending;
     };
+    /** @brief Orders immutable registry entries without retaining
+     * their backing. All access stays on the Authority owner.
+     */
+    struct CutoffRegistryIndex
+    {
+        std::weak_ptr<const Snapshot::CoreBacking> backing;
+        std::vector<std::size_t> byPlayer, byRoom;
+
+        bool bind(
+            const std::shared_ptr<const Snapshot::CoreBacking>& source
+        )
+        {
+            if (!backing.owner_before(source) &&
+                !source.owner_before(backing))
+                return true;
+
+            backing.reset();
+            const auto& entries = source->core.registry.entries;
+            byPlayer.clear();
+            byRoom.clear();
+            byPlayer.reserve(entries.size());
+            byRoom.reserve(entries.size());
+            for (std::size_t i = 0; i < entries.size(); ++i)
+            {
+                byPlayer.push_back(i);
+                if (entries[i].snapshot.roomId)
+                    byRoom.push_back(i);
+            }
+            const auto playerKey = [&](std::size_t i) {
+                return std::pair{
+                    entries[i].snapshot.playerId.value(),
+                    i};
+            };
+            const auto roomKey = [&](std::size_t i) {
+                return std::pair{
+                    entries[i].snapshot.roomId->value(),
+                    i};
+            };
+            std::sort(
+                byPlayer.begin(),
+                byPlayer.end(),
+                [&](auto a, auto b)
+                { return playerKey(a) < playerKey(b); }
+            );
+            // Keep the source order inside each roster, including
+            // restored registries whose entries are not sorted.
+            std::sort(
+                byRoom.begin(),
+                byRoom.end(),
+                [&](auto a, auto b)
+                { return roomKey(a) < roomKey(b); }
+            );
+            backing = source;
+            return false;
+        }
+
+        const OnlineSnapshot* player(
+            const RegistryCheckpoint& registry, std::uint64_t id
+        ) const
+        {
+            const auto& entries = registry.entries;
+            const auto it = std::lower_bound(
+                byPlayer.begin(),
+                byPlayer.end(),
+                id,
+                [&](std::size_t i, std::uint64_t value) {
+                    return entries[i].snapshot.playerId.value() <
+                           value;
+                }
+            );
+            if (it == byPlayer.end() ||
+                entries[*it].snapshot.playerId.value() != id)
+                return nullptr;
+            return &entries[*it].snapshot;
+        }
+
+        std::span<const std::size_t> roster(
+            const RegistryCheckpoint& registry, std::uint64_t id
+        ) const
+        {
+            const auto& entries = registry.entries;
+            const auto key = [&](std::size_t i)
+            { return entries[i].snapshot.roomId->value(); };
+            const auto first = std::lower_bound(
+                byRoom.begin(),
+                byRoom.end(),
+                id,
+                [&](std::size_t i, std::uint64_t value)
+                { return key(i) < value; }
+            );
+            const auto last = std::upper_bound(
+                first,
+                byRoom.end(),
+                id,
+                [&](std::uint64_t value, std::size_t i)
+                { return value < key(i); }
+            );
+            return {first, last};
+        }
+    };
     /** @brief Borrows one already validated candidate and its
      * generated Tick suffix until this transaction finishes. */
     struct GeneratedTickSuffixProof
@@ -2486,8 +2586,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     }
     GeneratedTickSuffixProof appendRoomCutoffs(
         const std::shared_ptr<const Snapshot>& base,
-        const RegistryCheckpoint& registry,
-        const arena::lobby_meta::Metadata& meta,
+        const Snapshot& prepared,
         Clock::time_point now,
         std::int64_t wall,
         std::vector<RoomDirectoryCommand>& roomChanges,
@@ -2504,20 +2603,32 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (!base || base->roomImages.empty() ||
             roomChanges.size() >= config.directoryLimits.maxCommands)
             return {};
-        std::map<std::uint64_t, const OnlineSnapshot*> current;
-        std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
-            rosters;
-        for (const auto& entry : registry.entries)
-        {
-            current.emplace(
-                entry.snapshot.playerId.value(),
-                &entry.snapshot
+        const auto& registry = prepared.core.registry;
+        const auto& meta = prepared.meta;
+        const bool reusedRegistry = cutoffRegistry.bind(
+            prepared.m_domain->core
+        );
+        using PrefixEntry = std::pair<RoomIdentity, std::size_t>;
+        std::vector<PrefixEntry> byRoom;
+        byRoom.reserve(prefix);
+        // Integer offsets stay valid when the generated suffix grows
+        // roomChanges. Sorting by offset preserves per-room FIFO
+        // order.
+        for (std::size_t i = 0; i < prefix; ++i)
+            std::visit(
+                [&](const auto& change)
+                {
+                    if constexpr (!std::is_same_v<
+                                      std::decay_t<decltype(change)>,
+                                      RoomArchivePublish>)
+                        byRoom.emplace_back(change.room, i);
+                },
+                roomChanges[i]
             );
-            if (entry.snapshot.roomId)
-                rosters[entry.snapshot.roomId->value()].push_back(
-                    &entry.snapshot
-                );
-        }
+        std::sort(byRoom.begin(), byRoom.end());
+        std::vector<const RoomOperation*> pending;
+        std::vector<std::uint64_t> callers;
+        std::uint64_t lookups = 0, examined = 0;
         const auto authorization = [](const OnlineSnapshot& value)
         {
             return service::room::RuntimeAuthorization{
@@ -2578,22 +2689,22 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 continue;
             const RoomApply* applied = nullptr;
             bool changed = false, acceptedHere = false;
-            std::vector<const RoomOperation*> pending;
-            for (const auto& change :
-                 std::span(roomChanges).first(prefix))
+            pending.clear();
+            ++lookups;
+            auto change = std::lower_bound(
+                byRoom.begin(),
+                byRoom.end(),
+                PrefixEntry{id, 0}
+            );
+            for (; change != byRoom.end() && change->first == id;
+                 ++change)
+            {
+                ++examined;
                 std::visit(
                     [&](const auto& value)
                     {
                         using T = std::decay_t<decltype(value)>;
-                        if (value.room != id)
-                            return;
-                        if constexpr (std::is_same_v<
-                                          T,
-                                          RoomArchivePublish>)
-                            return;
-                        else if constexpr (std::is_same_v<
-                                               T,
-                                               RoomApply>)
+                        if constexpr (std::is_same_v<T, RoomApply>)
                         {
                             changed = changed || applied;
                             applied = &value;
@@ -2605,11 +2716,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             acceptedHere = true;
                             pending.push_back(&value.operation);
                         }
-                        else
+                        else if constexpr (!std::is_same_v<
+                                               T,
+                                               RoomArchivePublish>)
                             changed = true;
                     },
-                    change
+                    roomChanges[change->second]
                 );
+            }
             // Restricted sharing only reuses a predecessor Apply.
             // Independent work remains in its original owner turn.
             if (readySuccessorsOnly && !applied)
@@ -2694,7 +2808,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         route->inbox.size() >=
                     config.directoryLimits.maxReceipts)
                 continue;
-            std::set<std::uint64_t> callers;
+            callers.clear();
             for (const auto* operation : pending)
             {
                 if (operation->kind == RoomIngressKind::Tick)
@@ -2711,7 +2825,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         "invalid committed room command payload"
                     );
                 if (command->caller)
-                    callers.insert(
+                    callers.push_back(
                         command->caller->member.playerId.value()
                     );
             }
@@ -2723,19 +2837,30 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             cutoff.nowNanos = nanos(now);
             cutoff.wallMillis = static_cast<std::uint64_t>(wall) *
                                 1000;
-            if (const auto roster = rosters.find(id.room);
-                roster != rosters.end())
-                for (const auto* member : roster->second)
-                {
-                    cutoff.roster.push_back(authorization(*member));
-                    callers.insert(member->playerId.value());
-                }
+            const auto roster = cutoffRegistry.roster(
+                registry,
+                id.room
+            );
+            cutoff.roster.reserve(roster.size());
+            for (const auto i : roster)
+            {
+                const auto& member = registry.entries[i].snapshot;
+                cutoff.roster.push_back(authorization(member));
+                callers.push_back(member.playerId.value());
+            }
+            std::sort(callers.begin(), callers.end());
+            callers.erase(
+                std::unique(callers.begin(), callers.end()),
+                callers.end()
+            );
+            cutoff.currentAuthorizations.reserve(callers.size());
             for (const auto player : callers)
-                if (const auto entry = current.find(player);
-                    entry != current.end())
+                if (const auto* entry = cutoffRegistry
+                                            .player(registry, player))
                     cutoff.currentAuthorizations.push_back(
-                        authorization(*entry->second)
+                        authorization(*entry)
                     );
+
             const auto encoded = service::room::wire::encodeCutoff(
                 cutoff
             );
@@ -2791,6 +2916,23 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 config.directoryLimits.maxCommands)
                 break;
         } while (position != first);
+        if (config.observeTimings)
+        {
+            std::lock_guard lock(mutex);
+            auto& timing = counts.timing;
+            incrementTiming(
+                reusedRegistry ? timing.cutoffRegistryReuses
+                               : timing.cutoffRegistryBuilds
+            );
+            timing.cutoffPrefixLookups += std::min(
+                UINT64_MAX - timing.cutoffPrefixLookups,
+                lookups
+            );
+            timing.cutoffPrefixCommandsExamined += std::min(
+                UINT64_MAX - timing.cutoffPrefixCommandsExamined,
+                examined
+            );
+        }
         return {
             &registry,
             &meta,
@@ -3897,8 +4039,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 const auto* validatedImages = &next->roomImages;
                 const auto generated = appendRoomCutoffs(
                     source,
-                    next->core.registry,
-                    next->meta,
+                    *next,
                     frozen.now,
                     frozen.wall,
                     changes,
@@ -4940,6 +5081,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     // durable.
     std::optional<Clock::time_point> scheduleOrigin;
     std::map<RoomIdentity, ScheduleCell> schedules;
+    CutoffRegistryIndex cutoffRegistry;
     std::uint64_t maintenanceRequested{0}, maintenanceCommitted{0},
         schedulingBlockedRevision{0};
     std::shared_ptr<const RoomDirectory> initialDirectory;

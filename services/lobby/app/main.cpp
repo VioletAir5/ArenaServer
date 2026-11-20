@@ -95,6 +95,14 @@ void writeFormationTiming(
     field("ready_wait_completed", stats.readyWaitCompleted);
     field("ready_wait_abandoned", stats.readyWaitAbandoned);
     const auto& authority = stats.authority.timing;
+    output << ",\"cutoff_registry_builds\":"
+           << authority.cutoffRegistryBuilds
+           << ",\"cutoff_registry_reuses\":"
+           << authority.cutoffRegistryReuses
+           << ",\"cutoff_prefix_lookups\":"
+           << authority.cutoffPrefixLookups
+           << ",\"cutoff_prefix_commands_examined\":"
+           << authority.cutoffPrefixCommandsExamined;
     using Authority = service::lobby::LobbyAuthority;
     static constexpr std::array<
         std::string_view,

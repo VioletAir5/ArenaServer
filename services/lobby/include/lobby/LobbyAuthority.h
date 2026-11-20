@@ -380,6 +380,13 @@ public:
             BatchTiming,
             static_cast<std::size_t>(TimingBatch::Count)>
             batches{};
+        /// Completed cutoff preparations using a fresh or reused
+        /// immutable registry index.
+        std::uint64_t cutoffRegistryBuilds{0},
+            cutoffRegistryReuses{0};
+        /// Eligible room lookups and their matching prefix commands.
+        std::uint64_t cutoffPrefixLookups{0},
+            cutoffPrefixCommandsExamined{0};
     };
     static_assert(
         sizeof(Timing) <= 4096,
