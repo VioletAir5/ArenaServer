@@ -245,6 +245,34 @@ public:
         std::optional<std::pair<std::string, std::size_t>>
             metadataWrite;
     };
+    /** @brief Holds the validated Tick record prepared for the cost
+     * gate. The planner may consume it only with the same source,
+     * command and time. */
+    class PreparedTick final
+    {
+    public:
+        PreparedTick(PreparedTick&&) noexcept = default;
+        PreparedTick& operator=(PreparedTick&&) noexcept = default;
+        PreparedTick(const PreparedTick&) = delete;
+        const AcceptCost& cost() const noexcept
+        {
+            return m_cost;
+        }
+
+    private:
+        friend class RoomMigration;
+        PreparedTick() = default;
+        AcceptCost m_cost;
+        std::weak_ptr<const RoomRouteRecord> m_source;
+        std::weak_ptr<const AtomicJournal::Snapshot> m_durable;
+        std::shared_ptr<RoomRouteRecord> m_room;
+        std::int64_t m_now{0};
+    };
+    /** @brief Measures and retains one closed Tick Accept. */
+    std::expected<PreparedTick, Error> prepareTick(
+        const RoomDirectory&, const RoomAccept&, std::int64_t nowNanos
+    ) const;
+
     /** @brief Measures an Accept using the planner's interpreter and
      * encoder. The supplied candidate and its durable base remain
      * unchanged. A no-op does not replace or erase any pre-existing
@@ -269,7 +297,8 @@ public:
     std::expected<Candidate, Error> extendTicks(
         Candidate&&,
         std::span<const RoomDirectoryCommand>,
-        std::int64_t nowNanos
+        std::int64_t nowNanos,
+        std::span<PreparedTick> prepared = {}
     ) const;
     /** @brief Validates the actual synced version and all owned bytes
      * on the owner. A no-op may share one authority CAS at base + 1.
@@ -283,11 +312,18 @@ public:
     ) const noexcept;
 
 private:
+    std::expected<AcceptCost, Error> acceptCostImpl(
+        const RoomDirectory&,
+        const RoomAccept&,
+        std::int64_t,
+        std::shared_ptr<RoomRouteRecord>* prepared
+    ) const;
     std::expected<Candidate, Error> planImpl(
         const RoomDirectory&,
         std::span<const RoomDirectoryCommand>,
         std::int64_t,
-        Candidate* prefix
+        Candidate* prefix,
+        std::span<PreparedTick> prepared = {}
     ) const;
     RoomDirectoryLimits m_limits;
     std::string m_boot;

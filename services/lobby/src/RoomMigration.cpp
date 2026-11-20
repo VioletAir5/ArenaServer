@@ -1128,6 +1128,39 @@ RoomMigration::acceptCost(
     std::int64_t now
 ) const
 {
+    return acceptCostImpl(seeded, command, now, nullptr);
+}
+
+std::expected<RoomMigration::PreparedTick, RoomMigration::Error>
+RoomMigration::prepareTick(
+    const RoomDirectory& seeded,
+    const RoomAccept& command,
+    std::int64_t now
+) const
+{
+    if (command.operation.kind != RoomIngressKind::Tick)
+        return std::unexpected(Error::Invalid);
+
+    PreparedTick prepared;
+    auto
+        cost = acceptCostImpl(seeded, command, now, &prepared.m_room);
+    if (!cost)
+        return std::unexpected(cost.error());
+    prepared.m_cost = std::move(*cost);
+    prepared.m_source = seeded.weakRecord(command.room);
+    prepared.m_durable = seeded.m_durable;
+    prepared.m_now = now;
+    return prepared;
+}
+
+std::expected<RoomMigration::AcceptCost, RoomMigration::Error>
+RoomMigration::acceptCostImpl(
+    const RoomDirectory& seeded,
+    const RoomAccept& command,
+    std::int64_t now,
+    std::shared_ptr<RoomRouteRecord>* prepared
+) const
+{
     if (seeded.m_boot != m_boot || seeded.m_limits != m_limits ||
         !seeded.m_durable || now < 0 || !identity(command.room))
         return std::unexpected(Error::Invalid);
@@ -1168,6 +1201,10 @@ RoomMigration::acceptCost(
             );
         else if (oldMeta->second != meta)
             return std::unexpected(Error::BootMismatch);
+        if (prepared)
+            *prepared = std::make_shared<RoomRouteRecord>(
+                std::move(room)
+            );
         return result;
     }
     catch (const std::bad_alloc&)
@@ -1192,13 +1229,16 @@ RoomMigration::plan(
 
 std::expected<RoomMigration::Candidate, RoomMigration::Error>
 RoomMigration::extendTicks(
-    Candidate&& prepared,
+    Candidate&& candidate,
     std::span<const RoomDirectoryCommand> suffix,
-    std::int64_t now
+    std::int64_t now,
+    std::span<PreparedTick> prepared
 ) const
 try
 {
-    auto prefix = std::move(prepared);
+    auto prefix = std::move(candidate);
+    if (!prepared.empty() && prepared.size() != suffix.size())
+        return std::unexpected(Error::Invalid);
     if (!prefix.m_planned || prefix.m_now != now ||
         !prefix.m_planned->m_durable ||
         prefix.m_expected != prefix.m_planned->m_durable->revision ||
@@ -1217,7 +1257,13 @@ try
     }
     if (suffix.empty())
         return std::move(prefix);
-    return planImpl(*prefix.m_planned, suffix, now, &prefix);
+    return planImpl(
+        *prefix.m_planned,
+        suffix,
+        now,
+        &prefix,
+        prepared
+    );
 }
 catch (const std::bad_alloc&)
 {
@@ -1233,7 +1279,8 @@ RoomMigration::planImpl(
     const RoomDirectory& base,
     std::span<const RoomDirectoryCommand> commands,
     std::int64_t now,
-    Candidate* prefix
+    Candidate* prefix,
+    std::span<PreparedTick> prepared
 ) const
 {
     if (base.m_boot != m_boot || base.m_limits != m_limits ||
@@ -1259,7 +1306,9 @@ RoomMigration::planImpl(
         // commands use the preceding command's validated state
         // without copying its entire inbox and receipt history again.
         // The base and other candidates keep their immutable records.
-        std::map<RoomIdentity, std::shared_ptr<RoomRouteRecord>>
+        std::map<
+            RoomIdentity,
+            std::pair<std::shared_ptr<RoomRouteRecord>, std::size_t>>
             mutableRooms;
         wire::DirectoryRoom encodingScratch;
         std::vector<std::uint64_t> receiptSequences;
@@ -1286,8 +1335,28 @@ RoomMigration::planImpl(
             const auto found = next->m_rooms->find(id);
             const auto mutableRoom = mutableRooms.find(id);
             std::shared_ptr<RoomRouteRecord> room;
-            if (mutableRoom != mutableRooms.end())
-                room = mutableRoom->second;
+            auto*
+                checked = prepared.empty()
+                              ? nullptr
+                              : &prepared[&command - commands.data()];
+            if (checked && !checked->m_room)
+                checked = nullptr;
+            if (checked)
+            {
+                const auto& accept = std::get<RoomAccept>(command);
+                const auto& record = *checked->m_room;
+                if (found == next->m_rooms->end() ||
+                    checked->m_source.lock() != found->second ||
+                    checked->m_durable.lock() != base.m_durable ||
+                    checked->m_now != now || record.identity != id ||
+                    record.ownerEpoch != accept.epoch ||
+                    record.inbox.empty() ||
+                    record.inbox.back().operation != accept.operation)
+                    return std::unexpected(Error::Invalid);
+                room = std::move(checked->m_room);
+            }
+            else if (mutableRoom != mutableRooms.end())
+                room = mutableRoom->second.first;
             else if (found != next->m_rooms->end())
                 room = std::make_shared<RoomRouteRecord>(
                     *found->second
@@ -1504,6 +1573,8 @@ RoomMigration::planImpl(
                             return reject(Error::NotFound);
                         if constexpr (std::is_same_v<T, RoomAccept>)
                         {
+                            if (checked)
+                                return {};
                             return applyAccept(
                                 *room,
                                 c,
@@ -1885,16 +1956,22 @@ RoomMigration::planImpl(
             );
             if (!outcome)
                 return std::unexpected(outcome.error());
-            if (!room || !validRoom(
-                             *room,
-                             m_limits,
-                             receiptSequences,
-                             &fingerprints
-                         ))
+            if (!room || (!checked && !validRoom(
+                                          *room,
+                                          m_limits,
+                                          receiptSequences,
+                                          &fingerprints
+                                      )))
                 return std::unexpected(Error::Invalid);
-            if (roomWireSize(*room) > wireLimit)
+            const auto wireBytes = checked ? *checked->m_cost
+                                                  .roomValueBytes
+                                           : roomWireSize(*room);
+            if (wireBytes > wireLimit)
                 return std::unexpected(Error::Capacity);
-            mutableRooms.insert_or_assign(id, room);
+            mutableRooms.insert_or_assign(
+                id,
+                std::pair{room, wireBytes}
+            );
             if (!detachedRoutes)
             {
                 detachedRoutes = std::make_shared<
@@ -1907,12 +1984,13 @@ RoomMigration::planImpl(
         // remain immediate. Every intermediate room already passed
         // its exact size gate, including states later pruned back
         // down.
-        for (const auto& [id, room] : mutableRooms)
+        for (const auto& [id, record] : mutableRooms)
         {
+            const auto& [room, measuredWireBytes] = record;
             const auto bytes = encodeRoom(*room, encodingScratch);
             if (bytes.size() > wireLimit)
                 return std::unexpected(Error::Capacity);
-            if (bytes.size() != roomWireSize(*room))
+            if (bytes.size() != measuredWireBytes)
                 return std::unexpected(Error::Invalid);
             // Clear retains repeated-message/string capacities. Bound
             // that retained high-water state across different rooms

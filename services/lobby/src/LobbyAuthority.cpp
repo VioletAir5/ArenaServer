@@ -2671,6 +2671,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<RoomIdentity>& blocked,
         std::optional<RoomIdentity>& after,
         const RoomDirectory& seeded,
+        std::vector<RoomMigration::PreparedTick>& preparedTicks,
         detail::CutoffBudget& budget,
         std::span<const std::uint64_t> dueIngressRooms,
         bool readySuccessorsOnly
@@ -2953,14 +2954,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                  RoomIngressKind::Tick,
                  logical,
                  *encoded}};
-            const auto cost = migration.acceptCost(
+            auto prepared = migration.prepareTick(
                 seeded,
                 accepted,
                 nanos(now)
             );
-            if (!cost)
+            if (!prepared)
             {
-                if (cost.error() == RoomMigration::Error::Capacity)
+                if (prepared.error() ==
+                    RoomMigration::Error::Capacity)
                     continue;
                 throw std::invalid_argument(
                     "room cutoff cost rejected"
@@ -2969,9 +2971,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             // No ordinal, pending admission or cursor is consumed
             // until this exact room-local replacement fits both final
             // encoders.
-            if (!budget.tryAccept(*cost))
+            if (!budget.tryAccept(prepared->cost()))
                 continue;
             roomChanges.push_back(std::move(accepted));
+            preparedTicks.push_back(std::move(*prepared));
             if (cell.observedDue > cell.admitted)
                 scheduled.push_back(
                     {id,
@@ -4153,6 +4156,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 const auto* validatedSnapshot = next.get();
                 const auto* validatedDomain = next->m_domain.get();
                 const auto* validatedImages = &next->roomImages;
+                std::vector<RoomMigration::PreparedTick>
+                    preparedTicks;
                 const auto generated = appendRoomCutoffs(
                     source,
                     *next,
@@ -4163,6 +4168,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     blocked,
                     after,
                     preparedDirectory->planned(),
+                    preparedTicks,
                     budget,
                     dueIngressRooms,
                     reclaimForReadySuccessor && queueLocalMaintenance
@@ -4206,25 +4212,28 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                            priorChanges,
                                            nanos(frozen.now)
                                        );
-                    auto finalDirectory =
-                        reuse ? migration.extendTicks(
-                                    std::move(*preparedDirectory),
-                                    std::span(changes).subspan(
-                                        priorChanges
-                                    ),
-                                    nanos(frozen.now)
-                                )
-                              : migration.plan(
-                                    *source->directory,
-                                    changes,
-                                    nanos(frozen.now)
-                                );
-                    if (!finalDirectory && reuse)
-                        finalDirectory = migration.plan(
+                    auto finalDirectory = [&]
+                    {
+                        if (reuse)
+                        {
+                            auto extended = migration.extendTicks(
+                                std::move(*preparedDirectory),
+                                std::span(changes).subspan(
+                                    priorChanges
+                                ),
+                                nanos(frozen.now),
+                                preparedTicks
+                            );
+                            if (extended)
+                                return extended;
+                        }
+                        preparedTicks.clear();
+                        return migration.plan(
                             *source->directory,
                             changes,
                             nanos(frozen.now)
                         );
+                    }();
                     if (!finalDirectory ||
                         (!reuse && !validMetadata(
                                        *next,

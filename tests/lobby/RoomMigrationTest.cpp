@@ -3129,7 +3129,20 @@ TEST_F(
     const auto prefixRecord = seed->planned().weakRecord(key).lock();
     ASSERT_TRUE(prefixRecord);
     const auto prefixValue = *prefixRecord;
-    auto actual = migration->extendTicks(std::move(*seed), suffix, 7);
+    auto tickRecord = migration->prepareTick(
+        seed->planned(),
+        std::get<RoomAccept>(suffix.front()),
+        7
+    );
+    ASSERT_TRUE(tickRecord);
+    ASSERT_TRUE(tickRecord->cost().roomValueBytes);
+    std::array prepared{std::move(*tickRecord)};
+    auto actual = migration->extendTicks(
+        std::move(*seed),
+        suffix,
+        7,
+        prepared
+    );
     ASSERT_TRUE(actual);
     sameCandidate(*actual, *reference);
     EXPECT_EQ(*prefixRecord, prefixValue);
