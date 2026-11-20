@@ -20,9 +20,8 @@
 namespace service::lobby
 {
 /** @brief Schedules isolated Room RPC work; only Authority may
- * publish it. The caller keeps Authority alive until stats().stopped.
- * The external executor pumps throughout stop, including already
- * admitted RPC and WAL completions.
+ * publish it. Keep the Coordinator and Authority executors running
+ * until stats().stopped confirms that RPC and WAL completions drained.
  */
 class RoomCoordinator final
 {
@@ -129,9 +128,14 @@ public:
         std::uint64_t rejected{0};
     };
     /** @brief Starts bounded scheduling while Authority completes
-     * recovery. */
+     * recovery.
+     * @param[in] authority Retained until the last Coordinator
+     * callback retires.
+     */
     RoomCoordinator(
-        boost::asio::any_io_executor, LobbyAuthority&, Config
+        boost::asio::any_io_executor,
+        std::shared_ptr<LobbyAuthority> authority,
+        Config
     );
     ~RoomCoordinator() noexcept;
     RoomCoordinator(const RoomCoordinator&) = delete;

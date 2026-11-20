@@ -148,8 +148,16 @@ public:
     };
     /** @brief Starts asynchronous recovery and real dependency
      * probes. Invalid archive controller policy reports failed on the
-     * owner; Store construction and base configuration may throw. */
-    LobbyService(boost::asio::any_io_executor, Config);
+     * owner; Store construction and base configuration may throw.
+     * @param[in] roomExecutor Optional executor for Room RPC and
+     * coordination. Keep it running until stopped. An empty executor
+     * uses the Service strand.
+     */
+    LobbyService(
+        boost::asio::any_io_executor,
+        Config,
+        boost::asio::any_io_executor roomExecutor = {}
+    );
     ~LobbyService() noexcept;
     LobbyService(const LobbyService&) = delete;
     LobbyService& operator=(const LobbyService&) = delete;

@@ -578,12 +578,16 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     };
     State(
         boost::asio::any_io_executor executor,
-        Authority& owner,
+        std::shared_ptr<Authority> owner,
         Config value
     )
-        : authority(owner)
+        : authority(std::move(owner))
         , config(capacityConfig(
-              std::move(value), owner.roomBudgetLimits().commands
+              std::move(value),
+              authority ? authority->roomBudgetLimits().commands
+                        : throw std::invalid_argument(
+                              "missing Room Authority"
+                          )
           ))
         , submissionLimit(
               config.client.workerProfiles.empty()
@@ -1057,7 +1061,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     }
     void refresh()
     {
-        auto snapshot = authority.snapshot();
+        auto snapshot = authority->snapshot();
         const auto version = runtimeVersion();
         std::size_t healthy = 0;
         for (const auto& [node, value] : health)
@@ -1082,7 +1086,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         counts.stopping = stopping.load();
         counts.ready = !counts.stopping && healthy && snapshot &&
                        snapshot->core.rooms.actors.empty() &&
-                       authority.stats().ready;
+                       authority->stats().ready;
         counts.stopped = counts.stopping && stopEntered &&
                          !timerPending && !submissionCount &&
                          dataActions.empty() &&
@@ -1866,7 +1870,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             // The first Apply projects membership for RoomStatus.
             // A committed Ready may also wait behind an already
             // dispatched cutoff. Both share one bounded advance.
-            const auto snapshot = authority.snapshot();
+            const auto snapshot = authority->snapshot();
             const auto awaitingProjection = [&](const auto& action)
             {
                 const auto* route = snapshot && snapshot->directory
@@ -1926,7 +1930,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto deadline = config.now() + std::chrono::seconds(1);
         const bool isolated = (*first)->isolated;
         const bool roomOnly = bool((*first)->build);
-        const auto limits = authority.roomBudgetLimits();
+        const auto limits = authority->roomBudgetLimits();
         std::size_t roomCommands = 0, roomBytes = 0;
         bool parallel = true;
         auto next = advances ? actions.begin() : first;
@@ -2072,13 +2076,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         bool admissionFailed = false;
         try
         {
-            auto submitted = roomOnly ? authority.submitRooms(
+            auto submitted = roomOnly ? authority->submitRooms(
                                             {roomCommands, roomBytes},
                                             std::move(builder),
                                             deadline,
                                             std::move(completion)
                                         )
-                                      : authority.submit(
+                                      : authority->submit(
                                             std::move(mutation),
                                             deadline,
                                             std::move(completion)
@@ -2252,7 +2256,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             );
             return;
         }
-        const auto snapshot = authority.snapshot();
+        const auto snapshot = authority->snapshot();
         const auto* route = snapshot && snapshot->directory
                                 ? snapshot->directory->find(
                                       admin->room
@@ -2347,7 +2351,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         action->complete =
             [self = shared_from_this(), admin](bool, Status status)
         {
-            auto snapshot = self->authority.snapshot();
+            auto snapshot = self->authority->snapshot();
             auto* route = snapshot
                               ? snapshot->directory->find(admin->room)
                               : nullptr;
@@ -2387,7 +2391,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             deferRpc(id);
             return;
         }
-        const auto snapshot = authority.snapshot();
+        const auto snapshot = authority->snapshot();
         pb::CreateRequest request;
         request.set_version(1);
         request.set_worker_id(owner);
@@ -2754,7 +2758,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     self->done(route.identity);
                     return;
                 }
-                const auto snapshot = self->authority.snapshot();
+                const auto snapshot = self->authority->snapshot();
                 if (!snapshot ||
                     !sameBase(
                         snapshot->directory->find(route.identity),
@@ -2961,7 +2965,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         // Preserve the bounded full path instead of rejecting the
         // room on every retry; its journal framing limit still
         // applies.
-        const auto limits = authority.roomBudgetLimits();
+        const auto limits = authority->roomBudgetLimits();
         if (localApply && limits.commands >= 1 &&
             reservedBytes <= limits.bytes)
         {
@@ -3218,7 +3222,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     {
         if (lane == Lane::Control && owner.empty())
         {
-            const auto snapshot = authority.snapshot();
+            const auto snapshot = authority->snapshot();
             const auto* route = snapshot && snapshot->directory
                                     ? snapshot->directory->find(id)
                                     : nullptr;
@@ -3714,7 +3718,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             registered;
         try
         {
-            registered = authority.subscribePublications(
+            registered = authority->subscribePublications(
                 [weak = weak_from_this()]
                 {
                     if (const auto state = weak.lock())
@@ -3844,8 +3848,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             watchPublications();
             JobScope scope(*this, 0);
             probeNodes();
-            const auto snapshot = authority.snapshot();
-            if (authority.stats().ready)
+            const auto snapshot = authority->snapshot();
+            if (authority->stats().ready)
                 schedule(snapshot);
             if (snapshot && snapshot->directory)
             {
@@ -3872,7 +3876,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             }
         }
     }
-    Authority& authority;
+    /// Keeps Authority alive for callbacks queued on either executor.
+    const std::shared_ptr<Authority> authority;
     Config config;
     /// Explicit Worker profiles opt into a bounded derived window;
     /// legacy callers retain two submissions.
@@ -3964,11 +3969,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
 };
 RoomCoordinator::RoomCoordinator(
     boost::asio::any_io_executor executor,
-    LobbyAuthority& authority,
+    std::shared_ptr<LobbyAuthority> authority,
     Config config
 )
     : m_state(std::make_shared<State>(
-          executor, authority, std::move(config)
+          executor, std::move(authority), std::move(config)
       ))
 {
     boost::asio::post(

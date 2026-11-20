@@ -1361,7 +1361,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             );
         }
     };
-    State(boost::asio::any_io_executor executor, Config options)
+    State(
+        boost::asio::any_io_executor executor,
+        Config options,
+        boost::asio::any_io_executor roomExecutor
+    )
         : strand(boost::asio::make_strand(executor))
         , config(validated(std::move(options)))
         , jobCredits(
@@ -1382,10 +1386,15 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                   ? std::make_shared<HotOfferControl>()
                   : nullptr
           )
-        , authority(
+        , authority(std::make_shared<LobbyAuthority>(
               strand, observedAuthorityConfig(config, normalAck)
+          ))
+        , coordinator(
+              roomExecutor ? std::move(roomExecutor)
+                           : boost::asio::any_io_executor(strand),
+              authority,
+              coordinatorConfig(config)
           )
-        , coordinator(strand, authority, coordinatorConfig(config))
         , timer(strand)
     {
     }
@@ -1414,7 +1423,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                             self->archiver = std::make_unique<
                                 ReplayArchiver>(
                                 self->strand,
-                                self->authority,
+                                *self->authority,
                                 self->archive,
                                 archivePolicy(self->config)
                             );
@@ -1644,7 +1653,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                             self->retire(job, status);
                             return;
                         }
-                        if (!self->authority.stats().ready)
+                        if (!self->authority->stats().ready)
                         {
                             if (self->hotOffers &&
                                 self->hotOffers->selected(job->execute
@@ -1934,13 +1943,13 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                         if (command->kind == NormalCommand::Kind::Arm)
                         {
                             const auto snapshot = self->authority
-                                                      .snapshot();
+                                                      ->snapshot();
                             std::optional<HotPrepared> hotPrepared;
                             if (progress.begun ||
                                 progress.stopRequested)
                                 result = std::unexpected(rpc::CONFLICT
                                 );
-                            else if (!self->authority.stats().ready || !snapshot)
+                            else if (!self->authority->stats().ready || !snapshot)
                                 result = std::unexpected(
                                     rpc::UNAVAILABLE
                                 );
@@ -1956,7 +1965,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                                 );
                             else
                             {
-                                control.source = &self->authority;
+                                control.source = self->authority.get(
+                                );
                                 control.hot = command->manifest->hot;
                                 if (control.observer.begin(
                                         control.source,
@@ -2080,7 +2090,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                 job->heartbeat.connection_ids().end()
             );
             intent.transportLease = config.transportLease;
-            accepted = authority.submitHeartbeat(
+            accepted = authority->submitHeartbeat(
                 std::move(intent),
                 job->context.deadline,
                 [job, committed = std::move(committed)](auto result
@@ -2101,7 +2111,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             );
         }
         else
-            accepted = authority.submitMutation(
+            accepted = authority->submitMutation(
                 std::move(checked),
                 job->context.deadline,
                 std::move(committed),
@@ -2240,8 +2250,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             archiver->stop();
         // A physical manifest completion still borrows Authority.
         if (!archiver || archiver->stats().stopped)
-            authority.stop();
-        if (archive && authority.stats().stopped)
+            authority->stop();
+        if (archive && authority->stats().stopped)
             archive->stop();
     }
     /** @brief Stops children without bypassing physical archive
@@ -2353,7 +2363,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     std::shared_ptr<NormalAckControl> normalAck;
     /// Fixed HOT audit arrays are independent of public Job lifetime.
     std::shared_ptr<HotOfferControl> hotOffers;
-    LobbyAuthority authority;
+    const std::shared_ptr<LobbyAuthority> authority;
     RoomCoordinator coordinator;
     /// Borrows the value member Authority until its physical pipeline
     /// stops.
@@ -2563,7 +2573,7 @@ void LobbyService::State::afterIdentity(
                                    job->execute.message().request_id()
                                )
                          : login.operation_key());
-                const auto snapshot = self->authority.snapshot();
+                const auto snapshot = self->authority->snapshot();
                 const auto index = receipt(
                     snapshot->meta,
                     job->receiptKey
@@ -2874,7 +2884,7 @@ void LobbyService::State::installLogin(const std::shared_ptr<Job>& job
 void LobbyService::State::prepareMatch(const std::shared_ptr<Job>& job
 )
 {
-    const auto snapshot = authority.snapshot();
+    const auto snapshot = authority->snapshot();
     const auto& request = job->execute;
     const auto index = transport(
         snapshot->meta,
@@ -3084,7 +3094,7 @@ void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
     const auto before = selected ? hotNanos(Clock::now()) : 0;
     try
     {
-        accepted = authority.submitIngress(
+        accepted = authority->submitIngress(
             std::move(intent),
             deadline,
             std::move(complete),
@@ -3600,13 +3610,13 @@ void LobbyService::State::readRoom(
         retire(job, status);
         return;
     }
-    if (!authority.stats().ready)
+    if (!authority->stats().ready)
     {
         job->roomWait = Job::RoomWait::None;
         retire(job, rpc::UNAVAILABLE);
         return;
     }
-    const auto snapshot = authority.snapshot();
+    const auto snapshot = authority->snapshot();
     if (!snapshot || !snapshot->directory)
     {
         job->roomWait = Job::RoomWait::None;
@@ -3718,7 +3728,7 @@ void LobbyService::State::readRoom(
         watchRoomPublication(job);
         // Publication may have raced the initial read before this
         // job became visible to the wake callback.
-        const auto current = authority.snapshot();
+        const auto current = authority->snapshot();
         if (current)
         {
             const auto latest = current->roomImages.find(job->room);
@@ -3739,7 +3749,7 @@ void LobbyService::State::subscribeRoomReplies() noexcept
 {
     try
     {
-        auto registered = authority.subscribeRoomPublications(
+        auto registered = authority->subscribeRoomPublications(
             [weak = weak_from_this()]
             {
                 if (const auto self = weak.lock())
@@ -3773,7 +3783,7 @@ void LobbyService::State::wakeRoomReplies() noexcept
                 self->roomWakePosted.store(false);
                 if (self->stopping.load())
                     return;
-                const auto snapshot = self->authority.snapshot();
+                const auto snapshot = self->authority->snapshot();
                 auto& waiting = self->roomPublicationWaiters;
                 for (auto it = waiting.begin(); it != waiting.end();)
                 {
@@ -3851,7 +3861,7 @@ bool LobbyService::State::completeReleasedMatchStatus(
         *entry.reclaimFrom > now ||
         *entry.reclaimFrom < Clock::time_point{} ||
         now - *entry.reclaimFrom >= queue.policy.retention ||
-        !authority.stats().ready)
+        !authority->stats().ready)
         return false;
     const auto wall = config.authority.wallNow();
     const auto*
@@ -3970,7 +3980,7 @@ void LobbyService::State::pollRoom(
         retire(job, status);
         return;
     }
-    const auto snapshot = authority.snapshot();
+    const auto snapshot = authority->snapshot();
     if (!snapshot || !snapshot->directory)
         return;
     if (job->roomWait == Job::RoomWait::Match)
@@ -4083,7 +4093,7 @@ void LobbyService::State::poll()
         }
         if (hotOffers)
             hotOffers->poll(
-                authority.snapshot(),
+                authority->snapshot(),
                 config.hotOfferPollBudget
             );
         if ((archiver && archiver->stats().failed) ||
@@ -4126,7 +4136,7 @@ void LobbyService::State::poll()
         if (!stopping.load())
         {
             probes();
-            if (authority.stats().ready)
+            if (authority->stats().ready)
             {
                 reserveIds();
                 settlements();
@@ -4134,7 +4144,7 @@ void LobbyService::State::poll()
         }
         else if (
             !auth.inflight() && !storage.inflight() &&
-            coordinator.stats().stopped && authority.stats().stopped &&
+            coordinator.stats().stopped && authority->stats().stopped &&
             (!archiver || archiver->stats().stopped) &&
             (!archive || archive->stats().closed)
         )
@@ -4158,14 +4168,14 @@ void LobbyService::State::poll()
                                )))
             {
                 if (normalAck)
-                    normalAck->finalize(authority.stats());
+                    normalAck->finalize(authority->stats());
                 if (hotOffers)
                 {
                     hotOffers->poll(
-                        authority.snapshot(),
+                        authority->snapshot(),
                         HotAudit::slots
                     );
-                    hotOffers->finalize(authority.stats());
+                    hotOffers->finalize(authority->stats());
                 }
                 stopped = true;
                 keepAlive.reset();
@@ -4257,7 +4267,7 @@ void LobbyService::State::probes()
 }
 void LobbyService::State::reserveIds()
 {
-    const auto snapshot = authority.snapshot();
+    const auto snapshot = authority->snapshot();
     const auto& values = snapshot->meta;
     constexpr std::uint32_t blockSize = 256;
     constexpr auto refillAt = blockSize / 4;
@@ -4313,7 +4323,7 @@ void LobbyService::State::reserveIds()
                 }
                 const auto first = result->first(),
                            last = result->last();
-                auto accepted = self->authority.submit(
+                auto accepted = self->authority->submit(
                     [first,
                      last,
                      currentLast](Work& work, Capture capture)
@@ -4362,7 +4372,7 @@ void LobbyService::State::settlements()
 {
     if (settlementPending)
         return;
-    const auto snapshot = authority.snapshot();
+    const auto snapshot = authority->snapshot();
     const auto now = nanos(config.authority.now());
     for (const auto& [identity, image] : snapshot->roomImages)
         if (image->managed &&
@@ -4381,7 +4391,7 @@ void LobbyService::State::settlements()
             const auto elapsed = config.settlementMaxElapsed;
             const auto base = config.retryBase;
             const auto maximum = config.retryMax;
-            auto accepted = authority.submit(
+            auto accepted = authority->submit(
                 [identity, id, limit, elapsed, base, maximum](
                     Work& work,
                     Capture capture
@@ -4483,7 +4493,7 @@ void LobbyService::State::settlements()
                             meta::SettlementDelivery::IN_FLIGHT ||
                         intent.phase() ==
                             meta::SettlementDelivery::OUTCOME_UNKNOWN;
-        auto accepted = authority.submit(
+        auto accepted = authority->submit(
             [id](Work& work, Capture capture)
             {
                 const auto index = delivery(work.meta, id);
@@ -4538,7 +4548,7 @@ void LobbyService::State::sendSettlement(
     std::uint64_t id, bool reconcile
 )
 {
-    const auto snapshot = authority.snapshot();
+    const auto snapshot = authority->snapshot();
     const auto index = delivery(snapshot->meta, id);
     arena::storage::SaveResultRequest request;
     if (index < 0 || !request.ParseFromString(
@@ -4648,7 +4658,7 @@ void LobbyService::State::recordSettlement(
     }
     const auto retention = config.authority.rooms.resultRetention;
     const auto limits = config.authority.directoryLimits;
-    auto accepted = authority.submit(
+    auto accepted = authority->submit(
         [id, status, acknowledged, retention, limits](
             Work& work,
             Capture capture
@@ -4769,10 +4779,14 @@ void LobbyService::State::recordSettlement(
 }
 
 LobbyService::LobbyService(
-    boost::asio::any_io_executor executor, Config config
+    boost::asio::any_io_executor executor,
+    Config config,
+    boost::asio::any_io_executor roomExecutor
 )
     : m_state(std::make_shared<State>(
-          std::move(executor), std::move(config)
+          std::move(executor),
+          std::move(config),
+          std::move(roomExecutor)
       ))
 {
     m_state->start();
@@ -4874,7 +4888,7 @@ LobbyService::Admission LobbyService::migrate(
                 complete(std::unexpected(result.error()));
             else
                 complete(migrationView(
-                    state->authority.snapshot(),
+                    state->authority->snapshot(),
                     room,
                     migration
                 ));
@@ -4893,7 +4907,7 @@ LobbyService::migrationStatus(
             .field_count())
         return std::unexpected(rpc::INVALID_ARGUMENT);
     return migrationView(
-        m_state->authority.snapshot(),
+        m_state->authority->snapshot(),
         {request.room_id(), request.incarnation()},
         request.migration_id()
     );
@@ -5001,7 +5015,7 @@ LobbyService::Stats LobbyService::stats() const noexcept
         state->config.rooms.runtime
     );
     Stats result;
-    result.authority = state->authority.stats();
+    result.authority = state->authority->stats();
     result.initialized = result.authority.initialized;
     result.archiveEnabled = bool(state->archive);
     if (observedArchiver)
@@ -5059,7 +5073,7 @@ LobbyService::Stats LobbyService::stats() const noexcept
                              )
                          ? 1
                          : 0);
-    const auto snapshot = state->authority.snapshot();
+    const auto snapshot = state->authority->snapshot();
     if (snapshot)
     {
         result.committedRevision = snapshot->revision;

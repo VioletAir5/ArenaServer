@@ -386,20 +386,19 @@ struct ServiceLifetime
         }
     }
 };
-/** @brief Runs private RoomInput transport on its own I/O worker.
- * InboundLifetime drains the listener while this executor remains
- * live and Lobby still pumps durable business completions.
+/** @brief Runs a private I/O context until its owners have drained.
+ * Declare each worker before its consumers and their drain guards.
  */
-class RoomInputExecutor final
+class IoWorker final
 {
 public:
-    RoomInputExecutor()
+    IoWorker()
         : m_work(boost::asio::make_work_guard(m_io))
         , m_worker([this] { m_io.run(); })
     {
     }
 
-    ~RoomInputExecutor()
+    ~IoWorker()
     {
         m_work.reset();
         m_worker.join();
@@ -411,13 +410,13 @@ public:
     }
 
 private:
-    /// Outlives the private listener and all its asynchronous work.
+    /// Outlives all operations accepted by the consumer.
     boost::asio::io_context m_io{1};
-    /// Prevents an early exit before the listener posts startup.
+    /// Prevents an exit before the consumer posts startup.
     boost::asio::executor_work_guard<
         boost::asio::io_context::executor_type>
         m_work;
-    /// Owns only private network callbacks.
+    /// Runs the single-threaded private context.
     std::thread m_worker;
 };
 /** @brief Drains both inbound listeners before the earlier Service
@@ -741,9 +740,11 @@ try
         auto node = distinct.extract(distinct.begin());
         arena::security::eraseSecret(node.value());
     }
+    IoWorker roomCoordinatorExecutor;
     auto service = std::make_shared<Service>(
         io.get_executor(),
-        std::move(config)
+        std::move(config),
+        roomCoordinatorExecutor.executor()
     );
     ServiceLifetime lifetime{io, service};
     while (!service->stats().initialized && !service->stats().failed)
@@ -1099,7 +1100,7 @@ try
     std::unique_ptr<service::lobby::app::NormalAckOperationsServer>
         normalOperations;
     // The executor outlives both the listener and its drain guard.
-    std::optional<RoomInputExecutor> inputExecutor;
+    std::optional<IoWorker> inputExecutor;
     std::unique_ptr<service::lobby::app::RoomInputMultiplexListener>
         inputMux;
     boost::asio::signal_set signals(io, SIGINT, SIGTERM, SIGHUP);

@@ -520,7 +520,7 @@ struct Stack
     std::atomic<bool> readyA{true}, readyB{true};
     std::unique_ptr<service::room::RoomWorker> a, b;
     std::shared_ptr<arena::runtime::ConfigStore> discovery;
-    std::unique_ptr<Authority> authority;
+    std::shared_ptr<Authority> authority;
     std::unique_ptr<RoomCoordinator> coordinator;
     unsigned configVersion{0};
     std::optional<std::uint16_t> proxyA, proxyB;
@@ -553,7 +553,7 @@ struct Stack
         config.rooms.maxRooms = maxRooms;
         config.now = [this] { return now(); };
         config.wallNow = [] { return std::int64_t{1700000000}; };
-        authority = std::make_unique<Authority>(
+        authority = std::make_shared<Authority>(
             io.get_executor(),
             std::move(config)
         );
@@ -643,7 +643,7 @@ struct Stack
         config.wallNow = [] { return std::int64_t{1700000000}; };
         coordinator = std::make_unique<RoomCoordinator>(
             io.get_executor(),
-            *authority,
+            authority,
             std::move(config)
         );
     }
@@ -2954,7 +2954,7 @@ TEST(
     config.rooms.maxRooms = 32;
     config.now = [&s] { return s.now(); };
     config.wallNow = [] { return std::int64_t{1700000000}; };
-    s.authority = std::make_unique<Authority>(
+    s.authority = std::make_shared<Authority>(
         s.authorityIo->get_executor(),
         std::move(config)
     );
@@ -4667,7 +4667,7 @@ void exerciseRealSubmitWindow(SubmitWindowScenario scenario)
         config.maxPending = 1;
         config.now = [&] { return s.now(); };
         config.wallNow = [] { return std::int64_t{1700000000}; };
-        s.authority = std::make_unique<Authority>(
+        s.authority = std::make_shared<Authority>(
             s.io.get_executor(),
             std::move(config)
         );
@@ -5902,7 +5902,7 @@ TEST(
         config.wallNow = [] { return std::int64_t{1700000000}; };
         s.coordinator = std::make_unique<RoomCoordinator>(
             s.io.get_executor(),
-            *s.authority,
+            s.authority,
             config
         );
     };
@@ -6881,7 +6881,7 @@ TEST(
     boost::asio::io_context io;
     auto work = boost::asio::make_work_guard(io);
     std::unique_ptr<service::room::RoomWorker> worker;
-    std::unique_ptr<Authority> authority;
+    std::shared_ptr<Authority> authority;
     std::unique_ptr<RoomCoordinator> coordinator;
     const auto drive = [&](const std::function<bool()>& ready)
     {
@@ -6900,7 +6900,7 @@ TEST(
         boost::asio::io_context& io;
         const decltype(drive)& runUntil;
         std::unique_ptr<service::room::RoomWorker>& worker;
-        std::unique_ptr<Authority>& authority;
+        std::shared_ptr<Authority>& authority;
         std::unique_ptr<RoomCoordinator>& coordinator;
         bool& removable;
         ~DrainOwners() noexcept
@@ -6962,7 +6962,7 @@ TEST(
     authorityConfig.autoTicks = false;
     authorityConfig.wallNow = wallNow;
     authorityConfig.journal.directory = directory / "authority";
-    authority = std::make_unique<Authority>(
+    authority = std::make_shared<Authority>(
         io.get_executor(),
         authorityConfig
     );
@@ -6982,7 +6982,7 @@ TEST(
               worker->port()}}};
         coordinator = std::make_unique<RoomCoordinator>(
             io.get_executor(),
-            *authority,
+            authority,
             config
         );
         ASSERT_TRUE(drive([&] { return coordinator->stats().ready; })
@@ -7088,9 +7088,8 @@ TEST(
                    authority->stats().journal.closed;
         }
     ));
-    // The public contract permits releasing Authority after Co
-    // stopped. Keep the Co wrapper alive to exercise the
-    // late-public-call boundary.
+    // Release the fixture references after the coordinator stops.
+    // Keep its wrapper alive to exercise the late-public-call boundary.
     worker.reset();
     authority.reset();
     bool quiet = false;
@@ -7108,8 +7107,7 @@ TEST(
         if (index % 8 == 0)
             coordinator->stop();
     }
-    // All other owners are gone: these public calls must add no ready
-    // handler.
+    // All owners have drained; these public calls must add no ready handler.
     io.restart();
     EXPECT_EQ(io.poll_one(), 0u);
     EXPECT_TRUE(coordinator->stats().stopped);
@@ -7578,7 +7576,7 @@ void exerciseProfiledSubmissionWindow(ProfiledWindowScenario scenario)
         config.maxPending = 1;
         config.now = [&] { return s.now(); };
         config.wallNow = [] { return std::int64_t{1700000000}; };
-        s.authority = std::make_unique<Authority>(
+        s.authority = std::make_shared<Authority>(
             s.io.get_executor(),
             std::move(config)
         );
