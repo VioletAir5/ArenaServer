@@ -1613,25 +1613,36 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         if (selected->empty())
             selected = selected == &dataActions ? control
                                                 : &dataActions;
-        const bool data = selected == &dataActions;
-        auto& actions = *selected;
         const auto safe = [](const auto& action)
         {
             return action->parallelSafe && action->build &&
                    !action->isolated;
         };
-        if (submissionCount)
+        const auto maySubmit = [&](const auto* queue)
         {
+            if (!submissionCount)
+                return true;
             const auto& oldest = *submissions[submissionHead];
-            // Create remains exclusive. A disjoint typed Apply can
-            // queue behind it in Authority order and build on the
-            // later committed snapshot. Other exclusive batches
-            // retain the barrier.
-            if (!safe(actions.front()) ||
-                (oldest.exclusive &&
-                 !(data && oldest.publishesCreates)))
+            // A disjoint typed Apply can queue behind Create and
+            // build on the later committed snapshot.
+            return safe(queue->front()) &&
+                   (!oldest.exclusive || (queue == &dataActions &&
+                                          oldest.publishesCreates));
+        };
+        bool bypassedControl = false;
+        if (!maySubmit(selected))
+        {
+            // Let one Data batch use the blocked turn. Holding this
+            // allowance until Control submits lets its predecessors
+            // drain even when Data arrives continuously.
+            if (selected == &dataActions || !controlMayYield ||
+                dataActions.empty() || !maySubmit(&dataActions))
                 return;
+            selected = &dataActions;
+            bypassedControl = true;
         }
+        const bool data = selected == &dataActions;
+        auto& actions = *selected;
         auto first = actions.begin();
         const bool blockedHead = submittedRoom((*first)->room);
         if (blockedHead)
@@ -1687,13 +1698,21 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         const bool advances = !blockedHead &&
                               first != actions.begin();
-        const auto recordTurn = [this, selected, data, advances]
+        const auto recordTurn =
+            [this, selected, data, advances, bypassedControl]
         {
             nextActionLane = data ? Lane::Control : Lane::Data;
             if (data)
+            {
                 mayAdvanceApply = !advances;
+                if (bypassedControl)
+                    controlMayYield = false;
+            }
             else
+            {
                 nextControlCreates = selected == &controlActions;
+                controlMayYield = true;
+            }
         };
         auto batch = std::make_shared<Submission>();
         batch->actions.reserve(
@@ -3613,6 +3632,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::deque<std::shared_ptr<Action>> dataActions;
     /// At most one out-of-order Ready per two Data submissions.
     bool mayAdvanceApply{true};
+    /// One Data batch may use a blocked Control turn until Control
+    /// consumes its next turn.
+    bool controlMayYield{true};
     /// Room creation and other Control work share I queued slots.
     /// Alternate between these two FIFO queues on Control turns.
     std::deque<std::shared_ptr<Action>> controlActions, createActions;

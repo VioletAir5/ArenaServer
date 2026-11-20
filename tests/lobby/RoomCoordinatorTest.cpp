@@ -3658,6 +3658,145 @@ void exercisePriorityApply(
 }
 } // namespace
 
+TEST(
+    RoomCoordinator,
+    BlockedControlAllowsOneDataBatchBeforeTakingItsTurn
+)
+{
+    Stack s;
+    const auto first = s.manual(7, 1);
+    const auto bypassed = s.manual(8, 2);
+    const auto remaining = s.manual(9, 3);
+    const auto admin = s.manual(10, 4);
+    s.stopCoordinator();
+    s.elapsed += 50;
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto snapshot = s.authority->snapshot();
+            for (const auto id : {first, bypassed, remaining})
+            {
+                const auto* route = snapshot->directory->find(id);
+                if (route->inbox.empty() ||
+                    route->inbox.back().operation.kind !=
+                        RoomIngressKind::Tick)
+                    return false;
+            }
+            return true;
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdAllMatching = b.holdAllMatching = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.coordinatorBatch = 1;
+    s.coordinatorBatchOverride = 1;
+    s.openCoordinator();
+    auto held = [&](RoomIdentity id, bool send = false)
+    {
+        for (auto* proxy : {&a, &b})
+            for (auto it = proxy->heldMatching.begin();
+                 it != proxy->heldMatching.end();
+                 ++it)
+            {
+                auto peer = *it;
+                arena::rpc::Response response;
+                arena::room::ExecuteReply reply;
+                if (!response.ParseFromString(peer->response) ||
+                    response.status() != arena::rpc::OK ||
+                    !reply.ParseFromString(response.payload()) ||
+                    reply.image().room_id() != id.room ||
+                    reply.image().incarnation() != id.incarnation)
+                    continue;
+                if (send)
+                {
+                    proxy->heldMatching.erase(it);
+                    peer->send();
+                }
+                return true;
+            }
+        return false;
+    };
+    ASSERT_TRUE(s.until(
+        [&]
+        { return held(first) && held(bypassed) && held(remaining); }
+    ));
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    ASSERT_TRUE(held(first, true));
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    ASSERT_EQ(s.coordinator->stats().walInflight, 1u);
+    const auto* adminRoute = before->directory->find(admin);
+    const std::string target = RoomClient::nodeOf(adminRoute->owner
+                               ) == "room-a"
+                                   ? "room-b"
+                                   : "room-a";
+    ASSERT_TRUE(s.coordinator->startMigration(
+        admin,
+        adminRoute->ownerEpoch,
+        1,
+        target,
+        s.now() + 1s,
+        [](auto) {}
+    ));
+    ASSERT_TRUE(s.until(
+        [&]
+        { return s.coordinator->stats().queuedControlActions == 1; }
+    ));
+    ASSERT_TRUE(held(bypassed, true));
+    ASSERT_TRUE(s.until(
+        [&] { return s.coordinator->stats().walInflight == 2; },
+        500ms
+    ));
+    EXPECT_EQ(s.authority->snapshot(), before);
+
+    ASSERT_TRUE(pause.releaseAndRearm());
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    ASSERT_TRUE(held(remaining, true));
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto co = s.coordinator->stats();
+            return co.walInflight == 1 && co.queuedDataActions == 1 &&
+                   co.queuedControlActions == 1;
+        }
+    ));
+    ASSERT_TRUE(pause.releaseAndRearm());
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    const auto afterData = s.authority->snapshot();
+    EXPECT_EQ(afterData->revision, before->revision + 2);
+    for (auto id : {first, bypassed})
+        EXPECT_GT(
+            afterData->directory->find(id)->image.logicalTick,
+            before->directory->find(id)->image.logicalTick
+        );
+    EXPECT_EQ(
+        afterData->directory->find(remaining)->image,
+        before->directory->find(remaining)->image
+    );
+    EXPECT_FALSE(afterData->directory->find(admin)->handoff);
+
+    pause.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                ->directory->find(admin)
+                ->handoff.has_value();
+        }
+    ));
+}
+
 TEST(RoomCoordinator, DisjointApplyQueuesBehindCreateBeforeItsAck)
 {
     Stack s;
