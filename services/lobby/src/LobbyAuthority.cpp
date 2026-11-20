@@ -3643,6 +3643,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                                true,
                                                true
                                            );
+            // Share a real empty-queue clock advance with an already
+            // selected typed Apply and its due successor. Equal-clock
+            // turns keep the original immutable Core backing.
+            const bool
+                ordinaryMaintenance = !tick && shareCutoffs &&
+                                      !jobs.empty() &&
+                                      roomBuildersOnly &&
+                                      !queuedTickets &&
+                                      maintenanceRequested !=
+                                          maintenanceCommitted &&
+                                      (!source->core.queue.lastNow ||
+                                       *source->core.queue.lastNow <
+                                           frozen.now);
             const bool ingressBatch = !jobs.empty() &&
                                       std::all_of(
                                           jobs.begin(),
@@ -3653,7 +3666,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                           }
                                       );
             const bool
-                tryQueueLocalMaintenance = reclaimForReadySuccessor ||
+                tryQueueLocalMaintenance = ordinaryMaintenance ||
+                                           reclaimForReadySuccessor ||
                                            (tick && maintenance &&
                                             !queuedTickets &&
                                             (jobs.empty() ||
@@ -3781,7 +3795,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             const bool roomOnly = roomBuildersOnly || ingressOnly ||
                                   queueLocalMaintenance ||
                                   heartbeatOnly;
-            const bool sharedReclaim = reclaimForReadySuccessor &&
+            const bool sharedReclaim = (reclaimForReadySuccessor ||
+                                        ordinaryMaintenance) &&
                                        queueLocalMaintenance;
             const bool appendCutoffs = tick ||
                                        (shareCutoffs &&
@@ -4014,8 +4029,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     config.journal.maxRecordBytes
                 );
                 if (sharedReclaim &&
-                    budget.journalBytes() >
-                        config.journal.maxRecordBytes)
+                    (budget.journalBytes() >
+                         config.journal.maxRecordBytes ||
+                     (ordinaryMaintenance &&
+                      std::none_of(
+                          changes.begin(),
+                          changes.end(),
+                          [](const auto& change) {
+                              return std::holds_alternative<
+                                  RoomApply>(change);
+                          }
+                      ))))
                     throw ReclaimDoesNotShare{};
                 const auto priorChanges = changes.size();
                 const auto* validatedSnapshot = next.get();
@@ -4034,7 +4058,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     preparedDirectory->planned(),
                     budget,
                     dueIngress,
-                    sharedReclaim || !dueIngress.empty()
+                    (reclaimForReadySuccessor && queueLocalMaintenance
+                    ) || !dueIngress.empty()
                 );
                 timingCutoffs = changes.size() != priorChanges;
                 if (sharedReclaim && changes.size() == priorChanges)
