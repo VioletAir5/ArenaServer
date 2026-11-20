@@ -1115,7 +1115,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         Clock::time_point deadline;
         std::shared_ptr<std::atomic<bool>> cancelled;
         bool atTick;
-        bool batchMatchStatus{false};
+        MutationMode mode{MutationMode::Control};
+        /** @brief Limits this shared draft to authenticated ticket
+         * operations. */
+        bool batchesMatchControl() const noexcept
+        {
+            return mode == MutationMode::MatchJoin ||
+                   mode == MutationMode::MatchStatus;
+        }
         std::uint64_t roomSequence{0};
         RoomBuilder roomBuilder;
         RoomBudget roomBudget;
@@ -1886,8 +1893,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (job.ingress &&
             job.ingress->kind == RoomIngress::Kind::Ready)
             return TimingJob::Ready;
-        if (job.batchMatchStatus)
+        if (job.mode == MutationMode::MatchStatus)
             return TimingJob::MatchStatus;
+        if (job.mode == MutationMode::MatchJoin)
+            return TimingJob::MatchJoin;
         return {};
     }
     static void incrementTiming(std::uint64_t& count) noexcept
@@ -1934,6 +1943,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         );
         timing.publication.record(publishedAt - callbackAt);
         timing.callbacks.record(drainedAt - publishedAt);
+        timing.committedJobs += std::min(
+            UINT64_MAX - timing.committedJobs,
+            static_cast<std::uint64_t>(batch.jobs.size())
+        );
+        if (batch.timingClass == TimingBatch::MatchControl &&
+            std::any_of(
+                batch.jobs.begin(),
+                batch.jobs.end(),
+                [](const auto& job)
+                { return job->mode == MutationMode::MatchStatus; }
+            ))
+            incrementTiming(timing.mixedMatchControl);
         if (batch.timingApplies)
             incrementTiming(timing.withApplies);
         if (batch.timingCutoffs)
@@ -4007,10 +4028,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 else if (std::all_of(
                              jobs.begin(),
                              jobs.end(),
-                             [](const auto& job)
-                             { return job->batchMatchStatus; }
+                             [](const auto& job) {
+                                 return job->mode ==
+                                        MutationMode::MatchStatus;
+                             }
                          ))
                     batch->timingClass = TimingBatch::MatchStatus;
+                else if (std::all_of(
+                             jobs.begin(),
+                             jobs.end(),
+                             [](const auto& job)
+                             { return job->batchesMatchControl(); }
+                         ))
+                    batch->timingClass = TimingBatch::MatchControl;
                 batch->timingApplies = std::any_of(
                     changes.begin(),
                     changes.end(),
@@ -4178,17 +4208,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             else if (!controlJobs.empty())
             {
-                if (controlJobs.front()->batchMatchStatus)
+                if (controlJobs.front()->batchesMatchControl())
                 {
-                    // Take only statuses already waiting at the
-                    // FIFO head. Leave the next control as a barrier.
-                    constexpr std::size_t statusBatchLimit = 4;
+                    // Revalidate each request against the same draft.
+                    // Other controls remain FIFO barriers.
+                    constexpr std::size_t matchBatchLimit = 4;
                     jobs.reserve(
-                        std::min(statusBatchLimit, controlJobs.size())
+                        std::min(matchBatchLimit, controlJobs.size())
                     );
-                    while (jobs.size() < statusBatchLimit &&
+                    while (jobs.size() < matchBatchLimit &&
                            !controlJobs.empty() &&
-                           controlJobs.front()->batchMatchStatus)
+                           controlJobs.front()->batchesMatchControl())
                     {
                         jobs.push_back(std::move(controlJobs.front())
                         );
@@ -5075,7 +5105,7 @@ try
         deadline,
         cancelled,
         mode == MutationMode::Tick,
-        mode == MutationMode::MatchStatus});
+        mode});
     const bool atTick = job->atTick;
     Cancellation cancel = [cancelled]
     { cancelled->store(true, std::memory_order_release); };

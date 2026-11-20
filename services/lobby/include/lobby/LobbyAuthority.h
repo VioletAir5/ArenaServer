@@ -324,6 +324,7 @@ public:
     {
         Ready,
         MatchStatus,
+        MatchJoin,
         Count
     };
     enum class TimingBatch : std::uint8_t
@@ -333,6 +334,7 @@ public:
         MatchStatus,
         Generic,
         Maintenance,
+        MatchControl,
         Count
     };
     struct JobTiming
@@ -356,6 +358,10 @@ public:
         /// pump. A Service Ready receipt waiter continues
         /// independently.
         arena::persistence::DurationStats callbacks;
+        /// Jobs included in these successfully published batches.
+        std::uint64_t committedJobs{0};
+        /// MatchControl batches containing both request kinds.
+        std::uint64_t mixedMatchControl{0};
         /// Subsets of these committed batches, never extra samples.
         std::uint64_t withApplies{0}, withCutoffs{0},
             withMaintenance{0};
@@ -502,15 +508,16 @@ private:
         std::function<void()> notify, bool roomOnly
     );
     friend class LobbyService;
-    enum class MutationMode
+    enum class MutationMode : std::uint8_t
     {
         Control,
         Tick,
-        MatchStatus
+        MatchStatus,
+        MatchJoin
     };
-    /** @brief Allows the service's MatchStatus mutations to share a
-     * bounded FIFO transaction. The mutation may execute again from
-     * the committed snapshot after cancellation of a sibling. */
+    /** @brief Allows adjacent service MatchJoin and MatchStatus
+     * mutations to share a bounded FIFO transaction. A mutation may
+     * run again from committed state after a sibling cancels. */
     std::expected<Cancellation, Error> submitMutation(
         Mutation, Clock::time_point, Completion, MutationMode
     );

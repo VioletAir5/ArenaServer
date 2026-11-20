@@ -93,7 +93,7 @@ void writeFormationTiming(
     static constexpr std::array<
         std::string_view,
         static_cast<std::size_t>(Authority::TimingJob::Count)>
-        jobNames{"ready", "match_status"};
+        jobNames{"ready", "match_status", "match_join"};
     output << ",\"authority_jobs\":{";
     separator = "";
     for (std::size_t index = 0; index < jobNames.size(); ++index)
@@ -114,7 +114,8 @@ void writeFormationTiming(
             "room_builder",
             "match_status",
             "generic",
-            "maintenance"};
+            "maintenance",
+            "match_control"};
     output << "},\"authority_batches\":{";
     separator = "";
     for (std::size_t index = 0; index < batchNames.size(); ++index)
@@ -124,7 +125,9 @@ void writeFormationTiming(
                << "\":{\"with_applies\":" << batch.withApplies
                << ",\"with_cutoffs\":" << batch.withCutoffs
                << ",\"with_maintenance\":" << batch.withMaintenance
-               << ",\"build\":";
+               << ",\"committed_jobs\":" << batch.committedJobs
+               << ",\"mixed_match_control\":"
+               << batch.mixedMatchControl << ",\"build\":";
         writeDuration(output, batch.build);
         field("journal_round_trip", batch.journalRoundTrip);
         field("publication", batch.publication);

@@ -1973,9 +1973,14 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         };
         auto mode = tick ? LobbyAuthority::MutationMode::Tick
                          : LobbyAuthority::MutationMode::Control;
-        if (!tick && job->kind == Job::Kind::Execute &&
-            job->execute.message().has_match_status_request())
-            mode = LobbyAuthority::MutationMode::MatchStatus;
+        if (!tick && job->kind == Job::Kind::Execute)
+        {
+            const auto& message = job->execute.message();
+            if (message.has_match_status_request())
+                mode = LobbyAuthority::MutationMode::MatchStatus;
+            else if (message.has_match_join_request())
+                mode = LobbyAuthority::MutationMode::MatchJoin;
+        }
         auto accepted = authority.submitMutation(
             std::move(checked),
             job->context.deadline,
