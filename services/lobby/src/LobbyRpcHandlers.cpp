@@ -10,12 +10,16 @@ namespace service::lobby
 namespace
 {
 arena::internal_rpc::Server::Handler makeExecuteHandler(
-    std::weak_ptr<LobbyService> weakService, bool inputOnly
+    std::weak_ptr<LobbyService> weakService,
+    bool inputOnly,
+    std::shared_ptr<const arena::logging::PlayerHasher> playerHasher
 )
 {
     using Server = arena::internal_rpc::Server;
     return [weakService,
-            inputOnly](auto request, auto context, auto complete)
+            inputOnly,
+            playerHasher = std::move(playerHasher
+            )](auto request, auto context, auto complete)
     {
         if (request.caller_service() != "gateway")
         {
@@ -54,15 +58,27 @@ arena::internal_rpc::Server::Handler makeExecuteHandler(
         auto accepted = owner->execute(
             std::move(typed),
             std::move(context),
-            [complete](auto result)
+            [complete, playerHasher](auto result)
             {
                 arena::rpc::Response response;
+                std::optional<arena::logging::PlayerHash> playerHash;
                 if (!result)
                     response.set_status(result.error());
                 else
                 {
                     arena::lobby::ExecuteReply reply;
                     reply = std::move(*result);
+                    // Only a successful reply carrying the committed
+                    // session binding may contribute a player
+                    // pseudonym.
+                    if (playerHasher && reply.has_session() &&
+                        !reply.message().has_error() &&
+                        (!reply.message().has_login_response() ||
+                         reply.message().login_response().accepted()))
+                        if (auto hash = playerHasher->hash(
+                                reply.session().player_id()
+                            ))
+                            playerHash = *hash;
                     auto* payload = response.mutable_payload();
                     payload->resize(reply.ByteSizeLong());
                     if (payload->size() >
@@ -76,7 +92,9 @@ arena::internal_rpc::Server::Handler makeExecuteHandler(
                         response.set_status(arena::rpc::INTERNAL);
                     }
                 }
-                complete(std::move(response));
+                complete(Server::Reply{
+                    std::move(response),
+                    std::move(playerHash)});
             }
         );
         if (accepted)
@@ -89,14 +107,20 @@ arena::internal_rpc::Server::Handler makeExecuteHandler(
 }
 } // namespace
 
-arena::internal_rpc::Server::Handler
-makeLobbyExecuteHandler(std::weak_ptr<LobbyService> service)
+arena::internal_rpc::Server::Handler makeLobbyExecuteHandler(
+    std::weak_ptr<LobbyService> service,
+    std::shared_ptr<const arena::logging::PlayerHasher> playerHasher
+)
 {
-    return makeExecuteHandler(std::move(service), false);
+    return makeExecuteHandler(
+        std::move(service),
+        false,
+        std::move(playerHasher)
+    );
 }
 arena::internal_rpc::Server::Handler
 makeLobbyRoomInputHandler(std::weak_ptr<LobbyService> service)
 {
-    return makeExecuteHandler(std::move(service), true);
+    return makeExecuteHandler(std::move(service), true, {});
 }
 } // namespace service::lobby

@@ -851,7 +851,10 @@ try
 
     handlers.emplace(
         "lobby.execute",
-        service::lobby::makeLobbyExecuteHandler(weakService)
+        service::lobby::makeLobbyExecuteHandler(
+            weakService,
+            structuredLog.playerHasher()
+        )
     );
 
     handlers.emplace(

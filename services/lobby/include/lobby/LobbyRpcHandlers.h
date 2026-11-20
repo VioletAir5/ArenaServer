@@ -14,8 +14,11 @@ class LobbyService;
 /** @brief Builds the typed execute handler. The service publishes its
  * durable result before the handler completes the RPC.
  */
-arena::internal_rpc::Server::Handler
-makeLobbyExecuteHandler(std::weak_ptr<LobbyService> service);
+arena::internal_rpc::Server::Handler makeLobbyExecuteHandler(
+    std::weak_ptr<LobbyService> service,
+    std::shared_ptr<const arena::logging::PlayerHasher> playerHasher =
+        {}
+);
 
 /** @brief Uses the same decoder and durable handler, accepting only
  * typed RoomInput messages on the private transport.

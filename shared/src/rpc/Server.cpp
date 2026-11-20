@@ -52,6 +52,8 @@ struct OwnedResponse final
     }
     /// The only protobuf payload owned by this move-only handoff.
     arena::rpc::Response value;
+    /// Local metadata, moved with the bounded reply to its owner.
+    std::optional<logging::PlayerHash> playerHash;
 };
 } // namespace
 
@@ -96,7 +98,9 @@ struct CompletionGate
     const std::size_t capacity;
     std::size_t used{0}, dirty{0};
     bool internalFallback{false}, consumed{false};
-    void submit(arena::rpc::Response);
+    /// Guarded by the existing completion mutex.
+    std::optional<logging::PlayerHash> playerHash;
+    void submit(Server::Reply);
 };
 
 struct ServerState : std::enable_shared_from_this<ServerState>
@@ -157,7 +161,7 @@ struct ServerState : std::enable_shared_from_this<ServerState>
     void accept();
     void
     admit(const std::shared_ptr<ServerPeer>&, arena::rpc::Request);
-    void complete(std::uint64_t, arena::rpc::Response);
+    void complete(std::uint64_t, OwnedResponse);
     void beginStop(std::chrono::milliseconds);
     void forceStop();
     void drainCompletion(std::uint64_t);
@@ -394,9 +398,8 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
         );
     }
 
-    void reply(arena::rpc::Response result)
+    void reply(OwnedResponse owned)
     {
-        OwnedResponse owned(std::move(result));
         if (closed || replied)
             return;
         const auto state = owner.lock();
@@ -415,7 +418,7 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
                                   state->config.maxFrame;
         if (reusable)
         {
-            pendingResponse.emplace(std::move(response));
+            pendingResponse.emplace(std::move(owned));
             phase = Phase::RetiringMonitor;
             if (monitorPending)
             {
@@ -425,7 +428,7 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
             resume();
             return;
         }
-        writeReply(std::move(response), false);
+        writeReply(std::move(owned), false);
     }
 
     void armTimer(std::chrono::milliseconds timeout, Phase expected)
@@ -467,7 +470,7 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
         {
             auto response = std::move(*pendingResponse);
             pendingResponse.reset();
-            writeReply(std::move(response.value), true);
+            writeReply(std::move(response), true);
         }
         else if (phase == Phase::RetiringWrite && !timerPending)
         {
@@ -488,10 +491,9 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
         close();
     }
 
-    void writeReply(arena::rpc::Response result, bool reusable)
+    void writeReply(OwnedResponse owned, bool reusable)
     try
     {
-        OwnedResponse owned(std::move(result));
         if (closed)
             return;
         const auto state = owner.lock();
@@ -521,7 +523,13 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
         if (response.status() != arena::rpc::OK)
             eraseSecret(*response.mutable_payload());
         if (trace)
-            trace->finish(response.status(), response.retryable());
+            trace->finish(
+                response.status(),
+                response.retryable(),
+                0,
+                response.status() == arena::rpc::OK ? owned.playerHash
+                                                    : std::nullopt
+            );
         const bool next = response.keep_alive();
         const auto size = static_cast<std::uint32_t>(
             response.ByteSizeLong()
@@ -580,7 +588,7 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
     {
         arena::rpc::Response response;
         response.set_status(status);
-        reply(std::move(response));
+        reply(OwnedResponse(std::move(response)));
     }
 
     void close();
@@ -704,9 +712,9 @@ void ServerPeer::close()
     }
 }
 
-void CompletionGate::submit(arena::rpc::Response response)
+void CompletionGate::submit(Server::Reply result)
 {
-    OwnedResponse owned(std::move(response));
+    OwnedResponse owned(std::move(result.response));
     std::shared_ptr<ServerState> state;
     {
         std::lock_guard lock(mutex);
@@ -747,6 +755,9 @@ void CompletionGate::submit(arena::rpc::Response response)
             // actual business job ended.
             internalFallback = true;
         }
+        if (!internalFallback &&
+            owned.value.status() == arena::rpc::OK)
+            playerHash = std::move(result.playerHash);
         claimed.store(true);
     }
     if (state)
@@ -798,11 +809,14 @@ void ServerState::drainCompletion(std::uint64_t id)
             gate->wakeFailed.store(true);
             return;
         }
+        if (ready.value.status() == arena::rpc::OK)
+            ready.playerHash = std::move(gate->playerHash);
+        gate->playerHash.reset();
         gate->releaseStorage();
         gate->consumed = true;
         gate->owner.reset();
     }
-    complete(id, std::move(ready.value));
+    complete(id, std::move(ready));
 }
 
 void ServerState::pollCompletions()
@@ -1025,11 +1039,8 @@ void ServerState::admit(
     job->invokeCancel();
 }
 
-void ServerState::complete(
-    std::uint64_t id, arena::rpc::Response result
-)
+void ServerState::complete(std::uint64_t id, OwnedResponse owned)
 {
-    OwnedResponse owned(std::move(result));
     auto& response = owned.value;
     const auto found = jobs.find(id);
     if (found == jobs.end())
@@ -1051,7 +1062,7 @@ void ServerState::complete(
             response.set_status(arena::rpc::DEADLINE_EXCEEDED);
             response.set_retryable(false);
         }
-        peer->reply(std::move(response));
+        peer->reply(std::move(owned));
     }
     checkStopped();
 }

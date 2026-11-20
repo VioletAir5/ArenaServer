@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -97,29 +98,36 @@ public:
      * @param[in] retryable Original response hint, without retrying.
      * @param[in] hop Local RPC sequence if no request was recorded
      * yet.
+     * @param[in] player Optional locally authenticated pseudonym.
      */
     void finish(
         arena::rpc::Status status,
         bool retryable = false,
-        std::uint64_t hop = 0
+        std::uint64_t hop = 0,
+        const std::optional<logging::PlayerHash>& player = {}
     ) noexcept
     {
         if (!m_logger || m_finished)
             return;
         start(hop);
         m_finished = true;
-        emit(status, retryable);
+        emit(status, retryable, player);
     }
 
 private:
     using Clock = std::chrono::steady_clock;
-    void emit(arena::rpc::Status status, bool retryable) noexcept
+    void emit(
+        arena::rpc::Status status,
+        bool retryable,
+        const std::optional<logging::PlayerHash>& player
+    ) noexcept
     {
         logging::TypedEvent event;
         event.kind = logging::Kind::RpcResult;
         event.requestId = m_trace.requestId();
         event.rpcRequestId = m_hop;
         event.trace = m_trace;
+        event.playerHash = player;
         event.status = status;
         event.retryableHint = retryable;
         const auto unixMs =
