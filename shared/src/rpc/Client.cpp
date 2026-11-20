@@ -859,6 +859,8 @@ std::expected<Call, arena::rpc::Status> Client::call(
         !methodValid(request.method()) ||
         request.idempotency_key().size() > 128 ||
         request.service_token().size() > 256 ||
+        (!request.traceparent().empty() &&
+         !tracing::parseTraceParent(request.traceparent())) ||
         (options.context &&
          !correlationValid(options.context->correlationId)) ||
         request.ByteSizeLong() > maxFrame)
@@ -870,6 +872,12 @@ std::expected<Call, arena::rpc::Status> Client::call(
     {
         deadline = std::min(deadline, options.context->deadline);
         request.set_correlation_id(options.context->correlationId);
+        if (options.context->traceParent)
+            request.set_traceparent(
+                std::string(options.context->traceParent->view())
+            );
+        else
+            request.clear_traceparent();
     }
     if (deadline <= now)
         return reject(arena::rpc::DEADLINE_EXCEEDED);

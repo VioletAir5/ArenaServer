@@ -19,6 +19,7 @@
 #include "logging/StructuredLog.h"
 #include "metrics/Registry.h"
 #include "rpc.pb.h"
+#include "tracing/TraceParent.h"
 
 namespace arena::internal_rpc
 {
@@ -43,6 +44,8 @@ struct Context
     /// Validated visited services, including the current handler's
     /// owner.
     std::vector<std::string> servicePath{};
+    /// Optional validated W3C parent, independent of correlationId.
+    std::optional<tracing::TraceParent> traceParent{};
 };
 
 struct Options

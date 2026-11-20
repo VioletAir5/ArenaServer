@@ -2169,6 +2169,217 @@ Server::Config strictWireConfig()
 
 TEST(
     RpcServerTest,
+    W3cTraceParentFollowsTrustedContextAcrossReusedNativeChildCalls
+)
+{
+    const std::string first =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff";
+    const std::string second =
+        "00-11111111111111111111111111111111-2222222222222222-fe";
+    const auto firstParent = tracing::parseTraceParent(first);
+    const auto secondParent = tracing::parseTraceParent(second);
+    ASSERT_TRUE(firstParent);
+    ASSERT_TRUE(secondParent);
+    const auto baseline = descriptors();
+    struct Observation
+    {
+        std::string service, wire;
+        Context context;
+    };
+    std::mutex observationMutex;
+    std::vector<Observation> observed;
+    const auto observe = [&](std::string service, const auto& input, const Context& context)
+    {
+        std::lock_guard lock(observationMutex);
+        observed.push_back({std::move(service), input.traceparent(), context});
+    };
+    {
+        auto storageConfig = config();
+        storageConfig.service = "storage";
+        storageConfig.callerTokens = {{"auth", std::string(32, 't')}};
+        storageConfig.strictRequestWire = true;
+        storageConfig.allowConnectionReuse = true;
+        storageConfig.readTimeout = 1000ms;
+        RunningServer storage(
+            storageConfig,
+            {{"storage.echo", [&](auto input, Context context, auto complete) -> Server::Cancellation
+            {
+                observe("storage", input, context);
+                auto output = response();
+                output.set_payload(input.payload());
+                complete(std::move(output));
+                return {};
+            }}}
+        );
+        Client child(
+            storage.io.get_executor(),
+            {boost::asio::ip::address_v4::loopback(), storage.port()},
+            4, nullptr, Client::Config{1, 500ms}
+        );
+        auto authConfig = config();
+        authConfig.strictRequestWire = true;
+        authConfig.allowConnectionReuse = true;
+        authConfig.readTimeout = 1000ms;
+        RunningServer auth(
+            authConfig,
+            {{"auth.forward", [&](auto input, Context context, auto complete) -> Server::Cancellation
+            {
+                observe("auth", input, context);
+                auto forwarded = request();
+                forwarded.set_method("storage.echo");
+                forwarded.set_caller_service("auth");
+                forwarded.set_target_service("storage");
+                forwarded.set_service_token(std::string(32, 't'));
+                forwarded.set_payload(input.payload());
+                Options options;
+                options.context = std::move(context);
+                const auto admitted = child.call(
+                    std::move(forwarded), options,
+                    [complete](auto output) mutable { complete(std::move(output)); }
+                );
+                if (!admitted)
+                {
+                    complete(response(admitted.error()));
+                    return {};
+                }
+                return [call = *admitted] { call.cancel(); };
+            }}}
+        );
+        Client caller(
+            auth.io.get_executor(),
+            {boost::asio::ip::address_v4::loopback(), auth.port()},
+            4, nullptr, Client::Config{1, 500ms}
+        );
+        for (unsigned index = 0; index < 3; ++index)
+        {
+            const auto parent = index == 1
+                                    ? std::optional<tracing::TraceParent>{}
+                                    : (index == 0 ? firstParent : secondParent);
+            const auto correlation = "legacy-parent-" + std::to_string(index);
+            Options options;
+            options.context = Context{
+                Clock::now() + 1s, correlation, {"lobby"}, parent};
+            auto input = request();
+            input.set_method("auth.forward");
+            input.set_payload("call-" + std::to_string(index));
+            // A trusted absent context must erase a reused message's
+            // old wire parent, and a new parent must replace it.
+            input.set_traceparent(first);
+            const auto output = exchange(caller, input, options);
+            ASSERT_EQ(output.status(), arena::rpc::OK);
+            EXPECT_EQ(output.payload(), input.payload());
+            EXPECT_EQ(output.correlation_id(), correlation);
+            std::lock_guard lock(observationMutex);
+            ASSERT_EQ(observed.size(), (index + 1) * 2);
+            for (unsigned hop = 0; hop < 2; ++hop)
+            {
+                const auto& item = observed[index * 2 + hop];
+                EXPECT_EQ(item.service, hop ? "storage" : "auth");
+                EXPECT_EQ(item.wire, parent ? std::string(parent->view()) : "");
+                ASSERT_EQ(item.context.traceParent.has_value(), parent.has_value());
+                if (parent)
+                    EXPECT_EQ(item.context.traceParent->view(), parent->view());
+                EXPECT_EQ(item.context.correlationId, correlation);
+                EXPECT_EQ(item.context.servicePath,
+                    hop ? (std::vector<std::string>{"lobby", "auth", "storage"})
+                        : (std::vector<std::string>{"lobby", "auth"}));
+                EXPECT_GT(item.context.deadline, Clock::now());
+            }
+        }
+        EXPECT_EQ(caller.stats().opened, 1U);
+        EXPECT_EQ(caller.stats().reused, 2U);
+        EXPECT_EQ(child.stats().opened, 1U);
+        EXPECT_EQ(child.stats().reused, 2U);
+        caller.stop();
+        child.stop();
+        auth.server->stop();
+        storage.server->stop();
+        ASSERT_TRUE(until([&]
+        {
+            return caller.stats().stopped && child.stats().stopped &&
+                   auth.server->stats().stopped && storage.server->stats().stopped;
+        }));
+        EXPECT_EQ(caller.stats().physicalCalls, 0U);
+        EXPECT_EQ(child.stats().physicalCalls, 0U);
+        EXPECT_EQ(auth.server->stats().physicalJobs, 0U);
+        EXPECT_EQ(storage.server->stats().physicalJobs, 0U);
+    }
+    EXPECT_EQ(descriptors(), baseline);
+}
+
+TEST(RpcServerTest, InvalidTraceParentNeverReachesBusinessOrResponse)
+{
+    const std::string valid =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    std::vector<std::string> invalid;
+    auto value = valid;
+    value.replace(3, 32, 32, '0');
+    invalid.push_back(value);
+    value = valid;
+    value.replace(36, 16, 16, '0');
+    invalid.push_back(value);
+    value = valid;
+    value[3] = 'A';
+    invalid.push_back(value);
+    value = valid;
+    value.replace(0, 2, "01");
+    invalid.push_back(value);
+    invalid.push_back(valid.substr(0, 54));
+    invalid.push_back("bad");
+    for (const bool strict : {false, true})
+    {
+        auto configured = config();
+        configured.strictRequestWire = strict;
+        std::atomic<int> calls{0};
+        RunningServer server(configured, echo(&calls));
+        for (const auto& text : invalid)
+        {
+            RawPeer peer(server.port());
+            auto input = request();
+            input.set_traceparent(text);
+            peer.send(input);
+            const auto output = peer.receive();
+            ASSERT_TRUE(output);
+            EXPECT_EQ(output->status(), arena::rpc::INVALID_ARGUMENT);
+            EXPECT_TRUE(output->payload().empty());
+            EXPECT_EQ(output->SerializeAsString().find(text), std::string::npos);
+        }
+        EXPECT_EQ(calls.load(), 0);
+        EXPECT_EQ(server.server->stats().accepted, 0U);
+    }
+}
+
+TEST(RpcServerTest, StrictRequestWireBoundsUniqueTraceParentBeforeAnyJob)
+{
+    const auto base = request().SerializeAsString();
+    const std::string valid =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const auto field = std::string("\x6a\x37", 2) + valid;
+    const std::vector<std::string> invalid{
+        base + field + field,
+        base + std::string("\x6a\x38", 2) + valid + "x",
+        base + std::string("\x68\x01", 2)};
+    std::atomic<int> calls{0};
+    RunningServer server(strictWireConfig(), echo(&calls));
+    std::uint64_t rejected = 0;
+    for (const auto& body : invalid)
+    {
+        RawPeer peer(server.port());
+        peer.sendBody(body);
+        EXPECT_FALSE(peer.receive());
+        ++rejected;
+        ASSERT_TRUE(until([&]
+        {
+            return server.server->stats().rejected == rejected &&
+                   server.server->stats().physicalPeers == 0;
+        }));
+        EXPECT_EQ(calls.load(), 0);
+        EXPECT_EQ(server.server->stats().physicalJobs, 0U);
+    }
+}
+
+TEST(
+    RpcServerTest,
     StrictRequestWireAcceptsMaximumMetadataAndManifestSizedOpaquePayload
 )
 {

@@ -138,7 +138,7 @@ bool validRequestWire(std::string_view bytes) noexcept
             return false;
         const auto field = key >> 3;
         const auto wire = key & 7;
-        if (!field || field > 12)
+        if (!field || field > 13)
             return false;
         const auto mask = 1U << field;
         if (field != 10 && (seen & mask))
@@ -174,6 +174,9 @@ bool validRequestWire(std::string_view bytes) noexcept
         case 10:
         case 11:
             limit = 32;
+            break;
+        case 13:
+            limit = 55;
             break;
         default:
             // Field6 is opaque: the existing frame limit bounds its
@@ -1093,7 +1096,11 @@ void ServerState::admit(
         eraseSecret(*request.mutable_payload());
         peer->failure(status);
     };
+    const auto traceParent = request.traceparent().empty()
+                                 ? std::optional<tracing::TraceParent>{}
+                                 : tracing::parseTraceParent(request.traceparent());
     if (!request.request_id() ||
+        (!request.traceparent().empty() && !traceParent) ||
         !correlation(request.correlation_id()) ||
         !method(request.method()) ||
         request.idempotency_key().size() > 128 ||
@@ -1166,7 +1173,8 @@ void ServerState::admit(
     Context context{
         Clock::now() + std::chrono::milliseconds(remaining),
         request.correlation_id(),
-        {}};
+        {},
+        traceParent};
     for (const auto& node : request.service_path())
         context.servicePath.push_back(node);
     context.servicePath.push_back(config.service);

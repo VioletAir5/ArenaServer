@@ -93,7 +93,7 @@ target_compile_options(arena_logging PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 
 # RPC diagnostics use the concrete typed logger, never the sink transport.
-target_link_libraries(arena_shared PUBLIC arena_logging)
+target_link_libraries(arena_shared PUBLIC arena_logging OpenSSL::Crypto)
 
 # The concrete transport reuses arena_shared's RAII descriptor owner.
 target_sources(arena_shared PRIVATE src/logging/UnixDatagramSink.cpp)

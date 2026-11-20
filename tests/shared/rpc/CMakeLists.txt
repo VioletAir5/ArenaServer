@@ -32,6 +32,13 @@ if(ARENA_ENABLE_RPC_TESTS)
         --descriptor "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
         --report "${CMAKE_CURRENT_BINARY_DIR}/service-metadata-report.json")
     set_tests_properties(ServiceRpcMetadata PROPERTIES TIMEOUT 45 LABELS "integration;rpc;contract")
+    add_test(NAME RpcTraceContextPython COMMAND "${rpc_python}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/TraceContextTest.py"
+        --repository-root "${CMAKE_SOURCE_DIR}"
+        --descriptor "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
+        --report "${CMAKE_CURRENT_BINARY_DIR}/python-trace-context.json")
+    set_tests_properties(RpcTraceContextPython PROPERTIES
+        TIMEOUT 45 LABELS "integration;rpc;tracing;contract")
 endif()
 
 add_executable(arena_storage_probe StorageProbe.cpp)
@@ -47,7 +54,7 @@ target_link_options(arena_rpc_server_tests PRIVATE
 gtest_discover_tests(arena_rpc_server_tests)
 
 # One full C++ run produces the independently checked trace witness.
-add_executable(arena_rpc_trace_tests RpcTraceTest.cpp)
+add_executable(arena_rpc_trace_tests RpcTraceTest.cpp TraceParentTest.cpp)
 target_link_libraries(arena_rpc_trace_tests PRIVATE
     arena_shared GTest::gtest_main)
 target_compile_options(arena_rpc_trace_tests PRIVATE -Wall -Wextra -Wpedantic
