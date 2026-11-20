@@ -3017,6 +3017,357 @@ TEST_F(LobbyAuthorityTest, DisjointApplyAndCutoffShareOneDurableWrite)
     EXPECT_EQ(*authority->snapshot()->directory->find(due), dueRoute);
 }
 
+class SameRoomTickBatchTest : public LobbyAuthorityTest
+{
+protected:
+    std::shared_ptr<AutoAckCapture>
+        capture = std::make_shared<AutoAckCapture>();
+
+    RoomIdentity start(bool managed)
+    {
+        config.onAutoAck = [observer = capture](const auto& value)
+        { observer->observe(value); };
+        open();
+        const auto id = managed ? match() : manual();
+        close();
+        config.autoTicks = true;
+        milliseconds = 777;
+        open();
+        capture->owner = authority.get();
+        if (!until(
+                [&]
+                {
+                    const auto stats = authority->stats();
+                    return stats.autoAdmitted == 1 &&
+                           !stats.writeInFlight &&
+                           authority->snapshot()
+                                   ->directory->find(id)
+                                   ->admittedTick == 1;
+                }
+            ))
+            throw std::runtime_error("first real cutoff missing");
+        return id;
+    }
+
+    Pending blockedRound(
+        std::vector<RoomDirectoryCommand> changes,
+        const std::shared_ptr<int>& nextWal
+    )
+    {
+        Pending pending{
+            std::make_shared<std::optional<Result>>(),
+            {}};
+        holdWal();
+        auto accepted = authority->submit(
+            [changes = std::move(changes)](auto& work, auto complete)
+            {
+                work.roomChanges.insert(
+                    work.roomChanges.end(),
+                    changes.begin(),
+                    changes.end()
+                );
+                complete(pong());
+            },
+            Authority::Clock::now() + 3s,
+            [this,
+             result = pending.result,
+             next = std::weak_ptr<int>(nextWal)](Result value)
+            {
+                if (value && !next.expired())
+                    holdWal();
+                result->emplace(std::move(value));
+            },
+            true
+        );
+        if (!accepted)
+            throw std::runtime_error("round barrier rejected");
+        pending.cancel = std::move(*accepted);
+        authority->requestTick();
+        if (!until([] { return syncHeld.load(); }) ||
+            !until([&] { return authority->stats().autoDue >= 2; }))
+            throw std::runtime_error("original successor due missing"
+            );
+        return pending;
+    }
+
+    Pending
+    queuedApply(const RoomApply& apply, bool stopAfterAck = false)
+    {
+        Pending pending{
+            std::make_shared<std::optional<Result>>(),
+            {}};
+        auto accepted = authority->submitRooms(
+            {1, config.journal.maxRecordBytes},
+            [apply](const auto&, auto, auto) {
+                return Authority::RoomDelta{{apply}, pong()};
+            },
+            Authority::Clock::now() + 3s,
+            [this, result = pending.result, stopAfterAck](Result value
+            )
+            {
+                if (stopAfterAck)
+                    authority->stop();
+                result->emplace(std::move(value));
+            }
+        );
+        if (!accepted)
+            throw std::runtime_error("typed Apply rejected");
+        pending.cancel = std::move(*accepted);
+        return pending;
+    }
+};
+
+TEST_F(
+    SameRoomTickBatchTest,
+    LateReadyTailAndDueSuccessorShareWalButAcknowledgeIndependently
+)
+{
+    const auto id = start(true);
+    const auto firstApply = prepareAcceptedCutoff(id);
+    auto a = workerCommand(
+        id,
+        service::room::RuntimeCommandKind::Ready,
+        7
+    );
+    auto b = workerCommand(
+        id,
+        service::room::RuntimeCommandKind::Ready,
+        8
+    );
+    a.ready = b.ready = true;
+    const auto firstReady = service::room::wire::encodeCommand(a);
+    const auto secondReady = service::room::wire::encodeCommand(b);
+    ASSERT_TRUE(firstReady);
+    ASSERT_TRUE(secondReady);
+    const auto epoch = authority->snapshot()
+                           ->directory->find(id)
+                           ->ownerEpoch;
+    const auto nextWal = std::make_shared<int>(0);
+    auto barrier = blockedRound(
+        {RoomAccept{
+             id,
+             epoch,
+             {"late-ready/7",
+              RoomIngressKind::Ready,
+              0,
+              *firstReady}},
+         RoomAccept{
+             id,
+             epoch,
+             {"late-ready/8",
+              RoomIngressKind::Ready,
+              0,
+              *secondReady}}},
+        nextWal
+    );
+    // The cutoff clock is the once-frozen domain clock, independently
+    // of the original real-steady schedule and its accumulated debt.
+    milliseconds = 888;
+    wall += 17;
+    auto pending = queuedApply(firstApply);
+    unblockSync();
+    const auto prior = await(barrier);
+    ASSERT_TRUE(prior);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(authority->snapshot(), prior->committed);
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(capture->count, 0u);
+    EXPECT_EQ(authority->stats().autoApplied, 0u);
+    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
+    unblockSync();
+    const auto combined = await(pending);
+    ASSERT_TRUE(combined);
+    ASSERT_EQ(
+        combined->committed->revision,
+        prior->committed->revision + 1
+    );
+    const auto* route = combined->committed->directory->find(id);
+    ASSERT_TRUE(route);
+    EXPECT_EQ(route->image, firstApply.image);
+    EXPECT_EQ(route->admittedTick, 2u);
+    ASSERT_EQ(route->inbox.size(), 3u);
+    EXPECT_EQ(route->inbox[0].operation.id, "late-ready/7");
+    EXPECT_EQ(route->inbox[1].operation.id, "late-ready/8");
+    EXPECT_EQ(route->inbox[2].operation.id, "tick/2");
+    EXPECT_EQ(route->inbox[2].sequence, route->nextSequence - 1);
+    const auto cutoff = service::room::wire::decodeCutoff(
+        route->inbox[2].operation.payload
+    );
+    ASSERT_TRUE(cutoff);
+    EXPECT_EQ(cutoff->nowNanos, 888'000'000);
+    EXPECT_EQ(
+        cutoff->wallMillis,
+        static_cast<std::uint64_t>(wall.load()) * 1000
+    );
+    EXPECT_TRUE(route->receipts.at("tick/1").applied);
+    EXPECT_FALSE(route->receipts.at("tick/2").applied);
+    ASSERT_EQ(capture->count, 1u);
+    EXPECT_FALSE(capture->invalid);
+    EXPECT_EQ(capture->observations[0].ordinal, 1u);
+    EXPECT_EQ(
+        capture->observations[0].due,
+        capture->observations[0].firstDue
+    );
+    EXPECT_EQ(capture->revisions[0], combined->committed->revision);
+    EXPECT_EQ(capture->logical[0], 1u);
+    EXPECT_EQ(authority->stats().autoAdmitted, 2u);
+    EXPECT_EQ(authority->stats().autoApplied, 1u);
+
+    // Execute the actual successor cutoff, including both late Ready
+    // commands; only this second successful WAL may acknowledge it.
+    ASSERT_TRUE(until([&]
+                      { return !authority->stats().writeInFlight; }));
+    const auto beforeSecond = authority->snapshot();
+    const auto secondApply = prepareAcceptedCutoff(id);
+    holdWal();
+    Pending second{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submit(
+        [secondApply](auto& work, auto complete)
+        {
+            work.roomChanges.push_back(secondApply);
+            complete(pong());
+        },
+        Authority::Clock::now() + 3s,
+        [this, result = second.result](Result value)
+        {
+            authority->stop();
+            result->emplace(std::move(value));
+        }
+    );
+    ASSERT_TRUE(admitted);
+    second.cancel = std::move(*admitted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(capture->count, 1u);
+    EXPECT_EQ(authority->snapshot(), beforeSecond);
+    EXPECT_FALSE(second.result->has_value());
+    unblockSync();
+    const auto final = await(second);
+    ASSERT_TRUE(final);
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    ASSERT_EQ(capture->count, 2u);
+    EXPECT_FALSE(capture->invalid);
+    EXPECT_EQ(capture->observations[1].ordinal, 2u);
+    EXPECT_EQ(
+        capture->observations[1].firstDue,
+        capture->observations[0].firstDue
+    );
+    EXPECT_EQ(
+        capture->observations[1].due,
+        capture->observations[0].due + 50ms
+    );
+    EXPECT_GE(
+        capture->observations[1].acknowledged,
+        capture->observations[0].acknowledged
+    );
+    EXPECT_EQ(capture->revisions[1], final->committed->revision);
+    EXPECT_EQ(capture->logical[1], 2u);
+    const auto expected = *final->committed->directory->find(id);
+    EXPECT_EQ(expected.image, secondApply.image);
+    EXPECT_TRUE(expected.inbox.empty());
+    EXPECT_EQ(expected.admittedTick, 2u);
+    EXPECT_TRUE(expected.receipts.at("late-ready/7").applied);
+    EXPECT_TRUE(expected.receipts.at("late-ready/8").applied);
+    EXPECT_TRUE(expected.receipts.at("tick/2").applied);
+    EXPECT_EQ(authority->stats().autoApplied, 2u);
+    EXPECT_EQ(authority->stats().autoAckObservationFailures, 0u);
+    close();
+    config.autoTicks = false;
+    open();
+    EXPECT_EQ(*authority->snapshot()->directory->find(id), expected);
+    EXPECT_EQ(capture->count, 2u);
+}
+
+TEST_F(
+    SameRoomTickBatchTest,
+    FullCommandFrameCommitsApplyWithoutAdmittingAnotherTick
+)
+{
+    config.directoryLimits.maxCommands = 1;
+    const auto id = start(true);
+    const auto apply = prepareAcceptedCutoff(id);
+    const auto before = authority->snapshot();
+    ASSERT_TRUE(before->roomImages.at(id)->managed);
+    ASSERT_EQ(before->directory->find(id)->admittedTick, 1u);
+    ASSERT_EQ(
+        apply.image.logicalTick,
+        before->directory->find(id)->image.logicalTick + 1
+    );
+    const auto nextWal = std::make_shared<int>(0);
+    auto barrier = blockedRound({RoomPruneReceipts{id}}, nextWal);
+    auto pending = queuedApply(apply, true);
+    unblockSync();
+    const auto prior = await(barrier);
+    ASSERT_TRUE(prior);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(capture->count, 0u);
+    unblockSync();
+    const auto ack = await(pending);
+    ASSERT_TRUE(ack);
+    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+    EXPECT_EQ(
+        ack->committed->revision,
+        prior->committed->revision + 1
+    );
+    const auto* route = ack->committed->directory->find(id);
+    ASSERT_TRUE(route);
+    EXPECT_EQ(route->image, apply.image);
+    EXPECT_EQ(route->admittedTick, 1u);
+    EXPECT_TRUE(route->inbox.empty());
+    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
+    EXPECT_EQ(authority->stats().autoApplied, 1u);
+    ASSERT_EQ(capture->count, 1u);
+    EXPECT_EQ(capture->observations[0].ordinal, 1u);
+    EXPECT_EQ(
+        capture->observations[0].due,
+        capture->observations[0].firstDue
+    );
+}
+
+TEST_F(
+    SameRoomTickBatchTest,
+    CancelledPreparedApplyDoesNotConsumeTheDueSuccessor
+)
+{
+    const auto id = start(true);
+    const auto apply = prepareAcceptedCutoff(id);
+    const auto before = authority->snapshot();
+    ASSERT_TRUE(before->roomImages.at(id)->managed);
+    ASSERT_EQ(before->directory->find(id)->admittedTick, 1u);
+    ASSERT_EQ(
+        apply.image.logicalTick,
+        before->directory->find(id)->image.logicalTick + 1
+    );
+    const std::shared_ptr<int> nextWal;
+    auto barrier = blockedRound({RoomPruneReceipts{id}}, nextWal);
+    Pending cancelled{std::make_shared<std::optional<Result>>(), {}};
+    auto accepted = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [apply, &cancelled](const auto&, auto, auto)
+        {
+            cancelled.cancel();
+            return Authority::RoomDelta{{apply}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = cancelled.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(accepted);
+    cancelled.cancel = std::move(*accepted);
+    unblockSync();
+    const auto prior = await(barrier);
+    ASSERT_TRUE(prior);
+    const auto aborted = await(cancelled);
+    ASSERT_FALSE(aborted);
+    EXPECT_EQ(aborted.error(), Authority::Error::Cancelled);
+    EXPECT_EQ(
+        *authority->snapshot()->directory->find(id),
+        *prior->committed->directory->find(id)
+    );
+    EXPECT_EQ(capture->count, 0u);
+    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
+    EXPECT_EQ(authority->stats().autoApplied, 0u);
+}
+
 TEST_F(
     LobbyAuthorityTest,
     CutoffSamplesCurrentAuthorizationAfterMembershipChanges

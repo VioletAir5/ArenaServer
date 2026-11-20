@@ -2094,7 +2094,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             );
         }
     }
-    bool scheduledCutoffWork(const Snapshot& source) const
+    bool scheduledCutoffWork(
+        const Snapshot& source, bool allowPendingApply = false
+    ) const
     {
         for (const auto& [id, cell] : schedules)
         {
@@ -2102,7 +2104,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             if (route && cell.blockedRevision != source.revision &&
                 (cell.manualTarget > route->admittedTick ||
                  cell.observedDue > cell.admitted) &&
-                !pendingTick(*route))
+                (!pendingTick(*route) ||
+                 (allowPendingApply && cell.pending &&
+                  cell.observedDue > cell.admitted)))
                 return true;
         }
         return false;
@@ -2114,12 +2118,23 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         for (const auto& admitted : batch.scheduled)
         {
             const auto found = schedules.find(admitted.room);
-            if (found == schedules.end() || found->second.pending ||
+            if (found == schedules.end() ||
                 found->second.admitted == UINT64_MAX ||
                 admitted.ordinal != found->second.admitted + 1)
                 return false;
-            found->second.admitted = admitted.ordinal;
-            found->second.pending = admitted;
+            // A combined Apply must durably finish the old cutoff
+            // before this room can acquire its next pending ordinal.
+            if (found->second.pending)
+            {
+                const auto* route = batch.snapshot->directory->find(
+                    admitted.room
+                );
+                if (!route ||
+                    route->image.logicalTick <
+                        found->second.pending->logical ||
+                    acknowledged < found->second.pending->due)
+                    return false;
+            }
         }
         std::uint64_t applied = 0, maximumLag = 0, lastDue = 0;
         std::uint64_t observationFailures = 0;
@@ -2177,6 +2192,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     ++observationFailures;
                 cell.pending.reset();
             }
+        }
+        // New cutoffs remain pending even when their predecessor's
+        // Apply and their own acceptance shared this physical ACK.
+        for (const auto& admitted : batch.scheduled)
+        {
+            auto& cell = schedules.find(admitted.room)->second;
+            cell.admitted = admitted.ordinal;
+            cell.pending = admitted;
         }
         if (batch.cutoffAfter)
             cutoffAfter = batch.cutoffAfter;
@@ -2440,7 +2463,81 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                 );
             if (manualPending)
                 continue;
+            const RoomApply* applied = nullptr;
+            bool changed = false, acceptedHere = false;
+            std::vector<const RoomOperation*> pending;
+            for (const auto& change :
+                 std::span(roomChanges).first(prefix))
+                std::visit(
+                    [&](const auto& value)
+                    {
+                        using T = std::decay_t<decltype(value)>;
+                        if (value.room != id)
+                            return;
+                        if constexpr (std::is_same_v<
+                                          T,
+                                          RoomArchivePublish>)
+                            return;
+                        else if constexpr (std::is_same_v<
+                                               T,
+                                               RoomApply>)
+                        {
+                            changed = changed || applied;
+                            applied = &value;
+                        }
+                        else if constexpr (std::is_same_v<
+                                               T,
+                                               RoomAccept>)
+                        {
+                            acceptedHere = true;
+                            pending.push_back(&value.operation);
+                        }
+                        else
+                            changed = true;
+                    },
+                    change
+                );
             const auto* route = admittedRoute;
+            if (applied && !changed)
+            {
+                const auto* planned = seeded.find(id);
+                // Only a validated ordinary Apply can consume the
+                // outstanding cutoff. Preserve every ownership fence
+                // and use its actual remaining inbox, including late
+                // Ready/Input commands, for the already-due
+                // successor.
+                if (!cell.pending || !cell.firstDue ||
+                    cell.pending->ordinal != cell.admitted ||
+                    cell.pending->logical !=
+                        admittedRoute->admittedTick ||
+                    cell.pending->due !=
+                        dueAt(*cell.firstDue, cell.admitted) ||
+                    cell.observedDue <= cell.admitted ||
+                    admittedRoute->lifecycle !=
+                        RoomRouteLifecycle::Active ||
+                    !pendingTick(*admittedRoute) || !planned ||
+                    planned->lifecycle != admittedRoute->lifecycle ||
+                    planned->owner != admittedRoute->owner ||
+                    planned->ownerEpoch !=
+                        admittedRoute->ownerEpoch ||
+                    planned->handoff != admittedRoute->handoff ||
+                    planned->admittedTick !=
+                        admittedRoute->admittedTick ||
+                    planned->image.logicalTick !=
+                        planned->admittedTick ||
+                    admittedRoute->image.logicalTick == UINT64_MAX ||
+                    planned->image.logicalTick !=
+                        admittedRoute->image.logicalTick + 1 ||
+                    pendingTick(*planned))
+                    continue;
+                // Mixed same-room Accept/Apply ordering is left to
+                // the original following-turn path.
+                if (acceptedHere)
+                    continue;
+                route = planned;
+            }
+            else if (changed || applied)
+                continue;
             if (route->lifecycle == RoomRouteLifecycle::Retired ||
                 route->admittedTick == UINT64_MAX ||
                 route->nextSequence == UINT64_MAX ||
@@ -2460,40 +2557,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 route->inbox.front().operation.kind ==
                     RoomIngressKind::Tick)
                 continue;
-            bool hasTick = false, changed = false;
-            std::vector<const RoomOperation*> pending;
+            // This scratch only gathers authorization callers;
+            // actual input ordering remains in the validated plan.
             for (const auto& ingress : route->inbox)
                 pending.push_back(&ingress.operation);
-            // Generated suffix entries belong to rooms already
-            // visited.
-            for (const auto& change :
-                 std::span(roomChanges).first(prefix))
-            {
-                if (const auto* accepted = std::get_if<RoomAccept>(
-                        &change
-                    ))
-                {
-                    if (accepted->room == id)
-                        pending.push_back(&accepted->operation);
-                }
-                else
-                    std::visit(
-                        [&](const auto& value)
-                        {
-                            using T = std::decay_t<decltype(value)>;
-                            if constexpr (!std::is_same_v<
-                                              T,
-                                              RoomArchivePublish>)
-                                changed = changed || value.room == id;
-                        },
-                        change
-                    );
-            }
-            // A same-batch owner/lifecycle/image transition gets its
-            // next cutoff from the following owner turn, after its
-            // actual route is committed.
-            if (changed ||
-                pending.size() >= config.directoryLimits.maxInbox ||
+            bool hasTick = false;
+            if (pending.size() >= config.directoryLimits.maxInbox ||
                 route->receipts.size() + pending.size() -
                         route->inbox.size() >=
                     config.directoryLimits.maxReceipts)
@@ -3949,7 +4018,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     // Do not jump ahead of a due ingress prefix.
                     // The control reservation and maintenance debt
                     // still belong to their original lanes.
-                    shareCutoffs = !eligibleJobs && cutoffWork;
+                    shareCutoffs = !eligibleJobs && schedulingOpen &&
+                                   scheduledCutoffWork(*source, true);
                 }
             }
         }
