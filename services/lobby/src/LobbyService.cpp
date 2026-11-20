@@ -834,7 +834,8 @@ std::optional<HotPrepared> prepareHotIdentity(
 struct NormalAckControl
 {
     detail::NormalAckObserver observer;
-    NormalAckReport report;
+    std::optional<NormalAckReport> report;
+    RoomIdentity hot{};
     const LobbyAuthority* source{nullptr};
     std::atomic<bool> pending{false}, reportReady{false};
     /// Admission holds pending exclusively across caller threads;
@@ -889,31 +890,17 @@ struct NormalAckControl
         const auto view = observer.exportFinal();
         if (!view)
             return;
-        report.status = status();
-        std::copy(
-            view->bitmap.begin(),
-            view->bitmap.end(),
-            report.bitmap.begin()
-        );
-        for (std::size_t index = 0; index != view->rows.size();
-             ++index)
-        {
-            const auto& row = view->rows[index];
-            report.rows[index] = {
-                row.identity,
-                row.firstDue,
-                row.lastOrdinal,
-                row.low,
-                row.high,
-                row.offset,
-                row.warm};
-        }
-        report.histogram = *view->histogram;
-        report.durableDrained = true;
+        report.emplace(NormalAckReport{
+            status(),
+            hot,
+            true,
+            view->bitmap,
+            view->rows,
+            *view->histogram});
         reportReady.store(true, std::memory_order_release);
     }
 };
-static_assert(sizeof(NormalAckControl) <= 1024 * 1024);
+static_assert(sizeof(NormalAckControl) <= 512 * 1024);
 static_assert(
     NormalAckManifest::expected == detail::NormalAckObserver::expected
 );
@@ -1916,8 +1903,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                             else
                             {
                                 control.source = &self->authority;
-                                control.report.hot = command->manifest
-                                                         ->hot;
+                                control.hot = command->manifest->hot;
                                 if (control.observer.begin(
                                         control.source,
                                         command->manifest->normal,
@@ -4888,7 +4874,7 @@ LobbyService::finalNormalAckReport() const noexcept
     if (!control ||
         !control->reportReady.load(std::memory_order_acquire))
         return {};
-    return {control, &control->report};
+    return {control, &*control->report};
 }
 LobbyService::Admission
 LobbyService::hotOfferStatus(Completion<HotOfferStatus> complete)
