@@ -46,6 +46,12 @@ protected:
     std::unique_ptr<Client> client;
     std::size_t calls{0}, waiting{0}, cancellations{0};
     Server::Completion held;
+    std::optional<PlayerHash> playerHash;
+
+    virtual bool reuseConnection() const
+    {
+        return false;
+    }
 
     bool until(const std::function<bool()>& predicate)
     {
@@ -83,6 +89,7 @@ protected:
         config.service = "lobby";
         config.callerTokens = {{"gateway", std::string(48, 's')}};
         config.diagnostics = lobby;
+        config.allowConnectionReuse = reuseConnection();
         Server::Handlers handlers;
         handlers.emplace(
             "rpc.echo",
@@ -100,7 +107,10 @@ protected:
                     reply.set_status(arena::rpc::OUTCOME_UNKNOWN);
                     reply.set_retryable(true);
                 }
-                complete(reply);
+                if (playerHash && input.payload() == "bound player")
+                    complete(Server::Reply{reply, playerHash});
+                else
+                    complete(reply);
                 complete(reply);
                 return Server::Cancellation{};
             }
@@ -138,7 +148,8 @@ protected:
                 boost::asio::ip::address_v4::loopback(),
                 server->port()},
             1,
-            gateway
+            gateway,
+            ClientConfig{std::size_t{reuseConnection() ? 1u : 0u}, 1s}
         );
     }
     void TearDown() override
@@ -200,6 +211,15 @@ protected:
         EXPECT_EQ(lobby->stats().seen, lobby->stats().emitted);
         RecordProperty("gateway_ndjson_hex", hex(gatewayOutput));
         RecordProperty("lobby_ndjson_hex", hex(lobbyOutput));
+    }
+};
+
+class ReusableRpcTraceTest : public RpcTraceTest
+{
+protected:
+    bool reuseConnection() const override
+    {
+        return true;
     }
 };
 } // namespace
@@ -302,6 +322,55 @@ TEST_F(
     }
     EXPECT_EQ(gateway->stats().recordsWritten, 1u);
     EXPECT_EQ(lobby->stats().recordsWritten, 1u);
+}
+
+TEST_F(ReusableRpcTraceTest, PlayerPseudonymIsLocalAndPerRequest)
+{
+    std::array<unsigned char, 32> key{};
+    key.fill(0x47);
+    PlayerHasher hasher(key);
+    const auto expected = hasher.hash(42);
+    ASSERT_TRUE(expected);
+    playerHash = *expected;
+    const auto identified = call(request(
+        std::string(makeTraceId(46, 56, 1201)->view()),
+        "bound player"
+    ));
+    EXPECT_EQ(identified.status(), arena::rpc::OK);
+    EXPECT_TRUE(identified.keep_alive());
+    EXPECT_EQ(identified.payload(), "bound player");
+    EXPECT_EQ(
+        identified.SerializeAsString().find(expected->view()),
+        std::string::npos
+    );
+    const auto anonymous = call(request(
+        std::string(makeTraceId(46, 56, 1202)->view()),
+        "other request"
+    ));
+    EXPECT_EQ(anonymous.status(), arena::rpc::OK);
+    EXPECT_TRUE(anonymous.keep_alive());
+    EXPECT_EQ(anonymous.payload(), "other request");
+    EXPECT_EQ(client->stats().reused, 1u);
+    witness();
+    ASSERT_EQ(lobby->stats().recordsWritten, 2u);
+    const auto firstEnd = lobbyOutput.find('\n');
+    ASSERT_NE(firstEnd, std::string::npos);
+    EXPECT_NE(
+        lobbyOutput.substr(0, firstEnd).find(expected->view()),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        lobbyOutput.substr(firstEnd + 1).find(expected->view()),
+        std::string::npos
+    );
+    EXPECT_NE(
+        lobbyOutput.substr(firstEnd + 1).find("\"player_hash\":null"),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        gatewayOutput.find(expected->view()),
+        std::string::npos
+    );
 }
 
 TEST_F(

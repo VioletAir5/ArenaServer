@@ -10,8 +10,11 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
+#include "logging/StructuredLog.h"
 #include "rpc/Client.h"
 
 namespace arena::internal_rpc
@@ -36,7 +39,25 @@ class Server final
 {
 public:
     using Cancellation = std::function<void()>;
-    using Completion = std::function<void(arena::rpc::Response)>;
+    /** @brief Handler result with optional process-local diagnostics.
+     */
+    struct Reply
+    {
+        /// The only bytes serialized on the wire.
+        arena::rpc::Response response;
+        /// Supplied by handlers after verifying the player.
+        std::optional<logging::PlayerHash> playerHash;
+
+        Reply(
+            arena::rpc::Response value,
+            std::optional<logging::PlayerHash> player = {}
+        )
+            : response(std::move(value))
+            , playerHash(std::move(player))
+        {
+        }
+    };
+    using Completion = std::function<void(Reply)>;
     using Handler = std::function<
         Cancellation(arena::rpc::Request, Context, Completion)>;
     using Handlers = std::map<std::string, Handler>;

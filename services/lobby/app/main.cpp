@@ -632,7 +632,9 @@ try
 
     handlers.emplace(
         "lobby.execute",
-        [weakService](auto request, auto context, auto complete)
+        [weakService,
+         playerHasher = structuredLog.playerHasher(
+         )](auto request, auto context, auto complete)
         {
             if (request.caller_service() != "gateway")
             {
@@ -669,15 +671,29 @@ try
             auto accepted = owner->execute(
                 std::move(typed),
                 std::move(context),
-                [complete](auto result)
+                [complete, playerHasher](auto result)
                 {
                     arena::rpc::Response response;
+                    std::optional<arena::logging::PlayerHash>
+                        playerHash;
                     if (!result)
                         response.set_status(result.error());
                     else
                     {
                         arena::lobby::ExecuteReply reply;
                         reply = std::move(*result);
+                        // The reply projects the committed session
+                        // binding from the Lobby owner.
+                        if (playerHasher && reply.has_session() &&
+                            !reply.message().has_error() &&
+                            (!reply.message().has_login_response() ||
+                             reply.message()
+                                 .login_response()
+                                 .accepted()))
+                            if (auto hash = playerHasher->hash(
+                                    reply.session().player_id()
+                                ))
+                                playerHash = *hash;
                         auto* payload = response.mutable_payload();
                         payload->resize(reply.ByteSizeLong());
                         if (payload->size() > arena::internal_rpc::
@@ -691,7 +707,9 @@ try
                             response.set_status(arena::rpc::INTERNAL);
                         }
                     }
-                    complete(std::move(response));
+                    complete(Server::Reply{
+                        std::move(response),
+                        std::move(playerHash)});
                 }
             );
             if (accepted)

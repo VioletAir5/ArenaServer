@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,6 +21,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <openssl/crypto.h>
 
+#include "auth.pb.h"
 #include "auth/AuthService.h"
 #include "logging/ProcessStructuredLog.h"
 #include "rpc/Server.h"
@@ -67,6 +69,37 @@ void clear(std::string& value)
     if (!value.empty())
         OPENSSL_cleanse(value.data(), value.size());
     value.clear();
+}
+
+/** @brief Selects the verified subject from a local successful grant.
+ */
+std::optional<arena::logging::PlayerHash> verifiedPlayerHash(
+    const arena::rpc::Response& response,
+    const std::shared_ptr<const arena::logging::PlayerHasher>& hasher
+) noexcept
+{
+    if (!hasher || response.status() != arena::rpc::OK)
+        return {};
+    struct Grant
+    {
+        arena::auth::AuthenticateReply reply;
+        ~Grant()
+        {
+            if (!reply.session_token().empty())
+                clear(*reply.mutable_session_token());
+        }
+    } grant;
+    try
+    {
+        if (grant.reply.ParseFromString(response.payload()))
+            if (auto hash = hasher->hash(grant.reply.player_id()))
+                return *hash;
+    }
+    catch (...)
+    {
+        // An unavailable diagnostic never changes the valid grant.
+    }
+    return {};
 }
 } // namespace
 
@@ -201,7 +234,9 @@ try
     );
     handlers.emplace(
         "auth.authenticate",
-        [weakService](auto request, auto context, auto complete)
+        [weakService,
+         playerHasher = structuredLog.playerHasher(
+         )](auto request, auto context, auto complete)
         {
             arena::auth::AuthenticateRequest credential;
             const bool decoded = credential.ParseFromString(
@@ -223,7 +258,17 @@ try
             auto accepted = owner->authenticate(
                 std::move(credential),
                 std::move(context),
-                complete
+                [complete,
+                 playerHasher](arena::rpc::Response response)
+                {
+                    auto hash = verifiedPlayerHash(
+                        response,
+                        playerHasher
+                    );
+                    complete(Server::Reply{
+                        std::move(response),
+                        std::move(hash)});
+                }
             );
             if (accepted)
                 return std::move(*accepted);
