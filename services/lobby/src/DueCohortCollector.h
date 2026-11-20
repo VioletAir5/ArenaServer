@@ -14,6 +14,7 @@
 
 #include "lobby/AckLatencyHistogram.h"
 #include "lobby/LobbyAuthority.h"
+#include "lobby/NormalAckControl.h"
 
 namespace service::lobby::detail
 {
@@ -63,23 +64,7 @@ public:
                   std::chrono::nanoseconds>);
     static_assert(std::is_same_v<Clock::duration::rep, std::int64_t>);
 
-    /** @brief Exports one immutable schedule row after owner drain.
-     */
-    struct RowSnapshot
-    {
-        /// Exact durable room lifetime.
-        Identity identity{};
-        /// Original production schedule origin, never retimed.
-        Time firstDue{};
-        /// Last observed original ordinal and fixed selected
-        /// interval.
-        std::uint64_t lastOrdinal{0}, low{0}, high{0};
-        /// Fixed bitmap offset of this normal room.
-        std::size_t offset{0};
-        /// At least one real ACK established this schedule
-        /// generation.
-        bool warm{false};
-    };
+    using RowSnapshot = NormalAckRow;
 
     enum Error : std::uint64_t
     {

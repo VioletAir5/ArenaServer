@@ -218,7 +218,8 @@ bool validReport(const NormalAckReport& report) noexcept
     const auto& status = report.status;
     if (!validStatus(status) || !status.enabled || !status.begun ||
         !status.finalized || !report.durableDrained ||
-        !validIdentity(report.hot))
+        !validIdentity(report.hot) ||
+        report.rows.size() != NormalAckManifest::roomCount)
         return false;
     RoomIdentity previous{};
     for (const auto& row : report.rows)

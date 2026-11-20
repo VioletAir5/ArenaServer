@@ -71,7 +71,7 @@ public:
     struct ExportView
     {
         Status status;
-        std::span<const std::uint64_t> bitmap;
+        std::span<const std::uint64_t, bitmapWords> bitmap;
         std::span<const typename Cohort::RowSnapshot> rows;
         const Histogram* histogram;
     };

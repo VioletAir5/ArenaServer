@@ -297,7 +297,10 @@ Clock::time_point time(std::int64_t ns)
 }
 struct ReportOwner
 {
-    NormalAckReport report;
+    std::array<std::uint64_t, NormalAckManifest::bitmapWords>
+        bitmap{};
+    std::array<NormalAckRow, NormalAckManifest::roomCount> rows{};
+    NormalAckReport report{{}, {}, false, bitmap, rows, {}};
 };
 std::shared_ptr<ReportOwner> completedReport()
 {
@@ -318,9 +321,9 @@ std::shared_ptr<ReportOwner> completedReport()
     status.p99UpperNanos = 1000000;
     report.hot = {9000, 9};
     report.durableDrained = true;
-    report.bitmap.fill(std::numeric_limits<std::uint64_t>::max());
+    owner->bitmap.fill(std::numeric_limits<std::uint64_t>::max());
     for (size_t i = 0; i < 1000; ++i)
-        report.rows[i] = {
+        owner->rows[i] = {
             {i + 1, 7},
             time(1000000000 + i * 1000),
             1400,
@@ -675,7 +678,7 @@ TEST_F(
     value.status.seen = 1199999;
     value.status.missing = 1;
     value.status.lifecycleErrors = 3;
-    value.bitmap[0] &= ~std::uint64_t{1};
+    owner->bitmap[0] &= ~std::uint64_t{1};
     ASSERT_TRUE(write());
     const auto bytes = readFile();
     ASSERT_TRUE(decodeArtifact(bytes));
@@ -692,26 +695,30 @@ TEST_F(
     InvalidFinalPercentileOrOriginalScheduleCannotPublish
 )
 {
-    const auto valid = owner->report;
     for (auto mutate :
-         std::vector<std::function<void(NormalAckReport&)>>{
-             [](auto& r) { r.status.collectorErrors = 1; },
-             [](auto& r) { r.status.lifecycleErrors = 1; },
-             [](auto& r) { r.status.observerFailures = 1; },
-             [](auto& r) { r.status.cohortComplete = false; },
-             [](auto& r) { r.status.p99UpperNanos = 1; },
+         std::vector<std::function<void(ReportOwner&)>>{
+             [](auto& r) { r.report.status.collectorErrors = 1; },
+             [](auto& r) { r.report.status.lifecycleErrors = 1; },
+             [](auto& r) { r.report.status.observerFailures = 1; },
+             [](auto& r) { r.report.status.cohortComplete = false; },
+             [](auto& r) { r.report.status.p99UpperNanos = 1; },
              [](auto& r) { r.bitmap[0] = 0; },
              [](auto& r) { r.rows[4].low++; },
              [](auto& r) { r.rows[4].offset++; },
              [](auto& r)
              { r.rows[4].firstDue += std::chrono::milliseconds(50); },
-             [](auto& r)
-             { r.status.start += std::chrono::nanoseconds(1); },
-             [](auto& r) { r.histogram.sampleCount--; },
-             [](auto& r) { r.durableDrained = false; }})
+             [](auto& r) {
+                 r.report.status.start += std::chrono::nanoseconds(1);
+             },
+             [](auto& r) { r.report.histogram.sampleCount--; },
+             [](auto& r) { r.report.durableDrained = false; }})
     {
-        owner->report = valid;
-        mutate(owner->report);
+        owner = completedReport();
+        report = std::shared_ptr<const NormalAckReport>(
+            owner,
+            &owner->report
+        );
+        mutate(*owner);
         const auto result = write();
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), NormalAckArtifactError::Report);
@@ -997,7 +1004,7 @@ TEST_F(
     FirstDueAfterStartCannotClaimACompletePercentile
 )
 {
-    auto& row = owner->report.rows.front();
+    auto& row = owner->rows.front();
     row.firstDue = owner->report.status.start +
                    std::chrono::nanoseconds(1);
     row.low = 1;

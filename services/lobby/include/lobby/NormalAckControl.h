@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 #include "lobby/AckLatencyHistogram.h"
 #include "lobby/RoomDirectory.h"
@@ -48,14 +49,19 @@ struct NormalAckStatus
  * report. */
 struct NormalAckRow
 {
+    /// Exact durable room lifetime.
     RoomIdentity identity{};
+    /// Original production schedule origin.
     std::chrono::steady_clock::time_point firstDue{};
+    /// Last observed ordinal and fixed selected interval.
     std::uint64_t lastOrdinal{0}, low{0}, high{0};
+    /// Fixed bitmap offset for this room.
     std::size_t offset{0};
+    /// A real ACK established this schedule generation.
     bool warm{false};
 };
-/** @brief Owns fixed final data without retaining an Authority
- * snapshot. */
+/** @brief Borrows final arrays owned by the aliasing shared report
+ * handle and retains no Authority snapshot. */
 struct NormalAckReport
 {
     NormalAckStatus status;
@@ -63,10 +69,10 @@ struct NormalAckReport
     /// True only after Authority and its real Journal have physically
     /// closed.
     bool durableDrained{false};
-    std::array<std::uint64_t, NormalAckManifest::bitmapWords>
-        bitmap{};
-    std::array<NormalAckRow, NormalAckManifest::roomCount> rows{};
+    std::span<const std::uint64_t, NormalAckManifest::bitmapWords>
+        bitmap;
+    std::span<const NormalAckRow> rows;
     AckLatencyHistogram histogram;
 };
-static_assert(sizeof(NormalAckReport) <= 512 * 1024);
+static_assert(sizeof(NormalAckReport) <= 2 * 1024);
 } // namespace service::lobby
