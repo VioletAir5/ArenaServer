@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <stop_token>
+#include <string_view>
 #include <thread>
 
 #include "logging/UnixDatagramSink.h"
@@ -71,6 +73,22 @@ public:
         const auto result = m_log->stats();
         m_log.reset();
         return result;
+    }
+
+    /** @brief Reports close-time loss and retained records.
+     * @param[in,out] output Process diagnostic stream.
+     * @param[in] service Fixed name of the emitting service.
+     */
+    void reportClose(std::ostream& output, std::string_view service)
+    {
+        if (const auto stats = close())
+            output << "structured_log_close service=" << service
+                   << " written=" << stats->recordsWritten
+                   << " pending=" << stats->pending
+                   << " dropped=" << stats->dropped
+                   << " critical_pending=" << stats->pendingCritical
+                   << " sink_failures=" << stats->sinkFailures
+                   << '\n';
     }
 
 private:

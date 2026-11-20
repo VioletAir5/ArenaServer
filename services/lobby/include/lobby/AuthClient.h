@@ -53,6 +53,8 @@ public:
         /// Child budget clipped to the original caller's monotonic
         /// deadline.
         std::chrono::milliseconds timeout{1000};
+        /// Shared optional output for typed RPC results.
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     };
     using Result = std::
         expected<arena::auth::AuthenticateReply, arena::rpc::Status>;

@@ -21,6 +21,7 @@
 #include <openssl/crypto.h>
 
 #include "auth/AuthService.h"
+#include "logging/ProcessStructuredLog.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
 
@@ -74,6 +75,9 @@ try
 {
     using namespace service::auth;
     using namespace arena::internal_rpc;
+    arena::logging::ProcessStructuredLog structuredLog(
+        arena::logging::Service::Auth
+    );
     boost::asio::io_context io;
     const auto port = setting("ARENA_AUTH_PORT", 7101, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -83,21 +87,18 @@ try
         65535
     );
     if (!storagePort || (port && port == healthPort))
-        throw std::invalid_argument(
-            "Auth listener ports must differ"
+        throw std::invalid_argument("Auth listener ports must differ"
         );
     std::shared_ptr<arena::runtime::ConfigStore> store;
     std::string configPath;
     if (const auto* path = std::getenv("ARENA_RUNTIME_CONFIG"))
     {
         configPath = path;
-        auto loaded = arena::runtime::ConfigSnapshot::read(
-            configPath
+        auto loaded = arena::runtime::ConfigSnapshot::read(configPath
         );
         if (!loaded)
             throw std::invalid_argument("invalid Auth runtime file");
-        store = std::make_shared<arena::runtime::ConfigStore>(
-            *loaded
+        store = std::make_shared<arena::runtime::ConfigStore>(*loaded
         );
     }
     const std::string nodeId = std::getenv("ARENA_NODE_ID")
@@ -116,12 +117,12 @@ try
         ))
         throw std::invalid_argument("invalid Auth node identity");
     AuthService::Config config;
+    config.diagnostics = structuredLog.logger();
     config.jwt.key = secret("ARENA_JWT_KEY", 4096);
     config.storageToken = secret("ARENA_STORAGE_AUTH_TOKEN");
     config.storageEndpoint = {
         boost::asio::ip::address_v4::loopback(),
-        static_cast<std::uint16_t>(storagePort)
-    };
+        static_cast<std::uint16_t>(storagePort)};
     config.runtime = store;
     const auto workers = setting("ARENA_AUTH_WORKERS", 4, 16);
     const auto queued = setting("ARENA_AUTH_MAX_QUEUED", 8, 4096);
@@ -168,11 +169,11 @@ try
             control
         );
     Server::Config rpcConfig;
+    rpcConfig.diagnostics = structuredLog.logger();
     rpcConfig.service = "auth";
     rpcConfig.endpoint = {
         boost::asio::ip::address_v4::loopback(),
-        static_cast<std::uint16_t>(port)
-    };
+        static_cast<std::uint16_t>(port)};
     rpcConfig.callerTokens.emplace(
         "lobby",
         secret("ARENA_AUTH_TOKEN")
@@ -303,6 +304,7 @@ try
         << ",\"busy\":" << ended.busy
         << ",\"workers\":" << ended.workersAlive << "}\n"
         << std::flush;
+    structuredLog.reportClose(std::cerr, "auth");
     return 0;
 }
 catch (const std::exception&)

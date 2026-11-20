@@ -17,6 +17,8 @@ from google.protobuf.message import DecodeError
 from shared.runtime.protocol import Protocol
 from shared.runtime.config import ConfigSnapshot, ConfigStore, ConfigReloader
 from shared.runtime.health import HealthServer
+from shared.runtime.process_structured_log import ProcessStructuredLog
+from shared.runtime.structured_log import Service as LogService
 from shared.runtime.rpc import (Server, Context, RpcError, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE,
     OVERLOADED, DEADLINE_EXCEEDED, CONFLICT, INTERNAL, OUTCOME_UNKNOWN, validate_service_credentials)
 from .database import Database
@@ -488,7 +490,7 @@ class _RuntimeState:
             self._probe_task.cancel()
             await asyncio.gather(self._probe_task,return_exceptions=True)
 
-async def run_server(args):
+async def _run_server(args, diagnostics=None):
     if not 0 <= args.port <= 65535:
         raise ValueError("invalid loopback port")
     caller_tokens = None
@@ -531,7 +533,8 @@ async def run_server(args):
     server = Server(protocol, service.handlers, service_token=token,
                     service='storage' if caller_tokens is not None else '', caller_tokens=caller_tokens,
                     max_timeout=1 if caller_tokens is not None else 5,
-                    admission=runtime.admit if runtime is not None else None)
+                    admission=runtime.admit if runtime is not None else None,
+                    diagnostics=diagnostics)
     health = HealthServer(runtime.status) if runtime is not None else None
     if runtime is not None:
         runtime.server = server
@@ -575,6 +578,22 @@ async def run_server(args):
             pool=database.stats, projection_failed=service.projection_failed,
             publisher=service.publisher.stats if service.publisher is not None else
                 dict(enabled=False, active=False, closed=True))), flush=True)
+
+async def run_server(args):
+    diagnostics = ProcessStructuredLog(LogService.Storage)
+    try:
+        diagnostics.start()
+        await _run_server(args, diagnostics.logger)
+    finally:
+        stats = await diagnostics.close()
+        if stats is not None:
+            print("structured_log_close service=storage"
+                  f" written={stats.records_written} pending={stats.pending}"
+                  f" dropped={stats.dropped} critical_pending={stats.pending_critical}"
+                  f" sink_failures={stats.sink_failures}"
+                  f" healthy={int(stats.healthy)} drain_failed={int(diagnostics.drain_failed)}",
+                  file=sys.stderr, flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Arena internal Storage service")

@@ -154,7 +154,10 @@ AuthClient::AuthClient(
 )
     : m_config(validated(std::move(config)))
     , m_client(
-          std::move(executor), m_config.endpoint, m_config.maxInflight
+          std::move(executor),
+          m_config.endpoint,
+          m_config.maxInflight,
+          m_config.diagnostics
       )
 {
 }
@@ -235,8 +238,7 @@ std::expected<arena::internal_rpc::Call, Status> AuthClient::exchange(
         arena::rpc::Request& wire;
         ~Cleanup()
         {
-            arena::security::eraseSecret(
-                *wire.mutable_service_token()
+            arena::security::eraseSecret(*wire.mutable_service_token()
             );
             arena::security::eraseSecret(*wire.mutable_payload());
         }
@@ -252,8 +254,7 @@ std::expected<arena::internal_rpc::Call, Status> AuthClient::exchange(
             return std::unexpected(arena::rpc::UNAVAILABLE);
         endpoint = {
             boost::asio::ip::make_address(selected->host),
-            selected->port
-        };
+            selected->port};
     }
     wire.set_caller_service("lobby");
     wire.set_target_service("auth");
@@ -279,8 +280,7 @@ std::expected<arena::internal_rpc::Call, Status> AuthClient::probe(
     return exchange(
         std::move(wire),
         std::move(context),
-        [complete = std::move(complete)](
-            arena::rpc::Response response
+        [complete = std::move(complete)](arena::rpc::Response response
         ) mutable
         {
             const auto status = response.status() != arena::rpc::OK

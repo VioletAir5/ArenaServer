@@ -777,15 +777,7 @@ try
         control->stop();
     printAdmission(*admission);
     if (structuredLog)
-        if (const auto stats = structuredLog->close())
-            std::cerr << "structured_log_close service=gateway"
-                      << " written=" << stats->recordsWritten
-                      << " pending=" << stats->pending
-                      << " dropped=" << stats->dropped
-                      << " critical_pending="
-                      << stats->pendingCritical
-                      << " sink_failures=" << stats->sinkFailures
-                      << '\n';
+        structuredLog->reportClose(std::cerr, "gateway");
     if (protocol == "handshake")
     {
         const auto counts = defaultRejectionCounters()->snapshot();

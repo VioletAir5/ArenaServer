@@ -485,11 +485,13 @@ try
     config.transportLease = std::chrono::milliseconds(
         setting("ARENA_TRANSPORT_LEASE_MS", 1000, 30000)
     );
+    config.auth.diagnostics = structuredLog.logger();
     config.auth.endpoint = {
         boost::asio::ip::address_v4::loopback(),
         static_cast<std::uint16_t>(authPort)};
     config.auth.token = required("ARENA_AUTH_TOKEN", true);
     config.auth.runtime = store;
+    config.storage.diagnostics = structuredLog.logger();
     config.storage.endpoint = {
         boost::asio::ip::address_v4::loopback(),
         static_cast<std::uint16_t>(storagePort)};
@@ -1132,13 +1134,7 @@ try
         << ",\"archive_closed\":"
         << (stats.archive.closed ? "true" : "false") << "}"
         << std::endl;
-    if (const auto stats = structuredLog.close())
-        std::cerr << "structured_log_close service=lobby"
-                  << " written=" << stats->recordsWritten
-                  << " pending=" << stats->pending
-                  << " dropped=" << stats->dropped
-                  << " critical_pending=" << stats->pendingCritical
-                  << " sink_failures=" << stats->sinkFailures << '\n';
+    structuredLog.reportClose(std::cerr, "lobby");
     return 0;
 }
 catch (...)
