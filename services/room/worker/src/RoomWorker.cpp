@@ -736,7 +736,46 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         reply.set_version(1);
         reply.set_worker_id(workerId);
         *reply.mutable_image() = decoded(wire::packImage(*image, 0));
-        finish(job, response(*job, reply));
+        finish(job, response(*job, reply), false);
+    }
+    /** @brief Builds a pure image on the owner without occupying the
+     * durable Control queue. Admission still holds its original
+     * total and Control credits through completion.
+     */
+    void runCreate(const std::shared_ptr<Job>& job) noexcept
+    {
+        try
+        {
+            if (job->cancelled->load())
+            {
+                finish(job, arena::rpc::CANCELLED, false);
+                return;
+            }
+            if (std::chrono::steady_clock::now() >=
+                job->context.deadline)
+            {
+                finish(job, arena::rpc::DEADLINE_EXCEEDED, false);
+                return;
+            }
+            if (!intent() || !journal->stats().accepting)
+            {
+                finish(job, arena::rpc::UNAVAILABLE, false);
+                return;
+            }
+            create(job);
+        }
+        catch (const Rejected& error)
+        {
+            finish(job, error.status, false);
+        }
+        catch (const std::bad_alloc&)
+        {
+            finish(job, arena::rpc::OVERLOADED, false);
+        }
+        catch (...)
+        {
+            finish(job, arena::rpc::INTERNAL, false);
+        }
     }
     void stage(const std::shared_ptr<Job>& job)
     {
@@ -1220,9 +1259,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                     continue;
                 }
                 const auto& method = job->request.method();
-                if (method == "room.create")
-                    create(job);
-                else if (method == "room.stage")
+                if (method == "room.stage")
                     stage(job);
                 else if (method == "room.activate")
                     activate(job);
@@ -1649,6 +1686,8 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                                 arena::rpc::CANCELLED,
                                 false
                             );
+                        else if (job->request.method() == "room.create")
+                            self->runCreate(job);
                         else
                             self->queue.push_back(job);
                     }

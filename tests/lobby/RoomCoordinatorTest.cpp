@@ -3905,6 +3905,150 @@ TEST(RoomCoordinator, DisjointApplyQueuesBehindCreateBeforeItsAck)
     EXPECT_TRUE(result->directory->find(creating));
 }
 
+TEST(
+    RoomCoordinator,
+    ValidatedCreateQueuesBehindDisjointApplyBeforeItsAck
+)
+{
+    Stack s;
+    const auto applying = s.manual(7, 1);
+    s.stopCoordinator();
+    const auto creating = s.reserve(8);
+    const auto input = s.input(applying, 1);
+    s.elapsed = std::max<std::int64_t>(
+        s.elapsed.load() + 50,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Authority::Clock::now() - s.origin
+        )
+                .count() +
+            200
+    );
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto* route = s.authority->snapshot()
+                                    ->directory->find(applying);
+            return !route->inbox.empty() &&
+                   route->inbox.back().operation.kind ==
+                       RoomIngressKind::Tick;
+        }
+    ));
+    const auto before = s.authority->snapshot();
+    ASSERT_FALSE(before->directory->find(creating));
+    ASSERT_FALSE(
+        before->directory->find(applying)->receipts.at(input).applied
+    );
+
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    // Hold only the real successful Create result. The ordinary
+    // Execute flows through to its genuine Lobby WAL first.
+    a.holdMethod = b.holdMethod = "room.create";
+    a.holdNext = b.holdNext = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    s.openCoordinator();
+    ASSERT_TRUE(s.until(
+        [&] {
+            return lobbySyncEntered.load() &&
+                   (bool(a.held) || bool(b.held));
+        }
+    ));
+    ASSERT_EQ(s.coordinator->stats().walInflight, 1u);
+    const auto firstStats = s.coordinator->stats();
+    EXPECT_EQ(s.authority->snapshot(), before);
+    EXPECT_FALSE(s.authority->snapshot()->directory->find(creating));
+    EXPECT_EQ(s.authority->stats().pending, 1u);
+
+    auto* proxy = a.held ? &a : &b;
+    arena::rpc::Response response;
+    arena::room::CreateReply create;
+    ASSERT_TRUE(response.ParseFromString(proxy->held->response));
+    ASSERT_EQ(response.status(), arena::rpc::OK);
+    ASSERT_TRUE(create.ParseFromString(response.payload()));
+    ASSERT_EQ(create.image().room_id(), creating.room);
+    ASSERT_EQ(create.image().incarnation(), creating.incarnation);
+    proxy->release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return stats.walInflight == 2 &&
+                   stats.queuedControlActions == 0 &&
+                   s.authority->stats().pending == 2;
+        },
+        500ms
+    ));
+    EXPECT_EQ(
+        s.coordinator->stats().createsQueuedBehindTyped,
+        firstStats.createsQueuedBehindTyped + 1
+    );
+    EXPECT_EQ(s.coordinator->stats().rejected, firstStats.rejected);
+    EXPECT_EQ(s.authority->snapshot(), before);
+    EXPECT_FALSE(s.authority->snapshot()->directory->find(creating));
+
+    // The earlier Apply must publish alone before the admitted
+    // Create is allowed to make its canonical room visible.
+    ASSERT_TRUE(pause.releaseAndRearm());
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    ASSERT_TRUE(s.until(
+        [&] { return s.coordinator->stats().walInflight == 1; }
+    ));
+    const auto applied = s.authority->snapshot();
+    EXPECT_EQ(applied->revision, before->revision + 1);
+    EXPECT_TRUE(
+        applied->directory->find(applying)->receipts.at(input).applied
+    );
+    EXPECT_EQ(
+        applied->directory->find(applying)->image.logicalTick,
+        before->directory->find(applying)->image.logicalTick + 1
+    );
+    EXPECT_FALSE(applied->directory->find(creating));
+    EXPECT_EQ(s.coordinator->stats().created, firstStats.created);
+
+    pause.release();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()->directory->find(creating
+                   ) &&
+                   s.coordinator->stats().walInflight == 0;
+        }
+    ));
+    const auto created = s.authority->snapshot();
+    EXPECT_EQ(created->revision, applied->revision + 1);
+    EXPECT_EQ(
+        created->directory->find(applying)->image,
+        applied->directory->find(applying)->image
+    );
+    EXPECT_EQ(
+        created->directory->find(creating)->image.logicalTick,
+        0u
+    );
+    EXPECT_EQ(s.coordinator->stats().created, firstStats.created + 1);
+    EXPECT_EQ(
+        s.coordinator->stats().createsQueuedBehindTyped,
+        firstStats.createsQueuedBehindTyped + 1
+    );
+    s.coordinator->stop();
+    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().stopped; }
+    ));
+    EXPECT_EQ(s.coordinator->stats().dataBytes, 0u);
+    EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
+    EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
+    s.stopCoordinator();
+}
+
 TEST(RoomCoordinator, FirstRosterApplyGetsNextDataTurnBeforeOlderTick)
 {
     exercisePriorityApply(1, ProjectionCase::FirstCutoff);

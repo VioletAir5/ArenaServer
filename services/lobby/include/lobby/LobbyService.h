@@ -20,6 +20,7 @@
 #include "lobby/NormalAckControl.h"
 #include "lobby/ReplayArchiver.h"
 #include "lobby/RoomClient.h"
+#include "lobby/RoomCoordinator.h"
 #include "lobby/StorageClient.h"
 #include "persistence/DurationStats.h"
 
@@ -116,6 +117,8 @@ public:
         /// Ready-associated warm cutoff admissions advanced by the
         /// coordinator.
         std::uint64_t readyDispatchAdvances{0};
+        std::uint64_t createsQueuedBehindTyped{0};
+        RoomCoordinator::CreateTimings createTimings;
         /// From first durable Ready receipt observed by Lobby through
         /// the final reply callback or abandonment on the service
         /// strand.

@@ -42,6 +42,9 @@ class LobbyAuthority final
 
 public:
     using Clock = arena::runtime::OwnerClock;
+    /// Same-boot lifetime of a persisted managed-room reservation.
+    static constexpr auto
+        matchReservationLifetime = std::chrono::seconds(10);
     using Reply = std::expected<
         arena::protocol::Envelope,
         arena::protocol::ErrorCode>;

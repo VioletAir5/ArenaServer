@@ -485,6 +485,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::shared_ptr<detail::CapacityCredits::Loan> bytes;
         std::shared_ptr<DataWireReservation> wire;
     };
+    struct CreateTrace
+    {
+        Clock::duration preparedToWorker;
+        Clock::time_point started, returned;
+    };
     struct Action
     {
         /// A conservative Apply charge remains through publication
@@ -495,6 +500,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// A validated fresh Worker image is waiting for its first
         /// canonical room publication and assignment release.
         bool finalizesCreate{false};
+        std::optional<CreateTrace> observedCreate;
         /// Only ordinary Apply and receipt Prune may overlap another
         /// batch.
         bool parallelSafe{false};
@@ -527,6 +533,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Every action attempts to publish a Worker-validated
         /// Create.
         bool publishesCreates{false};
+        /// Submission owns the timestamps through ordered callback
+        /// drain.
+        Clock::time_point createSubmittedAt{}, createAcknowledgedAt{};
         /// 0 pending, 1 publishing scalar result, 2 ready for owner
         /// delivery.
         std::atomic<unsigned> resultState{0};
@@ -543,7 +552,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
          * @param[in] value Exact mapped completion or admission
          * status.
          */
-        void receive(bool ok, Status value) noexcept
+        void receive(
+            bool ok,
+            Status value,
+            Clock::time_point acknowledgedAt = {}
+        ) noexcept
         {
             unsigned pending = 0;
             if (!resultState.compare_exchange_strong(
@@ -554,6 +567,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 return;
             committed = ok;
             status = value;
+            createAcknowledgedAt = acknowledgedAt;
             resultState.store(2, std::memory_order_release);
         }
     };
@@ -1661,10 +1675,29 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                  ++index)
                 try
                 {
-                    batch->actions[index]->complete(
-                        batch->committed && batch->accepted[index],
-                        batch->status
-                    );
+                    const auto& action = *batch->actions[index];
+                    const bool committed = batch->committed &&
+                                           batch->accepted[index];
+                    if (const auto& trace = action.observedCreate;
+                        trace && committed)
+                    {
+                        std::lock_guard lock(mutex);
+                        auto& timing = counts.createTimings;
+                        timing.preparedToWorker.record(
+                            trace->preparedToWorker
+                        );
+                        timing.worker.record(
+                            trace->returned - trace->started
+                        );
+                        timing.replyToSubmit.record(
+                            batch->createSubmittedAt - trace->returned
+                        );
+                        timing.authority.record(
+                            batch->createAcknowledgedAt -
+                            batch->createSubmittedAt
+                        );
+                    }
+                    action.complete(committed, batch->status);
                 }
                 catch (...)
                 {
@@ -1698,16 +1731,27 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             return action->parallelSafe && action->build &&
                    !action->isolated;
         };
+        const Submission* barrier = nullptr;
+        for (std::size_t index = 0; index < submissionCount; ++index)
+        {
+            const auto& pending = submissions
+                [(submissionHead + index) % submissionLimit];
+            if (pending->exclusive)
+            {
+                barrier = pending.get();
+                break;
+            }
+        }
         const auto maySubmit = [&](const auto* queue)
         {
             if (!submissionCount)
                 return true;
-            const auto& oldest = *submissions[submissionHead];
-            // A disjoint typed Apply can queue behind Create and
-            // build on the later committed snapshot.
+            if (queue == &createActions)
+                return !barrier;
+            // Only disjoint typed Data may queue across a Create.
             return safe(queue->front()) &&
-                   (!oldest.exclusive || (queue == &dataActions &&
-                                          oldest.publishesCreates));
+                   (!barrier || (queue == &dataActions &&
+                                 barrier->publishesCreates));
         };
         bool bypassedControl = false;
         if (!maySubmit(selected))
@@ -1722,6 +1766,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             bypassedControl = true;
         }
         const bool data = selected == &dataActions;
+        const bool createAfterTyped = submissionCount &&
+                                      selected == &createActions;
         auto& actions = *selected;
         auto first = actions.begin();
         const bool blockedHead = submittedRoom((*first)->room);
@@ -1813,7 +1859,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 batch->rooms.contains(action->room) ||
                 submittedRoom(action->room) ||
                 bool(action->build) != roomOnly ||
-                (submissionCount && !safe(action)) ||
+                (submissionCount && !safe(action) &&
+                 !(createAfterTyped && action->finalizesCreate &&
+                   !action->isolated)) ||
                 (roomOnly && (action->roomBudget.commands >
                                   limits.commands - roomCommands ||
                               action->roomBudget.bytes >
@@ -1866,7 +1914,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             batch->receive(
                 bool(result),
                 result ? arena::rpc::OK
-                       : authorityStatus(result.error())
+                       : authorityStatus(result.error()),
+                batch->createSubmittedAt == Clock::time_point{}
+                    ? Clock::time_point{}
+                    : Clock::now()
             );
             self->requestPass();
         };
@@ -1946,6 +1997,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         recordTurn();
         refreshQueuedActions();
         bool admissionFailed = false;
+        if (batch->publishesCreates && config.observeCreateTimings)
+            batch->createSubmittedAt = Clock::now();
         try
         {
             auto submitted = roomOnly ? authority.submitRooms(
@@ -1966,6 +2019,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     false,
                     authorityStatus(submitted.error())
                 );
+            }
+            else if (createAfterTyped)
+            {
+                std::lock_guard lock(mutex);
+                if (counts.createsQueuedBehindTyped != UINT64_MAX)
+                    ++counts.createsQueuedBehindTyped;
             }
         }
         catch (const std::bad_alloc&)
@@ -2295,6 +2354,28 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             }
             *request.mutable_allocation() = std::move(*value);
         }
+        std::optional<CreateTrace> createTrace;
+        if (config.observeCreateTimings && reservation.match_id())
+        {
+            constexpr auto lifetime =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Authority::matchReservationLifetime
+                )
+                    .count();
+            const auto now = nanos(config.now());
+            if (reservation.deadline_nanos() >= lifetime)
+            {
+                const auto prepared = reservation.deadline_nanos() -
+                                      lifetime;
+                if (now >= prepared)
+                    createTrace = CreateTrace{
+                        std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::nanoseconds{now - prepared}
+                        ),
+                        Clock::now(),
+                        {}};
+            }
+        }
         rpc<pb::CreateReply>(
             id,
             std::move(admission),
@@ -2306,7 +2387,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
              id,
              reservation,
              owner,
-             cohort](auto result)
+             cohort,
+             createTrace](auto result) mutable
             {
                 if (!result || self->stopping.load())
                 {
@@ -2319,6 +2401,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 auto action = std::make_shared<Action>();
                 action->room = id;
                 action->finalizesCreate = true;
+                if (createTrace)
+                {
+                    createTrace->returned = Clock::now();
+                    action->observedCreate = createTrace;
+                }
                 action->deadline = self->config.now() +
                                    std::chrono::seconds(1);
                 action->mutate = [id,

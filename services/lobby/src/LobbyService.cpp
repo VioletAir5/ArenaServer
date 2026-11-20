@@ -1096,6 +1096,7 @@ coordinatorConfig(const LobbyService::Config& config)
     );
     result.now = config.authority.now;
     result.wallNow = config.authority.wallNow;
+    result.observeCreateTimings = config.normalAckObservation;
     return result;
 }
 /** @brief Resolves a live physical caller without pruning the
@@ -4722,6 +4723,8 @@ LobbyService::Stats LobbyService::stats() const noexcept
     result.roomDataBytesPeak = rooms.dataBytesPeak;
     result.roomDataByteRejected = rooms.dataByteRejected;
     result.readyDispatchAdvances = rooms.readyDispatchAdvances;
+    result.createsQueuedBehindTyped = rooms.createsQueuedBehindTyped;
+    result.createTimings = rooms.createTimings;
     if (state->normalAck)
     {
         std::lock_guard lock(state->mutex);

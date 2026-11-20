@@ -27,6 +27,8 @@ namespace
 {
 std::atomic<bool> holdSync{false}, syncEntered{false},
     failSync{false};
+std::atomic<bool> holdSuccessfulSync{false},
+    successfulSyncHeld{false};
 std::atomic<unsigned> failScheduling{0}, failedScheduling{0};
 std::atomic<std::uint64_t> slowRoom{0};
 std::atomic<bool> cpuEntered{false};
@@ -121,7 +123,19 @@ extern "C" int __wrap_fdatasync(int descriptor)
             return -1;
         }
     }
-    return __real_fdatasync(descriptor);
+    const auto result = __real_fdatasync(descriptor);
+    // Preserve a real successful sync while withholding only its
+    // return to the journal worker. Failure injection stays separate.
+    if (result == 0 && size > 0 &&
+        std::string_view(target, static_cast<std::size_t>(size))
+                .find("room-cache-") != std::string_view::npos &&
+        holdSuccessfulSync.load())
+    {
+        successfulSyncHeld.store(true);
+        while (holdSuccessfulSync.load())
+            ::usleep(500);
+    }
+    return result;
 }
 
 extern "C" std::expected<
@@ -176,6 +190,7 @@ struct SyncRelease
     ~SyncRelease()
     {
         holdSync.store(false);
+        holdSuccessfulSync.store(false);
     }
 };
 RuntimeAuthorization auth(std::uint64_t player = 1)
@@ -280,6 +295,7 @@ struct Harness
     void close()
     {
         holdSync.store(false);
+        holdSuccessfulSync.store(false);
         if (client)
             client->stop();
         if (worker)
@@ -1396,6 +1412,103 @@ TEST(RoomWorker, StartupCleansMultipleBatchesBeforeReadiness)
     );
 }
 } // namespace
+TEST(
+    RoomWorker,
+    UnrelatedCreateDoesNotWaitForSuccessfulControlJournalAck
+)
+{
+    Harness h;
+    const auto first = h.create(7), second = h.create(8);
+    const auto initial = h.worker->stats();
+    auto firstResult = std::make_shared<
+        std::optional<arena::rpc::Response>>();
+    auto secondResult = std::make_shared<
+        std::optional<arena::rpc::Response>>();
+    auto createResult = std::make_shared<
+        std::optional<arena::rpc::Response>>();
+    const auto submit =
+        [&](std::string method, const auto& request, auto result)
+    {
+        return h.client->call(
+            h.request(
+                std::move(method),
+                unwrap(wire::serializeMessage(request))
+            ),
+            {},
+            [result](auto reply) { *result = std::move(reply); }
+        );
+    };
+    SyncRelease release;
+    successfulSyncHeld.store(false);
+    holdSuccessfulSync.store(true);
+    const auto firstCall = submit(
+        "room.activate",
+        h.activation(first),
+        firstResult
+    );
+    ASSERT_TRUE(firstCall);
+    ASSERT_TRUE(h.until([] { return successfulSyncHeld.load(); }));
+    ASSERT_FALSE(firstResult->has_value());
+    ASSERT_EQ(h.worker->stats().journalPending, 1u);
+    const auto secondCall = submit(
+        "room.activate",
+        h.activation(second),
+        secondResult
+    );
+    ASSERT_TRUE(secondCall);
+    ASSERT_TRUE(
+        h.until([&] { return h.worker->stats().activeJobs == 2; })
+    );
+    pb::CreateRequest request;
+    request.set_version(1);
+    request.set_worker_id(h.worker->stats().workerId);
+    request.set_room_id(9);
+    request.set_incarnation(11);
+    *request.mutable_policy(
+    ) = unwrap(wire::packPolicy(RuntimePolicy{}));
+    const auto createCall = submit(
+        "room.create",
+        request,
+        createResult
+    );
+    ASSERT_TRUE(createCall);
+    ASSERT_TRUE(
+        h.until([&] { return createResult->has_value(); }, 500ms)
+    );
+    ASSERT_EQ(createResult->value().status(), arena::rpc::OK);
+    const auto created = h.reply<pb::CreateReply>(createResult->value(
+    ));
+    EXPECT_EQ(created.image().room_id(), 9u);
+    EXPECT_EQ(created.image().incarnation(), 11u);
+    EXPECT_EQ(created.worker_id(), initial.workerId);
+    EXPECT_FALSE(firstResult->has_value());
+    EXPECT_FALSE(secondResult->has_value());
+    const auto held = h.worker->stats();
+    // Finishing Create must not clear the first Control's busy flag:
+    // the second valid Activate still has no journal job of its own.
+    EXPECT_EQ(held.journalPending, 1u);
+    EXPECT_EQ(held.activeJobs, 2u);
+    EXPECT_EQ(held.activeRoutes, 0u);
+    EXPECT_EQ(held.journalFileBytes, initial.journalFileBytes);
+    EXPECT_EQ(held.dropped, initial.dropped);
+    holdSuccessfulSync.store(false);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            return firstResult->has_value() &&
+                   secondResult->has_value() &&
+                   !h.worker->stats().journalPending &&
+                   !h.worker->stats().activeJobs;
+        }
+    ));
+    EXPECT_EQ(firstResult->value().status(), arena::rpc::OK);
+    EXPECT_EQ(secondResult->value().status(), arena::rpc::OK);
+    const auto completed = h.worker->stats();
+    EXPECT_EQ(completed.activeRoutes, 2u);
+    EXPECT_GT(completed.journalFileBytes, initial.journalFileBytes);
+    EXPECT_EQ(completed.dropped, initial.dropped);
+}
+
 TEST(RoomWorker, UnrelatedExecuteDoesNotWaitForControlJournalAck)
 {
     Harness h;

@@ -132,6 +132,13 @@ void writeFormationTiming(
         output << "}";
         separator = ",";
     }
+    output << "},\"create\":{\"queued_behind_typed\":"
+           << stats.createsQueuedBehindTyped;
+    const auto& create = stats.createTimings;
+    field("prepared_to_worker", create.preparedToWorker);
+    field("worker", create.worker);
+    field("reply_to_submit", create.replyToSubmit);
+    field("authority", create.authority);
     const auto& journal = stats.authority.journal.timing;
     output << "},\"journal\":{\"committed\":"
            << stats.authority.journal.committed << ",\"compactions\":"

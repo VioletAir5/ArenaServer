@@ -2799,12 +2799,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                               candidate.base->roomImages.size() +
                               candidate.meta.pending_rooms_size();
             const auto now = nanos(candidate.now);
+            constexpr auto reservationNanos =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    matchReservationLifetime
+                )
+                    .count();
             if (!room || used >= config.rooms.maxRooms ||
                 candidate.meta.incarnation_high_water() ==
                     UINT64_MAX ||
                 now < 0 ||
                 now > std::numeric_limits<std::int64_t>::max() -
-                          10'000'000'000LL)
+                          reservationNanos)
             {
                 if (room)
                     candidate.online->finishMatch(
@@ -2830,7 +2835,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 1,
                 static_cast<std::uint64_t>(candidate.wallNow) * 1000
             ));
-            pending->set_deadline_nanos(now + 10'000'000'000LL);
+            pending->set_deadline_nanos(now + reservationNanos);
             // The existing active assignment is its durable pin. Only
             // the remote create result or bounded abort may call
             // queue.release().

@@ -16,6 +16,7 @@
 
 #include "lobby/LobbyAuthority.h"
 #include "lobby/RoomClient.h"
+#include "persistence/DurationStats.h"
 
 namespace service::lobby
 {
@@ -64,6 +65,23 @@ public:
         /// Unix seconds, matching Authority's captured authentication
         /// clock.
         std::function<std::int64_t()> wallNow;
+        /// Collects bounded timing for managed Creates that commit.
+        bool observeCreateTimings{false};
+    };
+    struct CreateTimings
+    {
+        /// From the frozen assignment time, including reservation
+        /// WAL.
+        arena::persistence::DurationStats preparedToWorker;
+        /// From qualified request start to owner consumption of its
+        /// reply.
+        arena::persistence::DurationStats worker;
+        /// From owner consumption to entry to the Authority submit
+        /// API.
+        arena::persistence::DurationStats replyToSubmit;
+        /// From Authority submit through entry to its successful
+        /// callback.
+        arena::persistence::DurationStats authority;
     };
     struct Stats
     {
@@ -110,6 +128,9 @@ public:
         /// Successfully committed room creations, including legacy
         /// imports.
         std::uint64_t created{0};
+        /// Create batches admitted behind earlier typed submissions.
+        std::uint64_t createsQueuedBehindTyped{0};
+        CreateTimings createTimings;
         /// Completed epoch handoffs.
         std::uint64_t migrated{0};
         /// Disposal intents waiting for qualified worker admission or
