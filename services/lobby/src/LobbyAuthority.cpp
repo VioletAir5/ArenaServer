@@ -821,7 +821,8 @@ std::string_view reasonName(service::room::RuntimeReason reason
 }
 std::vector<RoomPublicationEvent> roomPublicationEvents(
     const LobbyAuthority::Snapshot& before,
-    const LobbyAuthority::Snapshot& after
+    const LobbyAuthority::Snapshot& after,
+    std::span<const RoomIdentity> changedRooms
 )
 {
     // The same immutable map has identical membership and images, so
@@ -831,8 +832,12 @@ std::vector<RoomPublicationEvent> roomPublicationEvents(
     if (&before.roomImages == &after.roomImages)
         return {};
     std::vector<RoomPublicationEvent> events;
-    for (const auto& [id, image] : after.roomImages)
+    for (const auto id : changedRooms)
     {
+        const auto next = after.roomImages.find(id);
+        if (next == after.roomImages.end())
+            continue;
+        const auto& image = next->second;
         const auto old = before.roomImages.find(id);
         const bool tick = old != before.roomImages.end() &&
                           old->second->actor.tick < image->actor.tick;
@@ -872,7 +877,8 @@ std::vector<RoomPublicationEvent> roomPublicationEvents(
 /** @brief Emits only acknowledged transitions; diagnostics cannot
  * undo publication. */
 void logRoomPublications(
-    const std::vector<RoomPublicationEvent>& events
+    const std::vector<RoomPublicationEvent>& events,
+    Clock::time_point acknowledged
 ) noexcept
 {
     for (const auto& event : events)
@@ -883,11 +889,12 @@ void logRoomPublications(
             {
                 spdlog::info(
                     "event=room_tick room_id={} incarnation={} "
-                    "tick={} checksum={}",
+                    "tick={} checksum={} durable_ack_mono_ns={}",
                     image.actor.roomId.value(),
                     image.actor.incarnation,
                     image.actor.tick,
-                    image.actor.checksum
+                    image.actor.checksum,
+                    nanos(acknowledged)
                 );
             }
             catch (...)
@@ -1213,6 +1220,36 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     };
     /** @brief Borrows one already validated candidate and its
      * generated Tick suffix until this transaction finishes. */
+    struct CutoffRegistryIndex
+    {
+        std::weak_ptr<const Snapshot::CoreBacking> core;
+        std::map<std::uint64_t, const OnlineSnapshot*> players;
+        std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
+            rosters;
+    };
+    const CutoffRegistryIndex& cutoffRegistry(const Snapshot& source)
+    {
+        const auto& core = source.m_domain->core;
+        if (cutoffIndex.core.lock() != core)
+        {
+            CutoffRegistryIndex next;
+            for (const auto& entry : source.core.registry.entries)
+            {
+                const auto& player = entry.snapshot;
+                next.players.emplace(
+                    player.playerId.value(),
+                    &player
+                );
+                if (player.roomId)
+                    next.rosters[player.roomId->value()].push_back(
+                        &player
+                    );
+            }
+            next.core = core;
+            cutoffIndex = std::move(next);
+        }
+        return cutoffIndex;
+    }
     struct GeneratedTickSuffixProof
     {
         /// Exact immutable values read by the initial full
@@ -1388,6 +1425,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<CommitReply> replies;
         std::vector<SessionBinding> revoked;
         std::vector<RoomPublicationEvent> roomEvents;
+        std::vector<RoomIdentity> changedRooms;
         std::vector<ScheduledAdmission> scheduled;
         std::optional<RoomIdentity> cutoffAfter;
         std::uint64_t maintenanceThrough{0};
@@ -2224,6 +2262,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     void
     refreshSchedules(const Snapshot& source, Clock::time_point now)
     {
+        // All automatic deadlines use the same 50 ms grid. In one
+        // period, only directory control or manual room creation can
+        // change the set of schedules or their due ordinals.
+        const auto control = source.directory->controlRevision();
+        const auto period = scheduleOrigin
+                                ? dueOrdinalAt(*scheduleOrigin, now)
+                                : 0;
+        const auto key = std::pair{control, period};
+        const auto pendingRooms = !source.meta.pending_rooms().empty(
+        );
+        if (!pendingRooms && lastScheduleRefresh == key)
+            return;
+
         for (auto it = schedules.begin(); it != schedules.end();)
             if (!source.roomImages.contains(it->first) ||
                 manualPending(source, it->first))
@@ -2256,6 +2307,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::lock_guard lock(mutex);
         addCounter(counts.autoDue, newlyDue);
         counts.pendingAutoDebt = counts.autoDue - counts.autoApplied;
+        if (pendingRooms)
+            lastScheduleRefresh.reset();
+        else
+            lastScheduleRefresh = key;
     }
     void signalRound(bool manual)
     {
@@ -2334,11 +2389,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         }
         std::uint64_t applied = 0, maximumLag = 0, lastDue = 0;
         std::uint64_t observationFailures = 0;
-        for (auto& [id, cell] : schedules)
+        // Only a validated room mutation can move a published
+        // route past its tracked manual or automatic tick.
+        for (const auto id : batch.changedRooms)
         {
+            const auto found = schedules.find(id);
             const auto* route = batch.snapshot->directory->find(id);
-            if (!route)
+            if (found == schedules.end() || !route)
                 continue;
+            auto& cell = found->second;
             if (cell.manualTarget <= route->admittedTick)
                 cell.manualTarget = 0;
             if (!cell.pending ||
@@ -2577,8 +2636,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     }
     GeneratedTickSuffixProof appendRoomCutoffs(
         const std::shared_ptr<const Snapshot>& base,
-        const RegistryCheckpoint& registry,
-        const arena::lobby_meta::Metadata& meta,
+        const Snapshot& candidate,
         Clock::time_point now,
         std::int64_t wall,
         std::vector<RoomDirectoryCommand>& roomChanges,
@@ -2599,7 +2657,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         // A candidate with different membership must take its own
         // turn.
         if (!dueIngressRooms.empty() &&
-            &base->core.registry != &registry)
+            base->m_domain->core != candidate.m_domain->core)
             return {};
 
         // Keep offsets into the existing prefix because appending
@@ -2621,20 +2679,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             );
         std::sort(prefixByRoom.begin(), prefixByRoom.end());
 
-        std::map<std::uint64_t, const OnlineSnapshot*> current;
-        std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
-            rosters;
-        for (const auto& entry : registry.entries)
-        {
-            current.emplace(
-                entry.snapshot.playerId.value(),
-                &entry.snapshot
-            );
-            if (entry.snapshot.roomId)
-                rosters[entry.snapshot.roomId->value()].push_back(
-                    &entry.snapshot
-                );
-        }
+        const auto& index = cutoffRegistry(candidate);
+        const auto& meta = candidate.meta;
         const auto authorization = [](const OnlineSnapshot& value)
         {
             return service::room::RuntimeAuthorization{
@@ -2844,16 +2890,16 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             cutoff.nowNanos = nanos(now);
             cutoff.wallMillis = static_cast<std::uint64_t>(wall) *
                                 1000;
-            if (const auto roster = rosters.find(id.room);
-                roster != rosters.end())
+            if (const auto roster = index.rosters.find(id.room);
+                roster != index.rosters.end())
                 for (const auto* member : roster->second)
                 {
                     cutoff.roster.push_back(authorization(*member));
                     callers.insert(member->playerId.value());
                 }
             for (const auto player : callers)
-                if (const auto entry = current.find(player);
-                    entry != current.end())
+                if (const auto entry = index.players.find(player);
+                    entry != index.players.end())
                     cutoff.currentAuthorizations.push_back(
                         authorization(*entry->second)
                     );
@@ -2913,7 +2959,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 break;
         } while (position != first);
         return {
-            &registry,
+            &candidate.core.registry,
             &meta,
             &seeded,
             &roomChanges,
@@ -3484,9 +3530,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             );
                         }
                     }
+                    const auto acknowledged = Clock::now();
                     if (!self->completeScheduling(
                             *batch,
-                            Clock::now()
+                            acknowledged
                         ))
                     {
                         self->failJobs(
@@ -3497,7 +3544,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         return;
                     }
                     self->notifyPublication(roomChanged);
-                    logRoomPublications(batch->roomEvents);
+                    logRoomPublications(
+                        batch->roomEvents,
+                        acknowledged
+                    );
                     for (const auto binding : batch->revoked)
                         if (self->config.onRevoked)
                             try
@@ -4078,8 +4128,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 const auto* validatedImages = &next->roomImages;
                 const auto generated = appendRoomCutoffs(
                     source,
-                    next->core.registry,
-                    next->meta,
+                    *next,
                     frozen.now,
                     frozen.wall,
                     changes,
@@ -4247,7 +4296,28 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                        batch->maintenanceThrough >
                                            maintenanceCommitted;
             batch->roomTurn = tick;
-            batch->roomEvents = roomPublicationEvents(*source, *next);
+            batch->changedRooms.reserve(changes.size());
+            for (const auto& change : changes)
+                batch->changedRooms.push_back(std::visit(
+                    [](const auto& command) { return command.room; },
+                    change
+                ));
+            std::sort(
+                batch->changedRooms.begin(),
+                batch->changedRooms.end()
+            );
+            batch->changedRooms.erase(
+                std::unique(
+                    batch->changedRooms.begin(),
+                    batch->changedRooms.end()
+                ),
+                batch->changedRooms.end()
+            );
+            batch->roomEvents = roomPublicationEvents(
+                *source,
+                *next,
+                batch->changedRooms
+            );
             batch->directoryCandidate =
                 roomOnly
                     ? std::move(roomDirectoryCandidate)
@@ -5143,6 +5213,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     // durable.
     std::optional<Clock::time_point> scheduleOrigin;
     std::map<RoomIdentity, ScheduleCell> schedules;
+    std::optional<std::pair<std::uint64_t, std::uint64_t>>
+        lastScheduleRefresh;
+    /// The source Snapshot keeps indexed players alive during
+    /// selection.
+    CutoffRegistryIndex cutoffIndex;
     std::uint64_t maintenanceRequested{0}, maintenanceCommitted{0},
         schedulingBlockedRevision{0};
     std::shared_ptr<const RoomDirectory> initialDirectory;
