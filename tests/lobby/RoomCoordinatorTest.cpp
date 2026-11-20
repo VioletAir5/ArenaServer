@@ -2624,7 +2624,13 @@ TEST(
 {
     Stack s;
     const auto id = s.manual();
+    const auto previous = s.authority->snapshot();
     const auto key = s.input(id, 1);
+    const auto accepted = s.authority->snapshot();
+    const auto changed = accepted->roomChangesSince(previous);
+    ASSERT_TRUE(changed);
+    ASSERT_EQ(changed->size(), 1U);
+    EXPECT_EQ(changed->front(), id);
     s.tick(id);
     ASSERT_TRUE(s.until(
         [&]
@@ -2635,6 +2641,7 @@ TEST(
         }
     ));
     const auto before = s.authority->snapshot();
+    EXPECT_FALSE(before->roomChangesSince(previous));
     const auto receipt = before->directory->find(id)->receipts.at(key
     );
     ASSERT_TRUE(receipt.applied);

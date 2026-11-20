@@ -209,13 +209,6 @@ pending(const arena::lobby_meta::Metadata& metadata, RoomIdentity id)
             return &entry;
     return nullptr;
 }
-bool manualPending(
-    const Authority::Snapshot& snapshot, RoomIdentity id
-)
-{
-    const auto* entry = pending(snapshot.meta, id);
-    return entry && !entry->match_id();
-}
 /** @brief Returns a bounded public error without storing a caller
  * request ID. */
 std::string publicReply(
@@ -401,6 +394,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::weak_ptr<const RoomRouteRecord> record;
         /// Whether the pending cutoff can unblock a public reply.
         DispatchAdvance advance{DispatchAdvance::None};
+        /// Qualified worker order for Data demand; unused by Control.
+        std::size_t workerIndex{0};
+
+        bool isData() const noexcept
+        {
+            return kind == WorkKind::Activate ||
+                   kind == WorkKind::Execute;
+        }
     };
     /** @brief Summarizes only applied receipts over one time
      * interval. */
@@ -434,6 +435,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Lower time bound; clock rollback requires
         /// reclassification.
         Clock::time_point builtAt;
+        /// Only manual reservations can suppress Room work.
+        std::vector<RoomIdentity> manualPending;
         /// Earliest strictly future applied receipt expiry, if any.
         std::optional<std::int64_t> nextReceipt;
         /// Sorted semantic candidates; admission and retry remain
@@ -753,28 +756,39 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         next->source = snapshot;
         next->qualified = std::move(qualified);
         next->builtAt = now;
+        for (const auto& pending : snapshot->meta.pending_rooms())
+            if (!pending.match_id())
+                next->manualPending.push_back(
+                    {pending.room_id(), pending.incarnation()}
+                );
+        std::sort(
+            next->manualPending.begin(),
+            next->manualPending.end()
+        );
         if (snapshot->roomImages.size() > next->items.max_size() / 2)
             throw std::length_error("room work item bound exhausted");
         next->items.reserve(2 * snapshot->roomImages.size());
         next->receipts.reserve(snapshot->roomImages.size());
         std::size_t previousReceipt = 0;
         const auto nowNanos = nanos(now);
-        for (const auto& [id, image] : snapshot->roomImages)
+        const auto classify = [&](RoomIdentity id)
         {
-            (void)image;
             const auto record = snapshot->directory->weakRecord(id);
             const auto route = record.lock();
             if (!route ||
                 route->lifecycle == RoomRouteLifecycle::Retired ||
-                manualPending(*snapshot, id))
-                continue;
+                std::binary_search(
+                    next->manualPending.begin(),
+                    next->manualPending.end(),
+                    id
+                ))
+                return;
             if (route->handoff && !terminal(route->handoff->phase))
             {
                 next->items.push_back(
                     {id, WorkKind::Progress, {}, record}
                 );
-                next->hasControlWork = true;
-                continue;
+                return;
             }
             const auto node = RoomClient::nodeOf(route->owner);
             const auto* observed = node ? next->qualified.find(*node)
@@ -784,7 +798,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 // Ready discovery with no current probe is unknown,
                 // not dead.
                 if (observed && observed->unknown)
-                    continue;
+                    return;
                 std::optional<std::string> target;
                 std::uint64_t best = 0;
                 for (const auto& candidate : next->qualified.nodes)
@@ -806,17 +820,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                          std::move(*target),
                          record}
                     );
-                    next->hasControlWork = true;
                 }
-                continue;
+                return;
             }
             if (*observed->worker != route->owner)
             {
                 next->items.push_back(
                     {id, WorkKind::Recover, *observed->worker, record}
                 );
-                next->hasControlWork = true;
-                continue;
+                return;
             }
             ReceiptMemo memo{id, record, nowNanos, false, {}};
             const ReceiptMemo* cached = nullptr;
@@ -850,10 +862,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     else if (!memo.nextFuture || receipt.expiresAt < *memo.nextFuture)
                         memo.nextFuture = receipt.expiresAt;
                 }
-            if (memo.nextFuture &&
-                (!next->nextReceipt ||
-                 *memo.nextFuture < *next->nextReceipt))
-                next->nextReceipt = memo.nextFuture;
             const bool expired = memo.expired;
             next->receipts.push_back(std::move(memo));
             if (expired)
@@ -861,7 +869,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 next->items.push_back(
                     {id, WorkKind::Prune, {}, record}
                 );
-                next->hasControlWork = true;
             }
             // Pruning and Data own independent loans. A busy or
             // cooling Control job must not hide this room's pending
@@ -904,16 +911,115 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                      active ? WorkKind::Execute : WorkKind::Activate,
                      {},
                      record,
-                     advance}
+                     advance,
+                     static_cast<std::size_t>(
+                         observed - next->qualified.nodes.data()
+                     )}
                 );
-                next->hasPriorityWork |= advance !=
-                                         DispatchAdvance::None;
-                const auto nodeIndex = static_cast<std::size_t>(
-                    observed - next->qualified.nodes.data()
-                );
-                if (nodeIndex < next->dataMethods.size())
-                    next->dataMethods[nodeIndex] |= active ? 1 : 2;
             }
+        };
+        std::optional<std::span<const RoomIdentity>> changed;
+        if (previous && previous->qualified == next->qualified &&
+            previous->manualPending == next->manualPending &&
+            now >= previous->builtAt)
+        {
+            if (!previous->source.owner_before(snapshot) &&
+                !snapshot.owner_before(previous->source))
+                changed = std::span<const RoomIdentity>{};
+            else
+                changed = snapshot->roomChangesSince(previous->source
+                );
+        }
+
+        if (changed)
+        {
+            std::vector<RoomIdentity> reclassify(
+                changed->begin(),
+                changed->end()
+            );
+            if (previous->nextReceipt &&
+                *previous->nextReceipt <= nowNanos)
+                for (const auto& receipt : previous->receipts)
+                    if (receipt.nextFuture &&
+                        *receipt.nextFuture <= nowNanos)
+                        reclassify.push_back(receipt.room);
+            std::sort(reclassify.begin(), reclassify.end());
+            reclassify.erase(
+                std::unique(reclassify.begin(), reclassify.end()),
+                reclassify.end()
+            );
+
+            // Both old vectors and the refreshed identities are
+            // sorted. Copy untouched ranges without consulting their
+            // route or worker.
+            auto item = previous->items.begin();
+            auto receipt = previous->receipts.begin();
+            const auto copyUntil = [](auto& destination,
+                                      auto& cursor,
+                                      auto end,
+                                      RoomIdentity room)
+            {
+                const auto first = std::lower_bound(
+                    cursor,
+                    end,
+                    room,
+                    [](const auto& entry, RoomIdentity id)
+                    { return entry.room < id; }
+                );
+                destination.insert(destination.end(), cursor, first);
+                cursor = first;
+                while (cursor != end && cursor->room == room)
+                    ++cursor;
+            };
+            for (const auto room : reclassify)
+            {
+                copyUntil(
+                    next->items,
+                    item,
+                    previous->items.end(),
+                    room
+                );
+                copyUntil(
+                    next->receipts,
+                    receipt,
+                    previous->receipts.end(),
+                    room
+                );
+                if (snapshot->roomImages.contains(room))
+                    classify(room);
+            }
+            next->items.insert(
+                next->items.end(),
+                item,
+                previous->items.end()
+            );
+            next->receipts.insert(
+                next->receipts.end(),
+                receipt,
+                previous->receipts.end()
+            );
+        }
+        else
+            for (const auto& [id, image] : snapshot->roomImages)
+            {
+                (void)image;
+                classify(id);
+            }
+
+        for (const auto& receipt : next->receipts)
+            if (receipt.nextFuture &&
+                (!next->nextReceipt ||
+                 *receipt.nextFuture < *next->nextReceipt))
+                next->nextReceipt = receipt.nextFuture;
+        for (const auto& item : next->items)
+        {
+            next->hasControlWork |= !item.isData();
+            next->hasPriorityWork |= item.advance !=
+                                     DispatchAdvance::None;
+            if (item.isData() &&
+                item.workerIndex < next->dataMethods.size())
+                next->dataMethods[item.workerIndex] |=
+                    item.kind == WorkKind::Execute ? 1 : 2;
         }
         // Publish only a complete plan. A pass retains its own
         // immutable view across the existing synchronous
@@ -3309,9 +3415,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     if (priorityOnly &&
                         item.advance == DispatchAdvance::None)
                         continue;
-                    const bool data = item.kind ==
-                                          WorkKind::Activate ||
-                                      item.kind == WorkKind::Execute;
+                    const bool data = item.isData();
                     if (data && !dataAvailable)
                         continue;
                     const auto lane = data ? Lane::Data

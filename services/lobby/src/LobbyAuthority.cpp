@@ -982,6 +982,25 @@ struct LobbyAuthority::Snapshot::ImageBacking
     {
     }
 };
+struct LobbyAuthority::Snapshot::RoomChanges
+{
+    // Weak identity distinguishes a skipped commit without keeping
+    // a predecessor snapshot or its values alive.
+    std::weak_ptr<const Snapshot> predecessor;
+    std::vector<RoomIdentity> rooms;
+};
+std::optional<std::span<const RoomIdentity>>
+LobbyAuthority::Snapshot::roomChangesSince(
+    const std::weak_ptr<const Snapshot>& predecessor
+) const noexcept
+{
+    if (!m_roomChanges ||
+        m_roomChanges->predecessor.owner_before(predecessor) ||
+        predecessor.owner_before(m_roomChanges->predecessor))
+        return std::nullopt;
+    return m_roomChanges->rooms;
+}
+
 LobbyAuthority::Snapshot::Snapshot(
     std::shared_ptr<const DomainBacking> domain,
     std::shared_ptr<const ImageBacking> images
@@ -996,6 +1015,7 @@ LobbyAuthority::Snapshot::Snapshot(
 LobbyAuthority::Snapshot::Snapshot(const Snapshot& other)
     : m_domain(other.m_domain)
     , m_images(other.m_images)
+    , m_roomChanges(other.m_roomChanges)
     , revision(other.revision)
     , core(m_domain->core->core)
     , meta(m_domain->meta)
@@ -1006,6 +1026,7 @@ LobbyAuthority::Snapshot::Snapshot(const Snapshot& other)
 LobbyAuthority::Snapshot::Snapshot(Snapshot&& other) noexcept
     : m_domain(other.m_domain)
     , m_images(other.m_images)
+    , m_roomChanges(other.m_roomChanges)
     , revision(other.revision)
     , core(m_domain->core->core)
     , meta(m_domain->meta)
@@ -1425,7 +1446,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<CommitReply> replies;
         std::vector<SessionBinding> revoked;
         std::vector<RoomPublicationEvent> roomEvents;
-        std::vector<RoomIdentity> changedRooms;
         std::vector<ScheduledAdmission> scheduled;
         std::optional<RoomIdentity> cutoffAfter;
         std::uint64_t maintenanceThrough{0};
@@ -2391,7 +2411,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::uint64_t observationFailures = 0;
         // Only a validated room mutation can move a published
         // route past its tracked manual or automatic tick.
-        for (const auto id : batch.changedRooms)
+        const auto
+            changedRooms = batch.snapshot->m_roomChanges
+                               ? std::span<const RoomIdentity>(
+                                     batch.snapshot->m_roomChanges
+                                         ->rooms
+                                 )
+                               : std::span<const RoomIdentity>{};
+        for (const auto id : changedRooms)
         {
             const auto found = schedules.find(id);
             const auto* route = batch.snapshot->directory->find(id);
@@ -4296,27 +4323,26 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                        batch->maintenanceThrough >
                                            maintenanceCommitted;
             batch->roomTurn = tick;
-            batch->changedRooms.reserve(changes.size());
+            std::vector<RoomIdentity> changedRooms;
+            changedRooms.reserve(changes.size());
             for (const auto& change : changes)
-                batch->changedRooms.push_back(std::visit(
+                changedRooms.push_back(std::visit(
                     [](const auto& command) { return command.room; },
                     change
                 ));
-            std::sort(
-                batch->changedRooms.begin(),
-                batch->changedRooms.end()
-            );
-            batch->changedRooms.erase(
-                std::unique(
-                    batch->changedRooms.begin(),
-                    batch->changedRooms.end()
-                ),
-                batch->changedRooms.end()
+            std::sort(changedRooms.begin(), changedRooms.end());
+            changedRooms.erase(
+                std::unique(changedRooms.begin(), changedRooms.end()),
+                changedRooms.end()
             );
             batch->roomEvents = roomPublicationEvents(
                 *source,
                 *next,
-                batch->changedRooms
+                changedRooms
+            );
+            next->m_roomChanges = std::make_shared<
+                const Snapshot::RoomChanges>(
+                Snapshot::RoomChanges{source, std::move(changedRooms)}
             );
             batch->directoryCandidate =
                 roomOnly

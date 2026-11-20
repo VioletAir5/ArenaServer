@@ -1441,6 +1441,9 @@ TEST_F(
     );
     EXPECT_EQ(after->meta.reserved_epoch(), oldEpoch + 1);
     EXPECT_EQ(before->meta.reserved_epoch(), oldEpoch);
+    const auto unchanged = after->roomChangesSince(before);
+    ASSERT_TRUE(unchanged);
+    EXPECT_TRUE(unchanged->empty());
     EXPECT_EQ(after->directory->find(id), oldRoute);
     EXPECT_EQ(&after->roomImages, &before->roomImages);
     EXPECT_EQ(after->roomImages.at(id), image);
@@ -1449,6 +1452,7 @@ TEST_F(
     open();
     const auto recovered = authority->snapshot();
     EXPECT_EQ(recovered->revision, after->revision);
+    EXPECT_FALSE(recovered->roomChangesSince(after));
     EXPECT_EQ(recovered->meta.reserved_epoch(), oldEpoch + 1);
     const auto* recoveredRoute = recovered->directory->find(id);
     ASSERT_TRUE(recoveredRoute);

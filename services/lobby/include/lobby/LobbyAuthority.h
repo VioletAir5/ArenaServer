@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -145,6 +146,7 @@ public:
         struct CoreBacking;
         struct DomainBacking;
         struct ImageBacking;
+        struct RoomChanges;
         friend struct State;
         /** @brief Binds views to a retained domain and immutable
          * images.
@@ -160,12 +162,24 @@ public:
         std::shared_ptr<const DomainBacking> m_domain;
         /// Standalone immutable map; never retains a parent Snapshot.
         std::shared_ptr<const ImageBacking> m_images;
+        std::shared_ptr<const RoomChanges> m_roomChanges;
 
     public:
         Snapshot(const Snapshot&);
         Snapshot(Snapshot&&) noexcept;
         Snapshot& operator=(const Snapshot&) = delete;
         Snapshot& operator=(Snapshot&&) = delete;
+        /**
+         * @brief Borrows the sorted room identities changed since the
+         * exact preceding publication.
+         * @param[in] predecessor Weak identity of the consumer's
+         * source.
+         * @return An empty span for a proven unchanged directory, or
+         * nullopt when the consumer must read the whole directory.
+         */
+        std::optional<std::span<const RoomIdentity>> roomChangesSince(
+            const std::weak_ptr<const Snapshot>& predecessor
+        ) const noexcept;
         std::uint64_t revision{0};
         /// Exact validated domain values shared by room-only
         /// publications.
