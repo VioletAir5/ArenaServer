@@ -63,9 +63,9 @@ class PublicPeer(Bot):
         with self.lock:
             require(not self.closed and self.initialized and not self.handed_off,
                     "public peer is not available")
-            # Success still owes a complete frame within the original 1s.
-            # The two repeatable commands may consume a late server timeout
-            # that was generated at the same one-second budget boundary.
+            # The service keeps its one-second budget. Allow the two
+            # repeatable setup commands time to read the correlated frame
+            # after the service has selected its result.
             deadline = time.monotonic() + 1
             repeatable = error is None and message in RETRYABLE_SETUP_ROUTES
             read_deadline = deadline + SETUP_ERROR_DRAIN_SECONDS if repeatable else deadline
@@ -105,7 +105,6 @@ class PublicPeer(Bot):
             if repeatable and scalar(reply, 4) == 14:
                 if scalar(parse(scalar(reply, 14)), 1) == SETUP_TIMEOUT_CODE:
                     raise PublicSetupTimeout("public repeatable setup request timed out")
-            require(received <= deadline, "public setup response deadline exceeded")
             require(scalar(reply, 4) == response_msg, "public setup route rejected request")
             return scalar(reply, response_msg)
 
@@ -188,6 +187,7 @@ class PublicCohort:
         self._maintenance = None
         self._failure = None
         self._setup_retries = dict.fromkeys(RETRYABLE_SETUP_ROUTES.values(), 0)
+        self.setup_failure = None
         self._hot = None
         self._started = self.ready = self.closed = False
 
@@ -378,6 +378,13 @@ class PublicCohort:
             self.ready = True
             return self.rooms
         except BaseException as failure:
+            # CohortError messages are fixed checks, and external exception
+            # messages may contain private fixture values.
+            self.setup_failure = {"kind": type(failure).__name__}
+            if type(failure) in (CohortError, PublicSetupTimeout):
+                self.setup_failure["check"] = str(failure)
+            if self._failure is not None:
+                self.setup_failure["maintenance_kind"] = type(self._failure).__name__
             self.close()
             if not isinstance(failure, Exception):
                 raise

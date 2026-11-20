@@ -195,9 +195,9 @@ class PublicCohortTests(unittest.TestCase):
                     self.assertEqual((scalar(first, 1), scalar(second, 1)), (1, 2))
                     self.assertEqual(scalar(first, route), scalar(second, route))
                     with patch("PublicCohort.time.monotonic", side_effect=lambda: clock[0]):
-                        with self.assertRaisesRegex(CohortError, "response deadline exceeded"):
-                            cohort._repeatable_setup(
-                                cohort.now() + 9, operation, peer.rpc, route, b"next", route + 1)
+                        self.assertEqual(cohort._repeatable_setup(
+                            cohort.now() + 9, operation, peer.rpc, route, b"next", route + 1),
+                            b"late result")
                     self.assertEqual(len(transport.sent), 3)
                     self.assertEqual(cohort.setup_retries[operation], 1)
                 finally:
