@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from PublicCohort import (CohortError, PublicCohort, PublicPeer, SignedPlayer,
+from PublicCohort import (CohortError, PublicCohort, PublicPeer, PublicSetupTimeout, SignedPlayer,
                           PLAYERS, require)
 from OnlinePresenceIntegrationTest import parse, scalar, text
 from RoomIntegrationTest import unsigned_field
@@ -487,6 +487,26 @@ class PublicCohortTests(unittest.TestCase):
                 cohort._playing(signed)
         finally:
             cohort.close()
+
+    def test_ready_timeout_uses_committed_matching_membership_before_resubmitting(self):
+        factory = Factory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory)
+        self.addCleanup(cohort.close)
+        signed = cohort._login(0)
+        factory.joined.add(2)
+        calls = []
+
+        def timed_out_ready(state, player):
+            calls.append(player)
+            factory.ready.update((1, 2))
+            raise PublicSetupTimeout("test server budget expired after durable Ready")
+
+        signed.peer.ready = timed_out_ready
+        room = cohort._playing(signed)
+        self.assertEqual(room.members, (1, 2))
+        self.assertEqual(calls, [1])
+        self.assertEqual(cohort.reconciled_ready, 1)
+        self.assertEqual(cohort.setup_retries["ready"], 0)
 
     def test_ready_rpc_time_is_part_of_original_deadline(self):
         factory = Factory()

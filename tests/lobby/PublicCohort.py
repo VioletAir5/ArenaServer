@@ -29,6 +29,8 @@ ROOMS = 1001
 RETRYABLE_SETUP_ROUTES = {44: "match_status", 54: "ready", 56: "room_status"}
 SETUP_TIMEOUT_CODE = 1004
 SETUP_TIMEOUT_RETRIES = 2
+SETUP_READY_TIMEOUT_RETRIES = 7
+SETUP_STATUS_INTERVAL_SECONDS = .05
 SETUP_ERROR_DRAIN_SECONDS = .1
 
 
@@ -187,6 +189,7 @@ class PublicCohort:
         self._maintenance = None
         self._failure = None
         self._setup_retries = dict.fromkeys(RETRYABLE_SETUP_ROUTES.values(), 0)
+        self._reconciled_ready = 0
         self.setup_failure = None
         self._hot = None
         self._started = self.ready = self.closed = False
@@ -263,8 +266,14 @@ class PublicCohort:
         with self._mutex:
             return dict(self._setup_retries)
 
-    def _repeatable_setup(self, deadline, operation, action, *args):
-        for attempt in range(SETUP_TIMEOUT_RETRIES + 1):
+    @property
+    def reconciled_ready(self):
+        with self._mutex:
+            return self._reconciled_ready
+
+    def _repeatable_setup(self, deadline, operation, action, *args,
+                          retries=SETUP_TIMEOUT_RETRIES):
+        for attempt in range(retries + 1):
             self._check()
             require(self.now() < deadline, "public repeatable setup budget expired")
             if attempt:
@@ -272,9 +281,30 @@ class PublicCohort:
                     self._setup_retries[operation] += 1
             try:
                 return action(*args)
-            except PublicSetupTimeout:
-                if attempt == SETUP_TIMEOUT_RETRIES:
+            except PublicSetupTimeout as timeout:
+                if attempt == retries:
+                    timeout.operation = getattr(timeout, "operation", operation)
                     raise
+
+    def _ready_or_confirm(self, deadline, signed, state):
+        try:
+            return signed.peer.ready(state, signed.player)
+        except PublicSetupTimeout:
+            # A timeout can race with durable acceptance. Read the same
+            # membership before submitting another Ready=true.
+            current = self._repeatable_setup(deadline, "room_status", signed.peer.status)
+            original, visible = state["snapshot"], current["snapshot"]
+            member = current["members"].get(signed.player)
+            require((visible["room"], visible["incarnation"], current["match"]) ==
+                    (original["room"], original["incarnation"], state["match"]) and
+                    member is not None and member["session"] == signed.session and
+                    member["epoch"] == original["players"][signed.player]["epoch"],
+                    "public Ready reconciliation identity differs")
+            if not member["ready"]:
+                raise
+            with self._mutex:
+                self._reconciled_ready += 1
+            return current
 
     def _playing(self, signed):
         self._check()
@@ -289,7 +319,7 @@ class PublicCohort:
             self._check()
             require(self.now() < deadline, "public ticket assignment exceeded 9s")
             require(scalar(ticket, 4) in (1, 2), "public ticket ended without assignment")
-            self._stop.wait(.01)
+            self._stop.wait(SETUP_STATUS_INTERVAL_SECONDS)
             ticket = self._repeatable_setup(
                 deadline, "match_status", signed.peer.match_status, ticket_id)
             require(self.now() < deadline, "public ticket assignment exceeded 9s")
@@ -303,7 +333,8 @@ class PublicCohort:
         # Repeating Ready=true with the original incarnation and member epoch
         # sets the same flag. A transport timeout has no matching response and
         # propagates without sending another request on that stream.
-        self._repeatable_setup(deadline, "ready", signed.peer.ready, state, signed.player)
+        self._repeatable_setup(deadline, "ready", self._ready_or_confirm,
+                               deadline, signed, state, retries=SETUP_READY_TIMEOUT_RETRIES)
         require(self.now() < deadline, "public Ready/Playing exceeded 9s")
         while True:
             self._check()
@@ -313,7 +344,7 @@ class PublicCohort:
             if state["phase"] == 3:
                 break
             require(state["phase"] in (1, 2), "public room ended before Playing")
-            self._stop.wait(.01)
+            self._stop.wait(SETUP_STATUS_INTERVAL_SECONDS)
         snapshot = state["snapshot"]
         require(snapshot["room"] == room and state["match"] == match and
                 snapshot["incarnation"] > 0 and len(snapshot["players"]) == 2 and
@@ -383,6 +414,8 @@ class PublicCohort:
             self.setup_failure = {"kind": type(failure).__name__}
             if type(failure) in (CohortError, PublicSetupTimeout):
                 self.setup_failure["check"] = str(failure)
+            if isinstance(failure, PublicSetupTimeout) and hasattr(failure, "operation"):
+                self.setup_failure["operation"] = failure.operation
             if self._failure is not None:
                 self.setup_failure["maintenance_kind"] = type(self._failure).__name__
             self.close()

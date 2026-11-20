@@ -776,6 +776,7 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
             result["failure_kind"] = type(error).__name__
     if isinstance(cohort, PublicCohort):
         result["setup_timeout_retries"] = cohort.setup_retries
+        result["setup_reconciled_ready"] = cohort.reconciled_ready
         if cohort.setup_failure is not None:
             result["setup_failure"] = cohort.setup_failure
     if fixture is not None and fixture.root_owned:
