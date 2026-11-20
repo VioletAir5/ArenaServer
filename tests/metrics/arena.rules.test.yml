@@ -1,0 +1,95 @@
+rule_files:
+  - ../../deploy/prometheus/arena.rules.yml
+
+evaluation_interval: 5s
+tests:
+  - interval: 5s
+    input_series:
+      - series: 'arena_rpc_server_duration_seconds_bucket{service="lobby",le="0.1"}'
+        values: 0+100x720
+      - series: 'arena_rpc_server_duration_seconds_count{service="lobby"}'
+        values: 0+100x720
+      - series: 'arena_rpc_client_duration_seconds_bucket{service="lobby",le="0.2"}'
+        values: 0+100x720
+      - series: 'arena_rpc_client_duration_seconds_count{service="lobby"}'
+        values: 0+100x720
+      - series: 'arena_tick_durable_ack_lag_seconds_bucket{service="lobby",le="0.01"}'
+        values: 0+100x720
+      - series: 'arena_tick_durable_ack_lag_seconds_count{service="lobby"}'
+        values: 0+100x720
+      - series: 'arena_rpc_server_results_total{service="lobby",status="0"}'
+        values: 0+100x720
+      - series: 'arena_rpc_server_results_total{service="lobby",status="11"}'
+        values: 0+0x720
+      - series: 'up{job="arena",instance="lobby"}'
+        values: 1+0x720
+    promql_expr_test:
+      - expr: 'max_over_time(ALERTS{alertstate="firing"}[1h])'
+        eval_time: 1h
+        exp_samples: []
+
+  - interval: 5s
+    input_series:
+      - series: 'arena_rpc_server_duration_seconds_bucket{service="lobby",le="0.1"}'
+        values: 0+95x10
+      - series: 'arena_rpc_server_duration_seconds_count{service="lobby"}'
+        values: 0+100x10
+      - series: 'arena_rpc_client_duration_seconds_bucket{service="lobby",le="0.2"}'
+        values: 0+95x10
+      - series: 'arena_rpc_client_duration_seconds_count{service="lobby"}'
+        values: 0+100x10
+      - series: 'arena_tick_durable_ack_lag_seconds_bucket{service="lobby",le="0.01"}'
+        values: 0+95x10
+      - series: 'arena_tick_durable_ack_lag_seconds_count{service="lobby"}'
+        values: 0+100x10
+      - series: 'arena_rpc_server_results_total{service="lobby",status="0"}'
+        values: 0+95x10
+      - series: 'arena_rpc_server_results_total{service="lobby",status="11"}'
+        values: 0+5x10
+      - series: 'up{job="arena",instance="lobby"}'
+        values: 0+0x10
+    alert_rule_test:
+      - eval_time: 10s
+        alertname: ArenaTickDurableAckLatency
+        exp_alerts: []
+      - eval_time: 40s
+        alertname: ArenaRpcServerLatency
+        exp_alerts:
+          - exp_labels:
+              service: lobby
+              severity: warning
+            exp_annotations:
+              summary: At least 99% of server RPCs should finish within 100 ms
+      - eval_time: 40s
+        alertname: ArenaRpcClientLatency
+        exp_alerts:
+          - exp_labels:
+              service: lobby
+              severity: warning
+            exp_annotations:
+              summary: At least 99% of client RPCs should finish within 200 ms
+      - eval_time: 40s
+        alertname: ArenaTickDurableAckLatency
+        exp_alerts:
+          - exp_labels:
+              service: lobby
+              severity: warning
+            exp_annotations:
+              summary: At least 99% of automatic tick ACKs should arrive within 10 ms of original due
+      - eval_time: 40s
+        alertname: ArenaRpcServerErrorRate
+        exp_alerts:
+          - exp_labels:
+              service: lobby
+              severity: warning
+            exp_annotations:
+              summary: More than 2% of server RPC outcomes were non-OK
+      - eval_time: 40s
+        alertname: ArenaMetricsScrapeUnavailable
+        exp_alerts:
+          - exp_labels:
+              job: arena
+              instance: lobby
+              severity: warning
+            exp_annotations:
+              summary: The Arena metrics endpoint is unavailable

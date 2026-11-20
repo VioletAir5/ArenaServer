@@ -45,6 +45,7 @@
 
 #include "StartupLimits.h"
 #include "logging/ProcessStructuredLog.h"
+#include "metrics/ProcessMetrics.h"
 #include "runtime/RuntimeConfig.h"
 #include "runtime/RuntimeControl.h"
 
@@ -430,6 +431,9 @@ try
     // control/route callback, including early configuration failures
     // and exception unwinding.
     std::optional<arena::logging::ProcessStructuredLog> structuredLog;
+    const auto metrics = arena::metrics::processMetrics(
+        arena::metrics::Service::Gateway
+    );
     std::unique_ptr<GatewayLobbyRuntime> remoteRuntime;
     std::shared_ptr<arena::runtime::RuntimeControl> control;
     std::shared_ptr<const MessageRegistry> handshakeRegistry;
@@ -485,6 +489,7 @@ try
         structuredLog.emplace(arena::logging::Service::Gateway);
         LobbyClient::Config config;
         config.diagnostics = structuredLog->logger();
+        config.metrics = metrics;
         config.endpoint = {
             boost::asio::ip::address_v4::loopback(),
             listenerPort("ARENA_LOBBY_PORT", 7102)};
@@ -539,7 +544,8 @@ try
     std::function<bool()> connectionAdmission;
     try
     {
-        if (runtimeConfig || std::getenv("ARENA_HEALTH_PORT"))
+        if (runtimeConfig || metrics ||
+            std::getenv("ARENA_HEALTH_PORT"))
         {
             arena::runtime::RuntimeControl::Config configured;
             configured.store = runtimeConfig;
@@ -586,6 +592,30 @@ try
                                  : 0;
                 };
             }
+            if (metrics)
+                configured.prometheus =
+                    [metrics,
+                     weak = std::weak_ptr<LobbyClient>(lobby)]
+                {
+                    if (const auto owner = weak.lock())
+                    {
+                        using arena::metrics::Gauge;
+                        const auto rpc = owner->stats();
+                        metrics->setGauge(
+                            Gauge::RpcActive,
+                            rpc.businessInflight +
+                                rpc.heartbeatInflight +
+                                rpc.probeInflight
+                        );
+                        metrics->setGauge(
+                            Gauge::RpcPeers,
+                            rpc.businessRpc.physicalConnections +
+                                rpc.heartbeatRpc.physicalConnections +
+                                rpc.probeRpc.physicalConnections
+                        );
+                    }
+                    return metrics->expose();
+                };
             if (configured.healthPort &&
                 (configured.healthPort == tcpPort ||
                  (protocol == "handshake" &&

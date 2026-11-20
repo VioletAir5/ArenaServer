@@ -60,6 +60,8 @@ public:
         std::chrono::milliseconds rpcTimeout{1000};
         /// Shared optional output for typed Storage RPC results.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Optional metrics independent of the logging sink.
+        std::shared_ptr<arena::metrics::Registry> metrics;
     };
     struct Stats
     {

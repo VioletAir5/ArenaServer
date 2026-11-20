@@ -82,8 +82,8 @@ struct RuntimeControl::State : std::enable_shared_from_this<State>
         , acceptRetry(io)
     {
         if (!publicName(config.service, 32) ||
-            (!config.nodeId.empty() &&
-             !publicName(config.nodeId, 64)) ||
+            (!config.nodeId.empty() && !publicName(config.nodeId, 64)
+            ) ||
             (!config.configFile.empty() && !config.store))
             throw std::invalid_argument(
                 "invalid runtime control configuration"
@@ -102,8 +102,7 @@ struct RuntimeControl::State : std::enable_shared_from_this<State>
 
     /** @brief Uses explicit own-node intent when present; discovery
      * need not list this process. */
-    bool configuredReady(
-        const ConfigSnapshot::Ptr& snapshot
+    bool configuredReady(const ConfigSnapshot::Ptr& snapshot
     ) const noexcept
     {
         if (!snapshot)
@@ -113,8 +112,7 @@ struct RuntimeControl::State : std::enable_shared_from_this<State>
         const auto own = std::find_if(
             snapshot->nodes().begin(),
             snapshot->nodes().end(),
-            [&](const Node& node)
-            {
+            [&](const Node& node) {
                 return node.service == config.service &&
                        node.id == config.nodeId;
             }
@@ -124,9 +122,8 @@ struct RuntimeControl::State : std::enable_shared_from_this<State>
 
     /** @brief Observes one snapshot; providers never perform
      * dependency I/O. */
-    bool readiness(
-        const ConfigSnapshot::Ptr& snapshot, bool terminal
-    ) const noexcept
+    bool readiness(const ConfigSnapshot::Ptr& snapshot, bool terminal)
+        const noexcept
     {
         if (terminal || !configuredReady(snapshot))
             return false;
@@ -196,8 +193,8 @@ struct RuntimeControl::State : std::enable_shared_from_this<State>
     void queueLoad();
     /** @brief Publishes after the reader returns, unless shutdown
      * already won. */
-    void
-    loaded(std::expected<ConfigSnapshot::Ptr, ConfigError> result);
+    void loaded(std::expected<ConfigSnapshot::Ptr, ConfigError> result
+    );
     /** @brief Blocks only the dedicated reader thread, never a
      * reactor. */
     void readLoop();
@@ -272,10 +269,8 @@ struct RuntimeControl::State::Session
             stream,
             buffer,
             parser,
-            [self = shared_from_this()](
-                boost::system::error_code error,
-                std::size_t
-            )
+            [self = shared_from_this(
+             )](boost::system::error_code error, std::size_t)
             {
                 if (error)
                     self->finish();
@@ -295,42 +290,74 @@ struct RuntimeControl::State::Session
             finish();
             return;
         }
-        const auto snapshot = state->config.store
-                                  ? state->config.store->snapshot()
-                                  : nullptr;
-        const bool terminal = state->drain.load() ||
-                              state->stopping.load();
-        const bool ready = state->readiness(snapshot, terminal);
         const auto& request = parser.get();
         const auto target = request.target();
+        const bool prometheus = target == "/metrics" &&
+                                state->config.prometheus;
         auto status = http::status::ok;
+        std::string body;
         if (request.find(http::field::transfer_encoding) !=
                 request.end() ||
             parser.content_length().value_or(0) != 0)
             status = http::status::bad_request;
         else if (request.method() != http::verb::get)
             status = http::status::method_not_allowed;
-        else if (
-            target != "/health/alive" && target != "/health/ready" &&
-            target != "/health/config"
-        )
-            status = http::status::not_found;
-        else if (target == "/health/ready" && !ready)
-            status = http::status::service_unavailable;
+
+        if (prometheus)
+        {
+            if (status == http::status::ok)
+                try
+                {
+                    constexpr std::size_t maxMetricsBytes = 16 * 1024;
+                    body = state->config.prometheus();
+                    if (body.size() > maxMetricsBytes)
+                    {
+                        body.clear();
+                        status = http::status::service_unavailable;
+                    }
+                }
+                catch (...)
+                {
+                    body.clear();
+                    status = http::status::service_unavailable;
+                }
+        }
+        else
+        {
+            const auto snapshot = state->config.store
+                                      ? state->config.store->snapshot(
+                                        )
+                                      : nullptr;
+            const bool terminal = state->drain.load() ||
+                                  state->stopping.load();
+            const bool ready = state->readiness(snapshot, terminal);
+            if (status == http::status::ok)
+            {
+                if (target != "/health/alive" &&
+                    target != "/health/ready" &&
+                    target != "/health/config")
+                    status = http::status::not_found;
+                else if (target == "/health/ready" && !ready)
+                    status = http::status::service_unavailable;
+            }
+            body = state->healthBody(snapshot, ready, terminal);
+        }
         response.emplace(status, 11);
-        response->set(http::field::content_type, "application/json");
+        response->set(
+            http::field::content_type,
+            prometheus ? "text/plain; version=0.0.4; charset=utf-8"
+                       : "application/json"
+        );
         response->keep_alive(false);
-        response
-            ->body() = state->healthBody(snapshot, ready, terminal);
+        response->body() = std::move(body);
         response->prepare_payload();
         stream.expires_after(250ms);
         http::async_write(
             stream,
             *response,
-            [self = shared_from_this()](
-                boost::system::error_code,
-                std::size_t
-            ) { self->finish(); }
+            [self = shared_from_this(
+             )](boost::system::error_code, std::size_t)
+            { self->finish(); }
         );
     }
 
@@ -369,10 +396,8 @@ struct RuntimeControl::State::Session
 void RuntimeControl::State::accept()
 {
     acceptor.async_accept(
-        [self = shared_from_this()](
-            boost::system::error_code error,
-            Tcp::socket socket
-        )
+        [self = shared_from_this(
+         )](boost::system::error_code error, Tcp::socket socket)
         {
             if (!error)
             {
@@ -501,9 +526,8 @@ void RuntimeControl::State::readLoop()
         active.store(0);
         boost::asio::post(
             io,
-            [self = shared_from_this(),
-             result = std::move(result)]() mutable
-            { self->loaded(std::move(result)); }
+            [self = shared_from_this(), result = std::move(result)](
+            ) mutable { self->loaded(std::move(result)); }
         );
     }
 }
@@ -637,8 +661,7 @@ RuntimeControl::Metrics RuntimeControl::metrics() const noexcept
                 )
               : std::nullopt,
         state.drain.load(),
-        state.closed.load()
-    };
+        state.closed.load()};
 }
 
 void RuntimeControl::stop()

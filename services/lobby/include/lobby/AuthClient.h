@@ -55,6 +55,8 @@ public:
         std::chrono::milliseconds timeout{1000};
         /// Shared optional output for typed RPC results.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Optional metrics independent of the logging sink.
+        std::shared_ptr<arena::metrics::Registry> metrics;
     };
     using Result = std::
         expected<arena::auth::AuthenticateReply, arena::rpc::Status>;

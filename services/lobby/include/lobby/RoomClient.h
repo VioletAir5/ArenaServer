@@ -80,6 +80,8 @@ public:
         /// Optional typed terminal diagnostics, without changing the
         /// inherited correlation or transport admission policy.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Optional metrics independent of the logging sink.
+        std::shared_ptr<arena::metrics::Registry> metrics;
     };
     template <class T>
     using Result = std::expected<T, arena::rpc::Status>;

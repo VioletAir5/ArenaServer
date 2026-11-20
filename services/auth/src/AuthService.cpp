@@ -162,7 +162,9 @@ struct AuthService::State : std::enable_shared_from_this<State>
               strand,
               config.storageEndpoint,
               config.maxInflight + 1,
-              config.diagnostics
+              config.diagnostics,
+              {},
+              config.metrics
           )
         , timer(strand)
         , tokens(std::move(config.jwt))

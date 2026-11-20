@@ -49,13 +49,15 @@ struct ClientState
         Tcp::endpoint target,
         std::size_t limit,
         std::shared_ptr<logging::StructuredLog> diagnostics,
-        Client::Config config
+        Client::Config config,
+        std::shared_ptr<arena::metrics::Registry> metrics
     )
         : executor(boost::asio::make_strand(std::move(executor)))
         , endpoint(std::move(target))
         , maximum(limit)
         , config(config)
         , diagnostics(std::move(diagnostics))
+        , metrics(std::move(metrics))
         , traceSource(
               this->diagnostics ? &logging::processTraceSource()
                                 : nullptr
@@ -74,6 +76,8 @@ struct ClientState
     /// Strong optional logger ownership for accepted operation
     /// handoff.
     const std::shared_ptr<logging::StructuredLog> diagnostics;
+    /// Optional metric observation does not require a logging source.
+    const std::shared_ptr<arena::metrics::Registry> metrics;
     /// Process-owned source qualified during construction, never
     /// lazily in callbacks.
     logging::TraceSource* const traceSource;
@@ -693,7 +697,8 @@ Client::Client(
     boost::asio::ip::tcp::endpoint endpoint,
     std::size_t maxInflight,
     std::shared_ptr<logging::StructuredLog> diagnostics,
-    Config config
+    Config config,
+    std::shared_ptr<arena::metrics::Registry> metrics
 )
 {
     const auto address = endpoint.address();
@@ -716,7 +721,8 @@ Client::Client(
         std::move(endpoint),
         maxInflight,
         std::move(diagnostics),
-        config
+        config,
+        std::move(metrics)
     );
 }
 
@@ -775,7 +781,8 @@ std::expected<Call, arena::rpc::Status> Client::call(
         options.context ? options.context->correlationId
                         : request.correlation_id(),
         options.context.has_value() ||
-            !request.correlation_id().empty()
+            !request.correlation_id().empty(),
+        m_state->metrics
     );
     const auto reject = [&](arena::rpc::Status status)
     {

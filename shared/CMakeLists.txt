@@ -78,6 +78,7 @@ target_sources(arena_shared PRIVATE "${ARENA_PROTO_OUT}/rpc.pb.cc"
 find_package(Boost 1.74 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 target_sources(arena_shared PRIVATE
+    src/metrics/Registry.cpp
     src/rpc/Client.cpp
     src/rpc/MultiplexedChannel.cpp
     src/rpc/MultiplexedClient.cpp

@@ -55,6 +55,7 @@ function(arena_collect_tests)
 endfunction()
 
 add_subdirectory(shared/logging)
+add_subdirectory(shared/metrics)
 add_subdirectory(shared/persistence)
 add_subdirectory(shared/os)
 add_subdirectory(shared/concurrent)

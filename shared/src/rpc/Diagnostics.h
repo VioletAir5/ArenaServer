@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "logging/StructuredLog.h"
+#include "metrics/Registry.h"
 #include "rpc.pb.h"
 
 namespace arena::internal_rpc::detail
@@ -22,6 +23,11 @@ namespace arena::internal_rpc::detail
 class RpcTrace
 {
 public:
+    enum class Side
+    {
+        Client,
+        Server
+    };
     RpcTrace() = default;
     /** @brief Selects a trace without changing transport correlation.
      * @param[in] logger Optional bounded logger, strongly retained.
@@ -30,15 +36,24 @@ public:
      * @param[in] correlation Existing wire correlation bytes.
      * @param[in] parentExpected Distinguishes a new root from missing
      * context.
+     * @param[in] metrics Optional independent terminal registry.
+     * @param[in] side Fixed observation direction, never a label
+     * input.
      */
     RpcTrace(
         std::shared_ptr<logging::StructuredLog> logger,
         logging::TraceSource* source,
         std::string_view correlation,
-        bool parentExpected
+        bool parentExpected,
+        std::shared_ptr<arena::metrics::Registry> metrics = {},
+        Side side = Side::Client
     ) noexcept
         : m_logger(std::move(logger))
+        , m_metrics(std::move(metrics))
+        , m_side(side)
     {
+        if (m_metrics)
+            m_metricsBegan = Clock::now();
         if (!m_logger)
             return;
         // Enabled owners establish source before any request can
@@ -59,6 +74,9 @@ public:
     RpcTrace& operator=(const RpcTrace&) = delete;
     RpcTrace(RpcTrace&& other) noexcept
         : m_logger(std::move(other.m_logger))
+        , m_metrics(std::move(other.m_metrics))
+        , m_side(other.m_side)
+        , m_metricsBegan(other.m_metricsBegan)
         , m_trace(other.m_trace)
         , m_started(other.m_started)
         , m_hop(other.m_hop)
@@ -107,11 +125,30 @@ public:
         const std::optional<logging::PlayerHash>& player = {}
     ) noexcept
     {
-        if (!m_logger || m_finished)
+        if ((!m_logger && !m_metrics) || m_finished)
             return;
         start(hop);
         m_finished = true;
-        emit(status, retryable, player);
+        if (m_metrics)
+        {
+            const auto elapsed = Clock::now() - m_metricsBegan;
+            const auto
+                nanos = elapsed > Clock::duration::zero()
+                            ? static_cast<std::uint64_t>(
+                                  std::chrono::duration_cast<
+                                      std::chrono::nanoseconds>(
+                                      elapsed
+                                  )
+                                      .count()
+                              )
+                            : 0;
+            if (m_side == Side::Server)
+                m_metrics->recordRpcServer(status, nanos);
+            else
+                m_metrics->recordRpcClient(status, nanos);
+        }
+        if (m_logger)
+            emit(status, retryable, player);
     }
 
 private:
@@ -154,6 +191,11 @@ private:
     }
     /// Optional shared owner; moved-from objects cannot emit.
     std::shared_ptr<logging::StructuredLog> m_logger;
+    /// Strong independent metrics owner; no trace generation is
+    /// needed.
+    std::shared_ptr<arena::metrics::Registry> m_metrics;
+    Side m_side{Side::Client};
+    Clock::time_point m_metricsBegan{};
     /// Validated opaque identity, never arbitrary input text.
     logging::TraceId m_trace;
     /// Owner-only request/result gates and actual hop ID.

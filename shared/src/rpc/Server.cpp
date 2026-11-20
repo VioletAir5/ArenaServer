@@ -922,7 +922,9 @@ void ServerState::admit(
         config.diagnostics,
         traceSource,
         request.correlation_id(),
-        true
+        true,
+        config.metrics,
+        RpcTrace::Side::Server
     );
     peer->trace->start(request.request_id());
     peer->requestId = request.request_id();

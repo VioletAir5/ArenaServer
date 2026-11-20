@@ -49,6 +49,8 @@ public:
         std::function<std::size_t()> inflight;
         /// Optional observer invoked after a successful publication.
         ConfigStore::Notify notify;
+        /// Optional bounded Prometheus exposition from cached state.
+        std::function<std::string()> prometheus;
     };
 
     struct Metrics

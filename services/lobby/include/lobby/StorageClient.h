@@ -47,6 +47,8 @@ public:
         /// Optional shared diagnostics for actual outbound RPC
         /// operations.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Optional metrics independent of the logging sink.
+        std::shared_ptr<arena::metrics::Registry> metrics;
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;
@@ -63,43 +65,27 @@ public:
     StorageClient& operator=(const StorageClient&) = delete;
 
     /** @brief Fetches an exact active player and canonical rating. */
-    Admission player(
-        arena::storage::PlayerGetRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::storage::PlayerGetReply>
-    );
+    Admission
+        player(arena::storage::PlayerGetRequest, arena::internal_rpc::Context, Completion<arena::storage::PlayerGetReply>);
     /** @brief Reserves one non-retried inclusive signed-63-bit ID
      * range. */
-    Admission allocateIds(
-        arena::storage::AllocateIdsRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::storage::AllocateIdsReply>
-    );
+    Admission
+        allocateIds(arena::storage::AllocateIdsRequest, arena::internal_rpc::Context, Completion<arena::storage::AllocateIdsReply>);
     /** @brief Submits immutable terminal facts under the caller's
      * stable key. Zero requested timestamps permit Storage-assigned
      * receipt times. Replay flags never replace exact immutable-fact
      * and receipt identity checks.
      */
-    Admission saveResult(
-        arena::storage::SaveResultRequest,
-        arena::internal_rpc::Context,
-        std::string stableIdempotencyKey,
-        Completion<arena::storage::SaveResultReply>
-    );
+    Admission
+    saveResult(arena::storage::SaveResultRequest, arena::internal_rpc::Context, std::string stableIdempotencyKey, Completion<arena::storage::SaveResultReply>);
     /** @brief Fetches one exact managed match, including valid
      * intermediate states. */
-    Admission match(
-        arena::storage::MatchGetRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::storage::MatchGetReply>
-    );
+    Admission
+        match(arena::storage::MatchGetRequest, arena::internal_rpc::Context, Completion<arena::storage::MatchGetReply>);
     /** @brief Fetches an exact committed receipt without inferring
      * match completion. */
-    Admission getSettlement(
-        arena::storage::SettlementGetRequest,
-        arena::internal_rpc::Context,
-        Completion<arena::storage::SettlementGetReply>
-    );
+    Admission
+        getSettlement(arena::storage::SettlementGetRequest, arena::internal_rpc::Context, Completion<arena::storage::SettlementGetReply>);
     /** @brief Requires an authenticated successful readiness response
      * with no payload. */
     Admission probe(arena::internal_rpc::Context, Completion<void>);

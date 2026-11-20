@@ -35,6 +35,7 @@
 #include "lobby/LobbyService.h"
 #include "lobby/RoomInputMuxLimits.h"
 #include "logging/ProcessStructuredLog.h"
+#include "metrics/ProcessMetrics.h"
 #include "room/RoomWire.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
@@ -614,6 +615,9 @@ try
     arena::logging::ProcessStructuredLog structuredLog(
         arena::logging::Service::Lobby
     );
+    const auto metrics = arena::metrics::processMetrics(
+        arena::metrics::Service::Lobby
+    );
     boost::asio::io_context io;
     const auto port = setting("ARENA_LOBBY_PORT", 7102, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -695,12 +699,14 @@ try
         setting("ARENA_TRANSPORT_LEASE_MS", 1000, 30000)
     );
     config.auth.diagnostics = structuredLog.logger();
+    config.auth.metrics = metrics;
     config.auth.endpoint = {
         boost::asio::ip::address_v4::loopback(),
         static_cast<std::uint16_t>(authPort)};
     config.auth.token = required("ARENA_AUTH_TOKEN", true);
     config.auth.runtime = store;
     config.storage.diagnostics = structuredLog.logger();
+    config.storage.metrics = metrics;
     config.storage.endpoint = {
         boost::asio::ip::address_v4::loopback(),
         static_cast<std::uint16_t>(storagePort)};
@@ -711,6 +717,7 @@ try
     config.storage.runtime = store;
     config.rooms = std::move(roomStartup);
     config.rooms.diagnostics = structuredLog.logger();
+    config.rooms.metrics = metrics;
     config.coordinatorDataBytes = setting(
         "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
         512 * 1024 * 1024,
@@ -746,6 +753,26 @@ try
     {
         auto node = distinct.extract(distinct.begin());
         arena::security::eraseSecret(node.value());
+    }
+    if (metrics)
+    {
+        metrics->setGauge(
+            arena::metrics::Gauge::QueueCapacity,
+            config.authority.maxPending +
+                config.authority.maxRoomPending
+        );
+        config.authority.onAutoAck =
+            [metrics](const auto& ack) noexcept
+        {
+            if (ack.acknowledged >= ack.due)
+                metrics->recordTickAck(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<
+                        std::chrono::nanoseconds>(
+                        ack.acknowledged - ack.due
+                    )
+                        .count()
+                ));
+        };
     }
     IoWorker roomCoordinatorExecutor;
     auto service = std::make_shared<Service>(
@@ -788,6 +815,32 @@ try
         auto owner = weakService.lock();
         return owner ? owner->stats().active : 0;
     };
+    if (metrics)
+        controlConfig.prometheus = [metrics, weakService]
+        {
+            if (const auto owner = weakService.lock())
+            {
+                using arena::metrics::Gauge;
+                const auto work = owner->queueMetrics();
+                metrics->setGauge(
+                    Gauge::RpcActive,
+                    work.activeRequests
+                );
+                metrics->setGauge(
+                    Gauge::QueueDepth,
+                    work.authorityPending
+                );
+                metrics->setGauge(
+                    Gauge::DataQueueDepth,
+                    work.queuedDataActions
+                );
+                metrics->setGauge(
+                    Gauge::ControlQueueDepth,
+                    work.queuedControlActions
+                );
+            }
+            return metrics->expose();
+        };
     auto control = std::make_shared<arena::runtime::RuntimeControl>(
         std::move(controlConfig)
     );
@@ -798,6 +851,7 @@ try
         throw std::invalid_argument("Lobby listeners overlap");
     Server::Config rpcConfig;
     rpcConfig.diagnostics = structuredLog.logger();
+    rpcConfig.metrics = metrics;
     rpcConfig.service = "lobby";
     rpcConfig.allowConnectionReuse = rpcReuse;
     rpcConfig.maxPeers = rpcMaxPeers;

@@ -9,6 +9,7 @@ import struct
 import time
 from google.protobuf.message import DecodeError
 from shared.runtime import structured_log as _logging
+from shared.runtime.metrics import Registry as MetricsRegistry
 
 OK, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE, OVERLOADED = range(5)
 DEADLINE_EXCEEDED, CANCELLED, CONFLICT, INTERNAL, OUTCOME_UNKNOWN, UNAUTHENTICATED = range(5, 11)
@@ -74,6 +75,47 @@ def _check_diagnostics(logger):
     if logger is not None and not isinstance(logger, _logging.StructuredLog):
         raise ValueError("diagnostics must be StructuredLog")
     return _logging.process_trace_source() if logger is not None else None
+
+class _RpcMetric:
+    """Select exactly one result independently of logging and stream cleanup."""
+    __slots__ = ("registry", "direction", "started", "finished")
+
+    def __init__(self, registry, direction):
+        self.registry, self.direction = registry, direction
+        self.started = time.monotonic_ns()
+        self.finished = False
+
+    def finish(self, status):
+        if not self.finished:
+            self.finished = True
+            self.registry.observe_rpc(self.direction, status,
+                                      max(0, time.monotonic_ns() - self.started))
+
+
+def _metrics_registry(registry, service):
+    if registry is not None and (type(registry) is not MetricsRegistry
+                                 or service and registry.service != service):
+        raise ValueError("metrics must match the local service")
+    return registry
+
+
+def _metric_start(registry, direction):
+    if registry is not None:
+        try:
+            return _RpcMetric(registry, direction)
+        except Exception:
+            pass
+    return None
+
+
+def _metric_finish(metric, status):
+    if metric is not None:
+        try:
+            metric.finish(status)
+        except Exception:
+            # Observation cannot select another transport result or retry.
+            pass
+
 
 @dataclass(frozen=True, slots=True)
 class Context:
@@ -216,7 +258,7 @@ class Server:
     """
     def __init__(self, protocol, handlers, *, max_connections=128,
                  read_timeout=1, max_timeout=5, service_token=None, admission=None,
-                 service="", caller_tokens=None, diagnostics=None):
+                 service="", caller_tokens=None, diagnostics=None, metrics=None):
         if type(max_connections) is not int or not 1 <= max_connections <= 4096:
             raise ValueError("invalid connection limit")
         if service_token is not None and (not isinstance(service_token, str) or not 32 <= len(service_token) <= 256):
@@ -228,6 +270,7 @@ class Server:
         self._trace_source = _check_diagnostics(diagnostics)
         self._diagnostics = diagnostics
         self._service = service
+        self._metrics = _metrics_registry(metrics, service)
         self._caller_tokens = validate_service_credentials(service, caller_tokens) if service else None
         self._admission = admission
         self.admission_rejected = 0
@@ -246,6 +289,10 @@ class Server:
     @property
     def inflight(self):
         return len(self._tasks)
+
+    @property
+    def peers(self):
+        return len(self._writers)
 
     async def start(self, host="127.0.0.1", port=0):
         if self._server is not None or self._closed or host not in ("127.0.0.1", "::1"):
@@ -281,7 +328,7 @@ class Server:
                 continue
         return joined.result()
 
-    async def _respond(self, writer, request, status, *, retryable=False, payload=b"", deadline=None, trace=None):
+    async def _respond(self, writer, request, status, *, retryable=False, payload=b"", deadline=None, trace=None, metric=None):
         limit = time.monotonic() + self.read_timeout
         if deadline is not None:
             limit = min(limit, deadline)
@@ -293,6 +340,7 @@ class Server:
                 retryable=retryable, payload=payload,
                 protocol_version=PROTOCOL_VERSION if self._service else 0)
             _trace_finish(trace, status, retryable)
+            _metric_finish(metric, status)
             await _write(writer, response)
 
     async def _serve(self, reader, writer):
@@ -300,9 +348,11 @@ class Server:
         replied = False
         trace = None
         diagnostic_status = INTERNAL
+        metric = None
         try:
             async with timeout_scope(self.read_timeout):
                 request = self.protocol.Request.FromString(await _read(reader))
+            metric = _metric_start(self._metrics, "server")
             trace = _trace_start(self._diagnostics, self._trace_source, request.correlation_id, request.request_id)
             if not _metadata(request):
                 raise RpcError(INVALID_ARGUMENT)
@@ -339,7 +389,7 @@ class Server:
             context.check()
             if not isinstance(payload, bytes) or len(payload) > MAX_FRAME - 256:
                 raise RpcError(INTERNAL)
-            await self._respond(writer, request, OK, payload=payload, deadline=context.deadline, trace=trace)
+            await self._respond(writer, request, OK, payload=payload, deadline=context.deadline, trace=trace, metric=metric)
             replied = True
             self.completed += 1
             self.method_completed[request.method] = self.method_completed.get(request.method,0)+1
@@ -348,7 +398,7 @@ class Server:
             if request is not None:
                 try:
                     await self._respond(writer, request, error.status, retryable=error.retryable,
-                        deadline=context.deadline if context is not None else None, trace=trace)
+                        deadline=context.deadline if context is not None else None, trace=trace, metric=metric)
                     replied = True
                 except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
@@ -362,12 +412,13 @@ class Server:
             if request is not None:
                 try:
                     await self._respond(writer, request, INTERNAL,
-                        deadline=context.deadline if context is not None else None, trace=trace)
+                        deadline=context.deadline if context is not None else None, trace=trace, metric=metric)
                     replied = True
                 except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         finally:
             _trace_finish(trace, diagnostic_status)
+            _metric_finish(metric, diagnostic_status)
             for task in (operation, peer):
                 self._cancel_once(task)
             await self._join([t for t in (operation, peer) if t is not None])
@@ -406,7 +457,7 @@ class Server:
 class Client:
     """Explicit cancellation and finite admission; never automatically retry."""
     def __init__(self, protocol, host, port, *, max_inflight=128, service_token="",
-                 caller_service="", target_service="", diagnostics=None):
+                 caller_service="", target_service="", diagnostics=None, metrics=None):
         if host not in ("127.0.0.1", "::1") or type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("invalid loopback endpoint")
         if type(max_inflight) is not int or not 1 <= max_inflight <= 4096:
@@ -418,6 +469,7 @@ class Client:
             raise ValueError("invalid RPC service profile")
         self._trace_source = _check_diagnostics(diagnostics)
         self._diagnostics = diagnostics
+        self._metrics = _metrics_registry(metrics, caller_service)
         self._caller, self._target = caller_service, target_service
         self._token = service_token
         self.protocol, self.host, self.port = protocol, host, port
@@ -425,6 +477,24 @@ class Client:
 
     async def call(self, method, payload=b"", *, timeout=1, context=None,
                    correlation_id=None, idempotency_key=""):
+        metric = _metric_start(self._metrics, "client")
+        status = INTERNAL
+        try:
+            result = await self._call(method, payload, timeout=timeout, context=context,
+                                      correlation_id=correlation_id, idempotency_key=idempotency_key)
+            status = OK
+            return result
+        except RpcError as error:
+            status = error.status
+            raise
+        except asyncio.CancelledError:
+            status = CANCELLED
+            raise
+        finally:
+            _metric_finish(metric, status)
+
+    async def _call(self, method, payload=b"", *, timeout=1, context=None,
+                    correlation_id=None, idempotency_key=""):
         timeout = _timeout(timeout)
         deadline = time.monotonic() + timeout
         if context is not None:

@@ -104,7 +104,8 @@ RoomClient::RoomClient(
           m_config.nodes.front().endpoint,
           m_config.maxInflight,
           m_config.diagnostics,
-          m_config.cache
+          m_config.cache,
+          m_config.metrics
       )
 {
 }

@@ -157,7 +157,9 @@ AuthClient::AuthClient(
           std::move(executor),
           m_config.endpoint,
           m_config.maxInflight,
-          m_config.diagnostics
+          m_config.diagnostics,
+          {},
+          m_config.metrics
       )
 {
 }

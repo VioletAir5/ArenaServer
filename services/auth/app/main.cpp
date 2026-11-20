@@ -24,6 +24,7 @@
 #include "auth.pb.h"
 #include "auth/AuthService.h"
 #include "logging/ProcessStructuredLog.h"
+#include "metrics/ProcessMetrics.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
 
@@ -111,6 +112,9 @@ try
     arena::logging::ProcessStructuredLog structuredLog(
         arena::logging::Service::Auth
     );
+    const auto metrics = arena::metrics::processMetrics(
+        arena::metrics::Service::Auth
+    );
     boost::asio::io_context io;
     const auto port = setting("ARENA_AUTH_PORT", 7101, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -151,6 +155,7 @@ try
         throw std::invalid_argument("invalid Auth node identity");
     AuthService::Config config;
     config.diagnostics = structuredLog.logger();
+    config.metrics = metrics;
     config.jwt.key = secret("ARENA_JWT_KEY", 4096);
     config.jwt.lifetime = std::chrono::seconds(setting(
         "ARENA_AUTH_JWT_LIFETIME_SECONDS",
@@ -195,6 +200,23 @@ try
         const auto owner = weakService.lock();
         return owner ? owner->stats().active : 0;
     };
+    if (metrics)
+    {
+        using arena::metrics::Gauge;
+        metrics->setGauge(Gauge::QueueCapacity, queued);
+        metrics->setGauge(Gauge::WorkersCapacity, workers);
+        controlConfig.prometheus = [metrics, weakService]
+        {
+            if (const auto owner = weakService.lock())
+            {
+                const auto work = owner->stats();
+                metrics->setGauge(Gauge::RpcActive, work.active);
+                metrics->setGauge(Gauge::QueueDepth, work.queued);
+                metrics->setGauge(Gauge::WorkersBusy, work.busy);
+            }
+            return metrics->expose();
+        };
+    }
     auto control = std::make_shared<arena::runtime::RuntimeControl>(
         std::move(controlConfig)
     );
@@ -208,6 +230,7 @@ try
         );
     Server::Config rpcConfig;
     rpcConfig.diagnostics = structuredLog.logger();
+    rpcConfig.metrics = metrics;
     rpcConfig.service = "auth";
     rpcConfig.endpoint = {
         boost::asio::ip::address_v4::loopback(),
