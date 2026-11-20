@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -24,6 +25,7 @@
 #include "lobby/ReplayArchiveView.h"
 #include "lobby/RoomMigration.h"
 #include "persistence/AtomicJournal.h"
+#include "persistence/DurationStats.h"
 #include "room/RoomRuntime.h"
 
 namespace service::lobby
@@ -128,6 +130,9 @@ public:
         /// be old. Exceptions invalidate observation without undoing
         /// ACKs.
         std::function<void(const AutoAckObservation&)> onAutoAck;
+        /// Fixed aggregate timing; disabled calls read no observer
+        /// clock.
+        bool observeTimings{false};
     };
     struct Snapshot
     {
@@ -315,6 +320,65 @@ public:
     };
     using IngressCompletion = std::function<
         void(std::expected<IngressCommit, Error>)>;
+    enum class TimingJob : std::uint8_t
+    {
+        Ready,
+        MatchStatus,
+        Count
+    };
+    enum class TimingBatch : std::uint8_t
+    {
+        RoomIngress,
+        RoomBuilder,
+        MatchStatus,
+        Generic,
+        Maintenance,
+        Count
+    };
+    struct JobTiming
+    {
+        /// First successful FIFO admission to first owner selection.
+        arena::persistence::DurationStats queuedToSelected;
+        /// Actual Cancelled result, including deadline and stop.
+        std::uint64_t cancelledOrExpired{0};
+    };
+    struct BatchTiming
+    {
+        /// Candidate preparation up to the call into journal.commit.
+        arena::persistence::DurationStats build;
+        /// Journal submission to Authority callback entry; includes
+        /// dispatch.
+        arena::persistence::DurationStats journalRoundTrip;
+        /// Callback entry through the atomic Authority snapshot
+        /// publication.
+        arena::persistence::DurationStats publication;
+        /// Publication through business callback return, before next
+        /// pump. A Service Ready receipt waiter continues
+        /// independently.
+        arena::persistence::DurationStats callbacks;
+        /// Subsets of these committed batches, never extra samples.
+        std::uint64_t withApplies{0}, withCutoffs{0},
+            withMaintenance{0};
+    };
+    struct Timing
+    {
+        bool enabled{false};
+        std::array<
+            JobTiming,
+            static_cast<std::size_t>(TimingJob::Count)>
+            jobs{};
+        /// One primary class per committed batch. Optional
+        /// cutoff/maintenance suffixes retain their original job
+        /// class; empty turns are Maintenance.
+        std::array<
+            BatchTiming,
+            static_cast<std::size_t>(TimingBatch::Count)>
+            batches{};
+    };
+    static_assert(
+        sizeof(Timing) <= 4096,
+        "Authority timing aggregates must remain fixed and bounded"
+    );
     struct Stats
     {
         bool initialized{false}, ready{false}, failed{false},
@@ -341,6 +405,9 @@ public:
         /// nanoseconds.
         std::uint64_t lastAutoAckDueNanos{0}, lastAutoAckNanos{0};
         AtomicJournal::Stats journal;
+        /// Fixed-size aggregates copied under the existing Stats
+        /// mutex.
+        Timing timing;
     };
 
     /** @brief Queues startup recovery; listeners must wait for

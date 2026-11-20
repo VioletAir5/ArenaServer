@@ -1130,6 +1130,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         /// Exact-generation credit survives the physical callback
         /// body.
         std::optional<detail::IngressQos::Loan> ingressQosLoan;
+        Clock::time_point timingQueuedAt{};
+        bool timingQueued{false}, timingSelected{false};
     };
     struct ScheduledAdmission
     {
@@ -1327,6 +1329,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         bool roomTurn{false}, bootstrap{false};
         std::shared_ptr<const AtomicJournal::Snapshot> predecessor;
         std::vector<AtomicJournal::Mutation> expectedWrites;
+        Clock::time_point timingBuildAt{}, timingSubmittedAt{};
+        TimingBatch timingClass{TimingBatch::Generic};
+        bool timingActive{false}, timingApplies{false},
+            timingCutoffs{false}, timingMaintenance{false};
     };
     State(boost::asio::any_io_executor executor, Config configured)
         : owner(boost::asio::make_strand(executor))
@@ -1340,6 +1346,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         , closeTimer(owner)
         , recoveryTailTimer(owner)
     {
+        counts.timing.enabled = config.observeTimings;
     }
 
     static std::size_t encodedRoomBytes(const RoomDelta& delta)
@@ -1874,11 +1881,73 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         for (const auto& slot : slots)
             slot->open = false;
     }
+    static std::optional<TimingJob> timingJob(const Job& job) noexcept
+    {
+        if (job.ingress &&
+            job.ingress->kind == RoomIngress::Kind::Ready)
+            return TimingJob::Ready;
+        if (job.batchMatchStatus)
+            return TimingJob::MatchStatus;
+        return {};
+    }
+    static void incrementTiming(std::uint64_t& count) noexcept
+    {
+        if (count != UINT64_MAX)
+            ++count;
+    }
+    void selectedTiming(const std::vector<std::shared_ptr<Job>>& jobs)
+    {
+        if (!config.observeTimings || jobs.empty())
+            return;
+        const auto selected = Clock::now();
+        std::lock_guard lock(mutex);
+        for (const auto& job : jobs)
+            if (const auto category = timingJob(*job);
+                category && job->timingQueued && !job->timingSelected)
+            {
+                counts.timing
+                    .jobs[static_cast<std::size_t>(*category)]
+                    .queuedToSelected.record(
+                        selected - job->timingQueuedAt
+                    );
+                job->timingSelected = true;
+            }
+    }
+    void completedTiming(
+        const Batch& batch,
+        Clock::time_point callbackAt,
+        Clock::time_point publishedAt
+    )
+    {
+        if (!batch.timingActive)
+            return;
+        const auto drainedAt = Clock::now();
+        std::lock_guard lock(mutex);
+        auto& timing = counts.timing.batches[static_cast<std::size_t>(
+            batch.timingClass
+        )];
+        timing.build.record(
+            batch.timingSubmittedAt - batch.timingBuildAt
+        );
+        timing.journalRoundTrip.record(
+            callbackAt - batch.timingSubmittedAt
+        );
+        timing.publication.record(publishedAt - callbackAt);
+        timing.callbacks.record(drainedAt - publishedAt);
+        if (batch.timingApplies)
+            incrementTiming(timing.withApplies);
+        if (batch.timingCutoffs)
+            incrementTiming(timing.withCutoffs);
+        if (batch.timingMaintenance)
+            incrementTiming(timing.withMaintenance);
+    }
     void deliver(
         const std::shared_ptr<Job>& job,
         std::expected<CommitReply, Error> result
     ) noexcept
     {
+        const bool cancelled = config.observeTimings && !result &&
+                               result.error() == Error::Cancelled;
         try
         {
             if (job->ingress)
@@ -1903,6 +1972,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         if (job->ingressQosLoan)
             ingressQos.release(*job->ingressQosLoan);
         --counts.pending;
+        if (cancelled)
+            if (const auto category = timingJob(*job))
+                incrementTiming(
+                    counts.timing
+                        .jobs[static_cast<std::size_t>(*category)]
+                        .cancelledOrExpired
+                );
         if (job->roomBuilder)
         {
             --pendingTyped;
@@ -3194,12 +3270,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             batch->expectedWrites.end(),
             [](const auto& a, const auto& b) { return a.key < b.key; }
         );
+        if (batch->timingActive)
+            batch->timingSubmittedAt = Clock::now();
         const auto accepted = store->commit(
             batch->snapshot->revision - 1,
             std::move(mutations),
             [self = shared_from_this(),
              batch](AtomicJournal::Result result)
             {
+                const auto callbackAt = batch->timingActive
+                                            ? Clock::now()
+                                            : Clock::time_point{};
+                Clock::time_point publishedAt{};
                 self->writing = false;
                 {
                     std::lock_guard lock(self->mutex);
@@ -3247,6 +3329,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         batch->snapshot,
                         std::memory_order_release
                     );
+                    if (batch->timingActive)
+                        publishedAt = Clock::now();
                     {
                         std::lock_guard lock(self->mutex);
                         ++self->counts.committed;
@@ -3288,6 +3372,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             batch->jobs[i],
                             std::move(batch->replies[i])
                         );
+                    // The next pump can synchronously prepare another
+                    // batch.
+                    self->completedTiming(
+                        *batch,
+                        callbackAt,
+                        publishedAt
+                    );
                 }
                 else
                 {
@@ -3348,9 +3439,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<std::shared_ptr<Job>> jobs,
         bool tick,
         bool shareCutoffs,
-        std::span<const std::uint64_t> dueIngress
+        std::span<const std::uint64_t> dueIngress,
+        Clock::time_point timingBuildAt = {}
     )
     {
+        if (config.observeTimings &&
+            timingBuildAt == Clock::time_point{})
+            timingBuildAt = Clock::now();
         struct ReclaimDoesNotShare
         {
         };
@@ -3667,6 +3762,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             std::vector<ScheduledAdmission> scheduled;
             std::vector<RoomIdentity> blocked;
             std::optional<RoomIdentity> after;
+            bool timingCutoffs = false;
             if (appendCutoffs)
             {
                 scheduled.reserve(config.directoryLimits.maxCommands);
@@ -3793,6 +3889,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     dueIngress,
                     sharedReclaim || !dueIngress.empty()
                 );
+                timingCutoffs = changes.size() != priorChanges;
                 if (sharedReclaim && changes.size() == priorChanges)
                     throw ReclaimDoesNotShare{};
                 if (!maintenance && jobs.empty() && changes.empty())
@@ -3887,12 +3984,53 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                      source->m_domain->core->encodedCore}
                 );
             auto batch = std::make_shared<Batch>();
+            if (config.observeTimings)
+            {
+                batch->timingActive = true;
+                batch->timingBuildAt = timingBuildAt;
+                if (jobs.empty())
+                    batch->timingClass = TimingBatch::Maintenance;
+                else if (std::all_of(
+                             jobs.begin(),
+                             jobs.end(),
+                             [](const auto& job)
+                             { return bool(job->ingress); }
+                         ))
+                    batch->timingClass = TimingBatch::RoomIngress;
+                else if (std::all_of(
+                             jobs.begin(),
+                             jobs.end(),
+                             [](const auto& job)
+                             { return bool(job->roomBuilder); }
+                         ))
+                    batch->timingClass = TimingBatch::RoomBuilder;
+                else if (std::all_of(
+                             jobs.begin(),
+                             jobs.end(),
+                             [](const auto& job)
+                             { return job->batchMatchStatus; }
+                         ))
+                    batch->timingClass = TimingBatch::MatchStatus;
+                batch->timingApplies = std::any_of(
+                    changes.begin(),
+                    changes.end(),
+                    [](const auto& change) {
+                        return std::holds_alternative<RoomApply>(
+                            change
+                        );
+                    }
+                );
+                batch->timingCutoffs = timingCutoffs;
+            }
             batch->snapshot = next;
             batch->scheduled = std::move(scheduled);
             batch->cutoffAfter = after;
             batch->maintenanceThrough = sharedReclaim
                                             ? maintenanceRequested
                                             : maintenanceThrough;
+            batch->timingMaintenance = batch->timingActive &&
+                                       batch->maintenanceThrough >
+                                           maintenanceCommitted;
             batch->roomTurn = tick;
             batch->roomEvents = roomPublicationEvents(*source, *next);
             batch->directoryCandidate =
@@ -3957,7 +4095,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             // rebuild the pure typed prefix with its original budget.
             closeSlots(slots);
             slots.clear();
-            transact(std::move(jobs), tick, false, {});
+            transact(std::move(jobs), tick, false, {}, timingBuildAt);
         }
         catch (const std::bad_alloc&)
         {
@@ -4131,6 +4269,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
         }
         lastWasTick = tick;
+        selectedTiming(jobs);
         for (auto it = jobs.begin(); it != jobs.end();)
             if (expired(**it))
             {
@@ -4972,6 +5111,11 @@ try
                 return std::unexpected(Error::Capacity);
             job->roomSequence = state->lastRoomSequence + 1;
         }
+        if (state->config.observeTimings && State::timingJob(*job))
+        {
+            job->timingQueuedAt = Clock::now();
+            job->timingQueued = true;
+        }
         (atTick ? state->roomJobs : state->controlJobs)
             .push_back(job);
         if (atTick)
@@ -5060,6 +5204,12 @@ try
         job->roomSequence = state->lastRoomSequence + 1;
         try
         {
+            if (state->config.observeTimings &&
+                State::timingJob(*job))
+            {
+                job->timingQueuedAt = Clock::now();
+                job->timingQueued = true;
+            }
             state->roomJobs.push_back(job);
         }
         catch (...)

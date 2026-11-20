@@ -43,6 +43,24 @@ int checkpointSignal = -1;
 std::atomic<bool> observeWalWriter{false};
 std::atomic<int> walWriterThread{0};
 
+std::atomic<bool> observeNormalSyncs{false};
+std::atomic<std::uint64_t> normalFileSyncs{0},
+    normalDirectorySyncs{0};
+
+/** @brief Counts only successful real sync calls in a healthy test.
+ */
+int observeCompletedSync(int result, bool directory = false) noexcept
+{
+    if (result == 0 && observeNormalSyncs.load())
+    {
+        if (directory)
+            ++normalDirectorySyncs;
+        else
+            ++normalFileSyncs;
+    }
+    return result;
+}
+
 /** @brief Observes only explicitly watched non-SSO map value buffers.
  */
 struct DeleteObservation
@@ -131,7 +149,9 @@ extern "C" int __wrap_fdatasync(int descriptor)
             errno = EIO;
             return -1;
         }
-        const auto result = __real_fdatasync(descriptor);
+        const auto result = observeCompletedSync(
+            __real_fdatasync(descriptor)
+        );
         if (result == 0)
             checkpointPause(1);
         return result;
@@ -171,7 +191,7 @@ extern "C" int __wrap_fdatasync(int descriptor)
             }
         }
     }
-    return __real_fdatasync(descriptor);
+    return observeCompletedSync(__real_fdatasync(descriptor));
 }
 
 extern "C" int __real_fsync(int descriptor);
@@ -187,7 +207,7 @@ extern "C" int __wrap_fsync(int descriptor)
         errno = EIO;
         return -1;
     }
-    return __real_fsync(descriptor);
+    return observeCompletedSync(__real_fsync(descriptor), true);
 }
 
 extern "C" int __real_renameat(int, const char*, int, const char*);
@@ -1883,6 +1903,107 @@ TEST(
         ASSERT_TRUE(restored.commit(1000, {{"right", std::nullopt}}));
     }
     EXPECT_EQ(descriptors(), baseline);
+}
+
+TEST(
+    AtomicJournalTest,
+    OptInTimingsObserveRealAppendCompactionAndOwnerDelivery
+)
+{
+    struct SyncObservation
+    {
+        SyncObservation()
+        {
+            normalFileSyncs = 0;
+            normalDirectorySyncs = 0;
+            observeNormalSyncs = true;
+        }
+        ~SyncObservation()
+        {
+            observeNormalSyncs = false;
+        }
+    };
+    const auto expectSamples =
+        [](const auto& stage, std::uint64_t expected)
+    {
+        EXPECT_EQ(stage.count, expected);
+        std::uint64_t samples = 0;
+        for (const auto bucket : stage.buckets)
+            samples += bucket;
+        EXPECT_EQ(samples, expected);
+        if (!expected)
+            EXPECT_EQ(stage.maxNanos, 0);
+    };
+    EXPECT_FALSE(Store::Config{}.observeTimings);
+    for (const bool enabled : {false, true})
+    {
+        Directory directory;
+        Store::Config config{directory.root};
+        config.maxBytes = 384;
+        config.maxRecordBytes = 128;
+        config.observeTimings = enabled;
+        {
+            Harness owner(config);
+            // Arm after open/recovery sync: only commit I/O counts.
+            SyncObservation observation;
+            for (std::uint64_t revision = 0; revision < 8; ++revision)
+                ASSERT_EQ(
+                    owner.commit(
+                        revision,
+                        {{"key",
+                          std::string(
+                              80,
+                              static_cast<char>('a' + revision)
+                          )}}
+                    ),
+                    revision + 1
+                );
+            ASSERT_TRUE(
+                until([&] { return !owner.store->stats().pending; })
+            );
+            const auto stats = owner.store->stats();
+            EXPECT_EQ(stats.committed, 8);
+            EXPECT_GT(stats.compactions, 0);
+            EXPECT_EQ(
+                normalFileSyncs.load(),
+                stats.committed + stats.compactions
+            );
+            EXPECT_EQ(normalDirectorySyncs.load(), stats.compactions);
+            const auto appendSamples = enabled ? 8U : 0U;
+            expectSamples(stats.timing.workerQueue, appendSamples);
+            expectSamples(
+                stats.timing.writerPreparation,
+                appendSamples
+            );
+            expectSamples(stats.timing.appendWrite, appendSamples);
+            expectSamples(
+                stats.timing.appendSync,
+                enabled ? normalFileSyncs.load() -
+                              normalDirectorySyncs.load()
+                        : 0
+            );
+            expectSamples(
+                stats.timing.checkpoint,
+                enabled ? normalDirectorySyncs.load() : 0
+            );
+            expectSamples(stats.timing.ownerDelivery, appendSamples);
+            EXPECT_FALSE(stats.poisoned);
+            EXPECT_LE(stats.fileBytes, config.maxBytes);
+        }
+        Harness reopened(config);
+        EXPECT_EQ(reopened.store->snapshot()->revision, 8);
+        EXPECT_EQ(
+            reopened.store->snapshot()->values.at("key"),
+            std::string(80, 'h')
+        );
+        const auto timing = reopened.store->stats().timing;
+        expectSamples(timing.workerQueue, 0);
+        expectSamples(timing.writerPreparation, 0);
+        expectSamples(timing.appendWrite, 0);
+        expectSamples(timing.appendSync, 0);
+        expectSamples(timing.checkpoint, 0);
+        expectSamples(timing.ownerDelivery, 0);
+    }
 }
 
 TEST(

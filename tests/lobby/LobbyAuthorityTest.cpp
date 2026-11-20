@@ -6050,6 +6050,187 @@ protected:
     }
 };
 
+TEST_F(TypedRoomIngressTest, AggregateTimingsRemainDisabledByDefault)
+{
+    ASSERT_FALSE(config.observeTimings);
+    open();
+    const auto id = match();
+    auto pending = enqueue(ingress(id));
+    authority->requestTick();
+    ASSERT_TRUE(awaitIngress(pending));
+    const auto timing = authority->stats().timing;
+    EXPECT_FALSE(timing.enabled);
+    for (const auto& job : timing.jobs)
+    {
+        EXPECT_EQ(job.queuedToSelected.count, 0u);
+        EXPECT_EQ(job.cancelledOrExpired, 0u);
+    }
+    for (const auto& batch : timing.batches)
+    {
+        EXPECT_EQ(batch.build.count, 0u);
+        EXPECT_EQ(batch.journalRoundTrip.count, 0u);
+        EXPECT_EQ(batch.publication.count, 0u);
+        EXPECT_EQ(batch.callbacks.count, 0u);
+        EXPECT_EQ(batch.withApplies, 0u);
+        EXPECT_EQ(batch.withCutoffs, 0u);
+        EXPECT_EQ(batch.withMaintenance, 0u);
+    }
+}
+
+TEST_F(
+    TypedRoomIngressTest,
+    AggregateTimingsSeparateReadyIntakeFromItsDurableApply
+)
+{
+    config.observeTimings = true;
+    open();
+    const auto id = match();
+    const auto readyIndex = static_cast<std::size_t>(
+        Authority::TimingJob::Ready
+    );
+    const auto ingressIndex = static_cast<std::size_t>(
+        Authority::TimingBatch::RoomIngress
+    );
+    const auto builderIndex = static_cast<std::size_t>(
+        Authority::TimingBatch::RoomBuilder
+    );
+    const auto before = authority->stats();
+    ASSERT_TRUE(before.timing.enabled);
+    const auto original = authority->snapshot();
+    holdWal();
+    auto pending = enqueue(ingress(id));
+    authority->requestTick();
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    const auto held = authority->stats().timing;
+    EXPECT_EQ(
+        held.jobs[readyIndex].queuedToSelected.count,
+        before.timing.jobs[readyIndex].queuedToSelected.count + 1
+    );
+    EXPECT_EQ(
+        held.batches[ingressIndex].build.count,
+        before.timing.batches[ingressIndex].build.count
+    );
+    EXPECT_EQ(
+        held.batches[ingressIndex].journalRoundTrip.count,
+        before.timing.batches[ingressIndex].journalRoundTrip.count
+    );
+    EXPECT_FALSE(pending.result->has_value());
+    EXPECT_EQ(authority->snapshot(), original);
+    unblockSync();
+    const auto received = awaitIngress(pending);
+    ASSERT_TRUE(received);
+    ASSERT_TRUE(received->receipt);
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->stats()
+                       .timing.batches[ingressIndex]
+                       .callbacks.count ==
+                   before.timing.batches[ingressIndex]
+                           .callbacks.count +
+                       1;
+        }
+    ));
+    const auto intake = authority->stats().timing;
+    const auto& priorIngress = before.timing.batches[ingressIndex];
+    const auto& ingressTiming = intake.batches[ingressIndex];
+    EXPECT_EQ(
+        ingressTiming.build.count,
+        priorIngress.build.count + 1
+    );
+    EXPECT_EQ(
+        ingressTiming.journalRoundTrip.count,
+        priorIngress.journalRoundTrip.count + 1
+    );
+    EXPECT_EQ(
+        ingressTiming.publication.count,
+        priorIngress.publication.count + 1
+    );
+    EXPECT_EQ(
+        ingressTiming.callbacks.count,
+        priorIngress.callbacks.count + 1
+    );
+    EXPECT_EQ(
+        ingressTiming.withMaintenance,
+        priorIngress.withMaintenance + 1
+    );
+    EXPECT_EQ(
+        ingressTiming.withCutoffs,
+        priorIngress.withCutoffs + 1
+    );
+    EXPECT_EQ(ingressTiming.withApplies, priorIngress.withApplies);
+    const auto key = std::to_string(received->receipt->sequence);
+    EXPECT_FALSE(received->commit.committed->directory->find(id)
+                     ->receipts.at(key)
+                     .applied);
+
+    // A durable ingress callback ends before the Service's
+    // independent receipt wait. The actual Worker proposal is a
+    // different batch.
+    const auto apply = prepareAcceptedCutoff(id);
+    Pending applied{std::make_shared<std::optional<Result>>(), {}};
+    holdWal();
+    auto accepted = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [apply](const auto&, auto, auto) {
+            return Authority::RoomDelta{{apply}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = applied.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    ASSERT_TRUE(accepted);
+    applied.cancel = std::move(*accepted);
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    EXPECT_EQ(
+        authority->stats()
+            .timing.batches[builderIndex]
+            .callbacks.count,
+        intake.batches[builderIndex].callbacks.count
+    );
+    EXPECT_FALSE(applied.result->has_value());
+    unblockSync();
+    const auto committed = await(applied);
+    ASSERT_TRUE(committed);
+    ASSERT_TRUE(until(
+        [&]
+        {
+            return authority->stats()
+                       .timing.batches[builderIndex]
+                       .callbacks.count ==
+                   intake.batches[builderIndex].callbacks.count + 1;
+        }
+    ));
+    const auto final = authority->stats().timing;
+    const auto& priorBuilder = intake.batches[builderIndex];
+    const auto& builder = final.batches[builderIndex];
+    EXPECT_EQ(builder.build.count, priorBuilder.build.count + 1);
+    EXPECT_EQ(
+        builder.journalRoundTrip.count,
+        priorBuilder.journalRoundTrip.count + 1
+    );
+    EXPECT_EQ(
+        builder.publication.count,
+        priorBuilder.publication.count + 1
+    );
+    EXPECT_EQ(
+        builder.callbacks.count,
+        priorBuilder.callbacks.count + 1
+    );
+    EXPECT_EQ(builder.withApplies, priorBuilder.withApplies + 1);
+    EXPECT_EQ(
+        final.jobs[readyIndex].queuedToSelected.count,
+        intake.jobs[readyIndex].queuedToSelected.count
+    );
+    EXPECT_EQ(
+        final.batches[ingressIndex].callbacks.count,
+        ingressTiming.callbacks.count
+    );
+    EXPECT_TRUE(committed->committed->directory->find(id)
+                    ->receipts.at(key)
+                    .applied);
+}
+
 TEST_F(
     TypedRoomIngressTest,
     ReceiptAndLeaseWaitForPhysicalWalDespiteCancelAndStop

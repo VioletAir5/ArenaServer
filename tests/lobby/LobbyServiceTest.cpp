@@ -3282,7 +3282,10 @@ TEST(
     const auto match = h.match();
     EXPECT_EQ(h.service->stats().readyReceiptsOnPublication, 0u);
     h.ready(match);
-    EXPECT_GT(h.service->stats().readyReceiptsOnPublication, 0u);
+    const auto stats = h.service->stats();
+    EXPECT_GT(stats.readyReceiptsOnPublication, 0u);
+    EXPECT_EQ(stats.readyWaitCompleted.count, 0u);
+    EXPECT_EQ(stats.readyWaitAbandoned.count, 0u);
     auto response = h.roomStatus(1, match.alice);
     ASSERT_TRUE(response);
     ASSERT_TRUE(response->message().has_room_status_response());
@@ -3292,6 +3295,20 @@ TEST(
     EXPECT_TRUE(state.members(0).ready());
     EXPECT_TRUE(state.members(1).ready());
     EXPECT_FALSE(h.service->stats().failed);
+}
+
+TEST(LobbyServiceTest, ObservedReadyWaitsReachOneFinalReplyEach)
+{
+    Harness h(false);
+    h.config.normalAckObservation = true;
+    h.start();
+    const auto match = h.match();
+    h.ready(match);
+    const auto stats = h.service->stats();
+    EXPECT_EQ(stats.readyWaitCompleted.count, 2u);
+    EXPECT_EQ(stats.readyWaitAbandoned.count, 0u);
+    EXPECT_GT(stats.roomDataBytesPeak, 0u);
+    EXPECT_LE(stats.roomDataBytes, stats.roomDataBytesPeak);
 }
 
 TEST(

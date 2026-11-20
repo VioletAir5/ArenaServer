@@ -3,6 +3,7 @@
  * role-bound RPC.
  */
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -37,6 +38,111 @@ namespace
 using namespace std::chrono_literals;
 using Service = service::lobby::LobbyService;
 using Server = arena::internal_rpc::Server;
+
+/** @brief Writes a fixed histogram as nanoseconds and per-bucket
+ * counts. */
+void writeDuration(
+    std::ostream& output,
+    const arena::persistence::DurationStats& timing
+)
+{
+    output << "{\"count\":" << timing.count
+           << ",\"max_ns\":" << timing.maxNanos << ",\"buckets\":[";
+    const char* separator = "";
+    for (const auto count : timing.buckets)
+    {
+        output << separator << count;
+        separator = ",";
+    }
+    output << "]}";
+}
+
+/** @brief Reports bounded build, WAL and business callback
+ * observations after the service drains. It does not modify the
+ * NORMAL ACK artifact.
+ */
+void writeFormationTiming(
+    std::ostream& output, const Service::Stats& stats
+)
+{
+    output << "{\"service\":\"lobby\",\"event\":\"formation_timing\","
+              "\"inclusive_upper_ms\":[";
+    const char* separator = "";
+    for (const auto bound :
+         arena::persistence::DurationStats::upperMillis)
+    {
+        output << separator << bound;
+        separator = ",";
+    }
+    output << "],\"data_bytes\":" << stats.roomDataBytes
+           << ",\"data_bytes_peak\":" << stats.roomDataBytesPeak
+           << ",\"data_byte_rejected\":"
+           << stats.roomDataByteRejected;
+    const auto field =
+        [&](std::string_view name,
+            const arena::persistence::DurationStats& timing)
+    {
+        output << ",\"" << name << "\":";
+        writeDuration(output, timing);
+    };
+    field("ready_wait_completed", stats.readyWaitCompleted);
+    field("ready_wait_abandoned", stats.readyWaitAbandoned);
+    const auto& authority = stats.authority.timing;
+    using Authority = service::lobby::LobbyAuthority;
+    static constexpr std::array<
+        std::string_view,
+        static_cast<std::size_t>(Authority::TimingJob::Count)>
+        jobNames{"ready", "match_status"};
+    output << ",\"authority_jobs\":{";
+    separator = "";
+    for (std::size_t index = 0; index < jobNames.size(); ++index)
+    {
+        const auto& job = authority.jobs[index];
+        output << separator << "\"" << jobNames[index]
+               << "\":{\"cancelled_or_expired\":"
+               << job.cancelledOrExpired;
+        field("queued_to_selected", job.queuedToSelected);
+        output << "}";
+        separator = ",";
+    }
+    static constexpr std::array<
+        std::string_view,
+        static_cast<std::size_t>(Authority::TimingBatch::Count)>
+        batchNames{
+            "room_ingress",
+            "room_builder",
+            "match_status",
+            "generic",
+            "maintenance"};
+    output << "},\"authority_batches\":{";
+    separator = "";
+    for (std::size_t index = 0; index < batchNames.size(); ++index)
+    {
+        const auto& batch = authority.batches[index];
+        output << separator << "\"" << batchNames[index]
+               << "\":{\"with_applies\":" << batch.withApplies
+               << ",\"with_cutoffs\":" << batch.withCutoffs
+               << ",\"with_maintenance\":" << batch.withMaintenance
+               << ",\"build\":";
+        writeDuration(output, batch.build);
+        field("journal_round_trip", batch.journalRoundTrip);
+        field("publication", batch.publication);
+        field("callbacks", batch.callbacks);
+        output << "}";
+        separator = ",";
+    }
+    const auto& journal = stats.authority.journal.timing;
+    output << "},\"journal\":{\"committed\":"
+           << stats.authority.journal.committed << ",\"compactions\":"
+           << stats.authority.journal.compactions;
+    field("worker_queue", journal.workerQueue);
+    field("writer_preparation", journal.writerPreparation);
+    field("append_write", journal.appendWrite);
+    field("append_sync", journal.appendSync);
+    field("checkpoint", journal.checkpoint);
+    field("owner_delivery", journal.ownerDelivery);
+    output << "}}" << std::endl;
+}
 
 /** @brief Parses bounded unsigned startup settings before opening
  * listeners. */
@@ -1043,6 +1149,7 @@ try
             throw std::runtime_error(
                 "NORMAL operations did not physically drain"
             );
+        writeFormationTiming(std::cout, stats);
         const auto report = service->finalNormalAckReport();
         if (report)
         {

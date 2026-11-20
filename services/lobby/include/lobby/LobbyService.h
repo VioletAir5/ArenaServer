@@ -21,6 +21,7 @@
 #include "lobby/ReplayArchiver.h"
 #include "lobby/RoomClient.h"
 #include "lobby/StorageClient.h"
+#include "persistence/DurationStats.h"
 
 namespace service::lobby
 {
@@ -108,6 +109,15 @@ public:
         std::uint64_t committedRevision{0};
         /// Applied Ready receipts selected by a directory wake.
         std::uint64_t readyReceiptsOnPublication{0};
+        /// Coordinator Data capture-credit usage and pre-copy
+        /// refusals.
+        std::size_t roomDataBytes{0}, roomDataBytesPeak{0};
+        std::uint64_t roomDataByteRejected{0};
+        /// From first durable Ready receipt observed by Lobby through
+        /// the final reply callback or abandonment on the service
+        /// strand.
+        arena::persistence::DurationStats readyWaitCompleted,
+            readyWaitAbandoned;
         LobbyAuthority::Stats authority;
         /// Controller retention and Store disk loans are distinct
         /// gauges.

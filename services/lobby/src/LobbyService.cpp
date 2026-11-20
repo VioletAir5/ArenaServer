@@ -927,6 +927,9 @@ LobbyAuthority::Config observedAuthorityConfig(
 {
     auto result = config.authority;
     if (control)
+    {
+        result.observeTimings = true;
+        result.journal.observeTimings = true;
         result.onAutoAck =
             [control, previous = std::move(result.onAutoAck)](
                 const LobbyAuthority::AutoAckObservation& event
@@ -939,6 +942,7 @@ LobbyAuthority::Config observedAuthorityConfig(
             if (previous)
                 previous(event);
         };
+    }
     return result;
 }
 /** @brief Validates a dedicated exact cohort without retaining the
@@ -1320,6 +1324,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         } roomWait{RoomWait::None};
         RoomIdentity room;
         std::string operationId;
+        /// Owner-only start for the applied Ready receipt waiter.
+        std::optional<Clock::time_point> readyWaitStarted;
         std::vector<std::uint64_t> revoked;
         ~Job()
         {
@@ -1454,6 +1460,13 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             readyWaiters.erase(job->id) && readyWaiters.empty())
             hasReadyWaiters.store(false, std::memory_order_release);
         std::lock_guard lock(mutex);
+        if (job->readyWaitStarted)
+        {
+            auto& timing = status == rpc::OK ? readyWaitCompleted
+                                             : readyWaitAbandoned;
+            timing.record(Clock::now() - *job->readyWaitStarted);
+            job->readyWaitStarted.reset();
+        }
         jobs.erase(job->id);
         active = jobs.size();
     }
@@ -2199,6 +2212,9 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     boost::asio::steady_timer timer;
     std::shared_ptr<State> keepAlive;
     std::mutex mutex;
+    /// Updated on the service strand and copied under the job mutex.
+    arena::persistence::DurationStats readyWaitCompleted,
+        readyWaitAbandoned;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs;
     /// Non-owning owner-only index bounded by the same admitted jobs.
     std::map<std::uint64_t, std::weak_ptr<Job>> readyWaiters;
@@ -2814,20 +2830,24 @@ void LobbyService::State::completeIngressBusiness(
         job->roomWait = Job::RoomWait::Command;
         job->room = result->receipt->room;
         job->operationId = std::to_string(result->receipt->sequence);
-        if (readyPublication &&
-            job->execute.message().has_room_ready_request())
+        if (job->execute.message().has_room_ready_request())
         {
-            try
+            if (normalAck)
+                job->readyWaitStarted = Clock::now();
+            if (readyPublication)
             {
-                readyWaiters.emplace(job->id, job);
-                hasReadyWaiters.store(
-                    true,
-                    std::memory_order_release
-                );
-            }
-            catch (...)
-            {
-                // The periodic owner poll still checks this job.
+                try
+                {
+                    readyWaiters.emplace(job->id, job);
+                    hasReadyWaiters.store(
+                        true,
+                        std::memory_order_release
+                    );
+                }
+                catch (...)
+                {
+                    // The periodic owner poll still checks this job.
+                }
             }
         }
         coordinator.wake();
@@ -4698,6 +4718,15 @@ LobbyService::Stats LobbyService::stats() const noexcept
     result.storageInflight = state->storage.inflight();
     const auto rooms = state->coordinator.stats();
     result.roomInflight = rooms.rpcInflight;
+    result.roomDataBytes = rooms.dataBytes;
+    result.roomDataBytesPeak = rooms.dataBytesPeak;
+    result.roomDataByteRejected = rooms.dataByteRejected;
+    if (state->normalAck)
+    {
+        std::lock_guard lock(state->mutex);
+        result.readyWaitCompleted = state->readyWaitCompleted;
+        result.readyWaitAbandoned = state->readyWaitAbandoned;
+    }
     result.coordinatorPending = rooms.inflight + rooms.walInflight +
                                 rooms.migrations;
     result.active = state->active.load() + state->background.load() +

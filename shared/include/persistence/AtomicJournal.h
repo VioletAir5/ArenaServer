@@ -21,6 +21,8 @@
 
 #include <boost/asio/any_io_executor.hpp>
 
+#include "persistence/DurationStats.h"
+
 namespace arena::persistence
 {
 /** @brief Owns a bounded journal and its single disk writer.
@@ -84,6 +86,9 @@ public:
         /// unchanged bytes from the previous committed values.
         /// Empty slots disable the corresponding key.
         std::array<std::string, 2> splicePutKeys{};
+        /// Records bounded diagnostic durations without changing
+        /// admission or durability. Disabled takes no clock readings.
+        bool observeTimings{false};
     };
 
     struct Mutation
@@ -178,6 +183,27 @@ public:
 
     struct Stats
     {
+        struct Timing
+        {
+            /// Accepted enqueue to writer dequeue, including earlier
+            /// disk work and snapshot reclamation on that worker.
+            DurationStats workerQueue;
+            /// Preparation of successful appends, excluding
+            /// checkpoint construction and replacement.
+            DurationStats writerPreparation;
+            /// Complete append writeAll elapsed for successful
+            /// appends, excluding sync.
+            DurationStats appendWrite;
+            /// Successful append syncFile elapsed, including any
+            /// interrupted fdatasync retries; excludes recovery.
+            DurationStats appendSync;
+            /// Successful checkpoint construction plus replacement,
+            /// including file sync, rename and directory sync.
+            DurationStats checkpoint;
+            /// Before posting to callback entry, excluding callback
+            /// execution. Recorded when callback accounting retires.
+            DurationStats ownerDelivery;
+        };
         /// Fully synced and published batches.
         std::uint64_t committed{0};
         /// Complete checkpoint replacements; logical revision is
@@ -223,6 +249,8 @@ public:
         /// was full, oversized, unprepared or closed. A snapshot
         /// outliving the whole journal has no remaining counter sink.
         std::uint64_t reclaimFallbacks{0};
+        /// Fixed storage; populated only when observeTimings is set.
+        Timing timing{};
     };
 
     using Result = std::expected<std::uint64_t, Error>;

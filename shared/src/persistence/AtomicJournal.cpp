@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -38,6 +39,8 @@ namespace arena::persistence
 using service::FileDescriptor;
 namespace
 {
+using TimingClock = std::chrono::steady_clock;
+
 constexpr std::size_t fileHeaderBytes = 16;
 constexpr std::size_t frameHeaderBytes = 24;
 constexpr std::size_t checkpointHeaderBytes = 28;
@@ -708,6 +711,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         /// Queue and callback-retention accounting reserved at
         /// admission.
         std::size_t charge;
+        /// Set after successful enqueue while the queue gate is held.
+        TimingClock::time_point queuedAt{};
     };
     static_assert(std::is_nothrow_move_constructible_v<Job>);
 
@@ -960,8 +965,13 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
      * and directory sync make recovery choose a complete old or new
      * prefix.
      */
-    bool replaceJournal(std::string_view bytes)
+    bool replaceJournal(
+        std::string_view bytes, TimingClock::duration constructionTime
+    )
     {
+        const auto started = config.observeTimings
+                                 ? TimingClock::now()
+                                 : TimingClock::time_point{};
         FileDescriptor replacement(::openat(
             directory.get(),
             ".authority.compact",
@@ -988,9 +998,16 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             !syncDirectory(directory.get()))
             return false;
         journal = std::move(replacement);
+        const auto elapsed = config.observeTimings
+                                 ? TimingClock::now() - started
+                                 : TimingClock::duration{};
         std::lock_guard gate(mutex);
         counts.fileBytes = bytes.size();
         ++counts.compactions;
+        if (config.observeTimings)
+            counts.timing.checkpoint.record(
+                constructionTime + elapsed
+            );
         return true;
     }
 
@@ -1059,6 +1076,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
 
     Result process(Job& job)
     {
+        const auto started = config.observeTimings
+                                 ? TimingClock::now()
+                                 : TimingClock::time_point{};
         {
             std::lock_guard gate(mutex);
             if (counts.poisoned)
@@ -1100,9 +1120,17 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             offset = counts.fileBytes;
         }
         std::optional<std::string> image;
+        TimingClock::duration checkpointConstruction{};
         if (originalFrameSize > config.maxBytes - offset)
         {
+            const auto
+                checkpointStarted = config.observeTimings
+                                        ? TimingClock::now()
+                                        : TimingClock::time_point{};
             image = checkpoint(*current, config, originalFrameSize);
+            if (config.observeTimings)
+                checkpointConstruction = TimingClock::now() -
+                                         checkpointStarted;
             if (!image)
                 return std::unexpected(Error::Capacity);
         }
@@ -1138,20 +1166,43 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             ),
             spliceCount
         );
+        const auto preparation = config.observeTimings
+                                     ? TimingClock::now() - started -
+                                           checkpointConstruction
+                                     : TimingClock::duration{};
         if (image)
         {
-            if (!replaceJournal(*image))
+            if (!replaceJournal(*image, checkpointConstruction))
                 return uncertain();
             offset = image->size();
         }
-        if (!writeAll(journal.get(), bytes, offset) ||
-            !syncFile(journal.get()))
+        const auto writeStarted = config.observeTimings
+                                      ? TimingClock::now()
+                                      : TimingClock::time_point{};
+        if (!writeAll(journal.get(), bytes, offset))
             return uncertain();
+        const auto syncStarted = config.observeTimings
+                                     ? TimingClock::now()
+                                     : TimingClock::time_point{};
+        if (!syncFile(journal.get()))
+            return uncertain();
+        const auto syncElapsed = config.observeTimings
+                                     ? TimingClock::now() -
+                                           syncStarted
+                                     : TimingClock::duration{};
         published.store(std::move(next), std::memory_order_release);
         {
             std::lock_guard gate(mutex);
             counts.fileBytes += bytes.size();
             ++counts.committed;
+            if (config.observeTimings)
+            {
+                counts.timing.writerPreparation.record(preparation);
+                counts.timing.appendWrite.record(
+                    syncStarted - writeStarted
+                );
+                counts.timing.appendSync.record(syncElapsed);
+            }
         }
         return current->revision + 1;
     }
@@ -1163,13 +1214,21 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         const auto charge = job.charge;
         try
         {
+            const auto postedAt = config.observeTimings
+                                      ? TimingClock::now()
+                                      : TimingClock::time_point{};
             boost::asio::post(
                 strand,
                 [self = shared_from_this(),
                  completion = std::move(job.completion),
                  result,
-                 charge]() mutable
+                 charge,
+                 postedAt]() mutable
                 {
+                    const auto deliveryElapsed =
+                        self->config.observeTimings
+                            ? TimingClock::now() - postedAt
+                            : TimingClock::duration{};
                     try
                     {
                         completion(result);
@@ -1183,6 +1242,10 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                         std::lock_guard gate(self->mutex);
                         --self->counts.pending;
                         self->counts.pendingBytes -= charge;
+                        if (self->config.observeTimings)
+                            self->counts.timing.ownerDelivery.record(
+                                deliveryElapsed
+                            );
                     }
                 }
             );
@@ -1241,6 +1304,10 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 {
                     job = std::move(queue.front());
                     queue.pop_front();
+                    if (config.observeTimings)
+                        counts.timing.workerQueue.record(
+                            TimingClock::now() - job.queuedAt
+                        );
                     preferReclaim = true;
                 }
                 else
@@ -1524,6 +1591,8 @@ bool AtomicJournal::commit(
     try
     {
         state->queue.push_back(std::move(job));
+        if (state->config.observeTimings)
+            state->queue.back().queuedAt = TimingClock::now();
     }
     catch (...)
     {
