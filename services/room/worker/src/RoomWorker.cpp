@@ -282,7 +282,10 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
     void recover()
     {
         const auto snapshot = journal->snapshot();
-        values = snapshot->values;
+        values = std::map<std::string, std::string>(
+            snapshot->values.begin(),
+            snapshot->values.end()
+        );
         for (const auto& [name, bytes] : values)
         {
             const bool stage = name.starts_with("stage/");

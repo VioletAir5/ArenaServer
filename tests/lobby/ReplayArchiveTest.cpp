@@ -251,12 +251,15 @@ TEST_F(ReplayArchiveTest, AllCheckpointFieldsAndActorPolicyMustAgree)
     const auto divergent = (*actor)->replayLog();
     ASSERT_TRUE(RoomActor::replay(divergent));
     auto discontinuity = image();
-    discontinuity.values[key(second)] = encoded(divergent);
+    discontinuity.values.insert_or_assign(
+        key(second),
+        encoded(divergent)
+    );
     invalid(discontinuity, ReplayArchiveErrorCode::Invalid);
     wrong = second;
     ++wrong.config.historyTicks;
     auto policy = image();
-    policy.values[key(second)] = encoded(wrong);
+    policy.values.insert_or_assign(key(second), encoded(wrong));
     invalid(policy, ReplayArchiveErrorCode::Invalid);
 }
 
@@ -266,7 +269,8 @@ TEST_F(
 )
 {
     auto malformed = image();
-    const auto value = malformed.values.extract(key(first)).mapped();
+    const auto value = malformed.values.at(key(first));
+    malformed.values.erase(key(first));
     malformed.values.emplace("replay/07/9/1", value);
     invalid(malformed, ReplayArchiveErrorCode::Invalid);
     auto mismatch = image();
@@ -287,12 +291,15 @@ TEST_F(
 )
 {
     auto corrupted = image();
-    corrupted.values[key(second)] = "not-a-valid-segment";
+    corrupted.values.insert_or_assign(
+        key(second),
+        "not-a-valid-segment"
+    );
     invalid(corrupted, ReplayArchiveErrorCode::Invalid);
     auto wrong = second;
     wrong.ticks.front().checksum ^= 1;
     auto desync = image();
-    desync.values[key(second)] = encoded(wrong);
+    desync.values.insert_or_assign(key(second), encoded(wrong));
     auto result = assembleReplayArchives(desync);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code, ReplayArchiveErrorCode::Desync);
@@ -321,9 +328,9 @@ TEST_F(
     limits.maxMembers = 1;
     EXPECT_FALSE(assembleReplayArchives(snapshot, limits));
     auto oversized = snapshot;
-    oversized.values[key(second)].assign(
-        authorityCodecMaxBytes + 1,
-        'x'
+    oversized.values.insert_or_assign(
+        key(second),
+        std::string(authorityCodecMaxBytes + 1, 'x')
     );
     invalid(oversized, ReplayArchiveErrorCode::Capacity);
 }
@@ -663,7 +670,10 @@ TEST_F(
     EXPECT_EQ(complete->front().log.ticks.size(), 4u);
     auto atBoundary = snapshot;
     atBoundary.values.erase(directoryKey(second));
-    atBoundary.values["room-directory/room/7/9"] = route(*boundary);
+    atBoundary.values.insert_or_assign(
+        "room-directory/room/7/9",
+        route(*boundary)
+    );
     EXPECT_TRUE(inspectReplayArchives(atBoundary));
     EXPECT_TRUE(assembleReplayArchives(atBoundary));
     auto overlap = snapshot;
@@ -686,7 +696,10 @@ TEST_F(
     auto snapshot = directoryImage();
     auto corrupt = second;
     corrupt.ticks.front().checksum ^= 1;
-    snapshot.values[directoryKey(second)] = wrapper(corrupt);
+    snapshot.values.insert_or_assign(
+        directoryKey(second),
+        wrapper(corrupt)
+    );
     const auto inspection = inspectReplayArchives(snapshot);
     ASSERT_TRUE(inspection);
     EXPECT_EQ(inspection->front().lastTick, final.tick);
@@ -700,7 +713,10 @@ TEST_F(
     ++wrong.actor.players.front().x;
     // Metadata still links; full worker-state identity is checked
     // offline.
-    snapshot.values["room-directory/room/7/9"] = route(wrong, true);
+    snapshot.values.insert_or_assign(
+        "room-directory/room/7/9",
+        route(wrong, true)
+    );
     EXPECT_TRUE(inspectReplayArchives(snapshot));
     const auto wrongTail = assembleReplayArchives(snapshot);
     ASSERT_FALSE(wrongTail);
@@ -726,8 +742,8 @@ TEST_F(
     wrong.values.emplace("room-directory/unknown", "opaque");
     invalid(wrong, ReplayArchiveErrorCode::Invalid);
     wrong = original;
-    const auto payload = wrong.values.extract(directoryKey(first))
-                             .mapped();
+    const auto payload = wrong.values.at(directoryKey(first));
+    wrong.values.erase(directoryKey(first));
     wrong.values.emplace("room-directory/replay/07/9/1", payload);
     invalid(wrong, ReplayArchiveErrorCode::Invalid);
     arena::lobby_state::DirectoryReplay record;
@@ -736,7 +752,10 @@ TEST_F(
     ));
     record.set_last_tick(record.last_tick() + 1);
     wrong = original;
-    wrong.values[directoryKey(second)] = record.SerializeAsString();
+    wrong.values.insert_or_assign(
+        directoryKey(second),
+        record.SerializeAsString()
+    );
     invalid(wrong, ReplayArchiveErrorCode::Invalid);
     ASSERT_TRUE(record.ParseFromString(
         original.values.at(directoryKey(second))
@@ -745,12 +764,18 @@ TEST_F(
         99,
         1
     );
-    wrong.values[directoryKey(second)] = record.SerializeAsString();
+    wrong.values.insert_or_assign(
+        directoryKey(second),
+        record.SerializeAsString()
+    );
     invalid(wrong, ReplayArchiveErrorCode::Invalid);
     auto image = *current;
     image.actor.checksum ^= 1;
     wrong = original;
-    wrong.values["room-directory/room/7/9"] = route(image, true);
+    wrong.values.insert_or_assign(
+        "room-directory/room/7/9",
+        route(image, true)
+    );
     EXPECT_FALSE(inspectReplayArchives(wrong));
     ReplayFileLimits small;
     small.maxTicks = 3;
@@ -782,7 +807,10 @@ TEST_F(
     const auto file = readReplayFile(path);
     ASSERT_TRUE(file);
     EXPECT_TRUE(RoomActor::replay(*file));
-    zero.values["room-directory/room/7/9"] = route(*current, true);
+    zero.values.insert_or_assign(
+        "room-directory/room/7/9",
+        route(*current, true)
+    );
     EXPECT_FALSE(inspectReplayArchives(zero));
     invalid(zero, ReplayArchiveErrorCode::Invalid);
 }

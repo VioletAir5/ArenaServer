@@ -499,90 +499,226 @@ std::optional<std::string> checkpoint(
     return result;
 }
 
-/** @brief Applies one complete frame and charges its final retained
- * data. Includes a conservative 128-byte map-node overhead per stored
- * row.
- * @param[in] previousStateBytes Exact prior capacity charge only when
- * replay mutates the same private map; a copied map must use the full
- * scan.
+/** @brief Charges the complete resulting state, including shared rows
+ * and any unused storage retained by the detached index.
  */
 bool apply(
     AtomicJournal::Snapshot& snapshot,
+    const AtomicJournal::Values& predecessor,
     const std::vector<AtomicJournal::Mutation>& mutations,
     const AtomicJournal::Config& config,
-    std::size_t* stateBytes = nullptr,
-    std::optional<std::size_t> previousStateBytes = std::nullopt
+    std::size_t& stateBytes
 )
 {
-    auto tracked = previousStateBytes;
-    const auto capacityCharge = [](const auto& row
-                                ) -> std::optional<std::size_t>
-    {
-        const auto key = row.first.capacity();
-        const auto value = row.second.capacity();
-        const auto maximum = std::numeric_limits<std::size_t>::max();
-        if (key > maximum - 128 || value > maximum - 128 - key)
-            return std::nullopt;
-        return key + value + 128;
-    };
-    for (const auto& mutation : mutations)
-    {
-        if (tracked)
-        {
-            if (const auto before = snapshot.values.find(mutation.key
-                );
-                before != snapshot.values.end())
-            {
-                const auto bytes = capacityCharge(*before);
-                if (!bytes || *bytes > *tracked)
-                    tracked.reset();
-                else
-                    *tracked -= *bytes;
-            }
-        }
-        if (mutation.value)
-            snapshot.values[mutation.key] = *mutation.value;
-        else
-            snapshot.values.erase(mutation.key);
-        if (tracked && mutation.value)
-        {
-            const auto after = snapshot.values.find(mutation.key);
-            const auto bytes = capacityCharge(*after);
-            if (!bytes ||
-                *bytes > std::numeric_limits<std::size_t>::max() -
-                             *tracked)
-                tracked.reset();
-            else
-                *tracked += *bytes;
-        }
-    }
-    if (snapshot.values.size() > config.maxKeys)
+    auto values = predecessor.withMutations(mutations);
+    if (values.size() > config.maxKeys)
         return false;
-    // Different keys may temporarily exceed the budget before a later
-    // deletion in this frame. Only the complete frame is constrained.
-    if (tracked)
+    using Row = std::shared_ptr<
+        const AtomicJournal::Values::value_type>;
+    const auto unused = values.capacity() - values.size();
+    if (unused > config.maxStateBytes / sizeof(Row))
+        return false;
+    auto bytes = unused * sizeof(Row);
+    // Per-entry overhead includes the row allocation, its shared
+    // ownership record and one index pointer.
+    constexpr std::size_t rowOverhead = 128;
+    static_assert(
+        sizeof(AtomicJournal::Values::value_type) + sizeof(Row) <
+        rowOverhead
+    );
+    for (const auto& [key, value] : values)
     {
-        if (*tracked > config.maxStateBytes)
+        const auto remaining = config.maxStateBytes - bytes;
+        if (rowOverhead > remaining ||
+            key.capacity() > remaining - rowOverhead ||
+            value.capacity() >
+                remaining - rowOverhead - key.capacity())
             return false;
-        if (stateBytes)
-            *stateBytes = *tracked;
-        return true;
+        bytes += rowOverhead + key.capacity() + value.capacity();
     }
-    // Copying strings can change capacity. Live commits and uncertain
-    // replay arithmetic retain the original complete-map check.
-    std::size_t bytes = 0;
-    for (const auto& [key, value] : snapshot.values)
-    {
-        const auto charge = key.capacity() + value.capacity() + 128;
-        if (charge > config.maxStateBytes - bytes)
-            return false;
-        bytes += charge;
-    }
-    if (stateBytes)
-        *stateBytes = bytes;
+    snapshot.values = std::move(values);
+    stateBytes = bytes;
     return true;
 }
 } // namespace
+
+AtomicJournal::Values::Values(
+    std::map<std::string, std::string> entries
+)
+{
+    m_rows.reserve(entries.size());
+    for (auto& [key, value] : entries)
+        m_rows.push_back(
+            std::make_shared<const value_type>(key, std::move(value))
+        );
+}
+
+AtomicJournal::Values::const_iterator
+AtomicJournal::Values::begin() const noexcept
+{
+    return const_iterator(m_rows.begin());
+}
+
+AtomicJournal::Values::const_iterator
+AtomicJournal::Values::end() const noexcept
+{
+    return const_iterator(m_rows.end());
+}
+
+AtomicJournal::Values::Rows::const_iterator
+AtomicJournal::Values::lower(std::string_view key) const noexcept
+{
+    return std::lower_bound(
+        m_rows.cbegin(),
+        m_rows.cend(),
+        key,
+        [](const Row& row, std::string_view name)
+        { return row->first < name; }
+    );
+}
+
+AtomicJournal::Values::const_iterator
+AtomicJournal::Values::lower_bound(std::string_view key
+) const noexcept
+{
+    return const_iterator(lower(key));
+}
+
+AtomicJournal::Values::const_iterator
+AtomicJournal::Values::find(std::string_view key) const noexcept
+{
+    const auto found = lower(key);
+    return found != m_rows.end() && (*found)->first == key
+               ? const_iterator(found)
+               : end();
+}
+
+bool AtomicJournal::Values::contains(std::string_view key
+) const noexcept
+{
+    return find(key) != end();
+}
+
+const std::string& AtomicJournal::Values::at(std::string_view key
+) const
+{
+    const auto found = find(key);
+    if (found == end())
+        throw std::out_of_range("journal key missing");
+    return found->second;
+}
+
+std::size_t AtomicJournal::Values::size() const noexcept
+{
+    return m_rows.size();
+}
+
+std::size_t AtomicJournal::Values::capacity() const noexcept
+{
+    return m_rows.capacity();
+}
+
+bool AtomicJournal::Values::empty() const noexcept
+{
+    return m_rows.empty();
+}
+
+bool AtomicJournal::Values::operator==(const Values& other
+) const noexcept
+{
+    return std::equal(begin(), end(), other.begin(), other.end());
+}
+
+void AtomicJournal::Values::insert_or_assign(
+    std::string key, std::string value
+)
+{
+    const auto found = lower(key);
+    const bool exists = found != m_rows.end() &&
+                        (*found)->first == key;
+    auto row = std::make_shared<const value_type>(
+        std::move(key),
+        std::move(value)
+    );
+    if (exists)
+        m_rows[found - m_rows.cbegin()] = std::move(row);
+    else
+        m_rows.insert(found, std::move(row));
+}
+
+std::pair<AtomicJournal::Values::const_iterator, bool>
+AtomicJournal::Values::emplace(std::string key, std::string value)
+{
+    const auto found = lower(key);
+    if (found != m_rows.end() && (*found)->first == key)
+        return {const_iterator(found), false};
+    auto entry = std::make_shared<const value_type>(
+        std::move(key),
+        std::move(value)
+    );
+    return {
+        const_iterator(m_rows.insert(found, std::move(entry))),
+        true};
+}
+
+std::size_t AtomicJournal::Values::erase(std::string_view key)
+{
+    const auto found = lower(key);
+    if (found == m_rows.end() || (*found)->first != key)
+        return 0;
+    m_rows.erase(found);
+    return 1;
+}
+
+AtomicJournal::Values AtomicJournal::Values::withMutations(
+    std::span<const Mutation> mutations
+) const
+{
+    std::vector<const Mutation*> sorted;
+    sorted.reserve(mutations.size());
+    for (const auto& mutation : mutations)
+        sorted.push_back(&mutation);
+    std::sort(
+        sorted.begin(),
+        sorted.end(),
+        [](const auto* a, const auto* b) { return a->key < b->key; }
+    );
+    if (std::adjacent_find(
+            sorted.begin(),
+            sorted.end(),
+            [](const auto* a, const auto* b)
+            { return a->key == b->key; }
+        ) != sorted.end())
+        throw std::invalid_argument("duplicate journal key");
+
+    auto count = m_rows.size();
+    for (const auto* mutation : sorted)
+    {
+        const bool exists = contains(mutation->key);
+        if (!exists && mutation->value)
+            ++count;
+        else if (exists && !mutation->value)
+            --count;
+    }
+    Values next;
+    next.m_rows.reserve(count);
+    auto prior = m_rows.begin();
+    for (const auto* mutation : sorted)
+    {
+        while (prior != m_rows.end() &&
+               (*prior)->first < mutation->key)
+            next.m_rows.push_back(*prior++);
+        if (prior != m_rows.end() && (*prior)->first == mutation->key)
+            ++prior;
+        if (mutation->value)
+            next.m_rows.push_back(std::make_shared<const value_type>(
+                mutation->key,
+                *mutation->value
+            ));
+    }
+    next.m_rows.insert(next.m_rows.end(), prior, m_rows.end());
+    return next;
+}
 
 struct AtomicJournal::State : std::enable_shared_from_this<State>
 {
@@ -668,13 +804,10 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
     /** @brief Allocates one independently proven snapshot.
      * Control-block failure invokes the same safe inline fallback.
      */
-    std::shared_ptr<Snapshot> makeSnapshot(
-        std::uint64_t revision = 0,
-        std::map<std::string, std::string> values = {}
-    )
+    std::shared_ptr<Snapshot> makeSnapshot()
     {
         return std::shared_ptr<Snapshot>(
-            new Snapshot(revision, std::move(values)),
+            new Snapshot(),
             [weak = std::weak_ptr<Reclamation>(reclamation
              )](Snapshot* snapshot) noexcept
             {
@@ -960,9 +1093,9 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             }
             if (!apply(
                     *current,
+                    current->values,
                     *mutations,
                     config,
-                    &stateBytes,
                     stateBytes
                 ))
                 invalidJournal();
@@ -1132,11 +1265,18 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
         if (current->revision ==
             std::numeric_limits<std::uint64_t>::max())
             return std::unexpected(Error::Capacity);
-        // Copy only values: a previous transition proof is not part
-        // of state.
-        auto next = makeSnapshot(current->revision, current->values);
+        // The candidate has its own index and shares only unchanged
+        // rows with the predecessor. No proof or mutable state is
+        // shared.
+        auto next = makeSnapshot();
         std::size_t stateBytes = 0;
-        if (!apply(*next, job.mutations, config, &stateBytes))
+        if (!apply(
+                *next,
+                current->values,
+                job.mutations,
+                config,
+                stateBytes
+            ))
             return std::unexpected(Error::Capacity);
         next->revision = current->revision + 1;
         const auto originalPayloadSize = payloadSize(job.mutations);

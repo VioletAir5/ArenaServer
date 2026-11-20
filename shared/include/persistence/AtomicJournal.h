@@ -10,6 +10,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -103,20 +104,113 @@ public:
         std::optional<std::string> value;
     };
 
+    /** @brief Owns a sorted index of immutable journal entries.
+     * Separate revisions may share an unchanged key and value without
+     * retaining the previous snapshot or any mutable string
+     * reference.
+     */
+    class Values final
+    {
+    public:
+        using value_type = std::pair<const std::string, std::string>;
+
+    private:
+        using Row = std::shared_ptr<const value_type>;
+        using Rows = std::vector<Row>;
+
+    public:
+        class const_iterator
+        {
+        public:
+            using iterator_category = std::forward_iterator_tag;
+            using value_type = Values::value_type;
+            using difference_type = std::ptrdiff_t;
+            using reference = const value_type&;
+            using pointer = const value_type*;
+
+            const_iterator() = default;
+            reference operator*() const noexcept
+            {
+                return **m_position;
+            }
+            pointer operator->() const noexcept
+            {
+                return m_position->get();
+            }
+            const_iterator& operator++() noexcept
+            {
+                ++m_position;
+                return *this;
+            }
+            const_iterator operator++(int) noexcept
+            {
+                const auto before = *this;
+                ++*this;
+                return before;
+            }
+            bool operator==(const const_iterator&) const = default;
+
+        private:
+            friend class Values;
+            explicit const_iterator(Rows::const_iterator position
+            ) noexcept
+                : m_position(position)
+            {
+            }
+            Rows::const_iterator m_position{};
+        };
+
+        Values() = default;
+        explicit Values(std::map<std::string, std::string> entries);
+        const_iterator begin() const noexcept;
+        const_iterator end() const noexcept;
+        const_iterator lower_bound(std::string_view key
+        ) const noexcept;
+        const_iterator find(std::string_view key) const noexcept;
+        bool contains(std::string_view key) const noexcept;
+        const std::string& at(std::string_view key) const;
+        std::size_t size() const noexcept;
+        bool empty() const noexcept;
+        bool operator==(const Values& other) const noexcept;
+        /** @brief Replaces an entry without exposing mutable shared
+         * bytes. */
+        void insert_or_assign(std::string key, std::string value);
+        std::pair<const_iterator, bool>
+        emplace(std::string key, std::string value);
+        std::size_t erase(std::string_view key);
+
+        /** @brief Merges a bounded, unique write set into a new
+         * sorted index. */
+        Values withMutations(std::span<const Mutation> mutations
+        ) const;
+        /** @brief Reports actual index slots, including unused
+         * storage. */
+        std::size_t capacity() const noexcept;
+
+    private:
+        Rows::const_iterator lower(std::string_view key
+        ) const noexcept;
+        Rows m_rows;
+    };
+
     struct Snapshot
     {
         /// Strictly increasing revision of one complete durable
         /// mutation batch.
         std::uint64_t revision{0};
-        /// Detached values; no worker-owned mutable map escapes
-        /// publication.
-        std::map<std::string, std::string> values;
+        /// Detached index over immutable, potentially shared entries.
+        Values values;
 
         Snapshot() = default;
         Snapshot(
             std::uint64_t initialRevision,
             std::map<std::string, std::string> initialValues
         )
+            : revision(initialRevision)
+            , values(std::move(initialValues))
+        {
+        }
+        Snapshot(std::uint64_t initialRevision, Values initialValues)
             : revision(initialRevision)
             , values(std::move(initialValues))
         {

@@ -552,6 +552,52 @@ TEST(
 
 TEST(
     AtomicJournalTest,
+    DetachedIndexesShareOnlyUnchangedImmutableEntries
+)
+{
+    Directory directory;
+    Store::Config configuration{directory.root};
+    {
+        Harness owner(configuration);
+        ASSERT_TRUE(owner.commit(
+            0,
+            {{"m", "before"}, {"z", "stable"}, {"a", "old"}}
+        ));
+        auto previous = owner.store->snapshot();
+        ASSERT_TRUE(owner.commit(
+            1,
+            {{"m", "after"}, {"a", std::nullopt}, {"b", "new"}}
+        ));
+        const auto next = owner.store->snapshot();
+        ASSERT_EQ(next->values.size(), 3u);
+        EXPECT_EQ(next->values.begin()->first, "b");
+        ASSERT_NE(next->values.lower_bound("c"), next->values.end());
+        EXPECT_EQ(next->values.lower_bound("c")->first, "m");
+        EXPECT_EQ(&next->values.at("z"), &previous->values.at("z"));
+        EXPECT_NE(&next->values.at("m"), &previous->values.at("m"));
+        EXPECT_EQ(previous->values.at("m"), "before");
+        EXPECT_EQ(next->values.at("m"), "after");
+        EXPECT_TRUE(previous->values.contains("a"));
+        EXPECT_FALSE(next->values.contains("a"));
+        EXPECT_TRUE(next->verifiesTransition(
+            *previous,
+            std::vector<Store::Mutation>{
+                {"a", std::nullopt},
+                {"b", "new"},
+                {"m", "after"}}
+        ));
+    }
+    Harness reopened(configuration);
+    const auto restored = reopened.store->snapshot();
+    EXPECT_EQ(restored->revision, 2u);
+    EXPECT_EQ(
+        restored->values,
+        Store::Values({{"b", "new"}, {"m", "after"}, {"z", "stable"}})
+    );
+}
+
+TEST(
+    AtomicJournalTest,
     RoomNamespaceSplicesRecoverAnUnchangedLogicalBatch
 )
 {
@@ -949,10 +995,11 @@ TEST(AtomicJournalTest, UnchangedPutQueuedRevertUsesSerialPredecessor)
     EXPECT_EQ(state->revision, 3);
     EXPECT_EQ(
         state->values,
-        (std::map<std::string, std::string>{
-            {"authority/core", "original"},
-            {"authority/meta", "stable"},
-            {"outside", "reverted"}})
+        Store::Values(
+            {{"authority/core", "original"},
+             {"authority/meta", "stable"},
+             {"outside", "reverted"}}
+        )
     );
 }
 
@@ -1271,7 +1318,7 @@ TEST(
     ASSERT_TRUE(current->verifiesTransition(*base, expected));
     Store::Snapshot copied = *current;
     EXPECT_FALSE(copied.verifiesTransition(*base, expected));
-    copied.values["foreign"] = "forged";
+    copied.values.insert_or_assign("foreign", "forged");
     EXPECT_FALSE(copied.verifiesTransition(*base, expected));
     Store::Snapshot detached{base->revision, base->values};
     EXPECT_FALSE(current->verifiesTransition(detached, expected));
@@ -1393,7 +1440,7 @@ TEST(
         expected
     ));
     auto detached = *acknowledged;
-    detached.values.at("room/b") = "not-acknowledged";
+    detached.values.insert_or_assign("room/b", "not-acknowledged");
     EXPECT_FALSE(
         detached.verifiesNamespaceTransition(*base, "room/", expected)
     );
