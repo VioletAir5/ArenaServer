@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -153,6 +154,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         // owner.
         const std::shared_ptr<PhysicalLoan> physical;
         std::weak_ptr<State> owner;
+        const std::uint64_t callId;
         const std::size_t capacity;
         const std::size_t resultLimit;
         std::atomic<bool> claimed{false}, ready{false},
@@ -166,11 +168,13 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         Gate(
             std::shared_ptr<PhysicalLoan> loan,
             std::weak_ptr<State> state,
+            std::uint64_t id,
             std::size_t maximum,
             std::size_t maxResults
         )
             : physical(std::move(loan))
             , owner(std::move(state))
+            , callId(id)
             , capacity(maximum)
             , resultLimit(maxResults)
         {
@@ -195,7 +199,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                     return;
             }
             if (const auto state = owner.lock())
-                state->wake();
+                state->wake(callId);
         }
 
         char* data() noexcept
@@ -247,7 +251,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                 ready.store(true, std::memory_order_release);
             }
             if (const auto state = owner.lock())
-                state->wake();
+                state->wake(callId);
         }
     };
     struct Job
@@ -322,6 +326,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                 throw std::invalid_argument(
                     "invalid RPC handler registration"
                 );
+        notifiedJobs.reserve(config.maxActive);
+        drainingNotifications.reserve(config.maxActive);
         limits.admissionNotices = maxAwaitingResults != 0;
         limits.maxPayloadBytes = std::min(
             limits.maxPayloadBytes,
@@ -395,13 +401,21 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         postWakeLocked();
         started = true;
     }
-    void wake() noexcept
+    void wake(std::uint64_t callId = 0) noexcept
     {
         try
         {
             std::lock_guard lock(ingress);
-            if (started)
-                postWakeLocked();
+            if (!started || counters->drainReady.load())
+                return;
+            if (callId && !scanNotifications)
+            {
+                if (notifiedJobs.size() < config.maxActive)
+                    notifiedJobs.push_back(callId);
+                else
+                    scanNotifications = true;
+            }
+            postWakeLocked();
         }
         catch (...)
         {
@@ -625,6 +639,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             auto gate = std::make_shared<Gate>(
                 physical,
                 weak_from_this(),
+                frame.callId,
                 limits.maxPayloadBytes,
                 maxAwaitingResults
             );
@@ -643,13 +658,14 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             job->deadline.async_wait(tracked(
                 [self = shared_from_this(), job](auto error)
                 {
+                    // A completed job's cancelled timer does not
+                    // perform additional owner-side draining.
                     if (!error)
                         self->cancel(
                             job,
                             arena::rpc::DEADLINE_EXCEEDED,
                             true
                         );
-                    self->pump();
                 }
             ));
         }
@@ -792,7 +808,39 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         }
         return true;
     }
-    void pump() noexcept
+    void drainNotifications(bool periodic)
+    {
+        drainingNotifications.clear();
+        {
+            std::lock_guard lock(ingress);
+            periodic = std::exchange(scanNotifications, false) ||
+                       periodic;
+            drainingNotifications.swap(notifiedJobs);
+        }
+        if (periodic || stopping.load())
+        {
+            for (auto it = jobs.begin(); it != jobs.end();)
+            {
+                const auto job = it->second;
+                if (stopping.load())
+                    cancel(job, arena::rpc::CANCELLED, false);
+                if (drain(job))
+                    it = jobs.erase(it);
+                else
+                    ++it;
+            }
+        }
+        else
+        {
+            for (const auto id : drainingNotifications)
+            {
+                const auto entry = jobs.find(id);
+                if (entry != jobs.end() && drain(entry->second))
+                    jobs.erase(entry);
+            }
+        }
+    }
+    void pump(bool periodic = false) noexcept
     {
         if (pumping || counters->drainReady.load())
             return;
@@ -827,21 +875,12 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                     [self = shared_from_this()](auto)
                     {
                         self->pollPending = false;
-                        self->pump();
+                        self->pump(true);
                     }
                 ));
                 pollPending = true;
             }
-            for (auto it = jobs.begin(); it != jobs.end();)
-            {
-                const auto job = it->second;
-                if (stopping.load())
-                    cancel(job, arena::rpc::CANCELLED, false);
-                if (drain(job))
-                    it = jobs.erase(it);
-                else
-                    ++it;
-            }
+            drainNotifications(periodic);
             if (stopping.load() && jobs.empty() &&
                 !counters->active.load() && channel->stats().stopped)
             {
@@ -869,8 +908,13 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
     boost::asio::steady_timer poll;
     std::mutex ingress;
     bool started{false}, wakePending{false};
+    // Shared notifications carry IDs only, with capacity fixed at
+    // startup.
+    std::vector<std::uint64_t> notifiedJobs;
+    bool scanNotifications{false};
     std::atomic<bool> stopping{false};
     // All remaining mutable fields belong exclusively to owner.
+    std::vector<std::uint64_t> drainingNotifications;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs;
     std::uint64_t lastRequestId{0};
     bool channelStarted{false}, pollPending{false}, pumping{false};
