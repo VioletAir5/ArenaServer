@@ -29,6 +29,7 @@ using Error = boost::system::error_code;
 using Clock = std::chrono::steady_clock;
 constexpr auto noDeadline = Clock::time_point::max();
 constexpr std::size_t maxWriteBuffers = 16, maxWriteBytes = 64 * 1024;
+constexpr std::size_t maxReadBytes = 16 * 1024, maxReadFrames = 16;
 using arena::security::eraseSecret;
 using boost::system::errc::make_error_code;
 using detail::multiplexHeaderBytes;
@@ -85,6 +86,7 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
     ~State()
     {
         releaseBytes(body);
+        eraseSecret(std::span(readScratch));
         for (auto& frame : outbox)
             frame.release();
     }
@@ -196,24 +198,18 @@ private:
             if (!closing && !writing && frameCount)
                 writeLocked();
         }
-        finishClose();
+        drainRead();
     }
 
     void readLocked()
     {
-        const auto buffer = currentHeader
-                                ? boost::asio::buffer(
-                                      body.data() + readOffset,
-                                      body.size() - readOffset
-                                  )
-                                : boost::asio::buffer(
-                                      prefix.data() + readOffset,
-                                      prefix.size() - readOffset
-                                  );
+        if (closing || reading || readBegin != readEnd)
+            return;
+        readBegin = readEnd = 0;
         try
         {
             socket.async_read_some(
-                buffer,
+                boost::asio::buffer(readScratch),
                 boost::asio::bind_executor(
                     strand,
                     [self = shared_from_this(
@@ -233,7 +229,6 @@ private:
 
     void readDone(Error error, std::size_t count)
     {
-        std::optional<MultiplexFrame> next;
         {
             std::lock_guard lock(mutex);
             reading = false;
@@ -243,15 +238,47 @@ private:
                     closeLocked(
                         error ? error : Error(boost::asio::error::eof)
                     );
-                else if (checkReadDeadlineLocked())
+                else if (count > readScratch.size())
+                    closeLocked(
+                        make_error_code(boost::system::errc::io_error)
+                    );
+                else
                 {
-                    consumeLocked(count, next);
-                    watchLocked();
+                    readObserved = Clock::now();
+                    if (readDue != noDeadline &&
+                        readObserved >= readDue)
+                        closeLocked(boost::asio::error::timed_out);
+                    else
+                    {
+                        readBegin = 0;
+                        readEnd = count;
+                    }
                 }
             }
         }
-        if (next)
+        drainRead();
+    }
+
+    void drainRead()
+    {
         {
+            std::lock_guard lock(mutex);
+            if (readDraining)
+                return;
+            readDraining = true;
+        }
+        for (std::size_t delivered = 0; delivered < maxReadFrames;
+             ++delivered)
+        {
+            std::optional<MultiplexFrame> next;
+            {
+                std::lock_guard lock(mutex);
+                if (closing || readBegin == readEnd)
+                    break;
+                consumeLocked(next);
+            }
+            if (!next)
+                break;
             try
             {
                 receive(std::move(*next));
@@ -263,9 +290,34 @@ private:
                     make_error_code(boost::system::errc::io_error)
                 );
             }
+        }
+        {
             std::lock_guard lock(mutex);
+            readDraining = false;
             if (!closing)
-                readLocked();
+            {
+                if (readBegin != readEnd)
+                {
+                    try
+                    {
+                        // One shared pump bounds buffered receive
+                        // continuations and gives timers/writers a
+                        // turn.
+                        postPumpLocked();
+                    }
+                    catch (...)
+                    {
+                        closeLocked(make_error_code(
+                            boost::system::errc::no_buffer_space
+                        ));
+                    }
+                }
+                else if (readDue != noDeadline && Clock::now() >= readDue)
+                    closeLocked(boost::asio::error::timed_out);
+                else
+                    readLocked();
+                watchLocked();
+            }
         }
         finishClose();
     }
@@ -274,10 +326,11 @@ private:
     {
         if (!limits.readTimeout.count())
             return true;
-        const auto now = Clock::now();
+        // A buffered suffix keeps the time when its bytes arrived,
+        // including when a fair receive continuation runs later.
         if (readDue == noDeadline)
-            readDue = now + limits.readTimeout;
-        else if (now >= readDue)
+            readDue = readObserved + limits.readTimeout;
+        else if (readObserved >= readDue)
         {
             closeLocked(boost::asio::error::timed_out);
             return false;
@@ -285,56 +338,71 @@ private:
         return true;
     }
 
-    void consumeLocked(
-        std::size_t count, std::optional<MultiplexFrame>& next
-    )
+    void consumeLocked(std::optional<MultiplexFrame>& next)
     {
-        readOffset += count;
-        const auto expected = currentHeader ? body.size()
-                                            : prefix.size();
-        if (readOffset != expected)
+        while (readBegin != readEnd)
         {
-            readLocked();
+            if (!checkReadDeadlineLocked())
+                return;
+            const auto expected = currentHeader ? body.size()
+                                                : prefix.size();
+            const auto count = std::min(
+                expected - readOffset,
+                readEnd - readBegin
+            );
+            auto* target = currentHeader ? body.data()
+                                         : prefix.data();
+            std::memcpy(
+                target + readOffset,
+                readScratch.data() + readBegin,
+                count
+            );
+            eraseSecret(
+                std::span(readScratch.data() + readBegin, count)
+            );
+            readBegin += count;
+            readOffset += count;
+            if (readOffset != expected)
+                return;
+            readOffset = 0;
+            if (!currentHeader)
+            {
+                currentHeader = detail::decodeMultiplexHeader(
+                    prefix,
+                    side,
+                    limits.maxPayloadBytes
+                );
+                if (!currentHeader)
+                    return closeLocked(make_error_code(
+                        boost::system::errc::protocol_error
+                    ));
+                if (currentHeader->payloadBytes)
+                {
+                    try
+                    {
+                        body = std::string(
+                            currentHeader->payloadBytes,
+                            '\0'
+                        );
+                    }
+                    catch (const std::bad_alloc&)
+                    {
+                        return closeLocked(make_error_code(
+                            boost::system::errc::no_buffer_space
+                        ));
+                    }
+                    continue;
+                }
+            }
+            next.emplace(MultiplexFrame{
+                currentHeader->kind,
+                currentHeader->callId,
+                std::move(body)});
+            body = {};
+            currentHeader.reset();
+            readDue = noDeadline;
             return;
         }
-        readOffset = 0;
-        if (!currentHeader)
-        {
-            currentHeader = detail::decodeMultiplexHeader(
-                prefix,
-                side,
-                limits.maxPayloadBytes
-            );
-            if (!currentHeader)
-                return closeLocked(make_error_code(
-                    boost::system::errc::protocol_error
-                ));
-            if (currentHeader->payloadBytes)
-            {
-                try
-                {
-                    body = std::string(
-                        currentHeader->payloadBytes,
-                        '\0'
-                    );
-                }
-                catch (const std::bad_alloc&)
-                {
-                    return closeLocked(make_error_code(
-                        boost::system::errc::no_buffer_space
-                    ));
-                }
-                readLocked();
-                return;
-            }
-        }
-        next.emplace(MultiplexFrame{
-            currentHeader->kind,
-            currentHeader->callId,
-            std::move(body)});
-        body = {};
-        currentHeader.reset();
-        readDue = noDeadline;
     }
 
     void writeLocked()
@@ -538,9 +606,11 @@ private:
         {
             std::lock_guard lock(mutex);
             if (!closing || !closed || reading || writing ||
-                pumpPosted || watchPending)
+                readDraining || pumpPosted || watchPending)
                 return;
             releaseBytes(body);
+            eraseSecret(std::span(readScratch));
+            readBegin = readEnd = 0;
             discarded.swap(outbox);
             callback = std::move(closed);
             releasedReceive = std::move(receive);
@@ -602,6 +672,9 @@ private:
         writeOffset{0}, writeBytes{0};
     std::array<boost::asio::const_buffer, maxWriteBuffers>
         writeBuffers{};
+    std::array<char, maxReadBytes> readScratch{};
+    std::size_t readBegin{0}, readEnd{0};
+    Clock::time_point readObserved{};
     std::array<char, multiplexHeaderBytes> prefix{};
     std::optional<detail::MultiplexHeader> currentHeader;
     std::string body;
@@ -611,8 +684,8 @@ private:
         watchDue{noDeadline};
     bool watchPending{false};
     bool started{false}, pumpPosted{false}, readStarted{false},
-        reading{false}, writing{false}, closing{false},
-        stopped{false};
+        reading{false}, readDraining{false}, writing{false},
+        closing{false}, stopped{false};
 };
 
 MultiplexedChannel::MultiplexedChannel(

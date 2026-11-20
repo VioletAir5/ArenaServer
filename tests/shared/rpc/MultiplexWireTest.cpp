@@ -1,13 +1,17 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 #include <gtest/gtest.h>
@@ -19,6 +23,99 @@ namespace
 using namespace std::chrono_literals;
 using namespace arena::internal_rpc;
 using Tcp = boost::asio::ip::tcp;
+
+std::string wireFrame(
+    MultiplexFrameKind kind,
+    std::uint64_t id,
+    std::string_view payload = {}
+)
+{
+    std::string wire(13 + payload.size(), '\0');
+    const auto following = static_cast<std::uint32_t>(
+        9 + payload.size()
+    );
+    for (unsigned i = 0; i < 4; ++i)
+        wire[i] = static_cast<char>(following >> (24 - 8 * i));
+    wire[4] = static_cast<char>(kind);
+    for (unsigned i = 0; i < 8; ++i)
+        wire[5 + i] = static_cast<char>(id >> (56 - 8 * i));
+    std::copy(payload.begin(), payload.end(), wire.begin() + 13);
+    return wire;
+}
+
+struct BufferedReceiver
+{
+    boost::asio::io_context io;
+    MultiplexedChannel::Owner owner{boost::asio::make_strand(io)};
+    Tcp::socket peer{io};
+    std::vector<MultiplexFrame> frames;
+    std::vector<boost::system::error_code> closed;
+    std::function<void()> onReceive, onClosed;
+    std::unique_ptr<MultiplexedChannel> channel;
+
+    explicit BufferedReceiver(std::size_t maxPayload = 16 * 1024)
+    {
+        Tcp::acceptor listener(
+            io,
+            {boost::asio::ip::address_v4::loopback(), 0}
+        );
+        peer.connect(listener.local_endpoint());
+        auto accepted = listener.accept();
+        listener.close();
+        channel = std::make_unique<MultiplexedChannel>(
+            owner,
+            std::move(accepted),
+            MultiplexSide::Server,
+            MultiplexedChannel::Limits{
+                maxPayload,
+                32,
+                2 * maxPayload + 32 * 13,
+                250ms,
+                250ms},
+            [this](MultiplexFrame frame)
+            {
+                frames.push_back(std::move(frame));
+                if (onReceive)
+                    onReceive();
+            },
+            [this](auto error)
+            {
+                closed.push_back(error);
+                if (onClosed)
+                    onClosed();
+            }
+        );
+    }
+    void write(const std::string& wire)
+    {
+        boost::asio::write(peer, boost::asio::buffer(wire));
+    }
+    bool until(const std::function<bool()>& condition)
+    {
+        const auto due = std::chrono::steady_clock::now() + 2s;
+        while (!condition() && std::chrono::steady_clock::now() < due)
+        {
+            io.restart();
+            io.run_for(1ms);
+        }
+        return condition();
+    }
+    ~BufferedReceiver()
+    {
+        channel->stop();
+        EXPECT_TRUE(until([&] { return channel->stats().stopped; }));
+        EXPECT_EQ(closed.size(), 1u);
+        if (!closed.empty())
+        {
+            EXPECT_EQ(
+                closed.front(),
+                boost::asio::error::operation_aborted
+            );
+        }
+        EXPECT_EQ(channel->stats().pendingFrames, 0u);
+        EXPECT_EQ(channel->stats().pendingBytes, 0u);
+    }
+};
 
 TEST(
     MultiplexedChannel,
@@ -146,5 +243,147 @@ TEST(
     EXPECT_TRUE(final.stopped);
     EXPECT_EQ(final.pendingBytes, 0U);
     EXPECT_EQ(final.pendingFrames, 0U);
+}
+
+TEST(
+    MultiplexedChannel,
+    CoalescedReceiveKeepsCancelOrderAndYieldsWithinSixteenFrames
+)
+{
+    bool markerPosted = false;
+    std::vector<std::size_t> markers;
+    BufferedReceiver receiver;
+    std::vector<MultiplexFrame> expected;
+    std::string wire;
+    for (std::uint64_t i = 0; i < 64; ++i)
+    {
+        const auto kind = i % 4 == 1 ? MultiplexFrameKind::Cancel
+                                     : MultiplexFrameKind::Request;
+        const auto id = kind == MultiplexFrameKind::Cancel ? i
+                                                           : i + 1;
+        const auto payload = kind == MultiplexFrameKind::Cancel
+                                 ? std::string{}
+                                 : "coalesced/" + std::to_string(i);
+        wire += wireFrame(kind, id, payload);
+        expected.push_back({kind, id, payload});
+    }
+    receiver.onReceive = [&]
+    {
+        if (!markerPosted)
+        {
+            markerPosted = true;
+            boost::asio::post(
+                receiver.owner,
+                [&] { markers.push_back(receiver.frames.size()); }
+            );
+        }
+    };
+    // The complete ordinary stream is available before the first
+    // receive; TCP may still divide it into smaller read completions.
+    receiver.write(wire);
+    receiver.channel->start();
+    ASSERT_TRUE(receiver.until(
+        [&]
+        {
+            return receiver.frames.size() == expected.size() &&
+                   !markers.empty();
+        }
+    ));
+    ASSERT_EQ(markers.size(), 1u);
+    EXPECT_GE(markers.front(), 1u);
+    EXPECT_LE(markers.front(), 16u);
+    RecordProperty(
+        "frames_before_first_owner_marker",
+        markers.front()
+    );
+    RecordProperty("received_frames", receiver.frames.size());
+    RecordProperty("wire_bytes", wire.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        EXPECT_EQ(receiver.frames[i].kind, expected[i].kind) << i;
+        EXPECT_EQ(receiver.frames[i].callId, expected[i].callId) << i;
+        EXPECT_EQ(receiver.frames[i].payload, expected[i].payload)
+            << i;
+    }
+    EXPECT_TRUE(receiver.closed.empty());
+}
+
+TEST(MultiplexedChannel, ScratchBoundaryPreservesSplitHeaderAndBody)
+{
+    constexpr std::size_t scratch = 16 * 1024;
+    // Leave five bytes of the next header, then a whole header plus
+    // three body bytes, at the first full scratch boundary.
+    for (const auto firstBytes :
+         {scratch - 13 - 5, scratch - 13 - 13 - 3})
+    {
+        SCOPED_TRACE(firstBytes);
+        BufferedReceiver receiver;
+        const std::string large(firstBytes, 'b');
+        const std::string split(513, 's');
+        std::string wire = wireFrame(
+            MultiplexFrameKind::Request,
+            1,
+            large
+        );
+        wire += wireFrame(MultiplexFrameKind::Request, 2, split);
+        wire += wireFrame(MultiplexFrameKind::Cancel, 2);
+        wire += wireFrame(
+            MultiplexFrameKind::Request,
+            3,
+            "after-boundary"
+        );
+        receiver.write(wire);
+        receiver.channel->start();
+        ASSERT_TRUE(receiver.until(
+            [&] { return receiver.frames.size() == 4; }
+        ));
+        EXPECT_EQ(receiver.frames[0].callId, 1u);
+        EXPECT_EQ(receiver.frames[0].payload, large);
+        EXPECT_EQ(receiver.frames[1].callId, 2u);
+        EXPECT_EQ(receiver.frames[1].payload, split);
+        EXPECT_EQ(
+            receiver.frames[2].kind,
+            MultiplexFrameKind::Cancel
+        );
+        EXPECT_EQ(receiver.frames[2].callId, 2u);
+        EXPECT_TRUE(receiver.frames[2].payload.empty());
+        EXPECT_EQ(receiver.frames[3].callId, 3u);
+        EXPECT_EQ(receiver.frames[3].payload, "after-boundary");
+        EXPECT_TRUE(receiver.closed.empty());
+    }
+}
+
+TEST(
+    MultiplexedChannel,
+    ReceiveStopRetiresBufferedSuffixBeforeClosedCallback
+)
+{
+    bool receiving = false;
+    BufferedReceiver receiver;
+    receiver.onReceive = [&]
+    {
+        receiving = true;
+        receiver.channel->stop();
+        receiver.io.poll();
+        EXPECT_TRUE(receiver.closed.empty());
+        EXPECT_FALSE(receiver.channel->stats().stopped);
+        receiving = false;
+    };
+    receiver.onClosed = [&] { EXPECT_FALSE(receiving); };
+    std::string wire;
+    for (std::uint64_t i = 1; i <= 32; ++i)
+        wire += wireFrame(
+            MultiplexFrameKind::Request,
+            i,
+            "normal-stop"
+        );
+    receiver.write(wire);
+    receiver.channel->start();
+    ASSERT_TRUE(receiver.until(
+        [&] { return receiver.channel->stats().stopped; }
+    ));
+    ASSERT_EQ(receiver.frames.size(), 1u);
+    EXPECT_EQ(receiver.frames.front().callId, 1u);
+    EXPECT_EQ(receiver.closed.size(), 1u);
 }
 } // namespace
