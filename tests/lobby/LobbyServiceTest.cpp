@@ -3275,6 +3275,27 @@ TEST(
 
 TEST(
     LobbyServiceTest,
+    ReadyRepliesObserveTheAppliedDirectoryPublication
+)
+{
+    Harness h;
+    const auto match = h.match();
+    EXPECT_EQ(h.service->stats().readyReceiptsOnPublication, 0u);
+    h.ready(match);
+    EXPECT_GT(h.service->stats().readyReceiptsOnPublication, 0u);
+    auto response = h.roomStatus(1, match.alice);
+    ASSERT_TRUE(response);
+    ASSERT_TRUE(response->message().has_room_status_response());
+    const auto&
+        state = response->message().room_status_response().state();
+    ASSERT_EQ(state.members_size(), 2);
+    EXPECT_TRUE(state.members(0).ready());
+    EXPECT_TRUE(state.members(1).ready());
+    EXPECT_FALSE(h.service->stats().failed);
+}
+
+TEST(
+    LobbyServiceTest,
     TwoPlayersReachDurableSettlementAndReplayJournalChecksumsStayValid
 )
 {

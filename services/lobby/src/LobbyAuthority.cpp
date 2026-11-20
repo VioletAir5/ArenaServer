@@ -1089,16 +1089,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             ++counts.callbackFailures;
         }
     }
-    /** @brief Acquires the bounded slot before invoking outside the
-     * mutex. */
-    void notifyPublication() noexcept
+    /** @brief Acquires both bounded slots before invoking outside the
+     * mutex. Queue room reply work before general scheduling work. */
+    void notifyPublication(bool roomChanged) noexcept
     {
-        std::shared_ptr<Publication> entry;
+        std::shared_ptr<Publication> all, room;
         {
             std::lock_guard lock(mutex);
-            entry = publication;
+            all = publications[false];
+            if (roomChanged)
+                room = publications[true];
         }
-        notifyPublication(entry);
+        notifyPublication(room);
+        notifyPublication(all);
     }
     struct CaptureSlot
     {
@@ -3192,6 +3195,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         self->fail();
                         return;
                     }
+                    const bool roomChanged = batch->bootstrap ||
+                                             !batch
+                                                  ->directoryCandidate
+                                                  ->mutations()
+                                                  .empty();
                     auto directory = self->migration.publish(
                         std::move(*batch->directoryCandidate),
                         *self->store,
@@ -3234,7 +3242,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         self->fail();
                         return;
                     }
-                    self->notifyPublication();
+                    self->notifyPublication(roomChanged);
                     logRoomPublications(batch->roomEvents);
                     for (const auto binding : batch->revoked)
                         if (self->config.onRevoked)
@@ -4226,7 +4234,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             counts.initialized = true;
             counts.ready = !stopping.load();
         }
-        notifyPublication();
+        notifyPublication(true);
         if (stopping.load())
             close();
         else
@@ -4666,9 +4674,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     /// callbacks.
     mutable std::mutex mutex;
     Stats counts;
-    /// One optional subscriber; cancellation and replacement use
-    /// entry identity.
-    std::shared_ptr<Publication> publication;
+    /// One fixed slot each for all commits and changed directories.
+    /// Cancellation and replacement use entry identity.
+    std::array<std::shared_ptr<Publication>, 2> publications;
     std::shared_ptr<AtomicJournal> store;
     std::atomic<std::shared_ptr<const Snapshot>> published;
     std::deque<std::shared_ptr<Job>> controlJobs, roomJobs;
@@ -4728,6 +4736,21 @@ LobbyAuthority::snapshot() const noexcept
 }
 std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
 LobbyAuthority::subscribePublications(std::function<void()> notify)
+{
+    return subscribePublications(std::move(notify), false);
+}
+
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::subscribeRoomPublications(std::function<void()> notify
+)
+{
+    return subscribePublications(std::move(notify), true);
+}
+
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::subscribePublications(
+    std::function<void()> notify, bool roomOnly
+)
 try
 {
     if (!notify)
@@ -4737,8 +4760,8 @@ try
     ));
     Cancellation cancel =
         [weakState = std::weak_ptr<State>(state),
-         weakEntry = std::weak_ptr<State::Publication>(entry)](
-        ) noexcept
+         weakEntry = std::weak_ptr<State::Publication>(entry),
+         roomOnly]() noexcept
     {
         if (const auto current = weakEntry.lock())
         {
@@ -4746,8 +4769,9 @@ try
             if (const auto owner = weakState.lock())
             {
                 std::lock_guard lock(owner->mutex);
-                if (owner->publication == current)
-                    owner->publication.reset();
+                auto& slot = owner->publications[roomOnly];
+                if (slot == current)
+                    slot.reset();
             }
             // current keeps arbitrary callback destruction outside
             // the mutex.
@@ -4758,9 +4782,10 @@ try
         std::lock_guard lock(state->mutex);
         if (state->stopping.load() || state->counts.failed)
             return std::unexpected(Error::Unavailable);
-        if (state->publication && state->publication->enabled.load())
+        auto& slot = state->publications[roomOnly];
+        if (slot && slot->enabled.load())
             return std::unexpected(Error::Capacity);
-        state->publication = entry;
+        slot = entry;
         catchUp = state->counts.ready && state->published.load();
     }
     if (catchUp)

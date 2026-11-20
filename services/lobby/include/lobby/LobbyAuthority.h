@@ -352,7 +352,7 @@ public:
     /** @brief Returns detached immutable committed data from any
      * thread. */
     std::shared_ptr<const Snapshot> snapshot() const noexcept;
-    /** @brief Borrows the sole optional publication wake slot.
+    /** @brief Borrows the optional all-publications wake slot.
      * A ready snapshot causes an immediate catch-up outside the
      * mutex; otherwise recovery notifies when ready. Successful WAL
      * publications notify after their complete proof. The callback
@@ -366,6 +366,12 @@ public:
      */
     std::expected<Cancellation, Error>
     subscribePublications(std::function<void()> notify);
+    /** @brief Borrows the independent room-directory wake slot.
+     * Uses the same lifetime and catch-up contract. A later commit
+     * notifies this slot when it changed the durable room directory.
+     */
+    std::expected<Cancellation, Error>
+    subscribeRoomPublications(std::function<void()> notify);
     /** @brief Admits one bounded transaction; synchronous rejection
      * never calls back. Cancellation/deadline before WAL admission
      * excludes the mutation. After admission, publication and exactly
@@ -425,6 +431,9 @@ public:
     Stats stats() const noexcept;
 
 private:
+    std::expected<Cancellation, Error> subscribePublications(
+        std::function<void()> notify, bool roomOnly
+    );
     friend class LobbyService;
     enum class MutationMode
     {

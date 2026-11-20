@@ -106,6 +106,8 @@ public:
         std::uint64_t matchedPairs{0}, roomTicks{0},
             settlementsCommitted{0}, settlementsBlocked{0};
         std::uint64_t committedRevision{0};
+        /// Applied Ready receipts selected by a directory wake.
+        std::uint64_t readyReceiptsOnPublication{0};
         LobbyAuthority::Stats authority;
         /// Controller retention and Store disk loans are distinct
         /// gauges.

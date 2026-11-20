@@ -5138,6 +5138,46 @@ TEST_F(
 
 TEST_F(
     LobbyAuthorityTest,
+    RoomPublicationWakeFollowsOnlyDurableDirectoryChanges
+)
+{
+    open();
+    std::size_t everyCommit = 0;
+    std::vector<std::uint64_t> roomRevisions;
+    auto all = authority->subscribePublications([&] { ++everyCommit; }
+    );
+    auto room = authority->subscribeRoomPublications(
+        [&]
+        { roomRevisions.push_back(authority->snapshot()->revision); }
+    );
+    ASSERT_TRUE(all);
+    ASSERT_TRUE(room);
+    ASSERT_EQ(everyCommit, 1u);
+    ASSERT_EQ(roomRevisions.size(), 1u);
+    auto occupied = authority->subscribeRoomPublications([] {});
+    ASSERT_FALSE(occupied);
+    EXPECT_EQ(occupied.error(), Authority::Error::Capacity);
+
+    call([](auto&, auto capture) { capture(pong()); });
+    EXPECT_EQ(everyCommit, 2u);
+    EXPECT_EQ(roomRevisions.size(), 1u);
+
+    const auto id = match();
+    ASSERT_EQ(roomRevisions.back(), authority->snapshot()->revision);
+    const auto before = roomRevisions.size();
+    const auto committed = workerStep(id);
+    ASSERT_EQ(roomRevisions.size(), before + 2);
+    EXPECT_EQ(roomRevisions.back(), committed.committed->revision);
+
+    (*room)();
+    workerStep(id);
+    EXPECT_EQ(roomRevisions.size(), before + 2);
+    EXPECT_GT(everyCommit, roomRevisions.size());
+    (*all)();
+}
+
+TEST_F(
+    LobbyAuthorityTest,
     PublicationCancelReleasesCaptureAndKeepsNewEntry
 )
 {
