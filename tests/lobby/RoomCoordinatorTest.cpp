@@ -616,7 +616,10 @@ struct Stack
         else if (!discovery->publish(*snapshot))
             throw std::runtime_error("discovery publication failed");
     }
-    void openCoordinator(std::size_t transportInflight = 64)
+    void openCoordinator(
+        std::size_t transportInflight = 64,
+        std::optional<std::size_t> maxDataBytes = std::nullopt
+    )
     {
         RoomCoordinator::Config config;
         config.client.token = std::string(48, 'R');
@@ -632,6 +635,8 @@ struct Stack
         config.maxInflight = coordinatorInflight;
         config.maxBatch = coordinatorBatch;
         config.maxBatchOverride = coordinatorBatchOverride;
+        if (maxDataBytes)
+            config.maxDataBytes = *maxDataBytes;
         config.poll = coordinatorPoll;
         config.probe = coordinatorProbe;
         config.now = [this] { return now(); };
@@ -5678,6 +5683,143 @@ TEST(
     );
     EXPECT_EQ(s.coordinator->stats().rejected, rejected);
     pause.release();
+    s.stopCoordinator();
+}
+
+TEST(
+    RoomCoordinator, FirstAndContinuingCutoffsAlternateWithOneDataLoan
+)
+{
+    Stack s;
+    const auto continuingA = s.manual(7, 1);
+    const auto continuingB = s.manual(8, 2);
+    const auto firstA = s.reserve(9);
+    const auto firstB = s.reserve(10);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto view = s.authority->snapshot();
+            return view->directory->find(firstA) &&
+                   view->directory->find(firstB);
+        }
+    ));
+    s.stopCoordinator();
+    s.join(firstA, 3);
+    s.join(firstB, 4);
+
+    const auto before = s.authority->snapshot();
+    EXPECT_GT(
+        before->directory->find(continuingA)->image.logicalTick,
+        0u
+    );
+    EXPECT_GT(
+        before->directory->find(continuingB)->image.logicalTick,
+        0u
+    );
+    EXPECT_EQ(before->directory->find(firstA)->image.logicalTick, 0u);
+    EXPECT_EQ(before->directory->find(firstB)->image.logicalTick, 0u);
+
+    const std::array order{firstA, continuingA, firstB, continuingB};
+    std::array<std::uint64_t, order.size()> cutoffs{};
+    s.elapsed = std::max<std::int64_t>(
+        s.elapsed.load() + 50,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Authority::Clock::now() - s.origin
+        )
+                .count() +
+            100
+    );
+    s.authority->requestTick();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto view = s.authority->snapshot();
+            for (std::size_t i = 0; i < order.size(); ++i)
+            {
+                const auto& inbox = view->directory->find(order[i])
+                                        ->inbox;
+                const auto cutoff = std::find_if(
+                    inbox.begin(),
+                    inbox.end(),
+                    [](const auto& input) {
+                        return input.operation.kind ==
+                               RoomIngressKind::Tick;
+                    }
+                );
+                if (cutoff == inbox.end())
+                    return false;
+                cutoffs[i] = cutoff->operation.tick;
+            }
+            return true;
+        }
+    ));
+
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdAllMatching = b.holdAllMatching = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.coordinatorProbe = 1000ms;
+    constexpr auto budget = 8 * arena::internal_rpc::Client::maxFrame;
+    s.openCoordinator(64, budget);
+
+    const auto held = [&]
+    { return a.heldMatching.size() + b.heldMatching.size(); };
+    for (std::size_t i = 0; i < order.size(); ++i)
+    {
+        // Each new reply after releasing the previous loan must
+        // arrive before the retry interval for a genuine remote
+        // failure.
+        ASSERT_TRUE(s.until([&] { return held() == 1; }, 500ms)) << i;
+        auto& proxy = a.heldMatching.empty() ? b : a;
+        arena::rpc::Response response;
+        arena::room::ExecuteReply proposal;
+        ASSERT_TRUE(response.ParseFromString(
+            proxy.heldMatching.front()->response
+        ));
+        ASSERT_EQ(response.status(), arena::rpc::OK);
+        ASSERT_TRUE(proposal.ParseFromString(response.payload()));
+        EXPECT_EQ(proposal.image().room_id(), order[i].room);
+        EXPECT_EQ(
+            proposal.image().incarnation(),
+            order[i].incarnation
+        );
+        EXPECT_EQ(proposal.image().logical_tick(), cutoffs[i]);
+        EXPECT_LT(
+            s.authority->snapshot()
+                ->directory->find(order[i])
+                ->image.logicalTick,
+            cutoffs[i]
+        );
+        const auto stats = s.coordinator->stats();
+        EXPECT_GT(stats.dataBytes, budget / 2);
+        EXPECT_LE(stats.dataBytesPeak, budget);
+        EXPECT_EQ(stats.rejected, 0u);
+        if (i == 0)
+        {
+            EXPECT_GT(stats.dataByteRejected, 0u);
+        }
+
+        proxy.releaseMatching();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return s.authority->snapshot()
+                           ->directory->find(order[i])
+                           ->image.logicalTick >= cutoffs[i];
+            },
+            500ms
+        ));
+    }
+    a.holdAllMatching = b.holdAllMatching = false;
     s.stopCoordinator();
 }
 

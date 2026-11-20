@@ -388,6 +388,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         RoomIdentity room;
         /// Existing per-route scheduling priority.
         WorkKind kind;
+        /// The canonical image has not applied its first cutoff.
+        bool firstCutoff{false};
         /// Owned replacement worker only for a recovery action.
         std::string target;
         /// Weak identity cannot keep an old route payload alive.
@@ -440,6 +442,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Control candidates remain runnable when all Data RPCs are
         /// full.
         bool hasControlWork{false};
+        /// Each class has at least one Data candidate, indexed by
+        /// whether its canonical image is still at cutoff zero.
+        std::array<bool, 2> hasCutoffs{};
     };
     static_assert(
         sizeof(WorkView) <= 384,
@@ -734,7 +739,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             if (route->handoff && !terminal(route->handoff->phase))
             {
                 next->items.push_back(
-                    {id, WorkKind::Progress, {}, record}
+                    {id, WorkKind::Progress, false, {}, record}
                 );
                 next->hasControlWork = true;
                 continue;
@@ -766,6 +771,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     next->items.push_back(
                         {id,
                          WorkKind::Recover,
+                         false,
                          std::move(*target),
                          record}
                     );
@@ -776,7 +782,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             if (*observed->worker != route->owner)
             {
                 next->items.push_back(
-                    {id, WorkKind::Recover, *observed->worker, record}
+                    {id,
+                     WorkKind::Recover,
+                     false,
+                     *observed->worker,
+                     record}
                 );
                 next->hasControlWork = true;
                 continue;
@@ -822,7 +832,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             if (expired)
             {
                 next->items.push_back(
-                    {id, WorkKind::Prune, {}, record}
+                    {id, WorkKind::Prune, false, {}, record}
                 );
                 next->hasControlWork = true;
             }
@@ -844,9 +854,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                         route->owner &&
                                     grant->second.epoch ==
                                         route->ownerEpoch;
+                const bool first = route->image.logicalTick == 0;
+                next->hasCutoffs[first] = true;
                 next->items.push_back(
                     {id,
                      active ? WorkKind::Execute : WorkKind::Activate,
+                     first,
                      {},
                      record}
                 );
@@ -1429,6 +1442,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         actions.push_back(std::move(action));
         refreshQueuedActions();
     }
+    /// Smallest possible loan before source state or replies are
+    /// included. Used to stop scanning when no Data job can fit.
+    static constexpr std::size_t
+        minDataCharge = sizeof(RoomRouteRecord) + 4096 +
+                        4 * arena::internal_rpc::Client::maxFrame;
+
     /** @brief Charges immutable source capacities before its first
      * Data copy.
      * @param[in] route Exact committed source record, borrowed for
@@ -1440,10 +1459,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         using Plan = detail::CapacityPlan;
         // Future raw request/response and bounded
         // Apply/replay/receipt captures.
-        auto total = Plan::add(
-            sizeof(RoomRouteRecord) + 4096,
-            4 * arena::internal_rpc::Client::maxFrame
-        );
+        std::optional<std::size_t> total = minDataCharge;
         const auto add = [&](std::size_t amount)
         { total = total ? Plan::add(*total, amount) : std::nullopt; };
         const auto text = [&](const std::string& value)
@@ -3006,6 +3022,197 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         currentJob = nextToken = token;
         return true;
     }
+    static bool isCutoff(WorkKind kind) noexcept
+    {
+        return kind == WorkKind::Activate ||
+               kind == WorkKind::Execute;
+    }
+
+    /** @brief Admits one cutoff using the existing shared job, RPC
+     * and byte limits. */
+    bool startCutoff(
+        const WorkItem& item,
+        const RoomRouteRecord& route,
+        std::uint64_t revision
+    )
+    {
+        const bool active = item.kind == WorkKind::Execute;
+        const auto method = active ? RpcClass::Execute
+                                   : RpcClass::Control;
+        if (!rpcAvailable(route.owner, method) ||
+            !available(
+                {item.room, route.owner, route.ownerEpoch, Lane::Data}
+            ))
+            return false;
+        auto admission = reserveRpc(route.owner, method);
+        if (!admission.allowed)
+            return false;
+
+        // A local byte refusal owns no job and creates no failure
+        // backoff. Native or WAL completion can make the same cutoff
+        // eligible on the next owner pass.
+        const auto charge = dataCharge(route);
+        if (!charge)
+        {
+            dataCredits->reject();
+            return false;
+        }
+        auto loan = dataCredits->acquire(*charge);
+        if (!loan || !eligible(
+                         item.room,
+                         Lane::Data,
+                         route.owner,
+                         route.ownerEpoch
+                     ))
+            return false;
+        try
+        {
+            dataLoans.emplace(currentJob, std::move(loan));
+            run(route, revision, std::move(admission), active);
+            return true;
+        }
+        catch (...)
+        {
+            done(item.room);
+            return false;
+        }
+    }
+
+    /** @brief Offers Control work, then alternates successful Data
+     * admissions between first and continuing cutoffs.
+     * @return False when the semantic work view must be rebuilt.
+     */
+    bool scheduleWork(
+        const WorkView& view,
+        const std::shared_ptr<const Authority::Snapshot>& snapshot
+    )
+    {
+        const auto& items = view.items;
+        const auto qualified =
+            [&](const WorkItem& item
+            ) -> std::shared_ptr<const RoomRouteRecord>
+        {
+            if (!currentWorkView(view, snapshot, config.now()))
+                return {};
+            auto route = item.record.lock();
+            if (!route || route->identity != item.room)
+                return {};
+            return route;
+        };
+        struct Scan
+        {
+            std::size_t next;
+            std::size_t remaining;
+        };
+        const auto beginAfter =
+            [&](const std::optional<RoomIdentity>& after)
+        {
+            const auto start = after ? std::upper_bound(
+                                           items.begin(),
+                                           items.end(),
+                                           *after,
+                                           [](RoomIdentity id,
+                                              const WorkItem& item)
+                                           { return id < item.room; }
+                                       )
+                                     : items.begin();
+            const auto index = start == items.end()
+                                   ? 0
+                                   : static_cast<std::size_t>(
+                                         start - items.begin()
+                                     );
+            return Scan{index, items.size()};
+        };
+        const auto advance = [&](Scan& scan) -> const WorkItem&
+        {
+            --scan.remaining;
+            const auto& item = items[scan.next++];
+            if (scan.next == items.size())
+                scan.next = 0;
+            return item;
+        };
+        if (view.hasControlWork)
+        {
+            // Preserve the resume point after the last admitted Data
+            // room for the existing independent Control lane.
+            auto scan = beginAfter(cutoffAfter[!preferFirstCutoff]);
+            while (scan.remaining &&
+                   running.size(Lane::Control) < config.maxInflight)
+            {
+                const auto& item = advance(scan);
+                if (isCutoff(item.kind))
+                    continue;
+                const auto route = qualified(item);
+                if (!route)
+                    return false;
+                if (!eligible(item.room))
+                    continue;
+                switch (item.kind)
+                {
+                case WorkKind::Progress:
+                    progress(*route);
+                    break;
+                case WorkKind::Recover:
+                    recoverOwner(*route, item.target);
+                    break;
+                case WorkKind::Prune:
+                    change(*route, RoomPruneReceipts{item.room});
+                    break;
+                case WorkKind::Activate:
+                case WorkKind::Execute:
+                    break;
+                }
+            }
+        }
+        if ((!view.hasCutoffs[false] && !view.hasCutoffs[true]) ||
+            !dataRpcAvailable(view))
+            return currentWorkView(view, snapshot, config.now());
+
+        const auto beginCutoffs = [&](bool first)
+        {
+            return view.hasCutoffs[first]
+                       ? beginAfter(cutoffAfter[first])
+                       : Scan{0, 0};
+        };
+        std::array scans{beginCutoffs(false), beginCutoffs(true)};
+        const auto next = [&](bool first) -> const WorkItem*
+        {
+            auto& scan = scans[first];
+            while (scan.remaining)
+            {
+                const auto& item = advance(scan);
+                if (isCutoff(item.kind) && item.firstCutoff == first)
+                    return &item;
+            }
+            return nullptr;
+        };
+
+        while (running.size(Lane::Data) < 2 * config.maxInflight &&
+               dataClientAvailable())
+        {
+            auto* item = next(preferFirstCutoff);
+            if (!item)
+                item = next(!preferFirstCutoff);
+            if (!item)
+                break;
+            if (dataCredits->limit() - dataCredits->used() <
+                minDataCharge)
+            {
+                dataCredits->reject();
+                break;
+            }
+            const auto route = qualified(*item);
+            if (!route)
+                return false;
+            if (startCutoff(*item, *route, snapshot->revision))
+            {
+                cutoffAfter[item->firstCutoff] = item->room;
+                preferFirstCutoff = !item->firstCutoff;
+            }
+        }
+        return currentWorkView(view, snapshot, config.now());
+    }
+
     void schedule(
         const std::shared_ptr<const Authority::Snapshot>& snapshot
     )
@@ -3081,140 +3288,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const auto view = schedulingWork(snapshot);
         if (!view)
             return;
-        const auto invalidate = [&]
+        if (!scheduleWork(*view, snapshot))
         {
             // A nested fallback may already have published a fresher
             // view.
             if (workView == view)
                 workView.reset();
             requestPass();
-        };
-        const auto& items = view->items;
-        const bool dataAvailable = dataRpcAvailable(*view);
-        if (!items.empty() && (dataAvailable || view->hasControlWork))
-        {
-            auto start = routeAfter ? std::upper_bound(
-                                          items.begin(),
-                                          items.end(),
-                                          *routeAfter,
-                                          [](RoomIdentity id,
-                                             const WorkItem& item)
-                                          { return id < item.room; }
-                                      )
-                                    : items.begin();
-            if (start == items.end())
-                start = items.begin();
-            auto current = start;
-            do
-            {
-                const auto& item = *current;
-                if (++current == items.end())
-                    current = items.begin();
-                const bool data = item.kind == WorkKind::Activate ||
-                                  item.kind == WorkKind::Execute;
-                if (data && !dataAvailable)
-                    continue;
-                const auto lane = data ? Lane::Data : Lane::Control;
-                const auto limit = lane == Lane::Data
-                                       ? 2 * config.maxInflight
-                                       : config.maxInflight;
-                if (running.size(lane) >= limit)
-                    continue;
-                // An expiry or runtime change can invalidate a long
-                // pass. Admission still uses this pass's coherent
-                // Authority view.
-                if (!currentWorkView(*view, snapshot, config.now()))
-                {
-                    invalidate();
-                    return;
-                }
-                const auto route = item.record.lock();
-                if (!route || route->identity != item.room)
-                {
-                    invalidate();
-                    return;
-                }
-                switch (item.kind)
-                {
-                case WorkKind::Progress:
-                    if (eligible(item.room))
-                        progress(*route);
-                    break;
-                case WorkKind::Recover:
-                    if (eligible(item.room))
-                        recoverOwner(*route, item.target);
-                    break;
-                case WorkKind::Prune:
-                    if (eligible(item.room))
-                        change(*route, RoomPruneReceipts{item.room});
-                    break;
-                case WorkKind::Activate:
-                case WorkKind::Execute:
-                {
-                    // A preceding item may have filled the native
-                    // client after this pass's total-demand peek.
-                    if (!dataClientAvailable())
-                        break;
-                    const bool active = item.kind ==
-                                        WorkKind::Execute;
-                    const auto method = active ? RpcClass::Execute
-                                               : RpcClass::Control;
-                    if (!rpcAvailable(route->owner, method) ||
-                        !available(
-                            {item.room,
-                             route->owner,
-                             route->ownerEpoch,
-                             Lane::Data}
-                        ))
-                        break;
-                    auto admission = reserveRpc(route->owner, method);
-                    if (!admission.allowed)
-                        break;
-                    if (eligible(
-                            item.room,
-                            Lane::Data,
-                            route->owner,
-                            route->ownerEpoch
-                        ))
-                    {
-                        const auto charge = dataCharge(*route);
-                        auto loan = charge
-                                        ? dataCredits->acquire(*charge
-                                          )
-                                        : nullptr;
-                        if (!charge)
-                            dataCredits->reject();
-                        if (!loan)
-                        {
-                            done(item.room);
-                            break;
-                        }
-                        try
-                        {
-                            dataLoans.emplace(
-                                currentJob,
-                                std::move(loan)
-                            );
-                            routeAfter = item.room;
-                            run(*route,
-                                snapshot->revision,
-                                std::move(admission),
-                                active);
-                        }
-                        catch (...)
-                        {
-                            done(item.room);
-                        }
-                    }
-                    break;
-                }
-                }
-            } while (current != start);
         }
-        // Full Data lanes must not hide newly due Control pruning
-        // work.
-        if (!currentWorkView(*view, snapshot, config.now()))
-            invalidate();
     }
     using HintKey = std::pair<RoomIdentity, std::string>;
     struct Hint
@@ -3626,7 +3707,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
-    std::optional<RoomIdentity> routeAfter;
+    /// Owner-only round-robin cursors for continuing and first
+    /// cutoffs.
+    std::array<std::optional<RoomIdentity>, 2> cutoffAfter;
+    bool preferFirstCutoff{true};
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;
