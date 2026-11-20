@@ -1558,8 +1558,26 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             std::lock_guard lock(mutex);
             if (stopping.load())
                 return std::unexpected(rpc::UNAVAILABLE);
-            if (jobs.size() >= config.maxJobs ||
-                nextJob == UINT64_MAX)
+            if (jobs.size() >= config.maxJobs)
+            {
+                if (job->kind == Job::Kind::Execute &&
+                    job->execute.message().has_room_input_request())
+                {
+                    // Writers already hold mutex; relaxed observation
+                    // adds no synchronization to successful input.
+                    const auto
+                        count = roomInputServiceOverloaded.load(
+                            std::memory_order_relaxed
+                        );
+                    if (count != UINT64_MAX)
+                        roomInputServiceOverloaded.store(
+                            count + 1,
+                            std::memory_order_relaxed
+                        );
+                }
+                return std::unexpected(rpc::OVERLOADED);
+            }
+            if (nextJob == UINT64_MAX)
                 return std::unexpected(rpc::OVERLOADED);
             job->id = ++nextJob;
             jobs.emplace(job->id, job);
@@ -2101,8 +2119,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     void readRoom(
         const std::shared_ptr<Job>&, bool fromPublication = false
     );
-    /** @brief Indexes an existing Ready or Query job without owning
-     * its lifetime; periodic polling remains the fallback.
+    /** @brief Indexes an existing Input, Ready or Query job without
+     * owning its lifetime; periodic polling remains the fallback.
      */
     void watchRoomPublication(const std::shared_ptr<Job>& job
     ) noexcept
@@ -2286,8 +2304,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     std::atomic<bool> hasRoomPublicationWaiters{false},
         roomWakePosted{false};
     std::atomic<std::uint64_t> readyReceiptsOnPublication{0};
+    std::atomic<std::uint64_t> roomInputsOnPublication{0};
     std::atomic<std::uint64_t> roomQueriesOnPublication{0},
         matchStatusesOnPublication{0};
+    /// Only maxJobs refusals mutate this counter, under mutex.
+    std::atomic<std::uint64_t> roomInputServiceOverloaded{0};
     std::uint64_t nextJob{0};
     std::atomic<std::size_t> active{0}, background{0};
     std::atomic<bool> stopping{false}, stopped{false}, fatal{false};
@@ -2899,8 +2920,12 @@ void LobbyService::State::completeIngressBusiness(
         {
             if (normalAck)
                 job->readyWaitStarted = Clock::now();
-            watchRoomPublication(job);
         }
+        // Both commands wait for their actual applied receipt.
+        // Register before the immediate poll so an already-published
+        // ACK is covered without a new timer or publication
+        // subscriber.
+        watchRoomPublication(job);
         coordinator.wake();
         pollRoom(job);
         return;
@@ -3989,7 +4014,12 @@ void LobbyService::State::pollRoom(
     }
     job->roomWait = Job::RoomWait::None;
     if (fromPublication)
-        ++readyReceiptsOnPublication;
+    {
+        if (job->execute.message().has_room_ready_request())
+            ++readyReceiptsOnPublication;
+        else if (job->execute.message().has_room_input_request())
+            ++roomInputsOnPublication;
+    }
     executeReply(
         job,
         LobbyAuthority::CommitReply{std::move(reply), snapshot}
@@ -4951,10 +4981,16 @@ LobbyService::Stats LobbyService::stats() const noexcept
     result.stopped = state->stopped.load();
     result.readyReceiptsOnPublication =
         state->readyReceiptsOnPublication.load();
+    result.roomInputsOnPublication = state->roomInputsOnPublication
+                                         .load();
     result.roomQueriesOnPublication = state->roomQueriesOnPublication
                                           .load();
     result.matchStatusesOnPublication =
         state->matchStatusesOnPublication.load();
+    result.roomInputServiceOverloaded =
+        state->roomInputServiceOverloaded.load(
+            std::memory_order_relaxed
+        );
     result.authInflight = state->auth.inflight();
     result.storageInflight = state->storage.inflight();
     const auto rooms = state->coordinator.stats();

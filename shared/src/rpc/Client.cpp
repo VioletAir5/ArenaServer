@@ -121,7 +121,8 @@ struct ClientCounters
 {
     std::atomic<std::size_t> calls{0}, connections{0}, idle{0},
         idleHandlers{0};
-    std::atomic<std::uint64_t> opened{0}, reused{0};
+    std::atomic<std::uint64_t> opened{0}, reused{0},
+        connectionOverloads{0};
 };
 
 struct ClientState
@@ -388,7 +389,13 @@ struct Operation : std::enable_shared_from_this<Operation>
                     counters->connections.load() >=
                         owner->maximum +
                             owner->config.maxIdleConnections)
+                {
+                    counters->connectionOverloads.fetch_add(
+                        1,
+                        std::memory_order_relaxed
+                    );
                     return finish(arena::rpc::OVERLOADED);
+                }
                 connection = std::make_shared<ClientConnection>(
                     owner,
                     endpoint,
@@ -993,6 +1000,13 @@ std::size_t Client::inflight() const
     std::lock_guard lock(m_state->mutex);
     return m_state->operations.size();
 }
+std::uint64_t Client::connectionOverloads() const noexcept
+{
+    return m_state->counters->connectionOverloads.load(
+        std::memory_order_relaxed
+    );
+}
+
 Client::Stats Client::stats() const
 {
     const auto owner = m_state;

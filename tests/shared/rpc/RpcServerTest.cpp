@@ -843,6 +843,65 @@ TEST(
 
 TEST(
     RpcServerTest,
+    ActiveCapacityCountsRefusedRequestAndAdmissionRecovers
+)
+{
+    auto limits = config();
+    limits.maxActive = 1;
+    std::mutex mutex;
+    Server::Completion held;
+    RunningServer server(
+        limits,
+        {{"auth.echo",
+          [&](auto, auto, auto complete) -> Server::Cancellation
+          {
+              std::lock_guard lock(mutex);
+              held = std::move(complete);
+              return {};
+          }}}
+    );
+    server.release = [&]
+    {
+        std::lock_guard lock(mutex);
+        if (held)
+            std::exchange(held, {})(response());
+    };
+    const auto admitted = [&]
+    {
+        std::lock_guard lock(mutex);
+        return bool(held);
+    };
+
+    RawPeer first(server.port());
+    first.send(request());
+    ASSERT_TRUE(until(admitted));
+    RawPeer excess(server.port());
+    excess.send(request());
+    const auto rejected = excess.receive();
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->status(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(server.server->activeOverloads(), 1U);
+
+    server.release();
+    const auto complete = first.receive();
+    ASSERT_TRUE(complete);
+    EXPECT_EQ(complete->status(), arena::rpc::OK);
+    ASSERT_TRUE(until(
+        [&] { return server.server->stats().physicalJobs == 0; }
+    ));
+
+    RawPeer next(server.port());
+    next.send(request());
+    ASSERT_TRUE(until(admitted));
+    server.release();
+    const auto output = next.receive();
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->status(), arena::rpc::OK);
+    EXPECT_EQ(server.server->activeOverloads(), 1U);
+}
+
+TEST(
+    RpcServerTest,
     ForeignCompletionsSerializeAcrossMultipleExecutorWorkers
 )
 {

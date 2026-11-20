@@ -390,7 +390,7 @@ struct ServerState : std::enable_shared_from_this<ServerState>
     std::atomic<std::size_t> peerCount{0}, activeCount{0},
         pendingHandlers{0}, physicalPeers{0}, physicalJobCount{0};
     std::atomic<std::uint64_t> accepted{0}, rejected{0}, completed{0},
-        cancelled{0};
+        cancelled{0}, activeOverloads{0};
     std::atomic<bool> stopRequested{false}, stopped{false};
 };
 
@@ -1122,7 +1122,10 @@ void ServerState::admit(
     if (stopRequested.load())
         return reject(arena::rpc::UNAVAILABLE);
     if (physicalJobCount.load() >= config.maxActive)
+    {
+        activeOverloads.fetch_add(1, std::memory_order_relaxed);
         return reject(arena::rpc::OVERLOADED);
+    }
     if (jobSequence == std::numeric_limits<std::uint64_t>::max())
         return reject(arena::rpc::INTERNAL);
     if (config.admission)
@@ -1326,6 +1329,11 @@ std::uint16_t Server::port() const noexcept
 {
     return m_state->boundPort;
 }
+std::uint64_t Server::activeOverloads() const noexcept
+{
+    return m_state->activeOverloads.load(std::memory_order_relaxed);
+}
+
 Server::Stats Server::stats() const noexcept
 {
     const auto& state = *m_state;

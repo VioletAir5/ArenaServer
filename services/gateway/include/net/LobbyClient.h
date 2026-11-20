@@ -100,6 +100,14 @@ public:
         /// owners.
         arena::internal_rpc::Client::Stats businessRpc, heartbeatRpc,
             probeRpc;
+        /// RoomInput calls refused before native RPC owns the call.
+        std::uint64_t roomInputRpcAdmissionOverloaded{0};
+        /// RoomInput calls completed with a native or remote
+        /// overload.
+        std::uint64_t roomInputRpcCompletionOverloaded{0};
+        /// All business types refused while acquiring a physical
+        /// connection.
+        std::uint64_t businessRpcConnectionOverloaded{0};
     };
     using Context = arena::internal_rpc::Context;
     using Call = arena::internal_rpc::Call;

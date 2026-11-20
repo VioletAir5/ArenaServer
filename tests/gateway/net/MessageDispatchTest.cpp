@@ -496,6 +496,11 @@ TEST_F(MessageDispatchTest, PendingRequestsHaveAnExplicitBound)
         [](auto, auto) {},
         MessageRouteOptions{false}
     );
+    registry->registerHandler(
+        wire::MSG_ROOM_INPUT_REQUEST,
+        [](auto, auto) {},
+        MessageRouteOptions{false}
+    );
     start(registry);
     wire::Envelope request;
     request.set_msg_id(wire::MSG_LOGIN_REQUEST);
@@ -507,6 +512,27 @@ TEST_F(MessageDispatchTest, PendingRequestsHaveAnExplicitBound)
     }
     EXPECT_EQ(response().error().code(), 1005);
     EXPECT_EQ(deadlines.size(), 64);
+    EXPECT_EQ(
+        context->rejections->count(
+            RejectionReason::RoomInputPendingLimit
+        ),
+        0U
+    );
+
+    transport->output.clear();
+    wire::Envelope input;
+    input.set_request_id(66);
+    input.set_msg_id(wire::MSG_ROOM_INPUT_REQUEST);
+    input.mutable_room_input_request();
+    receive(input);
+    EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
+    EXPECT_EQ(deadlines.size(), 64);
+    EXPECT_EQ(
+        context->rejections->count(
+            RejectionReason::RoomInputPendingLimit
+        ),
+        1U
+    );
 }
 TEST_F(
     MessageDispatchTest,

@@ -341,7 +341,13 @@ void RequestDispatcher::dispatch(
          login != ConnectionSession::LoginState::Authenticated))
         return reject(arena::protocol::ERR_UNAUTHENTICATED);
     if (m_state->pending.size() >= m_state->maxPendingRequests)
+    {
+        if (request->msgId == arena::protocol::MSG_ROOM_INPUT_REQUEST)
+            m_state->context->rejections->record(
+                RejectionReason::RoomInputPendingLimit
+            );
         return reject(arena::protocol::ERR_TOO_MANY_REQUESTS);
+    }
     if (m_state->generation ==
         std::numeric_limits<std::uint64_t>::max())
         return reject(arena::protocol::ERR_UNAVAILABLE);

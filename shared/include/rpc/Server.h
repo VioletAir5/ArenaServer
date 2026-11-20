@@ -129,6 +129,9 @@ public:
     /** @brief Reads concurrent observation counters without executing
      * work. */
     Stats stats() const noexcept;
+    /** @brief Counts validated requests refused at the physical
+     * active job limit. */
+    std::uint64_t activeOverloads() const noexcept;
     /** @brief Fences admission immediately; the first call owns the
      * finite grace. Accepted handlers may finish during grace.
      * Afterwards cancellation is sent once; stats().stopped still

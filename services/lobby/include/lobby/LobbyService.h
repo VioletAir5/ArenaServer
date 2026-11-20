@@ -111,11 +111,16 @@ public:
         std::uint64_t committedRevision{0};
         /// Applied Ready receipts selected by a directory wake.
         std::uint64_t readyReceiptsOnPublication{0};
+        /// Applied Input receipts selected by a directory wake.
+        std::uint64_t roomInputsOnPublication{0};
         /// Successful current-image queries selected by a directory
         /// publication wake.
         std::uint64_t roomQueriesOnPublication{0};
         /// Waiting MatchStatus replies selected by durable release.
         std::uint64_t matchStatusesOnPublication{0};
+        /// Shape-valid RoomInput calls refused by Service maxJobs;
+        /// excludes Server, ID, posting and Authority refusals.
+        std::uint64_t roomInputServiceOverloaded{0};
         /// Coordinator Data capture-credit usage and pre-copy
         /// refusals.
         std::size_t roomDataBytes{0}, roomDataBytesPeak{0};

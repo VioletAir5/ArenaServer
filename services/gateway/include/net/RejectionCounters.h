@@ -26,6 +26,7 @@ enum class RejectionReason : std::size_t
     HandlerRejected,
     CallbackFailure,
     SlowClient,
+    RoomInputPendingLimit,
     Count
 };
 

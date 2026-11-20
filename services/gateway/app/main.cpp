@@ -340,6 +340,16 @@ void printLobby(const LobbyClient& client)
               << " probe_inflight=" << stats.probeInflight
               << " owner_posts=" << stats.ownerPosts
               << " stopped=" << stats.stopped << '\n';
+    std::cerr << "gateway_room_input_admission pending_limit="
+              << defaultRejectionCounters()->count(
+                     RejectionReason::RoomInputPendingLimit
+                 )
+              << " rpc_admission_overloaded="
+              << stats.roomInputRpcAdmissionOverloaded
+              << " rpc_completion_overloaded="
+              << stats.roomInputRpcCompletionOverloaded
+              << " rpc_physical_connection_overloaded="
+              << stats.businessRpcConnectionOverloaded << '\n';
 }
 } // namespace
 int main(int argc, char** argv)

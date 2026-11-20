@@ -84,7 +84,9 @@ void writeFormationTiming(
            << ",\"room_queries_on_publication\":"
            << stats.roomQueriesOnPublication
            << ",\"match_statuses_on_publication\":"
-           << stats.matchStatusesOnPublication;
+           << stats.matchStatusesOnPublication
+           << ",\"room_inputs_on_publication\":"
+           << stats.roomInputsOnPublication;
     const auto field =
         [&](std::string_view name,
             const arena::persistence::DurationStats& timing)
@@ -1153,6 +1155,14 @@ try
         io.restart();
     io.run();
     const auto stats = service->stats();
+    std::cout << "{\"service\":\"lobby\",\"event\":\"lobby_room_"
+                 "input_admission\","
+                 "\"service_overloaded\":"
+              << stats.roomInputServiceOverloaded
+              << ",\"rpc_active_overloaded\":"
+              << server.activeOverloads()
+              << ",\"inputs_on_publication\":"
+              << stats.roomInputsOnPublication << "}" << std::endl;
     if (normalOperations)
     {
         if (!inbound.stopped() || !stats.stopped)

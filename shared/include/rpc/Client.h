@@ -181,6 +181,9 @@ public:
     /** @brief Observes logical and physical shutdown without pumping
      * the executor. */
     Stats stats() const;
+    /** @brief Counts admitted calls refused while acquiring a
+     * physical connection. */
+    std::uint64_t connectionOverloads() const noexcept;
 
 private:
     /// Registry owns operations; each operation only weakly

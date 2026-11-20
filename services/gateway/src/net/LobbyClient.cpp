@@ -223,6 +223,8 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     std::atomic<bool> stopping{false}, timerPending{false},
         dependencyReady{false};
     std::atomic<std::uint64_t> probeVersion{0};
+    std::atomic<std::uint64_t> roomInputRpcAdmissionOverloaded{0},
+        roomInputRpcCompletionOverloaded{0};
     std::atomic<std::size_t> probeActive{0};
     std::atomic<std::size_t> businessActive{0}, controlActive{0},
         posts{0};
@@ -423,6 +425,11 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                                     : config.timeout;
         options.context = std::move(context);
         options.endpoint = endpoint->endpoint;
+        bool roomInput = false;
+        if constexpr (std::is_same_v<
+                          Request,
+                          arena::lobby::ExecuteRequest>)
+            roomInput = input.message().has_room_input_request();
         auto& count = heartbeat ? controlActive : businessActive;
         struct Admission
         {
@@ -446,6 +453,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     std::move(options),
                     [self = shared_from_this(),
                      heartbeat,
+                     roomInput,
                      validate = std::move(validate),
                      completion = std::move(completion
                      )](arena::rpc::Response response) mutable
@@ -461,6 +469,13 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                             heartbeat ? self->controlActive
                                       : self->businessActive};
                         ResponseCleanup cleanup{response};
+                        if (roomInput && response.status() ==
+                                             arena::rpc::OVERLOADED)
+                            self->roomInputRpcCompletionOverloaded
+                                .fetch_add(
+                                    1,
+                                    std::memory_order_relaxed
+                                );
                         if (response.status() != arena::rpc::OK)
                             return completion(
                                 std::unexpected(response.status())
@@ -501,6 +516,12 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     }
                 );
         admission.transferred = bool(accepted);
+        if (roomInput && !accepted &&
+            accepted.error() == arena::rpc::OVERLOADED)
+            roomInputRpcAdmissionOverloaded.fetch_add(
+                1,
+                std::memory_order_relaxed
+            );
         return accepted;
     }
     std::expected<Call, Status> execute(
@@ -926,8 +947,19 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
     result.heartbeatInflight = state->controlActive.load();
     result.probeInflight = state->probeActive.load();
     result.businessRpc = state->business.stats();
+    result.businessRpcConnectionOverloaded = state->business
+                                                 .connectionOverloads(
+                                                 );
     result.heartbeatRpc = state->control.stats();
     result.probeRpc = state->probeClient.stats();
+    result.roomInputRpcAdmissionOverloaded =
+        state->roomInputRpcAdmissionOverloaded.load(
+            std::memory_order_relaxed
+        );
+    result.roomInputRpcCompletionOverloaded =
+        state->roomInputRpcCompletionOverloaded.load(
+            std::memory_order_relaxed
+        );
     const auto version = state->config.runtime
                              ? state->config.runtime->snapshot()
                                    ->version()

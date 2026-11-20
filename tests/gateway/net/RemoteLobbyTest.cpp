@@ -1309,6 +1309,55 @@ TEST(
     EXPECT_TRUE(n.received.empty());
 }
 
+TEST(RemoteLobbyClient, RoomInputCapacityCountsOnlyRefusedInput)
+{
+    bool completed = false;
+    Network network;
+    network.hold = true;
+    ASSERT_TRUE(network.client->execute(
+        command(wire::MSG_ROOM_STATUS_REQUEST),
+        context(),
+        [&](auto result) { completed = bool(result); }
+    ));
+    ASSERT_TRUE(network.until([&] { return network.held.size() == 1; }
+    ));
+    const auto ignore = [](auto)
+    { ADD_FAILURE() << "rejected call completed"; };
+    const auto status = network.client->execute(
+        command(wire::MSG_ROOM_STATUS_REQUEST, 2),
+        context(),
+        ignore
+    );
+    ASSERT_FALSE(status);
+    EXPECT_EQ(status.error(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(
+        network.client->stats().roomInputRpcAdmissionOverloaded,
+        0U
+    );
+    const auto input = network.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 3),
+        context(),
+        ignore
+    );
+    ASSERT_FALSE(input);
+    EXPECT_EQ(input.error(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(
+        network.client->stats().roomInputRpcAdmissionOverloaded,
+        1U
+    );
+    EXPECT_EQ(
+        network.client->stats().roomInputRpcCompletionOverloaded,
+        0U
+    );
+    EXPECT_EQ(
+        network.client->stats().businessRpcConnectionOverloaded,
+        0U
+    );
+    network.release();
+    ASSERT_TRUE(network.until([&] { return completed; }));
+    EXPECT_EQ(network.received.size(), 1U);
+}
+
 TEST(
     RemoteLobbyClient,
     HeartbeatPhysicalCapacityAndBudgetAreIndependentOfBusiness

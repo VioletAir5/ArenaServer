@@ -38,8 +38,8 @@ RejectionCounters::name(RejectionReason reason) noexcept
         "invalid_envelope",
         "handler_rejected",
         "callback_failure",
-        "slow_client"
-    };
+        "slow_client",
+        "room_input_pending_limit"};
     const auto index = static_cast<std::size_t>(reason);
     return index < kReasons ? names[index] : "unknown";
 }
