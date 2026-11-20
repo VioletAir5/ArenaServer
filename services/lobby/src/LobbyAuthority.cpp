@@ -943,6 +943,9 @@ struct LobbyAuthority::Snapshot::CoreBacking
     CoreCheckpoint core;
     /// Exact canonical encoding sealed before publication.
     std::string encodedCore;
+    /// Full model projection fixed Registry order and passive counter
+    /// normalization.
+    bool heartbeatStable{false};
 };
 /** @brief Owns one metadata generation and an immutable Core leaf. */
 struct LobbyAuthority::Snapshot::DomainBacking
@@ -1055,6 +1058,57 @@ LobbyAuthority::WorkingState::metadataHandle() const
     return {m_aux, &m_aux->meta};
 }
 
+struct LobbyAuthority::HeartbeatData
+{
+    HeartbeatIntent intent;
+    std::vector<std::uint64_t> revoked;
+    std::shared_ptr<const std::atomic<int>> externalCancellation;
+
+    /** @brief Uses the same lease interpreter for closed and full
+     * preparation. */
+    void
+    apply(arena::lobby_meta::Metadata& meta, Clock::time_point now)
+    {
+        revoked.clear();
+        using Key = std::pair<std::string_view, std::uint64_t>;
+        const detail::
+            MetadataFirstIndex<arena::lobby_meta::Transport, Key>
+                transports(
+                    meta.transports(),
+                    [](const auto& value) -> Key {
+                        return {
+                            value.gateway_instance(),
+                            value.connection_id()};
+                    }
+                );
+        for (const auto id : intent.connections)
+        {
+            const auto found = transports.find(
+                {intent.gatewayInstance, id}
+            );
+            if (found == transports.end())
+                revoked.push_back(id);
+            else
+            {
+                const auto value = nanos(now);
+                const auto delta = std::chrono::duration_cast<
+                                       std::chrono::nanoseconds>(
+                                       intent.transportLease
+                )
+                                       .count();
+                if (value > INT64_MAX - delta)
+                    throw std::overflow_error(
+                        "Lobby deadline exhausted"
+                    );
+                meta.mutable_transports(
+                        static_cast<int>(found->ordinal)
+                )
+                    ->set_lease_deadline_nanos(value + delta);
+            }
+        }
+    }
+};
+
 struct LobbyAuthority::State : std::enable_shared_from_this<State>
 {
     /** @brief Owns one optional wake callback independently of its
@@ -1116,6 +1170,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::shared_ptr<std::atomic<bool>> cancelled;
         bool atTick;
         MutationMode mode{MutationMode::Control};
+        /// Only submitHeartbeat can construct this private closed
+        /// interpreter.
+        std::shared_ptr<HeartbeatData> heartbeat{};
         /** @brief Limits this shared draft to authenticated ticket
          * operations. */
         bool batchesMatchControl() const noexcept
@@ -1340,6 +1397,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         TimingBatch timingClass{TimingBatch::Generic};
         bool timingActive{false}, timingApplies{false},
             timingCutoffs{false}, timingMaintenance{false};
+        bool timingHeartbeat{false}, timingHeartbeatLeaseOnly{false};
     };
     State(boost::asio::any_io_executor executor, Config configured)
         : owner(boost::asio::make_strand(executor))
@@ -1508,6 +1566,31 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 delivery.retention_deadline_nanos() <= nanos(now))
                 return false;
         return true;
+    }
+    /** @brief Copies only lease scalars on one previously validated
+     * domain. */
+    std::shared_ptr<Snapshot> freezeHeartbeat(
+        const std::shared_ptr<const Snapshot>& source,
+        const std::shared_ptr<const Snapshot::DomainBacking>& domain,
+        Clock::time_point now,
+        std::optional<RoomMigration::Candidate>& directoryCandidate
+    )
+    {
+        auto planned = migration
+                           .plan(*source->directory, {}, nanos(now));
+        if (!planned)
+            throw std::invalid_argument(
+                "heartbeat directory candidate rejected"
+            );
+        auto result = makeSnapshot(domain, source->m_images);
+        result->revision = source->revision + 1;
+        result->directory = source->directory;
+        // The private interpreter changes only lease_deadline_nanos.
+        // Metadata identity, witnesses, watermarks and every
+        // cross-model link are inherited. Serialization below still
+        // enforces the complete metadata byte bound.
+        directoryCandidate.emplace(std::move(*planned));
+        return result;
     }
     std::shared_ptr<Snapshot> freezeRooms(
         const std::shared_ptr<const Snapshot>& source,
@@ -1764,6 +1847,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 "maintained core encoding failed"
             );
         core->encodedCore = std::move(*encoded);
+        core->heartbeatStable = true;
         domain.meta = std::move(auxiliary->meta);
         // No mutable Core owner escapes preparation.
         domain.core = std::move(core);
@@ -1932,6 +2016,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             return;
         const auto drainedAt = Clock::now();
         std::lock_guard lock(mutex);
+        if (batch.timingHeartbeat)
+            incrementTiming(
+                batch.timingHeartbeatLeaseOnly
+                    ? counts.timing.heartbeatLeaseBatches
+                    : counts.timing.heartbeatFallbackBatches
+            );
         auto& timing = counts.timing.batches[static_cast<std::size_t>(
             batch.timingClass
         )];
@@ -3214,6 +3304,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
         }
         validateFrozen(*result, candidate);
+        core->heartbeatStable = true;
         return {
             std::move(domain),
             std::move(result),
@@ -3503,6 +3594,21 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 throw std::invalid_argument(
                     "invalid authority wall clock"
                 );
+            const bool heartbeatOnly =
+                !tick && !shareCutoffs && dueIngress.empty() &&
+                jobs.size() == 1 && jobs.front()->heartbeat &&
+                source->m_domain &&
+                source->m_domain->core->heartbeatStable &&
+                !jobs.front()->heartbeat->externalCancellation->load(
+                    std::memory_order_acquire
+                ) &&
+                frozen.now < jobs.front()->deadline &&
+                canUseRoomOnly(
+                    *source,
+                    frozen.now,
+                    frozen.wall,
+                    true
+                );
             const bool queuedTickets = source->core.queue.metrics
                                            .queued != 0;
             const bool allRoomBuilders = std::all_of(
@@ -3570,7 +3676,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             std::shared_ptr<Snapshot::DomainBacking> ingressDomain;
             std::vector<detail::RoomIngressOutcome> ingressOutcomes;
             std::vector<RoomDirectoryCommand> roomChanges;
-            if (ingressOnly || queueLocalMaintenance)
+            if (ingressOnly || queueLocalMaintenance || heartbeatOnly)
             {
                 try
                 {
@@ -3578,6 +3684,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         Snapshot::DomainBacking>();
                     ingressDomain->core = source->m_domain->core;
                     ingressDomain->meta = source->meta;
+                    if (heartbeatOnly)
+                        jobs.front()->heartbeat->apply(
+                            ingressDomain->meta,
+                            frozen.now
+                        );
                     if (ingressBatch)
                     {
                         ingressOutcomes.reserve(jobs.size());
@@ -3659,7 +3770,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     ingressOnly = false;
                     queueLocalMaintenance = false;
                 }
-                if (!ingressOnly && !queueLocalMaintenance)
+                if (!ingressOnly && !queueLocalMaintenance &&
+                    !heartbeatOnly)
                 {
                     ingressOutcomes.clear();
                     roomChanges.clear();
@@ -3667,7 +3779,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 }
             }
             const bool roomOnly = roomBuildersOnly || ingressOnly ||
-                                  queueLocalMaintenance;
+                                  queueLocalMaintenance ||
+                                  heartbeatOnly;
             const bool sharedReclaim = reclaimForReadySuccessor &&
                                        queueLocalMaintenance;
             const bool appendCutoffs = tick ||
@@ -3690,7 +3803,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 auto slot = std::make_shared<CaptureSlot>();
                 slots.push_back(slot);
                 job->ingressReceipt.reset();
-                if (ingressOnly)
+                if (heartbeatOnly)
+                {
+                    Reply reply;
+                    reply->set_msg_id(arena::protocol::MSG_PONG);
+                    slot->reply.emplace(std::move(reply));
+                }
+                else if (ingressOnly)
                 {
                     auto& outcome = ingressOutcomes[index];
                     job->ingressReceipt = std::move(outcome.receipt);
@@ -3817,14 +3936,20 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             std::vector<AtomicJournal::Mutation> mutations;
             if (roomOnly)
             {
-                next = freezeRooms(
-                    source,
-                    changes,
-                    frozen.now,
-                    roomDirectoryCandidate,
-                    ingressDomain
-                );
-                if (queueLocalMaintenance)
+                next = heartbeatOnly ? freezeHeartbeat(
+                                           source,
+                                           ingressDomain,
+                                           frozen.now,
+                                           roomDirectoryCandidate
+                                       )
+                                     : freezeRooms(
+                                           source,
+                                           changes,
+                                           frozen.now,
+                                           roomDirectoryCandidate,
+                                           ingressDomain
+                                       );
+                if (queueLocalMaintenance || heartbeatOnly)
                 {
                     mutations.reserve(
                         roomDirectoryCandidate->mutations().size() + 2
@@ -3836,7 +3961,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 }
                 else
                     mutations = roomDirectoryCandidate->mutations();
-                if (ingressOnly || queueLocalMaintenance)
+                if (ingressOnly || queueLocalMaintenance ||
+                    heartbeatOnly)
                 {
                     if (!ingressDomain->meta.SerializeToString(
                             &ingressDomain->encodedMeta
@@ -3852,7 +3978,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     );
                     ingressDomain.reset();
                 }
-                if (queueLocalMaintenance)
+                if (queueLocalMaintenance || heartbeatOnly)
                 {
                     const auto& roomWrites = roomDirectoryCandidate
                                                  ->mutations();
@@ -4052,6 +4178,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 );
                 batch->timingCutoffs = timingCutoffs;
             }
+            batch->timingHeartbeat = batch->timingActive &&
+                                     jobs.size() == 1 &&
+                                     bool(jobs.front()->heartbeat);
+            batch->timingHeartbeatLeaseOnly = heartbeatOnly;
             batch->snapshot = next;
             batch->scheduled = std::move(scheduled);
             batch->cutoffAfter = after;
@@ -5088,11 +5218,93 @@ LobbyAuthority::submit(
     );
 }
 std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::submitHeartbeat(
+    HeartbeatIntent intent,
+    Clock::time_point deadline,
+    HeartbeatCompletion complete,
+    std::shared_ptr<const std::atomic<int>> externalCancellation
+)
+try
+{
+    if (!complete || !externalCancellation ||
+        intent.gatewayInstance.size() != 32 ||
+        intent.connections.size() > 512 ||
+        intent.transportLease < std::chrono::milliseconds(100) ||
+        intent.transportLease > std::chrono::seconds(30) ||
+        !std::all_of(
+            intent.gatewayInstance.begin(),
+            intent.gatewayInstance.end(),
+            [](char value)
+            {
+                return (value >= '0' && value <= '9') ||
+                       (value >= 'a' && value <= 'f');
+            }
+        ))
+        return std::unexpected(Error::InvalidState);
+    std::array<std::uint64_t, 512> distinct{};
+    std::copy(
+        intent.connections.begin(),
+        intent.connections.end(),
+        distinct.begin()
+    );
+    auto identities = std::span(distinct).first(
+        intent.connections.size()
+    );
+    std::sort(identities.begin(), identities.end());
+    if ((!identities.empty() && !identities.front()) ||
+        std::adjacent_find(identities.begin(), identities.end()) !=
+            identities.end())
+        return std::unexpected(Error::InvalidState);
+    auto heartbeat = std::make_shared<HeartbeatData>();
+    heartbeat->intent = std::move(intent);
+    heartbeat->externalCancellation = std::move(externalCancellation);
+    Mutation fallback =
+        [heartbeat, deadline](WorkingState& work, Capture capture)
+    {
+        heartbeat->revoked.clear();
+        if (heartbeat->externalCancellation->load(
+                std::memory_order_acquire
+            ) ||
+            work.now >= deadline)
+        {
+            capture(std::unexpected(arena::protocol::ERR_TIMEOUT));
+            return;
+        }
+        heartbeat->apply(work.meta, work.now);
+        arena::protocol::Envelope reply;
+        reply.set_msg_id(arena::protocol::MSG_PONG);
+        capture(std::move(reply));
+    };
+    Completion completion =
+        [heartbeat,
+         complete = std::move(complete)](auto result) mutable
+    {
+        if (!result)
+            complete(std::unexpected(result.error()));
+        else
+            complete(HeartbeatCommit{
+                std::move(*result),
+                std::move(heartbeat->revoked)});
+    };
+    return submitMutation(
+        std::move(fallback),
+        deadline,
+        std::move(completion),
+        MutationMode::Control,
+        std::move(heartbeat)
+    );
+}
+catch (const std::bad_alloc&)
+{
+    return std::unexpected(Error::Capacity);
+}
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
 LobbyAuthority::submitMutation(
     Mutation mutation,
     Clock::time_point deadline,
     Completion completion,
-    MutationMode mode
+    MutationMode mode,
+    std::shared_ptr<HeartbeatData> heartbeat
 )
 try
 {
@@ -5106,6 +5318,7 @@ try
         cancelled,
         mode == MutationMode::Tick,
         mode});
+    job->heartbeat = std::move(heartbeat);
     const bool atTick = job->atTick;
     Cancellation cancel = [cancelled]
     { cancelled->store(true, std::memory_order_release); };

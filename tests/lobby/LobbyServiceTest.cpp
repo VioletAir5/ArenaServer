@@ -5028,6 +5028,189 @@ TEST(
 
 TEST(
     LobbyServiceTest,
+    ClosedHeartbeatMatchesFullInterpreterAndWaitsForSuccessfulWal
+)
+{
+    auto now = Clock::time_point{};
+    using Heartbeat = LobbyService::Result<
+        arena::lobby::HeartbeatReply>;
+    std::optional<Heartbeat> pending;
+    Harness h(false);
+    h.config.authority.now = [&] { return now; };
+    h.config.authority.autoTicks = false;
+    h.config.authority.observeTimings = true;
+    h.config.transportLease = 1000ms;
+    h.start();
+    h.login("alice", 1, "closed-heartbeat-alice-01");
+    h.login("bob", 2, "closed-heartbeat-bob-0001");
+    DurableRooms originalRooms;
+    const auto original = durableMetadata(h, &originalRooms);
+    ASSERT_EQ(original.transports_size(), 2);
+    h.start();
+    // Recovery does not assume that older Registry/legacy values were
+    // canonical. One ordinary full no-op establishes the exact model
+    // projection.
+    const auto initial = h.service->stats().committedRevision;
+    const auto normalized = h.heartbeat({});
+    EXPECT_EQ(normalized.committed_revision(), initial + 1);
+    EXPECT_EQ(
+        h.service->stats().authority.timing.heartbeatFallbackBatches,
+        1u
+    );
+    const auto before = h.service->stats();
+    now += 200ms;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncMarker.clear();
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    arena::lobby::HeartbeatRequest request;
+    request.set_gateway_instance(gatewayId);
+    for (const auto id : {99u, 2u, 88u})
+        request.add_connection_ids(id);
+    ASSERT_TRUE(h.service->heartbeat(
+        std::move(request),
+        Harness::context(),
+        [&](auto reply) { pending.emplace(std::move(reply)); }
+    ));
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    EXPECT_FALSE(pending);
+    EXPECT_EQ(
+        h.service->stats().committedRevision,
+        before.committedRevision
+    );
+    EXPECT_EQ(h.service->stats().authority.pending, 1u);
+    EXPECT_EQ(
+        h.service->stats().authority.timing.heartbeatLeaseBatches,
+        0u
+    );
+    unblockLobbySync();
+    ASSERT_TRUE(h.until([&] { return pending.has_value(); }));
+    ASSERT_TRUE(*pending);
+    const auto fast = **pending;
+    ASSERT_EQ(fast.revoked_connection_ids_size(), 2);
+    EXPECT_EQ(fast.revoked_connection_ids(0), 99u);
+    EXPECT_EQ(fast.revoked_connection_ids(1), 88u);
+    EXPECT_EQ(
+        fast.committed_revision(),
+        before.committedRevision + 1
+    );
+    EXPECT_EQ(
+        h.service->stats().authority.timing.heartbeatLeaseBatches,
+        1u
+    );
+    DurableRooms fastRooms;
+    const auto fastMeta = durableMetadata(h, &fastRooms);
+    auto expected = original;
+    for (auto& transport : *expected.mutable_transports())
+        if (transport.gateway_instance() == gatewayId &&
+            transport.connection_id() == 2)
+            transport.set_lease_deadline_nanos(1'200'000'000LL);
+    EXPECT_EQ(
+        fastMeta.SerializeAsString(),
+        expected.SerializeAsString()
+    );
+    const auto originalCore = encodeCoreCheckpoint(originalRooms.core
+    );
+    const auto fastCore = encodeCoreCheckpoint(fastRooms.core);
+    ASSERT_TRUE(originalCore);
+    ASSERT_TRUE(fastCore);
+    EXPECT_EQ(*fastCore, *originalCore);
+
+    // The original full interpreter runs at the same frozen clock
+    // after a healthy close/reopen; identical renewals still own a
+    // real WAL revision.
+    h.start();
+    const auto reopened = h.service->stats().committedRevision;
+    const auto full = h.heartbeat({99, 2, 88});
+    EXPECT_EQ(full.committed_revision(), reopened + 1);
+    ASSERT_EQ(
+        full.revoked_connection_ids_size(),
+        fast.revoked_connection_ids_size()
+    );
+    for (int index = 0; index != full.revoked_connection_ids_size();
+         ++index)
+        EXPECT_EQ(
+            full.revoked_connection_ids(index),
+            fast.revoked_connection_ids(index)
+        );
+    EXPECT_EQ(
+        h.service->stats().authority.timing.heartbeatFallbackBatches,
+        1u
+    );
+    EXPECT_EQ(
+        h.service->stats().authority.timing.heartbeatLeaseBatches,
+        0u
+    );
+    DurableRooms fullRooms;
+    const auto fullMeta = durableMetadata(h, &fullRooms);
+    EXPECT_EQ(
+        fullMeta.SerializeAsString(),
+        fastMeta.SerializeAsString()
+    );
+    const auto fullCore = encodeCoreCheckpoint(fullRooms.core);
+    ASSERT_TRUE(fullCore);
+    EXPECT_EQ(*fullCore, *fastCore);
+}
+
+TEST(
+    LobbyServiceTest,
+    ClosedUnknownHeartbeatKeepsQueuedClockAndStillCommitsOneRevision
+)
+{
+    auto now = Clock::time_point{};
+    Harness h(false);
+    h.config.authority.now = [&] { return now; };
+    h.config.authority.autoTicks = false;
+    h.config.authority.observeTimings = true;
+    h.start();
+    const auto alice = h.login(
+        "alice",
+        1,
+        "closed-unknown-alice-001"
+    );
+    auto join = h.request(1, &alice);
+    join.mutable_message()
+        ->mutable_match_join_request()
+        ->set_join_key(606);
+    const auto joined = h.execute(std::move(join));
+    ASSERT_TRUE(joined);
+    ASSERT_TRUE(joined->message().has_match_join_response());
+    ASSERT_EQ(h.service->stats().queued, 1u);
+    const auto before = h.service->stats().committedRevision;
+    now += 200ms;
+    const auto renewed = h.heartbeat({88, 99});
+    EXPECT_EQ(renewed.committed_revision(), before + 1);
+    ASSERT_EQ(renewed.revoked_connection_ids_size(), 2);
+    EXPECT_EQ(renewed.revoked_connection_ids(0), 88u);
+    EXPECT_EQ(renewed.revoked_connection_ids(1), 99u);
+    EXPECT_EQ(
+        h.service->stats().authority.timing.heartbeatLeaseBatches,
+        1u
+    );
+    EXPECT_EQ(h.service->stats().queued, 1u);
+    DurableRooms rooms;
+    const auto metadata = durableMetadata(h, &rooms);
+    ASSERT_EQ(rooms.core.queue.entries.size(), 1u);
+    ASSERT_TRUE(rooms.core.queue.lastNow);
+    EXPECT_EQ(*rooms.core.queue.lastNow, Clock::time_point{});
+    EXPECT_EQ(rooms.core.queue.metrics.queued, 1u);
+    ASSERT_EQ(metadata.transports_size(), 1);
+    EXPECT_EQ(metadata.transports(0).connection_id(), 1u);
+    EXPECT_EQ(
+        metadata.transports(0).lease_deadline_nanos(),
+        5'000'000'000LL
+    );
+    h.start();
+    const auto afterRecovery = h.heartbeat({88, 99});
+    EXPECT_EQ(afterRecovery.revoked_connection_ids_size(), 2);
+    EXPECT_EQ(h.service->stats().queued, 1u);
+}
+
+TEST(
+    LobbyServiceTest,
     HeartbeatIndexUsesExactGatewayAndFrozenLeaseWithoutReordering
 )
 {
