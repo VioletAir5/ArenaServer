@@ -843,6 +843,7 @@ class RpcTest(GuardedCase):
     def test_partial_interrupted_private_exchange_has_one_fixed_frame_and_eof(self):
         ops,peer = self.ops()
         self.assertEqual(ops.call("lobby.normal_ack.status",b"header",12*S),b"scalar")
+        self.assertEqual(ops.last_response_status, 0)
         self.assertEqual(bytes(peer.sent),struct.pack("!I",11)+b"rpc-request")
         self.assertTrue(peer.closed)
         self.assertIsNone(ops.peer)

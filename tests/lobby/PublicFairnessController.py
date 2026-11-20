@@ -381,6 +381,7 @@ class Operations:
         self.connect = socket.create_connection if connect is None else connect
         self.sequence = 0
         self.peer = None
+        self.last_response_status = None
 
     def _left(self, end):
         value = min(end, self.deadline) - self.now()
@@ -390,6 +391,7 @@ class Operations:
     def call(self, method, payload, phase_end):
         require(self.peer is None, "private control exchange overlaps")
         self.sequence += 1
+        self.last_response_status = None
         end = min(self.now() + SECOND, self.deadline, phase_end)
         request = self.protocol.Request(
             request_id=self.sequence, correlation_id="d35-control-" + str(self.sequence),
@@ -426,8 +428,10 @@ class Operations:
             response = self.protocol.Response.FromString(exact(size))
             require(response.request_id == request.request_id and
                     response.correlation_id == request.correlation_id and
-                    response.protocol_version == 1 and not response.keep_alive and
-                    response.status == 0, "private response metadata or status differs")
+                    response.protocol_version == 1 and not response.keep_alive,
+                    "private response metadata differs")
+            self.last_response_status = int(response.status)
+            require(response.status == 0, "private operation returned non-OK status")
             while True:
                 self.peer.settimeout(self._left(end))
                 try:
@@ -577,6 +581,7 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
               "setup_guard_seconds": spec.setup_guard_seconds,
               "whole_guard_seconds": spec.whole_guard_seconds}
     failure = None
+    observation_step = None
     def phase(name):
         require(now_ns() < deadline, "whole fixture deadline expired")
         result["phases"].append(name)
@@ -638,14 +643,20 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         require(pre_arm <= setup_deadline, "insufficient original run guard before ARM")
         operations = operations_factory(spec, fixture, binding, deadline, now_ns=now_ns)
         phase("single-arm")
+        observation_step = "normal_arm_request"
         raw = operations.call("lobby.normal_ack.arm",
                               command(binding, 1, normal, (hot.room, hot.incarnation)), deadline)
+        observation_step = "normal_arm_response"
         warm_status = decode_normal_status(raw, binding, 1)
         # Scalar HOT status verifies paired begin without extending any window.
-        h = decode_hot_status(operations.call("lobby.hot_offer.status",
-                              command(binding, 1, hot=True), warm_status.start), binding)
+        observation_step = "hot_status_request"
+        raw = operations.call("lobby.hot_offer.status",
+                              command(binding, 1, hot=True), warm_status.start)
+        observation_step = "hot_status_response"
+        h = decode_hot_status(raw, binding)
         require(h["flags"] & 3 == 3 and (h["start"], h["end"]) ==
                 (warm_status.start, warm_status.end), "paired HOT clock differs")
+        observation_step = None
         while True:
             phase("warm")
             s = warm_status
@@ -694,6 +705,13 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
     except BaseException as error:
         failure = error
         result["failure_kind"] = type(error).__name__
+        if observation_step is not None:
+            result["observation_failure_step"] = observation_step
+            if type(error) is ControllerError:
+                result["observation_failure_check"] = str(error)
+            status = getattr(operations, "last_response_status", None)
+            if status is not None:
+                result["observation_response_status"] = status
     finally:
         monitor_closed = monitor is None
         if monitor is not None:
