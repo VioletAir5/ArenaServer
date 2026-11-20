@@ -485,16 +485,16 @@ TEST(
         live[i] = *h;
         ASSERT_TRUE(pending.markWritten(*h));
     }
-    EXPECT_EQ(pending.size(), 2048);
+    EXPECT_EQ(pending.size(), hot::pendingLimit);
     EXPECT_EQ(pending.reserve(1).error(), hot::WireError::Duplicate);
     EXPECT_EQ(
-        pending.reserve(2049).error(),
+        pending.reserve(hot::pendingLimit + 1).error(),
         hot::WireError::Capacity
     );
     ASSERT_TRUE(pending.complete(1000));
-    EXPECT_EQ(pending.size(), 2047);
-    EXPECT_TRUE(pending.reserve(2049));
-    EXPECT_EQ(pending.size(), 2048);
+    EXPECT_EQ(pending.size(), hot::pendingLimit - 1);
+    EXPECT_TRUE(pending.reserve(hot::pendingLimit + 1));
+    EXPECT_EQ(pending.size(), hot::pendingLimit);
 }
 
 TEST(PublicHotPending, RejectsUnwrittenDuplicateAndStaleCompletions)
@@ -538,7 +538,8 @@ TEST(
         ASSERT_TRUE(pending.markWritten(*h));
     }
     std::uint32_t random = 0x1a2b3c4d;
-    for (std::uint32_t sequence = 2049; sequence <= 100'000;
+    for (std::uint32_t sequence = hot::pendingLimit + 1;
+         sequence <= 2 * hot::pendingLimit;
          ++sequence)
     {
         random ^= random << 13;
@@ -550,7 +551,7 @@ TEST(
         ASSERT_TRUE(next);
         live[slot] = *next;
         ASSERT_TRUE(pending.markWritten(*next));
-        ASSERT_EQ(pending.size(), 2048);
+        ASSERT_EQ(pending.size(), hot::pendingLimit);
     }
     for (const auto h : live)
         ASSERT_EQ(pending.complete(h.sequence), h);

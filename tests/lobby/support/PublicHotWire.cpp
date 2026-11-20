@@ -493,11 +493,14 @@ ReadResult ReplyReader::feed(Bytes input) noexcept
 PendingRequests::PendingRequests() noexcept
 {
     for (std::size_t i = 0; i != pendingLimit; ++i)
-        m_free[i] = static_cast<std::uint16_t>(i);
+        m_free[i] = static_cast<std::uint32_t>(i);
 }
 std::size_t PendingRequests::home(std::uint32_t sequence) noexcept
 {
-    return (sequence * std::uint32_t{2654435761}) >> 20;
+    constexpr auto
+        shift = std::numeric_limits<std::uint32_t>::digits -
+                (std::bit_width(tableSize) - 1);
+    return (sequence * std::uint32_t{2654435761}) >> shift;
 }
 std::size_t PendingRequests::find(std::uint32_t sequence
 ) const noexcept
@@ -526,9 +529,9 @@ PendingRequests::reserve(std::uint32_t sequence) noexcept
         return std::unexpected(WireError::Capacity);
     const auto slot = m_free[--m_freeCount];
     auto& entry = m_slots[slot];
-    entry.handle = {sequence, ++m_generation, slot};
+    entry.handle = {sequence, slot, ++m_generation};
     entry.written = false;
-    m_table[p] = static_cast<std::uint16_t>(slot + 1);
+    m_table[p] = slot + 1;
     ++m_nextSequence;
     return entry.handle;
 }
@@ -585,7 +588,7 @@ std::size_t PendingRequests::retireAfterClose() noexcept
     m_slots.fill({});
     m_freeCount = pendingLimit;
     for (std::size_t i = 0; i != pendingLimit; ++i)
-        m_free[i] = static_cast<std::uint16_t>(i);
+        m_free[i] = static_cast<std::uint32_t>(i);
     return unresolved;
 }
 } // namespace service::test::public_hot

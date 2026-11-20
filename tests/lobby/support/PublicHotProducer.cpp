@@ -998,21 +998,30 @@ private:
             const auto schedule = OriginalSchedule::at(
                 m_result.binding.startNanos
             );
+            // The last offer is only 10 us before the window ends.
+            // Wake early for the final 5 ms, then wait for each
+            // original due.
+            const auto spinFrom = schedule->end() - 5'000'000;
             for (std::uint32_t sequence = 1; sequence <= totalInputs;
                  ++sequence)
             {
                 const auto due = *schedule->due(sequence);
-                // Same original absolute sleep/catch-up loop; no time
-                // rebasing.
-                if (monotonic() < due)
+                const auto sleepUntil = std::min(due, spinFrom);
+                auto now = monotonic();
+                if (now >= 0 && now < sleepUntil)
+                {
                     std::this_thread::sleep_until(
                         std::chrono::steady_clock::time_point(
-                            std::chrono::nanoseconds(due)
+                            std::chrono::nanoseconds(sleepUntil)
                         )
                     );
+                    now = monotonic();
+                }
+                while (now >= 0 && now < due &&
+                       !m_stop.load(std::memory_order_acquire))
+                    now = monotonic();
                 if (m_stop.load(std::memory_order_acquire))
                     break;
-                const auto now = monotonic();
                 if (now < 0)
                 {
                     fail(ProducerFailure::Clock);
@@ -1389,6 +1398,10 @@ private:
     ProducerResult m_result;
     OutstandingQueue m_queue;
     PendingRequests m_pending;
+    static_assert(
+        sizeof(OutstandingQueue) + sizeof(PendingRequests) <=
+        7 * 1024 * 1024
+    );
     std::array<std::byte, receiveBytes> m_receive{};
     std::optional<ReplyReader> m_reader;
     std::array<std::byte, 16384> m_readChunk{};
@@ -1405,6 +1418,7 @@ private:
     std::uint64_t m_generated{0}, m_enqueued{0}, m_lateWakeups{0},
         m_maximumWakeLag{0};
 };
+static_assert(sizeof(Runtime) <= 12 * 1024 * 1024);
 } // namespace
 ProducerResult runProducer(int tcp, int control) noexcept
 {

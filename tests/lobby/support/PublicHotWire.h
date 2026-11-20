@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -15,7 +16,12 @@ namespace service::test::public_hot
 {
 inline constexpr std::uint32_t totalInputs = 6'000'000;
 inline constexpr std::int64_t spacingNanos = 10'000;
-inline constexpr std::size_t pendingLimit = 2048;
+/// A full 1 s public request deadline plus 250 ms of transport and
+/// scheduling headroom at the unchanged 100,000 requests/s.
+inline constexpr std::int64_t pendingBudgetNanos = 1'250'000'000;
+inline constexpr std::size_t pendingLimit = std::bit_ceil(
+    static_cast<std::size_t>(pendingBudgetNanos / spacingNanos)
+);
 inline constexpr std::size_t receiveBytes = 4 * 1024 * 1024 + 8;
 
 enum class WireError
@@ -139,8 +145,8 @@ private:
     std::optional<WireError> m_error;
 };
 
-/** @brief Correlates at most 2048 live public requests on one IO
- * owner. Handles prevent stale slot reuse. Backward-shift deletion
+/** @brief Correlates at most pendingLimit live public requests on one
+ * IO owner. Handles prevent stale slot reuse. Backward-shift deletion
  * keeps the fixed half-full hash table usable without tombstones or
  * periodic allocations. This table counts public requests, never
  * actual AH offers or WAL results.
@@ -151,8 +157,8 @@ public:
     struct Handle
     {
         std::uint32_t sequence{0};
+        std::uint32_t slot{0};
         std::uint64_t generation{0};
-        std::uint16_t slot{0};
         bool operator==(const Handle&) const = default;
     };
     PendingRequests() noexcept;
@@ -179,8 +185,8 @@ private:
     void erase(std::size_t) noexcept;
     std::array<Slot, pendingLimit> m_slots{};
     /// Zero means empty; otherwise the value is slot + 1.
-    std::array<std::uint16_t, tableSize> m_table{};
-    std::array<std::uint16_t, pendingLimit> m_free{};
+    std::array<std::uint32_t, tableSize> m_table{};
+    std::array<std::uint32_t, pendingLimit> m_free{};
     std::size_t m_freeCount{pendingLimit};
     std::uint64_t m_generation{0};
     /// Never reset after FD retirement; a wire request ID is never

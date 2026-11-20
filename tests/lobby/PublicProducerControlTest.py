@@ -288,6 +288,14 @@ class PublicProducerControlTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             result.counts["written"] = 0
 
+    def test_result_accepts_capacity_budget_for_the_original_window(self):
+        binding = self.begin()
+        raw = bytearray(literal_result(binding, complete=True))
+        struct.pack_into("!I", raw, 120, 131_072)
+        result = control.decode_result(bytes(raw), binding)
+        self.assertTrue(result.transport_complete)
+        self.assertEqual(result.peak_outstanding, 131_072)
+
     def test_result_rejects_binding_reserved_conservation_and_missing_sample(self):
         binding = self.begin()
         raw = literal_result(binding)

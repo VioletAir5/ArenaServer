@@ -495,7 +495,7 @@ TEST(
     r.flags = 31;
     r.generated = r.enqueued = r.written = r.replies = 6'000'000;
     r.inputResults[1] = 6'000'000;
-    r.peakOutstanding = 2048;
+    r.peakOutstanding = hot::pendingLimit;
     for (std::size_t i = 0; i < r.samples.size(); ++i)
     {
         const auto sequence = static_cast<std::uint32_t>(
@@ -525,7 +525,7 @@ TEST(
     r.flags = 31;
     r.generated = r.enqueued = r.written = r.replies = 6'000'000;
     r.publicErrors[7] = 6'000'000;
-    r.peakOutstanding = 2048;
+    r.peakOutstanding = hot::pendingLimit;
     for (std::size_t i = 0; i < r.samples.size(); ++i)
     {
         const auto sequence = static_cast<std::uint32_t>(
@@ -549,24 +549,37 @@ TEST(
 )
 {
     hot::OutstandingQueue queue;
-    for (unsigned i = 1; i <= 2048; ++i)
+    for (unsigned i = 1; i <= hot::pendingLimit; ++i)
         ASSERT_TRUE(queue.push({i, i * 10000}));
     hot::ScheduledInput input;
-    for (unsigned i = 1; i <= 2048; ++i)
+    for (unsigned i = 1; i <= hot::pendingLimit; ++i)
     {
         ASSERT_TRUE(queue.pop(input));
         ASSERT_EQ(input.sequence, i);
     }
     EXPECT_FALSE(queue.pop(input));
-    EXPECT_EQ(queue.outstanding(), 2048);
-    EXPECT_FALSE(queue.push({2049, 0}));
+    EXPECT_EQ(queue.outstanding(), hot::pendingLimit);
+    EXPECT_FALSE(queue.push({hot::pendingLimit + 1, 0}));
     ASSERT_TRUE(queue.complete());
-    EXPECT_TRUE(queue.push({2049, 0}));
-    EXPECT_EQ(queue.outstanding(), 2048);
-    EXPECT_EQ(queue.peak(), 2048);
+    EXPECT_TRUE(queue.push({hot::pendingLimit + 1, 0}));
+    EXPECT_EQ(queue.outstanding(), hot::pendingLimit);
+    EXPECT_EQ(queue.peak(), hot::pendingLimit);
     queue.resetAfterClose();
     EXPECT_EQ(queue.outstanding(), 0);
     EXPECT_FALSE(queue.complete());
+}
+TEST(
+    PublicHotProducerQueue, RetainsOneRpcDeadlineOfOutstandingCredits
+)
+{
+    hot::OutstandingQueue queue;
+    constexpr unsigned requestsPerDeadline = 100'000;
+    for (unsigned sequence = 1; sequence <= requestsPerDeadline;
+         ++sequence)
+        ASSERT_TRUE(
+            queue.push({sequence, sequence * hot::spacingNanos})
+        );
+    EXPECT_EQ(queue.outstanding(), requestsPerDeadline);
 }
 TEST(
     PublicHotProducerQueue,
@@ -618,7 +631,7 @@ TEST(
     pacer.join();
     EXPECT_FALSE(bad);
     EXPECT_EQ(queue.outstanding(), 0);
-    EXPECT_LE(queue.peak(), 2048);
+    EXPECT_LE(queue.peak(), hot::pendingLimit);
 }
 TEST(
     PublicHotProducerSocket,

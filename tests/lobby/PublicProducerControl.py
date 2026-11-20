@@ -13,6 +13,8 @@ from PublicProcessFixture import (bounded_bytes, file_digest, file_identity,
                                   process_identity, process_details, group_members)
 
 TOTAL = 6_000_000
+# Match pendingLimit in PublicHotWire.h. The Authority window is separate.
+PEAK_OUTSTANDING_LIMIT = 131_072
 SECOND = 1_000_000_000
 LOG_LIMIT = 4 * 1024 * 1024
 I64 = (1 << 63) - 1
@@ -162,7 +164,7 @@ def decode_result(raw, binding):
             (binding.producer_pid, binding.producer_birth, binding.start_ns, binding.end_ns),
             "producer RESULT binding differs")
     failure, error, flags, wire, peak = struct.unpack_from("!5I", raw, 104)
-    require(failure <= 19 and error < (1 << 31) and flags <= 31 and wire <= 8 and peak <= 2048,
+    require(failure <= 19 and error < (1 << 31) and flags <= 31 and wire <= 8 and peak <= PEAK_OUTSTANDING_LIMIT,
             "invalid RESULT status")
     counts = dict(zip(COUNTERS, struct.unpack_from("!20Q", raw, 128)))
     inputs = struct.unpack_from("!8Q", raw, 288)
