@@ -117,6 +117,11 @@ try
         throw std::invalid_argument("invalid Auth node identity");
     AuthService::Config config;
     config.jwt.key = secret("ARENA_JWT_KEY", 4096);
+    config.jwt.lifetime = std::chrono::seconds(setting(
+        "ARENA_AUTH_JWT_LIFETIME_SECONDS",
+        static_cast<unsigned>(config.jwt.lifetime.count()),
+        static_cast<unsigned>(std::chrono::seconds(24h).count())
+    ));
     config.storageToken = secret("ARENA_STORAGE_AUTH_TOKEN");
     config.storageEndpoint = {
         boost::asio::ip::address_v4::loopback(),

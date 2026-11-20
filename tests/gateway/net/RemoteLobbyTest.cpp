@@ -880,6 +880,57 @@ TEST(
 
 TEST(
     RemoteLobbyClientTest,
+    CountsHeartbeatAndLocalRevocationsSeparately
+)
+{
+    unsigned closes = 0;
+    Network network;
+    const service::lobby::SessionBinding firstBinding{
+        arena::domain::PlayerId{42},
+        1,
+        7};
+    const service::lobby::SessionBinding secondBinding{
+        arena::domain::PlayerId{43},
+        2,
+        8};
+    auto first = network.client->track(
+        firstBinding,
+        futureExpiry(),
+        [&] { ++closes; }
+    );
+    auto second = network.client->track(
+        secondBinding,
+        futureExpiry(),
+        [&] { ++closes; }
+    );
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    network.revokeIds = {1};
+    arena::lobby::HeartbeatRequest request;
+    request.add_connection_ids(1);
+    request.add_connection_ids(2);
+    std::optional<LobbyClient::HeartbeatResult> reply;
+    ASSERT_TRUE(network.client->heartbeat(
+        std::move(request),
+        context(),
+        [&](auto result) { reply = std::move(result); }
+    ));
+    ASSERT_TRUE(network.until([&] { return reply.has_value(); }));
+    ASSERT_TRUE(*reply);
+    EXPECT_FALSE((*first)->load());
+    EXPECT_TRUE((*second)->load());
+    EXPECT_EQ(network.client->stats().heartbeatRevoked, 1U);
+    EXPECT_EQ(network.client->stats().revoked, 1U);
+
+    network.client->invalidate(firstBinding);
+    network.client->invalidate(secondBinding);
+    EXPECT_EQ(network.client->stats().heartbeatRevoked, 1U);
+    EXPECT_EQ(network.client->stats().revoked, 2U);
+    EXPECT_EQ(closes, 2U);
+}
+
+TEST(
+    RemoteLobbyClientTest,
     AutomaticHeartbeatsUseFiniteRoundRobinBatchesAndTrackBound
 )
 {

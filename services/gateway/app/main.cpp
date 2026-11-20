@@ -340,6 +340,10 @@ void printLobby(const LobbyClient& client)
               << " probe_inflight=" << stats.probeInflight
               << " owner_posts=" << stats.ownerPosts
               << " stopped=" << stats.stopped << '\n';
+    std::cerr << "gateway_lobby_presence heartbeats="
+              << stats.heartbeats << " revoked=" << stats.revoked
+              << " heartbeat_revoked=" << stats.heartbeatRevoked
+              << '\n';
     std::cerr << "gateway_room_input_admission pending_limit="
               << defaultRejectionCounters()->count(
                      RejectionReason::RoomInputPendingLimit

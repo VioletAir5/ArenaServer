@@ -101,6 +101,9 @@ public:
         std::size_t ownerPosts{0};
         /// Cumulative valid heartbeats and transport revocations.
         std::uint64_t heartbeats{0}, revoked{0};
+        /// Physical projections invalidated by a validated heartbeat
+        /// reply.
+        std::uint64_t heartbeatRevoked{0};
         /// New work is rejected after stop fences admission.
         bool accepting{false};
         /// Every physical call and timer/post has completed.

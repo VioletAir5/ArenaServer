@@ -262,7 +262,8 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     std::atomic<std::size_t> probeActive{0};
     std::atomic<std::size_t> businessActive{0}, controlActive{0},
         posts{0};
-    std::uint64_t cursor{0}, heartbeats{0}, revoked{0};
+    std::uint64_t cursor{0}, heartbeats{0}, revoked{0},
+        heartbeatRevoked{0};
     /// Connector and publication use this owner; readers borrow only
     /// the current fully started native client under muxMutex.
     struct MuxConnect
@@ -937,9 +938,16 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
             std::move(completion)
         );
     }
+    enum class RevocationSource
+    {
+        Local,
+        Heartbeat
+    };
+
     void revoke(
         std::uint64_t id,
-        const std::shared_ptr<std::atomic<bool>>& expected
+        const std::shared_ptr<std::atomic<bool>>& expected,
+        RevocationSource source
     )
     {
         std::function<void()> close;
@@ -951,6 +959,8 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 !expected->exchange(false))
                 return;
             ++revoked;
+            if (source == RevocationSource::Heartbeat)
+                ++heartbeatRevoked;
             close = std::move(found->second.close);
         }
         closeSafely(std::move(close));
@@ -1010,7 +1020,11 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                          result->revoked_connection_ids())
                         if (const auto flag = flags.find(id);
                             flag != flags.end())
-                            self->revoke(id, flag->second);
+                            self->revoke(
+                                id,
+                                flag->second,
+                                RevocationSource::Heartbeat
+                            );
                 }
                 completion(std::move(result));
             }
@@ -1307,7 +1321,11 @@ void LobbyClient::invalidate(Binding binding) noexcept
                 return;
             flag = found->second.valid;
         }
-        m_state->revoke(binding.connectionId, flag);
+        m_state->revoke(
+            binding.connectionId,
+            flag,
+            State::RevocationSource::Local
+        );
     }
     catch (...)
     {
@@ -1326,6 +1344,7 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
         result.tracked = state->connections.size();
         result.heartbeats = state->heartbeats;
         result.revoked = state->revoked;
+        result.heartbeatRevoked = state->heartbeatRevoked;
     }
     result.businessInflight = state->businessActive.load();
     result.heartbeatInflight = state->controlActive.load();
