@@ -164,5 +164,8 @@ private:
     bool m_readPaused{false};
     /// Whether a read callback is in progress.
     bool m_reading{false};
+    /// One owner-loop continuation for an exhausted edge-triggered
+    /// read budget.
+    bool m_readContinuationPosted{false};
 };
 } // namespace service::gateway

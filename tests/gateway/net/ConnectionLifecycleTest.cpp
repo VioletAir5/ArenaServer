@@ -309,6 +309,61 @@ TEST(TcpConnectionTest, ReadsAndEchoesIncomingBytes)
     EXPECT_EQ(std::string_view(received, message.size()), message);
 }
 
+TEST(
+    TcpConnectionTest, ReadBudgetYieldsToOwnerAndResumesWithoutNewData
+)
+{
+    using namespace std::chrono_literals;
+    SocketPair pair;
+    EventLoop loop;
+    auto connection = std::make_shared<TcpConnection>(
+        &loop,
+        Socket(std::move(pair.connection))
+    );
+    connection->channel().tie(connection);
+    const std::string payload(64 * 1024, 't');
+    std::string delivered;
+    std::size_t bytesBeforeOwnerAction = 0;
+    bool timedOut = false;
+    bool closed = false;
+    connection->setMessageCallback(
+        [&](TcpConnection&, std::string_view bytes)
+        {
+            if (delivered.empty())
+                loop.queueInLoop(
+                    [&] { bytesBeforeOwnerAction = delivered.size(); }
+                );
+            delivered.append(bytes);
+        }
+    );
+    connection->setCloseCallback(
+        [&](TcpConnection*)
+        {
+            closed = true;
+            loop.queueInLoop([&] { loop.quit(); });
+        }
+    );
+    ASSERT_EQ(
+        ::write(pair.peer.get(), payload.data(), payload.size()),
+        static_cast<ssize_t>(payload.size())
+    );
+    ASSERT_EQ(::shutdown(pair.peer.get(), SHUT_WR), 0);
+    loop.runAfter(
+        1s,
+        [&]
+        {
+            timedOut = true;
+            loop.quit();
+        }
+    );
+    loop.loop();
+    EXPECT_FALSE(timedOut);
+    EXPECT_TRUE(closed);
+    EXPECT_GT(bytesBeforeOwnerAction, 0U);
+    EXPECT_LT(bytesBeforeOwnerAction, payload.size());
+    EXPECT_EQ(delivered, payload);
+}
+
 TEST(TcpConnectionTest, ClosedPeerSendDoesNotRaiseSigpipe)
 {
     SocketPair pair;

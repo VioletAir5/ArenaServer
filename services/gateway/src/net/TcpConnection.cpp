@@ -6,11 +6,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -25,6 +27,10 @@ namespace service::gateway
 {
 namespace
 {
+// Limit how much one socket dispatches before queued owner work can
+// run.
+constexpr std::size_t kReadDispatchBytes = 16 * 1024;
+
 EventLoop* requireConnectionLoop(EventLoop* loop)
 {
     if (loop == nullptr || !loop->isInLoopThread())
@@ -302,7 +308,7 @@ void TcpConnection::handleRead()
     if (m_state == TcpConnectionState::PeerHalfClosed ||
         m_state == TcpConnectionState::WriteDrainingPeerClosed ||
         m_state == TcpConnectionState::Disconnected || m_readPaused ||
-        m_reading)
+        m_reading || m_readContinuationPosted)
     {
         return;
     }
@@ -318,13 +324,19 @@ void TcpConnection::handleRead()
             flag = false;
         }
     } reset{m_reading};
+    const auto weak = weak_from_this();
+    std::size_t
+        remainingBudget = weak.expired()
+                              ? std::numeric_limits<std::size_t>::max(
+                                )
+                              : kReadDispatchBytes;
     char buffer[8192];
     while (!m_readPaused)
     {
         const ssize_t n = ::read(
             m_socket.get(),
             buffer,
-            sizeof(buffer)
+            std::min(sizeof(buffer), remainingBudget)
         );
 
         if (n > 0)
@@ -351,6 +363,25 @@ void TcpConnection::handleRead()
 
             if (m_state == TcpConnectionState::Disconnected)
             {
+                return;
+            }
+            remainingBudget -= static_cast<std::size_t>(n);
+            if (remainingBudget == 0 && !m_readPaused)
+            {
+                // An unread ET socket may supply no further edge.
+                // Post one weak continuation after this callback
+                // yields.
+                m_loop->queueInLoop(
+                    [weak]
+                    {
+                        if (auto self = weak.lock())
+                        {
+                            self->m_readContinuationPosted = false;
+                            self->handleRead();
+                        }
+                    }
+                );
+                m_readContinuationPosted = true;
                 return;
             }
             continue;
