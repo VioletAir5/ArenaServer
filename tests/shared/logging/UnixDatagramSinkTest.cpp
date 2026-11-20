@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +21,8 @@
 #include <gtest/gtest.h>
 
 #include "os/FileDescriptor.h"
+
+#include "logging/ProcessStructuredLog.h"
 
 namespace
 {
@@ -199,6 +204,60 @@ TEST_F(UnixDatagramSinkTest, CloseNeedsExplicitDrainOfPendingRecord)
     EXPECT_EQ(receive(), expected->view());
     EXPECT_EQ(logger.stats().pending, 0U);
     expectNoRecord();
+}
+
+TEST_F(
+    UnixDatagramSinkTest, ProcessCloseReleasesSocketWithBorrowedLogger
+)
+{
+    struct Environment
+    {
+        std::optional<std::string> old;
+        ~Environment()
+        {
+            if (old)
+                ::setenv(
+                    "ARENA_STRUCTURED_LOG_SOCKET",
+                    old->c_str(),
+                    1
+                );
+            else
+                ::unsetenv("ARENA_STRUCTURED_LOG_SOCKET");
+        }
+    };
+    const auto* configured = ::getenv("ARENA_STRUCTURED_LOG_SOCKET");
+    const Environment restore{
+        configured ? std::optional<std::string>(configured)
+                   : std::nullopt};
+    ASSERT_EQ(
+        ::setenv("ARENA_STRUCTURED_LOG_SOCKET", path.c_str(), 1),
+        0
+    );
+    const auto countDescriptors = []
+    {
+        return std::distance(
+            std::filesystem::directory_iterator("/proc/self/fd"),
+            std::filesystem::directory_iterator{}
+        );
+    };
+    const auto before = countDescriptors();
+    ProcessStructuredLog process(Service::Room);
+    auto borrowed = process.logger();
+    ASSERT_TRUE(borrowed);
+    EXPECT_EQ(countDescriptors(), before + 1);
+    const auto expected = encode(Service::Room, event(51));
+    ASSERT_TRUE(expected);
+    ASSERT_EQ(borrowed->emit(event(51)), EmitResult::Queued);
+    const auto closed = process.close();
+    ASSERT_TRUE(closed);
+    EXPECT_EQ(closed->recordsWritten, 1U);
+    EXPECT_EQ(closed->pending, 0U);
+    EXPECT_EQ(closed->sinkFailures, 0U);
+    EXPECT_EQ(receive(), expected->view());
+    expectNoRecord();
+    EXPECT_EQ(countDescriptors(), before);
+    EXPECT_EQ(borrowed->emit(event(52)), EmitResult::Closed);
+    EXPECT_FALSE(process.close());
 }
 
 TEST(

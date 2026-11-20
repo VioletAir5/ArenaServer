@@ -76,6 +76,9 @@ public:
         std::function<bool()> configuredReady;
         /// Sequential RPC reuse requires both peers to opt in.
         bool allowRpcConnectionReuse{false};
+        /// Optional typed RPC terminal diagnostics; never a durable
+        /// cache acknowledgment or a source of parent correlation.
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     };
     /** @brief Measures physical Execute loans for one exact room
      * lifetime. */

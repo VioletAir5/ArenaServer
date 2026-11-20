@@ -501,6 +501,7 @@ try
     );
     config.storage.runtime = store;
     config.rooms = std::move(roomStartup);
+    config.rooms.diagnostics = structuredLog.logger();
     config.coordinatorDataBytes = setting(
         "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
         512 * 1024 * 1024,

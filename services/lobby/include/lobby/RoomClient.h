@@ -77,6 +77,9 @@ public:
         std::vector<WorkerProfile> workerProfiles;
         /// Global per-client idle cache, not one cache per route.
         arena::internal_rpc::Client::Config cache{};
+        /// Optional typed terminal diagnostics, without changing the
+        /// inherited correlation or transport admission policy.
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     };
     template <class T>
     using Result = std::expected<T, arena::rpc::Status>;
