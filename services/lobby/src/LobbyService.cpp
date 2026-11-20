@@ -2005,35 +2005,68 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             else if (message.has_match_join_request())
                 mode = LobbyAuthority::MutationMode::MatchJoin;
         }
-        auto accepted = authority.submitMutation(
-            std::move(checked),
-            job->context.deadline,
-            guarded(
-                job,
-                [self = shared_from_this(),
-                 job,
-                 complete = std::move(complete)](auto result) mutable
+        LobbyAuthority::Completion committed = guarded(
+            job,
+            [self = shared_from_this(),
+             job,
+             complete = std::move(complete)](auto result) mutable
+            {
+                job->transaction = {};
+                if (!result)
                 {
-                    job->transaction = {};
-                    if (!result)
-                    {
-                        self->retire(
-                            job,
-                            authorityError(result.error())
-                        );
-                        return;
-                    }
-                    const auto status = self->abandoned(job);
-                    if (status != rpc::OK)
-                    {
-                        self->retire(job, status);
-                        return;
-                    }
-                    complete(std::move(*result));
+                    self->retire(job, authorityError(result.error()));
+                    return;
                 }
-            ),
-            mode
+                const auto status = self->abandoned(job);
+                if (status != rpc::OK)
+                {
+                    self->retire(job, status);
+                    return;
+                }
+                complete(std::move(*result));
+            }
         );
+        std::expected<
+            LobbyAuthority::Cancellation,
+            LobbyAuthority::Error>
+            accepted;
+        if (job->kind == Job::Kind::Heartbeat)
+        {
+            LobbyAuthority::HeartbeatIntent intent;
+            intent.gatewayInstance = job->heartbeat.gateway_instance(
+            );
+            intent.connections.assign(
+                job->heartbeat.connection_ids().begin(),
+                job->heartbeat.connection_ids().end()
+            );
+            intent.transportLease = config.transportLease;
+            accepted = authority.submitHeartbeat(
+                std::move(intent),
+                job->context.deadline,
+                [job, committed = std::move(committed)](auto result
+                ) mutable
+                {
+                    if (!result)
+                        committed(std::unexpected(result.error()));
+                    else
+                    {
+                        job->revoked = std::move(result->revoked);
+                        committed(std::move(result->commit));
+                    }
+                },
+                std::shared_ptr<const std::atomic<int>>(
+                    job,
+                    &job->cancelled
+                )
+            );
+        }
+        else
+            accepted = authority.submitMutation(
+                std::move(checked),
+                job->context.deadline,
+                std::move(committed),
+                mode
+            );
         if (!accepted)
         {
             retire(job, authorityError(accepted.error()));
@@ -3112,43 +3145,6 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                         work.meta.mutable_transports()
                             ->DeleteSubrange(index, 1);
                     }
-                }
-                capture(internalReply());
-                return;
-            }
-            if (job->kind == Job::Kind::Heartbeat)
-            {
-                job->revoked.clear();
-                using TransportKey = std::
-                    pair<std::string_view, std::uint64_t>;
-                // This closed batch changes only lease scalars;
-                // borrowed gateway keys and original protobuf
-                // positions stay valid.
-                const detail::
-                    MetadataFirstIndex<meta::Transport, TransportKey>
-                        transports(
-                            work.meta.transports(),
-                            [](const auto& value) -> TransportKey {
-                                return {
-                                    value.gateway_instance(),
-                                    value.connection_id()};
-                            }
-                        );
-                for (const auto id : job->heartbeat.connection_ids())
-                {
-                    const auto found = transports.find(
-                        {job->heartbeat.gateway_instance(), id}
-                    );
-                    if (found == transports.end())
-                        job->revoked.push_back(id);
-                    else
-                        work.meta
-                            .mutable_transports(
-                                static_cast<int>(found->ordinal)
-                            )
-                            ->set_lease_deadline_nanos(
-                                expiry(work.now, lease)
-                            );
                 }
                 capture(internalReply());
                 return;

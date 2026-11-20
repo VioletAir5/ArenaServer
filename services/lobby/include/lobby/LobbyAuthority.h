@@ -369,6 +369,10 @@ public:
     struct Timing
     {
         bool enabled{false};
+        /// Successfully published closed and full-fallback Heartbeat
+        /// batches.
+        std::uint64_t heartbeatLeaseBatches{0},
+            heartbeatFallbackBatches{0};
         std::array<
             JobTiming,
             static_cast<std::size_t>(TimingJob::Count)>
@@ -508,6 +512,28 @@ private:
         std::function<void()> notify, bool roomOnly
     );
     friend class LobbyService;
+    struct HeartbeatIntent
+    {
+        std::string gatewayInstance;
+        std::vector<std::uint64_t> connections;
+        std::chrono::milliseconds transportLease{0};
+    };
+    struct HeartbeatCommit
+    {
+        CommitReply commit;
+        std::vector<std::uint64_t> revoked;
+    };
+    using HeartbeatCompletion = std::function<
+        void(std::expected<HeartbeatCommit, Error>)>;
+    struct HeartbeatData;
+    /** @brief Owns a closed lease-only intent in the unchanged
+     * control FIFO. */
+    std::expected<Cancellation, Error> submitHeartbeat(
+        HeartbeatIntent,
+        Clock::time_point,
+        HeartbeatCompletion,
+        std::shared_ptr<const std::atomic<int>> externalCancellation
+    );
     enum class MutationMode : std::uint8_t
     {
         Control,
@@ -519,7 +545,11 @@ private:
      * mutations to share a bounded FIFO transaction. A mutation may
      * run again from committed state after a sibling cancels. */
     std::expected<Cancellation, Error> submitMutation(
-        Mutation, Clock::time_point, Completion, MutationMode
+        Mutation,
+        Clock::time_point,
+        Completion,
+        MutationMode,
+        std::shared_ptr<HeartbeatData> heartbeat = {}
     );
     /// Owner posts and real journal completions retain shutdown
     /// state.
