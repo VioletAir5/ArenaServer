@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/message.h>
 #include <google/protobuf/wire_format_lite.h>
 #include <openssl/sha.h>
@@ -120,16 +122,6 @@ template <class T> bool parse(std::string_view bytes, T& message)
     // encodings.
     return known(message, items) &&
            message.SerializeAsString() == bytes;
-}
-void encodeImage(
-    const RoomWorkerImage& image, wire::DirectoryImage* out
-)
-{
-    out->set_tick(image.tick);
-    out->set_checksum(image.checksum);
-    out->set_cursor(image.cursor);
-    out->set_logical_tick(image.logicalTick);
-    out->set_checkpoint(image.checkpoint);
 }
 RoomWorkerImage decodeImage(const wire::DirectoryImage& image)
 {
@@ -257,57 +249,44 @@ private:
     const std::size_t m_limit;
 };
 
-/** @brief Adds one-byte-tag proto3 fields with bounded size
- * arithmetic. Zero scalars are omitted; saturation preserves the
- * exact wire gate.
- */
+using Wire = google::protobuf::internal::WireFormatLite;
+
+/** @brief Counts canonical protobuf fields and saturates at the room
+ * wire limit. */
 class RoomWireSize
 {
 public:
     /// Counts a nonzero uint32 field.
-    void uint32Field(std::uint32_t value)
+    void uint32Field(int field, std::uint32_t value)
     {
         if (value)
-        {
-            add(1);
-            add(Wire::UInt32Size(value));
-        }
+            add(tagSize(field) + Wire::UInt32Size(value));
     }
     /// Counts a nonzero uint64 field.
-    void uint64Field(std::uint64_t value)
+    void uint64Field(int field, std::uint64_t value)
     {
         if (value)
-        {
-            add(1);
-            add(Wire::UInt64Size(value));
-        }
+            add(tagSize(field) + Wire::UInt64Size(value));
     }
     /// Counts a nonzero ZigZag signed field.
-    void sint64Field(std::int64_t value)
+    void sint64Field(int field, std::int64_t value)
     {
         if (value)
-        {
-            add(1);
-            add(Wire::SInt64Size(value));
-        }
+            add(tagSize(field) + Wire::SInt64Size(value));
     }
     /// Counts a nonempty string or bytes field.
-    void bytesField(std::string_view value)
+    void bytesField(int field, std::string_view value)
     {
         if (!value.empty())
-            messageField(value.size());
+            lengthDelimited(field, value.size());
     }
-    /// Counts a present nested message and its length prefix.
-    void messageField(std::size_t bytes)
+    /// Counts a present nested message, including an empty one.
+    template <class Fields>
+    void message(int field, const Fields& fields)
     {
-        add(1);
-        if (bytes > wireLimit)
-        {
-            m_size = wireLimit + 1;
-            return;
-        }
-        add(Wire::UInt64Size(static_cast<std::uint64_t>(bytes)));
-        add(bytes);
+        RoomWireSize nested;
+        fields(nested);
+        lengthDelimited(field, nested.size());
     }
     /// Returns the exact size or the over-limit sentinel.
     std::size_t size() const
@@ -316,7 +295,17 @@ public:
     }
 
 private:
-    using Wire = google::protobuf::internal::WireFormatLite;
+    static std::size_t tagSize(int field)
+    {
+        return Wire::UInt32Size(
+            Wire::MakeTag(field, Wire::WIRETYPE_VARINT)
+        );
+    }
+    void lengthDelimited(int field, std::size_t bytes)
+    {
+        add(tagSize(field) + Wire::UInt64Size(bytes));
+        add(bytes);
+    }
     void add(std::size_t bytes)
     {
         if (m_size > wireLimit || bytes > wireLimit - m_size)
@@ -328,127 +317,278 @@ private:
     std::size_t m_size{0};
 };
 
-/** @brief Counts the canonical room encoding, saturated at
- * wireLimit+1. */
-std::size_t roomWireSize(const RoomRouteRecord& room)
+/** @brief Writes canonical protobuf fields into a bounded output
+ * stream. */
+class RoomWireWriter
 {
-    RoomWireSize image;
-    image.uint64Field(room.image.tick);
-    image.uint64Field(room.image.checksum);
-    image.uint64Field(room.image.cursor);
-    image.bytesField(room.image.checkpoint);
-    image.uint64Field(room.image.logicalTick);
-    RoomWireSize size;
-    size.uint32Field(2);
-    size.uint64Field(room.identity.room);
-    size.uint64Field(room.identity.incarnation);
-    size.bytesField(room.owner);
-    size.uint64Field(room.ownerEpoch);
-    size.messageField(image.size()); // Image is always present.
-    size.uint64Field(room.nextSequence);
-    size.uint64Field(room.admittedTick);
-    size.uint64Field(room.initialTick);
-    size.uint64Field(room.migrationWatermark);
-    size.uint32Field(static_cast<std::uint32_t>(room.lifecycle));
+public:
+    /// Uses the caller's stream for the room and its nested messages.
+    explicit RoomWireWriter(
+        google::protobuf::io::CodedOutputStream& output
+    )
+        : m_output(output)
+    {
+    }
+    /// Writes a nonzero uint32 field.
+    void uint32Field(int field, std::uint32_t value)
+    {
+        if (value)
+            Wire::WriteUInt32(field, value, &m_output);
+    }
+    /// Writes a nonzero uint64 field.
+    void uint64Field(int field, std::uint64_t value)
+    {
+        if (value)
+            Wire::WriteUInt64(field, value, &m_output);
+    }
+    /// Writes a nonzero ZigZag signed field.
+    void sint64Field(int field, std::int64_t value)
+    {
+        if (value)
+            Wire::WriteSInt64(field, value, &m_output);
+    }
+    /// Writes a nonempty string or bytes field.
+    void bytesField(int field, std::string_view value)
+    {
+        if (value.empty())
+            return;
+        lengthPrefix(field, value.size());
+        m_output.WriteRaw(
+            value.data(),
+            static_cast<int>(value.size())
+        );
+    }
+    /// Writes a present nested message and its measured length
+    /// prefix.
+    template <class Fields>
+    void message(int field, const Fields& fields)
+    {
+        RoomWireSize nested;
+        fields(nested);
+        lengthPrefix(field, nested.size());
+        fields(*this);
+    }
+
+private:
+    void lengthPrefix(int field, std::size_t bytes)
+    {
+        Wire::WriteTag(
+            field,
+            Wire::WIRETYPE_LENGTH_DELIMITED,
+            &m_output
+        );
+        m_output.WriteVarint32(static_cast<std::uint32_t>(bytes));
+    }
+    /// Writes within the measured room buffer.
+    google::protobuf::io::CodedOutputStream& m_output;
+};
+
+/** @brief Visits room fields in protobuf order for size checks and
+ * WAL encoding. */
+template <class Sink>
+void roomFields(Sink& sink, const RoomRouteRecord& room)
+{
+    using Room = wire::DirectoryRoom;
+    sink.uint32Field(Room::kVersionFieldNumber, 2);
+    sink.uint64Field(Room::kRoomIdFieldNumber, room.identity.room);
+    sink.uint64Field(
+        Room::kIncarnationFieldNumber,
+        room.identity.incarnation
+    );
+    sink.bytesField(Room::kOwnerFieldNumber, room.owner);
+    sink.uint64Field(Room::kOwnerEpochFieldNumber, room.ownerEpoch);
+    sink.message(
+        Room::kImageFieldNumber,
+        [&](auto& image)
+        {
+            using Image = wire::DirectoryImage;
+            image.uint64Field(
+                Image::kTickFieldNumber,
+                room.image.tick
+            );
+            image.uint64Field(
+                Image::kChecksumFieldNumber,
+                room.image.checksum
+            );
+            image.uint64Field(
+                Image::kCursorFieldNumber,
+                room.image.cursor
+            );
+            image.bytesField(
+                Image::kCheckpointFieldNumber,
+                room.image.checkpoint
+            );
+            image.uint64Field(
+                Image::kLogicalTickFieldNumber,
+                room.image.logicalTick
+            );
+        }
+    );
+    sink.uint64Field(
+        Room::kNextSequenceFieldNumber,
+        room.nextSequence
+    );
+    sink.uint64Field(
+        Room::kAdmittedTickFieldNumber,
+        room.admittedTick
+    );
+    sink.uint64Field(Room::kInitialTickFieldNumber, room.initialTick);
     for (const auto& input : room.inbox)
     {
-        RoomWireSize operation;
-        operation.bytesField(input.operation.id);
-        operation.uint32Field(
-            static_cast<std::uint32_t>(input.operation.kind)
+        sink.message(
+            Room::kInboxFieldNumber,
+            [&](auto& row)
+            {
+                using Input = wire::DirectoryInput;
+                row.uint64Field(
+                    Input::kSequenceFieldNumber,
+                    input.sequence
+                );
+                row.message(
+                    Input::kOperationFieldNumber,
+                    [&](auto& op)
+                    {
+                        using Operation = wire::DirectoryOperation;
+                        op.bytesField(
+                            Operation::kIdFieldNumber,
+                            input.operation.id
+                        );
+                        op.uint32Field(
+                            Operation::kKindFieldNumber,
+                            static_cast<std::uint32_t>(
+                                input.operation.kind
+                            )
+                        );
+                        op.uint64Field(
+                            Operation::kTickFieldNumber,
+                            input.operation.tick
+                        );
+                        op.bytesField(
+                            Operation::kPayloadFieldNumber,
+                            input.operation.payload
+                        );
+                    }
+                );
+            }
         );
-        operation.uint64Field(input.operation.tick);
-        operation.bytesField(input.operation.payload);
-        RoomWireSize row;
-        row.uint64Field(input.sequence);
-        // Operation is always present.
-        row.messageField(operation.size());
-        size.messageField(row.size());
     }
     for (const auto& [id, receipt] : room.receipts)
     {
-        RoomWireSize row;
-        row.bytesField(id);
-        row.uint64Field(receipt.sequence);
-        row.messageField(receipt.fingerprint.size());
-        row.sint64Field(receipt.expiresAt);
-        row.uint32Field(receipt.applied ? 1 : 0);
-        row.bytesField(receipt.response);
-        size.messageField(row.size());
-    }
-    if (room.handoff)
-    {
-        const auto& handoff = *room.handoff;
-        RoomWireSize row;
-        row.uint64Field(handoff.id);
-        row.bytesField(handoff.source);
-        row.bytesField(handoff.target);
-        row.uint64Field(handoff.sourceEpoch);
-        row.uint64Field(handoff.targetEpoch);
-        row.uint64Field(handoff.abortEpoch);
-        row.uint64Field(handoff.cutoff);
-        row.sint64Field(handoff.deadline);
-        row.uint32Field(static_cast<std::uint32_t>(handoff.phase));
-        row.bytesField(handoff.frozenFingerprint);
-        size.messageField(row.size());
-    }
-    return size.size();
-}
-std::string
-encodeRoom(const RoomRouteRecord& room, wire::DirectoryRoom& out)
-{
-    out.Clear();
-    out.set_version(2);
-    out.set_room_id(room.identity.room);
-    out.set_incarnation(room.identity.incarnation);
-    out.set_owner(room.owner);
-    out.set_owner_epoch(room.ownerEpoch);
-    encodeImage(room.image, out.mutable_image());
-    out.set_next_sequence(room.nextSequence);
-    out.set_admitted_tick(room.admittedTick);
-    out.set_initial_tick(room.initialTick);
-    out.set_lifecycle(static_cast<unsigned>(room.lifecycle));
-    out.set_migration_watermark(room.migrationWatermark);
-    for (const auto& input : room.inbox)
-    {
-        auto* row = out.add_inbox();
-        row->set_sequence(input.sequence);
-        encodeOperation(input.operation, row->mutable_operation());
-    }
-    for (const auto& [id, receipt] : room.receipts)
-    {
-        auto* row = out.add_receipts();
-        row->set_id(id);
-        row->set_sequence(receipt.sequence);
-        row->set_fingerprint(
-            receipt.fingerprint.data(),
-            receipt.fingerprint.size()
+        sink.message(
+            Room::kReceiptsFieldNumber,
+            [&](auto& row)
+            {
+                using Receipt = wire::DirectoryReceipt;
+                row.bytesField(Receipt::kIdFieldNumber, id);
+                row.uint64Field(
+                    Receipt::kSequenceFieldNumber,
+                    receipt.sequence
+                );
+                row.bytesField(
+                    Receipt::kFingerprintFieldNumber,
+                    std::string_view(
+                        receipt.fingerprint.data(),
+                        receipt.fingerprint.size()
+                    )
+                );
+                row.sint64Field(
+                    Receipt::kExpiresAtFieldNumber,
+                    receipt.expiresAt
+                );
+                row.uint32Field(
+                    Receipt::kAppliedFieldNumber,
+                    receipt.applied
+                );
+                row.bytesField(
+                    Receipt::kResponseFieldNumber,
+                    receipt.response
+                );
+            }
         );
-        row->set_expires_at(receipt.expiresAt);
-        row->set_applied(receipt.applied);
-        row->set_response(receipt.response);
     }
+    sink.uint64Field(
+        Room::kMigrationWatermarkFieldNumber,
+        room.migrationWatermark
+    );
     if (room.handoff)
     {
         const auto& h = *room.handoff;
-        auto* row = out.mutable_handoff();
-        row->set_id(h.id);
-        row->set_source(h.source);
-        row->set_target(h.target);
-        row->set_source_epoch(h.sourceEpoch);
-        row->set_target_epoch(h.targetEpoch);
-        row->set_abort_epoch(h.abortEpoch);
-        row->set_cutoff(h.cutoff);
-        row->set_deadline(h.deadline);
-        row->set_phase(static_cast<unsigned>(h.phase));
-        row->set_frozen_fingerprint(h.frozenFingerprint);
+        sink.message(
+            Room::kHandoffFieldNumber,
+            [&](auto& row)
+            {
+                using Handoff = wire::DirectoryHandoff;
+                row.uint64Field(Handoff::kIdFieldNumber, h.id);
+                row.bytesField(Handoff::kSourceFieldNumber, h.source);
+                row.bytesField(Handoff::kTargetFieldNumber, h.target);
+                row.uint64Field(
+                    Handoff::kSourceEpochFieldNumber,
+                    h.sourceEpoch
+                );
+                row.uint64Field(
+                    Handoff::kTargetEpochFieldNumber,
+                    h.targetEpoch
+                );
+                row.uint64Field(
+                    Handoff::kAbortEpochFieldNumber,
+                    h.abortEpoch
+                );
+                row.uint64Field(
+                    Handoff::kCutoffFieldNumber,
+                    h.cutoff
+                );
+                row.sint64Field(
+                    Handoff::kDeadlineFieldNumber,
+                    h.deadline
+                );
+                row.uint32Field(
+                    Handoff::kPhaseFieldNumber,
+                    static_cast<std::uint32_t>(h.phase)
+                );
+                row.bytesField(
+                    Handoff::kFrozenFingerprintFieldNumber,
+                    h.frozenFingerprint
+                );
+            }
+        );
     }
-    return out.SerializeAsString();
+    sink.uint32Field(
+        Room::kLifecycleFieldNumber,
+        static_cast<std::uint32_t>(room.lifecycle)
+    );
 }
-std::string encodeRoom(const RoomRouteRecord& room)
+
+/** @brief Counts the canonical room encoding, saturated at wireLimit
+ * + 1. */
+std::size_t roomWireSize(const RoomRouteRecord& room)
 {
-    wire::DirectoryRoom out;
-    return encodeRoom(room, out);
+    RoomWireSize size;
+    roomFields(size, room);
+    return size.size();
+}
+
+/** @brief Encodes an admitted room directly into its measured WAL
+ * buffer. */
+std::optional<std::string>
+encodeRoom(const RoomRouteRecord& room, std::size_t size)
+{
+    if (size > wireLimit)
+        return std::nullopt;
+    std::string bytes(size, '\0');
+    {
+        google::protobuf::io::ArrayOutputStream buffer(
+            bytes.data(),
+            static_cast<int>(size)
+        );
+        google::protobuf::io::CodedOutputStream output(&buffer);
+        RoomWireWriter writer(output);
+        roomFields(writer, room);
+        output.Trim();
+        if (output.HadError() ||
+            output.ByteCount() != static_cast<int>(size))
+            return std::nullopt;
+    }
+    return bytes;
 }
 bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
 {
@@ -520,7 +660,7 @@ bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
             static_cast<RoomMigrationPhase>(h.phase()),
             h.frozen_fingerprint()};
     }
-    return encodeRoom(room) == bytes;
+    return encodeRoom(room, roomWireSize(room)) == bytes;
 }
 bool validImage(
     const RoomWorkerImage& image, const RoomDirectoryLimits& limits
@@ -1337,7 +1477,6 @@ RoomMigration::planImpl(
             RoomIdentity,
             std::pair<std::shared_ptr<RoomRouteRecord>, std::size_t>>
             mutableRooms;
-        wire::DirectoryRoom encodingScratch;
         std::vector<std::uint64_t> receiptSequences;
         if (commands.size() > std::numeric_limits<std::size_t>::max(
                               ) - m_limits.maxInbox)
@@ -2028,23 +2167,13 @@ RoomMigration::planImpl(
         for (const auto& [id, record] : mutableRooms)
         {
             const auto& [room, measuredWireBytes] = record;
-            const auto bytes = encodeRoom(*room, encodingScratch);
-            if (bytes.size() > wireLimit)
-                return std::unexpected(Error::Capacity);
-            if (bytes.size() != measuredWireBytes)
+            auto bytes = encodeRoom(*room, measuredWireBytes);
+            if (!bytes)
                 return std::unexpected(Error::Invalid);
-            // Clear retains repeated-message/string capacities. Bound
-            // that retained high-water state across different rooms
-            // and receipt orderings, after the original wire gate.
-            if (encodingScratch.SpaceUsedLong() > 2 * wireLimit)
-            {
-                wire::DirectoryRoom empty;
-                encodingScratch.Swap(&empty);
-            }
             const auto old = base.m_durable->values.find(roomKey(id));
             if (old == base.m_durable->values.end() ||
-                old->second != bytes)
-                writes[roomKey(id)] = bytes;
+                old->second != *bytes)
+                writes[roomKey(id)] = std::move(*bytes);
             else
                 writes.erase(roomKey(id));
         }
