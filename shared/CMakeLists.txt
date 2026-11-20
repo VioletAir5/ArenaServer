@@ -80,6 +80,9 @@ find_package(Threads REQUIRED)
 target_sources(arena_shared PRIVATE
     src/rpc/Client.cpp
     src/rpc/MultiplexedChannel.cpp
+    src/rpc/MultiplexedClient.cpp
+    src/rpc/MultiplexedServer.cpp
+    src/rpc/RequestContract.cpp
     src/rpc/Server.cpp
 )
 target_link_libraries(arena_shared PUBLIC Boost::boost Threads::Threads)

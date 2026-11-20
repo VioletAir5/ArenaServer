@@ -39,13 +39,17 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
 {
     State(
         Tcp::socket peer,
+        std::optional<Owner> owner,
         MultiplexSide role,
         Limits caps,
         Receive frame,
         Closed done
     )
         : socket(std::move(peer))
-        , strand(boost::asio::make_strand(socket.get_executor()))
+        , strand(
+              owner ? std::move(*owner)
+                    : boost::asio::make_strand(socket.get_executor())
+          )
         , side(role)
         , limits(caps)
         , receive(std::move(frame))
@@ -88,7 +92,8 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
     std::expected<void, MultiplexSendError> send(
         MultiplexFrameKind kind,
         std::uint64_t callId,
-        std::string_view payload
+        std::string_view payload,
+        std::shared_ptr<const void> physicalLifetime
     )
     {
         std::lock_guard lock(mutex);
@@ -134,6 +139,7 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
                     payload.data(),
                     payload.size()
                 );
+            frame.loan = std::move(physicalLifetime);
             ++frameCount;
             frameBytes += bytes;
         }
@@ -333,12 +339,13 @@ private:
 
     void writeDone(Error error, std::size_t count)
     {
+        std::shared_ptr<const void> retired;
         {
             std::lock_guard lock(mutex);
             writing = false;
             if (closing || error || !count)
             {
-                popLocked();
+                retired = popLocked();
                 if (!closing)
                     closeLocked(
                         error ? error
@@ -351,15 +358,16 @@ private:
             {
                 writeOffset += count;
                 if (writeOffset == outbox[firstFrame].bytes)
-                    popLocked();
+                    retired = popLocked();
                 if (frameCount)
                     writeLocked();
             }
         }
+        retired.reset();
         finishClose();
     }
 
-    void popLocked() noexcept
+    std::shared_ptr<const void> popLocked() noexcept
     {
         auto& frame = outbox[firstFrame];
         frameBytes -= frame.bytes;
@@ -367,6 +375,7 @@ private:
         firstFrame = (firstFrame + 1) % outbox.size();
         --frameCount;
         writeOffset = 0;
+        return std::move(frame.loan);
     }
 
     void closeLocked(Error error) noexcept
@@ -380,23 +389,15 @@ private:
         // this lock.
         Error ignored;
         socket.close(ignored);
-        // Pending I/O still owns the active front, even after
-        // close().
-        const auto active = writing ? std::size_t{1} : 0;
-        while (frameCount > active)
-        {
-            auto& frame = outbox
-                [(firstFrame + frameCount - 1) % outbox.size()];
-            frameBytes -= frame.bytes;
-            frame.release();
-            --frameCount;
-        }
+        // finishClose releases discarded buffers and loans outside
+        // the mutex, after the active write has physically retired.
         if (!started)
             stopped = true;
     }
 
     void finishClose() noexcept
     {
+        std::vector<Outbound> discarded;
         Closed callback;
         Receive releasedReceive;
         Error error;
@@ -406,10 +407,19 @@ private:
                 pumpPosted)
                 return;
             releaseBytes(body);
+            discarded.swap(outbox);
             callback = std::move(closed);
             releasedReceive = std::move(receive);
             error = closeReason;
         }
+        for (auto& frame : discarded)
+            frame.release();
+        {
+            std::lock_guard lock(mutex);
+            frameBytes = 0;
+            frameCount = 0;
+        }
+        discarded.clear();
         releasedReceive = {};
         try
         {
@@ -426,7 +436,7 @@ private:
     }
 
     Tcp::socket socket;
-    boost::asio::strand<boost::asio::any_io_executor> strand;
+    Owner strand;
     const MultiplexSide side;
     const Limits limits;
     Receive receive;
@@ -439,6 +449,7 @@ private:
         /// The allocation's exact byte count is charged until
         /// release.
         std::unique_ptr<char[]> storage;
+        std::shared_ptr<const void> loan;
         std::size_t bytes{0};
 
         void release() noexcept
@@ -471,6 +482,25 @@ MultiplexedChannel::MultiplexedChannel(
 )
     : m_state(std::make_shared<State>(
           std::move(socket),
+          std::nullopt,
+          side,
+          limits,
+          std::move(receive),
+          std::move(closed)
+      ))
+{
+}
+MultiplexedChannel::MultiplexedChannel(
+    Owner owner,
+    Tcp::socket socket,
+    MultiplexSide side,
+    Limits limits,
+    Receive receive,
+    Closed closed
+)
+    : m_state(std::make_shared<State>(
+          std::move(socket),
+          std::move(owner),
           side,
           limits,
           std::move(receive),
@@ -489,10 +519,12 @@ void MultiplexedChannel::start()
 std::expected<void, MultiplexSendError> MultiplexedChannel::trySend(
     MultiplexFrameKind kind,
     std::uint64_t callId,
-    std::string_view payload
+    std::string_view payload,
+    std::shared_ptr<const void> physicalLifetime
 )
 {
-    return m_state->send(kind, callId, payload);
+    return m_state
+        ->send(kind, callId, payload, std::move(physicalLifetime));
 }
 void MultiplexedChannel::stop() noexcept
 {

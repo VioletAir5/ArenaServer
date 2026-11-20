@@ -13,7 +13,8 @@
 
 namespace arena::internal_rpc::detail
 {
-inline constexpr std::size_t multiplexHeaderBytes = 13;
+inline constexpr std::size_t
+    multiplexHeaderBytes = MultiplexedChannel::framePrefixBytes;
 
 struct MultiplexHeader
 {

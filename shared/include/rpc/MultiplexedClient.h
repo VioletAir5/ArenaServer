@@ -1,0 +1,69 @@
+/** @file
+ * @brief Owns independently bounded calls on one multiplex channel.
+ */
+#pragma once
+
+#include <cstddef>
+#include <expected>
+#include <functional>
+#include <memory>
+
+#include <boost/asio/ip/tcp.hpp>
+
+#include "rpc/Client.h"
+#include "rpc/MultiplexedChannel.h"
+
+namespace arena::internal_rpc
+{
+/** @brief Exchanges real RPC messages without sharing call deadlines.
+ * Accepted calls complete once on the shared channel owner. No call
+ * is retried. Keep that executor running through stats().stopped.
+ */
+class MultiplexedClient final
+{
+public:
+    struct Config
+    {
+        /// Includes canceled entries awaiting their peer terminal.
+        std::size_t maxActive{32};
+        /// Data admission reserves one Cancel prefix per active cap.
+        MultiplexedChannel::Limits channel;
+    };
+    using Completion = Client::Completion;
+    using Cancellation = std::function<void()>;
+    struct Stats
+    {
+        /// Physical entries, including terminal callback bodies and
+        /// canceled entries whose correlated reply has not arrived.
+        std::size_t active{0};
+        /// Channel, owner pump, timer and callbacks have drained.
+        bool stopped{false};
+    };
+
+    /** @brief Takes an already connected loopback socket. */
+    MultiplexedClient(boost::asio::ip::tcp::socket, Config);
+    ~MultiplexedClient() noexcept;
+    MultiplexedClient(const MultiplexedClient&) = delete;
+    MultiplexedClient& operator=(const MultiplexedClient&) = delete;
+
+    /** @brief Starts reception before accepting calls. */
+    void start();
+    /** @brief Admits one exact request without posting rejected work.
+     * IDs and deadlines are assigned under the send-order lock.
+     * Cancellation sends only this entry's control frame; a failed
+     * control send closes the channel without replaying requests.
+     */
+    std::expected<Cancellation, arena::rpc::Status>
+        call(arena::rpc::Request, Options, Completion);
+    /** @brief Fences calls and drains accepted work as cancellation.
+     * A connection failure otherwise selects OUTCOME_UNKNOWN for
+     * sent entries whose result has not already been selected.
+     */
+    void stop() noexcept;
+    Stats stats() const noexcept;
+
+private:
+    struct State;
+    std::shared_ptr<State> m_state;
+};
+} // namespace arena::internal_rpc

@@ -27,10 +27,13 @@
 #include <boost/asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "lobby/LobbyRpcHandlers.h"
 #include "lobby/ReplayArchive.h"
 #include "lobby/RoomClient.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
+#include "rpc/MultiplexedClient.h"
+#include "rpc/MultiplexedServer.h"
 #include "rpc/Server.h"
 #include "security/SecureErase.h"
 
@@ -3514,6 +3517,164 @@ TEST(
     EXPECT_EQ(after.roomInputServiceOverloaded, 0u);
 }
 
+TEST(LobbyServiceTest, MultiplexedRoomInputsReplyFromDurableReceipts)
+{
+    using arena::internal_rpc::MultiplexedClient;
+    using arena::internal_rpc::MultiplexedServer;
+    using Tcp = boost::asio::ip::tcp;
+    std::array<std::optional<rpc::Response>, 2> replies;
+    Harness h(false);
+    h.config.pollInterval = 500ms;
+    h.config.authority.rooms.battleDurationTicks = 1000;
+    h.start();
+    const auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto room = h.roomStatus(1, match.alice);
+            return room &&
+                   room->message().has_room_status_response() &&
+                   room->message()
+                           .room_status_response()
+                           .state()
+                           .phase() == wire::ROOM_PHASE_PLAYING;
+        }
+    ));
+    const auto before = h.service->stats();
+
+    Tcp::acceptor listener(
+        h.io,
+        {boost::asio::ip::address_v4::loopback(), 0}
+    );
+    Tcp::socket socket(h.io);
+    socket.connect(listener.local_endpoint());
+    auto peer = listener.accept();
+    listener.close();
+
+    Server::Config config;
+    config.service = "lobby";
+    const auto credential = std::string(48, 'g');
+    config.callerTokens.emplace("gateway", credential);
+    config.strictRequestWire = true;
+
+    // The fixture owns the service until after both endpoints drain.
+    auto service = std::shared_ptr<LobbyService>(
+        h.service.get(),
+        [](LobbyService*) {}
+    );
+    MultiplexedServer server(
+        std::move(peer),
+        std::move(config),
+        {{"lobby.execute",
+          ::service::lobby::makeLobbyExecuteHandler(service)}}
+    );
+    MultiplexedClient client(std::move(socket), {});
+    struct Drain
+    {
+        Harness& harness;
+        MultiplexedClient& client;
+        MultiplexedServer& server;
+        ~Drain()
+        {
+            client.stop();
+            server.stop();
+            EXPECT_TRUE(harness.until(
+                [&] {
+                    return client.stats().stopped &&
+                           server.stats().stopped;
+                }
+            ));
+        }
+    } drain{h, client, server};
+    server.start();
+    client.start();
+
+    std::array<std::uint64_t, 2> publicIds{};
+    const std::array players{&match.alice, &match.bob};
+    const std::array epochs{match.aliceEpoch, match.bobEpoch};
+    for (std::size_t i = 0; i < players.size(); ++i)
+    {
+        auto payload = h.request(i + 1, players[i]);
+        publicIds[i] = payload.message().request_id();
+        auto* input = payload.mutable_message()
+                          ->mutable_room_input_request();
+        input->set_actor_incarnation(match.incarnation);
+        input->set_membership_epoch(epochs[i]);
+        input->set_seq(1);
+        input->set_dx(1);
+        input->set_dy(-1);
+
+        rpc::Request request;
+        request.set_method("lobby.execute");
+        request.set_protocol_version(
+            arena::internal_rpc::protocolVersion
+        );
+        request.set_caller_service("gateway");
+        request.set_target_service("lobby");
+        request.set_service_token(credential);
+        ASSERT_TRUE(payload.SerializeToString(request.mutable_payload(
+        )));
+        arena::internal_rpc::Options options;
+        options.timeout = 1s;
+        options.context = Context{
+            Clock::now() + 1s,
+            "mux-room-input-" + std::to_string(i),
+            {"gateway"}};
+        ASSERT_TRUE(client.call(
+            std::move(request),
+            std::move(options),
+            [&, i](auto response)
+            { replies[i].emplace(std::move(response)); }
+        ));
+    }
+    ASSERT_TRUE(
+        h.until([&] { return replies[0] && replies[1]; }, 750ms)
+    );
+    for (std::size_t i = 0; i < replies.size(); ++i)
+    {
+        ASSERT_EQ(replies[i]->status(), rpc::OK);
+        EXPECT_EQ(
+            replies[i]->correlation_id(),
+            "mux-room-input-" + std::to_string(i)
+        );
+        arena::lobby::ExecuteReply decoded;
+        ASSERT_TRUE(decoded.ParseFromString(replies[i]->payload()));
+        EXPECT_EQ(decoded.message().request_id(), publicIds[i]);
+        EXPECT_GT(
+            decoded.committed_revision(),
+            before.committedRevision
+        );
+        ASSERT_TRUE(decoded.message().has_room_input_response());
+        const auto& result = decoded.message().room_input_response();
+        EXPECT_EQ(result.result(), wire::ROOM_INPUT_APPLIED);
+        EXPECT_EQ(result.state().room_id(), match.room);
+        EXPECT_EQ(result.state().incarnation(), match.incarnation);
+        const auto player = std::find_if(
+            result.state().players().begin(),
+            result.state().players().end(),
+            [&](const auto& value) {
+                return value.player_id() ==
+                       players[i]->session().player_id();
+            }
+        );
+        ASSERT_NE(player, result.state().players().end());
+        EXPECT_EQ(player->member_epoch(), epochs[i]);
+        EXPECT_EQ(player->last_seq(), 1u);
+    }
+    EXPECT_GT(
+        h.service->stats().roomInputsOnPublication,
+        before.roomInputsOnPublication
+    );
+    EXPECT_EQ(server.stats().accepted, 2U);
+    EXPECT_EQ(server.stats().completed, 2U);
+    EXPECT_TRUE(h.until(
+        [&] {
+            return client.stats().active == 0 &&
+                   server.stats().active == 0;
+        }
+    ));
+}
 
 TEST(
     LobbyServiceTest,

@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -23,93 +22,11 @@
 #include <boost/asio/write.hpp>
 
 #include "Diagnostics.h"
+#include "RequestContract.h"
 #include "security/SecureErase.h"
 
 namespace arena::internal_rpc
 {
-namespace
-{
-bool correlationValid(std::string_view value)
-{
-    if (value.empty() || value.size() > 64)
-        return false;
-    for (const auto c : value)
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-'))
-            return false;
-    return true;
-}
-bool methodValid(std::string_view value)
-{
-    if (value.empty() || value.size() > 64 || value.front() < 'a' ||
-        value.front() > 'z')
-        return false;
-    for (const auto c : value)
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              c == '_' || c == '.'))
-            return false;
-    return true;
-}
-bool serviceValid(std::string_view value)
-{
-    if (value.empty() || value.size() > 32 || value.front() < 'a' ||
-        value.front() > 'z')
-        return false;
-    for (const char c : value)
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              c == '_' || c == '-'))
-            return false;
-    return true;
-}
-
-/** @brief Copies the validated parent's path; a child cannot remove
- * visited owners. */
-std::optional<arena::rpc::Status> prepareServicePath(
-    arena::rpc::Request& request, const Options& options
-)
-{
-    const bool versioned = request.protocol_version() ||
-                           !request.caller_service().empty() ||
-                           !request.target_service().empty() ||
-                           request.service_path_size() ||
-                           (options.context &&
-                            !options.context->servicePath.empty());
-    if (!versioned)
-        return std::nullopt;
-    if (request.protocol_version() &&
-        request.protocol_version() != protocolVersion)
-        return arena::rpc::INCOMPATIBLE_VERSION;
-    if (!serviceValid(request.caller_service()) ||
-        !serviceValid(request.target_service()))
-        return arena::rpc::INVALID_ARGUMENT;
-    request.set_protocol_version(protocolVersion);
-    if (options.context && !options.context->servicePath.empty())
-    {
-        request.clear_service_path();
-        for (const auto& service : options.context->servicePath)
-            request.add_service_path(service);
-    }
-    if (request.service_path().empty())
-        request.add_service_path(request.caller_service());
-    if (static_cast<std::size_t>(request.service_path_size()) >=
-        maxServiceHops)
-        return arena::rpc::CALL_CYCLE;
-    std::set<std::string> visited;
-    for (const auto& service : request.service_path())
-    {
-        if (!serviceValid(service))
-            return arena::rpc::INVALID_ARGUMENT;
-        if (service == request.target_service() ||
-            !visited.insert(service).second)
-            return arena::rpc::CALL_CYCLE;
-    }
-    if (request.service_path(request.service_path_size() - 1) !=
-        request.caller_service())
-        return arena::rpc::INVALID_ARGUMENT;
-    return std::nullopt;
-}
-} // namespace
-
 namespace detail
 {
 using Clock = std::chrono::steady_clock;
@@ -876,14 +793,17 @@ std::expected<Call, arena::rpc::Status> Client::call(
         return reject(arena::rpc::INVALID_ARGUMENT);
     if (!completion || options.timeout <= milliseconds::zero() ||
         options.timeout > seconds(30) ||
-        !methodValid(request.method()) ||
+        !detail::validMethod(request.method()) ||
         request.idempotency_key().size() > 128 ||
         request.service_token().size() > 256 ||
         (options.context &&
-         !correlationValid(options.context->correlationId)) ||
+         !detail::validCorrelation(options.context->correlationId)) ||
         request.ByteSizeLong() > maxFrame)
         return reject(arena::rpc::INVALID_ARGUMENT);
-    if (const auto error = prepareServicePath(request, options))
+    if (const auto error = detail::prepareClientServicePath(
+            request,
+            options
+        ))
         return reject(*error);
     auto deadline = now + options.timeout;
     if (options.context)
@@ -915,22 +835,14 @@ std::expected<Call, arena::rpc::Status> Client::call(
         else
             request.set_correlation_id("rpc-" + std::to_string(id));
     }
-    if (!correlationValid(request.correlation_id()))
+    if (!detail::validCorrelation(request.correlation_id()))
         return reject(arena::rpc::INVALID_ARGUMENT);
 
-    const auto admittedAt = detail::Clock::now();
-    if (deadline <= admittedAt)
-        return reject(arena::rpc::DEADLINE_EXCEEDED);
-    const auto remaining = ceil<milliseconds>(deadline - admittedAt);
-    const auto unixNow = duration_cast<milliseconds>(
-                             system_clock::now().time_since_epoch()
-    )
-                             .count();
-    if (unixNow < 0)
-        return reject(arena::rpc::INTERNAL);
-    request.set_deadline_unix_ms(
-        static_cast<std::uint64_t>(unixNow + remaining.count())
-    );
+    if (const auto error = detail::setRequestDeadline(
+            request,
+            deadline
+        ))
+        return reject(*error);
     if (request.ByteSizeLong() > maxFrame)
         return reject(arena::rpc::INVALID_ARGUMENT);
     auto operation = std::make_shared<detail::Operation>(

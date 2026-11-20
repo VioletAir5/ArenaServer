@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/system/error_code.hpp>
 
 namespace arena::internal_rpc
@@ -55,6 +56,9 @@ enum class MultiplexSendError
 class MultiplexedChannel final
 {
 public:
+    using Owner = boost::asio::strand<boost::asio::any_io_executor>;
+    static constexpr std::size_t framePrefixBytes = 13;
+
     struct Limits
     {
         /// Largest inbound or outbound frame body, excluding the
@@ -92,6 +96,15 @@ public:
         Receive receive,
         Closed closed
     );
+    /** @brief Uses the adapter's existing serialization domain. */
+    MultiplexedChannel(
+        Owner owner,
+        boost::asio::ip::tcp::socket socket,
+        MultiplexSide side,
+        Limits limits,
+        Receive receive,
+        Closed closed
+    );
     ~MultiplexedChannel() noexcept;
     MultiplexedChannel(const MultiplexedChannel&) = delete;
     MultiplexedChannel& operator=(const MultiplexedChannel&) = delete;
@@ -103,12 +116,14 @@ public:
 
     /** @brief Reserves and queues one complete frame in FIFO order.
      * Admission does not acknowledge peer receipt or application
-     * work.
+     * work. An optional loan survives the active write and full
+     * buffer retirement.
      */
     std::expected<void, MultiplexSendError> trySend(
         MultiplexFrameKind kind,
         std::uint64_t callId,
-        std::string_view payload = {}
+        std::string_view payload = {},
+        std::shared_ptr<const void> physicalLifetime = {}
     );
 
     /** @brief Fences sends and closes the socket. A started channel

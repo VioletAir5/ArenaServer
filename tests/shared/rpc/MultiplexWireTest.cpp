@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -98,18 +99,27 @@ TEST(
             wroteReply = !error && count == wireReply.size();
         }
     );
+    auto released = std::make_shared<bool>(false);
+    auto loan = std::shared_ptr<const void>(
+        released.get(),
+        [released](const void*) { *released = true; }
+    );
     ASSERT_TRUE(channel.trySend(
         MultiplexFrameKind::Response,
         request->callId,
-        response
+        response,
+        std::move(loan)
     ));
+    EXPECT_FALSE(*released);
     const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (!wroteReply && std::chrono::steady_clock::now() < deadline)
+    while ((!wroteReply || !*released) &&
+           std::chrono::steady_clock::now() < deadline)
     {
         io.restart();
         io.run_for(5ms);
     }
     ASSERT_TRUE(wroteReply);
+    EXPECT_TRUE(*released);
     constexpr std::array<char, 13>
         replyHeader{0, 2, 0, 9, 2, 1, 2, 3, 4, 5, 6, 7, 8};
     EXPECT_TRUE(std::equal(

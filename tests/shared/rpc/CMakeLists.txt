@@ -48,6 +48,7 @@ gtest_discover_tests(arena_rpc_server_tests)
 
 add_executable(arena_rpc_multiplex_tests
     MultiplexedChannelTest.cpp
+    MultiplexedRpcTest.cpp
     MultiplexWireTest.cpp
 )
 target_link_libraries(arena_rpc_multiplex_tests PRIVATE arena_shared GTest::gtest_main)

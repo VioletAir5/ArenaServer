@@ -58,7 +58,10 @@ target_link_libraries(arena_lobby_authority PUBLIC arena_lobby_replay arena_lobb
 target_compile_options(arena_lobby_authority PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 
-add_library(arena_lobby_service src/LobbyService.cpp)
+add_library(arena_lobby_service
+    src/LobbyRpcHandlers.cpp
+    src/LobbyService.cpp
+)
 target_link_libraries(arena_lobby_service PUBLIC arena_lobby_authority arena_lobby_auth arena_lobby_storage arena_lobby_room_coordinator arena_room_query)
 target_compile_options(arena_lobby_service PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)

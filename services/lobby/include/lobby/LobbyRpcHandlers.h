@@ -1,0 +1,19 @@
+/** @file
+ * @brief Adapts the Lobby application service to its RPC route.
+ */
+#pragma once
+
+#include <memory>
+
+#include "rpc/Server.h"
+
+namespace service::lobby
+{
+class LobbyService;
+
+/** @brief Builds the typed execute handler. The service publishes its
+ * durable result before the handler completes the RPC.
+ */
+arena::internal_rpc::Server::Handler
+makeLobbyExecuteHandler(std::weak_ptr<LobbyService> service);
+} // namespace service::lobby
