@@ -35,17 +35,18 @@ def literal_header(raw, magic, opcode, hot=False):
                                      if hot else (1000, 1200, 50000000)))
 
 
-def literal_normal_fields(raw, flags, complete=False):
+def literal_normal_fields(raw, flags, complete=False, origin_ns=2*S):
     put(raw, 96, flags, 4)
     struct.pack_into("!7Q", raw, 104, 1200000, 1200000 if complete else 0,
                      0 if complete else 1200000, 1000, 0, 0, 0)
-    struct.pack_into("!4Q", raw, 160, 2*S, 12*S, 72*S, 102*S)
+    struct.pack_into("!4Q", raw, 160, origin_ns, origin_ns+10*S,
+                     origin_ns+70*S, origin_ns+100*S)
 
 
-def normal_status(opcode=1, flags=7, complete=False):
+def normal_status(opcode=1, flags=7, complete=False, origin_ns=2*S):
     raw = bytearray(208)
     literal_header(raw, b"NACKCTL1", opcode)
-    literal_normal_fields(raw, flags, complete)
+    literal_normal_fields(raw, flags, complete, origin_ns)
     return bytes(raw)
 
 
@@ -56,17 +57,17 @@ def seal(raw, offset, ending):
     return bytes(raw)
 
 
-def normal_artifact():
+def normal_artifact(origin_ns=2*S):
     raw = bytearray(215536)
     literal_header(raw, b"NACKRPT1", 0)
-    literal_normal_fields(raw, 127, True)
+    literal_normal_fields(raw, 127, True, origin_ns)
     raw[192] = 1
     put(raw, 200, 100000)
     struct.pack_into("!QQ4I4Q", raw, 208, 1001, 7, 1000, 64, 18750, 116,
                      215536, 10*S, 60*S, 30*S)
     for i in range(1000):
         at = 512 + i*64
-        struct.pack_into("!7Q", raw, at, i+1, 7, 2*S, 1400, 201, 1400, i*1200)
+        struct.pack_into("!7Q", raw, at, i+1, 7, origin_ns, 1400, 201, 1400, i*1200)
         raw[at+56] = 1
     raw[64512:214512] = b"\xff" * 150000
     put(raw, 214512, 1200000)
@@ -74,17 +75,17 @@ def normal_artifact():
     return seal(raw, 215504, b"NACKEND1")
 
 
-def hot_status(final=False):
+def hot_status(final=False, origin_ns=2*S):
     raw = bytearray(640)
     literal_header(raw, b"HOTOSTA1", 1, True)
     put(raw, 96, 255 if final else 99, 4)
-    struct.pack_into("!2Q", raw, 104, 12*S, 72*S)
+    struct.pack_into("!2Q", raw, 104, origin_ns+10*S, origin_ns+70*S)
     if not final:
         put(raw,344,6000000)
         return bytes(raw)
     # Independent literal scalar positions; names from production never build these bytes.
     for offset, value in {120:6000000, 128:6000000, 136:1, 144:5999999,
-                          152:6000000, 184:1, 232:1, 360:72*S-1,
+                          152:6000000, 184:1, 232:1, 360:origin_ns+70*S-1,
                           376:5999999}.items():
         put(raw, offset, value)
     if final:
@@ -94,9 +95,9 @@ def hot_status(final=False):
     return bytes(raw)
 
 
-def hot_artifact():
+def hot_artifact(origin_ns=2*S):
     raw = bytearray(802128)
-    raw[:640] = hot_status(True)
+    raw[:640] = hot_status(True, origin_ns)
     raw[:8], raw[10] = b"HOTOART1", 0
     struct.pack_into("!6Q", raw, 640, 1001, 7, 2001, 201, 4001, 5001)
     put(raw, 688, 32, 2)
@@ -110,16 +111,16 @@ def hot_artifact():
     put(raw, 775024, 1, 4)
     for i in range(128):
         sequence = i+1 if i < 64 else 5999937+i-64
-        due = 12*S+(sequence-1)*10000
+        due = origin_ns+10*S+(sequence-1)*10000
         struct.pack_into("!3q", raw, 799024+i*24, due, due+2, due+3)
     return seal(raw, 802096, b"HOTOEND1")
 
 
-def public_result():
+def public_result(origin_ns=2*S):
     samples = tuple((i+1 if i < 64 else 5999937+i-64,
-                     12*S+((i+1 if i < 64 else 5999937+i-64)-1)*10000,
-                     12*S+((i+1 if i < 64 else 5999937+i-64)-1)*10000+1,
-                     12*S+((i+1 if i < 64 else 5999937+i-64)-1)*10000+4)
+                     origin_ns+10*S+((i+1 if i < 64 else 5999937+i-64)-1)*10000,
+                     origin_ns+10*S+((i+1 if i < 64 else 5999937+i-64)-1)*10000+1,
+                     origin_ns+10*S+((i+1 if i < 64 else 5999937+i-64)-1)*10000+4)
                     for i in range(128))
     return SimpleNamespace(transport_complete=True,
                            counts=dict(generated=6000000, enqueued=6000000,
@@ -314,6 +315,11 @@ class Harness:
         self.arm_count = self.go_count = self.read_count = 0
         self.expected_login_workers = 3
         self.cohort_arguments = None
+        self.original_ns = self.arm_origin_ns = self.clock
+        self.cohort_elapsed_ns = self.takeover_elapsed_ns = 0
+        self.fixture_close_ns = None
+        self.whole_deadline = self.original_ns + test.spec.fixture.max_run_seconds*S
+        self.arm_windows, self.go_windows = [], []
 
     def sleep(self, seconds):
         self.clock += max(1, int(seconds*S))
@@ -339,6 +345,8 @@ class Harness:
             def close(self):
                 h.events.append("fixture-close")
                 self.closed = True
+                if h.fixture_close_ns is not None:
+                    h.clock = h.fixture_close_ns
         h.fixture = Fixture()
         return h.fixture
 
@@ -348,7 +356,9 @@ class Harness:
         self.test.assertEqual((playing_workers, match_join_slots),
                               (self.test.spec.playing_workers, 2))
         self.cohort_arguments = (workers, playing_workers, match_join_slots, deadline_monotonic)
-        self.test.assertEqual(deadline_monotonic, 302)
+        setup = self.test.spec.measurement_setup_seconds
+        expected_guard = self.test.spec.fixture.max_run_seconds if setup is None else setup
+        self.test.assertEqual(deadline_monotonic, self.original_ns/S + expected_guard)
         h = self
         class Cohort:
             def __init__(self):
@@ -357,6 +367,7 @@ class Harness:
                                 for i in range(1,2003)}
             def start(self):
                 h.events.append("cohort-start")
+                h.clock += h.cohort_elapsed_ns
                 result = []
                 for i in range(1,1002):
                     members = (2*i-1,2*i)
@@ -372,26 +383,32 @@ class Harness:
 
     def producer_factory(self, config, deadline):
         h = self
-        h.test.assertEqual(deadline,302*S)
+        expected = h.whole_deadline
+        if h.test.spec.measurement_setup_seconds is not None:
+            expected = min(expected, h.clock+300*S)
+        h.test.assertEqual(deadline, expected)
+        h.producer_deadline = deadline
         class Producer:
             closed = False
             evidence = {"pid":79,"identity_status":"unit-owner"}
             def start(self, cohort, player):
                 h.test.assertIs(self,h.producer)
                 h.events.append("takeover")
+                h.clock += h.takeover_elapsed_ns
                 h.test.assertEqual(player,2001)
             def send_go(self, raw, lobby, hot):
                 h.events.append("go")
                 h.go_count += 1
                 h.test.assertEqual(raw[10],2 if h.warm_poll else 1)
                 h.test.assertEqual(int.from_bytes(raw[96:100],"big")&7,7)
+                h.go_windows.append(struct.unpack_from("!4Q", raw, 160))
             def finish(self):
                 h.events.append("finish")
                 if h.unknown:
                     raise controller.ControllerError("fake unknown producer")
-                h.clock = 73*S
+                h.clock = h.arm_origin_ns+71*S
                 self.closed = True
-                return public_result()
+                return public_result(h.arm_origin_ns)
             def close(self):
                 h.events.append("producer-close")
                 if h.unknown:
@@ -404,34 +421,40 @@ class Harness:
         h = self
         h.test.assertIs(fixture,h.fixture)
         h.test.assertEqual(binding,BINDING)
+        h.test.assertEqual(deadline,h.whole_deadline)
         class Ops:
             def call(self, method, payload, boundary):
-                h.test.assertLessEqual(boundary,302*S)
+                h.test.assertLessEqual(boundary,h.whole_deadline)
                 if method.endswith(".arm"):
                     h.events.append("arm")
                     h.arm_count += 1
+                    h.arm_origin_ns = h.clock
                     h.test.assertEqual(len(payload),16112)
                     if h.late:
-                        h.clock = 12*S
-                    return normal_status(flags=3 if h.late or h.retime or h.warm_poll else 7)
+                        h.clock = h.arm_origin_ns+10*S
+                    raw = normal_status(flags=3 if h.late or h.retime or h.warm_poll else 7,
+                                        origin_ns=h.arm_origin_ns)
+                    h.arm_windows.append(struct.unpack_from("!4Q", raw, 160))
+                    return raw
                 if method == "lobby.normal_ack.status":
-                    raw = bytearray(normal_status(2))
+                    raw = bytearray(normal_status(2, origin_ns=h.arm_origin_ns))
                     if h.retime:
                         for at in (160,168,176,184):
                             put(raw,at,int.from_bytes(raw[at:at+8],"big")+1)
                     return bytes(raw)
                 if method == "lobby.hot_offer.status":
-                    return hot_status()
+                    return hot_status(origin_ns=h.arm_origin_ns)
                 h.test.assertEqual(method,"lobby.normal_ack.stop")
                 h.events.append("normal-stop")
-                h.test.assertGreaterEqual(h.clock,102*S)
-                return normal_status(3,47,True)
+                h.test.assertGreaterEqual(h.clock,h.arm_origin_ns+100*S)
+                return normal_status(3,47,True,h.arm_origin_ns)
             def close(self):
                 h.events.append("control-close")
         return Ops()
 
     def monitor_factory(self, fixture, deadline, **kwargs):
         h = self
+        h.test.assertEqual(deadline,h.whole_deadline)
         class Monitor:
             peaks, samples = {"lobby":4096}, 1
             closed = False
@@ -450,7 +473,8 @@ class Harness:
         self.test.assertTrue(self.fixture.closed and self.producer.closed)
         self.read_count += 1
         self.events.append("artifact")
-        raw = normal_artifact() if filename.startswith("normal-ack-") else hot_artifact()
+        raw = (normal_artifact(self.arm_origin_ns) if filename.startswith("normal-ack-")
+               else hot_artifact(self.arm_origin_ns))
         self.test.assertEqual(len(raw),size)
         return raw
 
@@ -460,6 +484,157 @@ class Harness:
             operations_factory=self.operations_factory,monitor_factory=self.monitor_factory,
             reader=self.reader,admission_reader=lambda _:{"active":0,"peak":2002,"rejected":0},
             now_ns=lambda:self.clock,sleep=self.sleep)
+
+
+class BoundedSetupTest(GuardedCase):
+    def bounded(self, seconds=350):
+        self.spec = replace(self.spec,
+                            fixture=replace(self.spec.fixture, max_run_seconds=seconds+100),
+                            playing_workers=16, measurement_setup_seconds=seconds)
+        return Harness(self)
+
+    def saved(self):
+        import json
+        return json.loads((self.spec.fixture.root/"public-fairness-result.json").read_text())
+
+    def test_original_profile_keeps_300s_guard_and_evidence(self):
+        h = Harness(self)
+        result = h.run()
+        self.assertIsNone(self.spec.measurement_setup_seconds)
+        self.assertEqual((self.spec.setup_guard_seconds, self.spec.whole_guard_seconds), (200, 300))
+        self.assertEqual((result["setup_profile"], result["setup_guard_seconds"],
+                          result["whole_guard_seconds"]), ("original-300s", 200, 300))
+        self.assertEqual(h.cohort_arguments, (3, 32, 2, 302))
+        self.assertEqual(h.arm_windows, [(2*S, 12*S, 72*S, 102*S)])
+        self.assertEqual(h.go_windows, h.arm_windows)
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (1, 1, 2))
+        self.assertTrue(result["original_load_gates"])
+
+    def test_bounded_profile_configuration_is_exact_and_finite(self):
+        for seconds in (201, 350, 500):
+            with self.subTest(seconds=seconds):
+                spec = replace(self.spec,
+                               fixture=replace(self.spec.fixture, max_run_seconds=seconds+100),
+                               playing_workers=16, measurement_setup_seconds=seconds)
+                self.assertEqual((spec.setup_guard_seconds, spec.whole_guard_seconds),
+                                 (seconds, seconds+100))
+                self.assertEqual(spec.fixture.max_run_seconds, seconds+100)
+        for seconds in (0, -1, 200, 501, True, False, 350.0, "350"):
+            with self.subTest(invalid=seconds), self.assertRaises(controller.ControllerError):
+                replace(self.spec, measurement_setup_seconds=seconds)
+        for seconds, whole in ((201, 300), (350, 300), (350, 451), (500, 599), (None, 600)):
+            with self.subTest(setup=seconds, whole=whole), self.assertRaises(controller.ControllerError):
+                replace(self.spec, fixture=replace(self.spec.fixture, max_run_seconds=whole),
+                        measurement_setup_seconds=seconds)
+        self.assertFalse(self.spec.fixture.root.exists())
+
+    def test_early_bounded_setup_preserves_the_producer_guard(self):
+        h = self.bounded()
+        result = h.run()
+        self.assertEqual(h.producer_deadline, h.original_ns+300*S)
+        self.assertEqual(h.arm_windows, [(2*S, 12*S, 72*S, 102*S)])
+        self.assertTrue(result["original_load_gates"])
+
+    def test_public_measurement_can_read_a_large_gateway_log(self):
+        logs = Path(self.temp.name)
+        path = logs/"gateway-private-0.log"
+        line = b"year event=request_end msg_id=56 code=0\n"
+        with path.open("wb") as stream:
+            for _ in range(160):
+                stream.write(line*1024)
+            stream.write(b"connection_admission active=0 peak=2002 rejected=0 "
+                         b"global=0 per_ip=0 local=0 not_ready=0\n")
+        fixture = SimpleNamespace(logs=logs, config=self.spec.fixture)
+        self.assertGreater(path.stat().st_size, fixture.config.log_file_limit_bytes)
+        with self.assertRaisesRegex(controller.ControllerError, "exceeds its read bound"):
+            controller.gateway_admission(fixture)
+        fixture.config = replace(fixture.config, public_measurement_logs=True)
+        self.assertEqual(controller.gateway_admission(fixture)["peak"], 2002)
+        self.assertEqual(fixture.config.log_total_limit_bytes, 4*1024**3)
+
+    def test_late_253s_setup_arms_once_without_retiming_load_window(self):
+        h = self.bounded()
+        h.cohort_elapsed_ns = 253*S
+        h.warm_poll = True
+        result = h.run()
+        self.assertEqual(h.cohort_arguments, (3, 16, 2, 352))
+        self.assertEqual(h.whole_deadline, 452*S)
+        self.assertEqual((result["setup_profile"], result["setup_guard_seconds"],
+                          result["whole_guard_seconds"]), ("bounded-setup", 350, 450))
+        for name in ("cohort_elapsed_ns", "takeover_elapsed_ns", "pre_arm_elapsed_ns"):
+            self.assertEqual(result[name], 253*S)
+        self.assertEqual(h.arm_windows, [(255*S, 265*S, 325*S, 355*S)])
+        self.assertEqual(h.go_windows, h.arm_windows)
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (1, 1, 2))
+        self.assertTrue(result["original_load_gates"])
+        self.assertTrue(result["original_hot_gate"])
+        self.assertEqual(result["normal_seen"], 1_200_000)
+        self.assertEqual(result["normal_p99_upper_nanos"], 100_000)
+        self.assertFalse(result["full_day35_acceptance"])
+        self.assertFalse(result["observer_heap_qualified"])
+        self.assertTrue(result["physically_closed"])
+
+    def test_original_profile_refuses_late_253s_setup_before_arm(self):
+        h = Harness(self)
+        h.cohort_elapsed_ns = 253*S
+        with self.assertRaises(controller.ControllerError):
+            h.run()
+        self.assertEqual(h.cohort_arguments, (3, 32, 2, 302))
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (0, 0, 0))
+        self.assertTrue(h.fixture.closed and h.cohort.closed and h.producer.closed)
+        result = self.saved()
+        self.assertEqual(result["setup_profile"], "original-300s")
+        self.assertEqual(result["pre_arm_elapsed_ns"], 253*S)
+        self.assertEqual(result["whole_guard_seconds"], 300)
+        self.assertFalse(result["original_load_gates"])
+
+    def test_bounded_setup_expiry_before_takeover_cannot_arm(self):
+        h = self.bounded()
+        h.cohort_elapsed_ns = 350*S+1
+        with self.assertRaises(controller.ControllerError):
+            h.run()
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (0, 0, 0))
+        self.assertNotIn("takeover", h.events)
+        self.assertIsNone(h.producer)
+        self.assertTrue(h.fixture.closed and h.cohort.closed)
+        self.assertEqual(self.saved()["cohort_elapsed_ns"], 350*S+1)
+
+    def test_takeover_time_counts_against_same_setup_deadline(self):
+        h = self.bounded()
+        h.cohort_elapsed_ns = 349*S
+        h.takeover_elapsed_ns = S+1
+        with self.assertRaises(controller.ControllerError):
+            h.run()
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (0, 0, 0))
+        result = self.saved()
+        self.assertEqual(result["cohort_elapsed_ns"], 349*S)
+        self.assertEqual(result["takeover_elapsed_ns"], 350*S+1)
+        self.assertEqual(result["pre_arm_elapsed_ns"], 350*S+1)
+        self.assertEqual(h.whole_deadline, 452*S)
+        self.assertTrue(h.fixture.closed and h.cohort.closed and h.producer.closed)
+
+    def test_exact_setup_boundary_never_extends_whole_guard(self):
+        h = self.bounded()
+        h.cohort_elapsed_ns = 350*S
+        with self.assertRaises(controller.ControllerError):
+            h.run()
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (1, 1, 0))
+        self.assertEqual(h.arm_windows, [(352*S, 362*S, 422*S, 452*S)])
+        self.assertEqual(h.go_windows, h.arm_windows)
+        self.assertGreaterEqual(h.clock, h.whole_deadline)
+        self.assertTrue(h.fixture.closed and h.cohort.closed and h.producer.closed)
+
+    def test_completed_measurement_must_close_before_whole_guard(self):
+        h = self.bounded()
+        h.cohort_elapsed_ns = 253*S
+        h.fixture_close_ns = h.whole_deadline
+        with self.assertRaises(controller.ControllerError):
+            h.run()
+        self.assertEqual((h.arm_count, h.go_count, h.read_count), (1, 1, 0))
+        self.assertEqual(h.clock, 452*S)
+        self.assertEqual(h.arm_windows, [(255*S, 265*S, 325*S, 355*S)])
+        self.assertTrue(h.fixture.closed and h.cohort.closed and h.producer.closed)
+        self.assertFalse(self.saved()["original_load_gates"])
 
 
 class OwnershipTest(GuardedCase):

@@ -24,6 +24,8 @@ SERVICES = ("storage", "auth", "lobby", "gateway")
 PLAYER_COUNT = 2002
 MAX_LOG = 4 * 1024 * 1024
 MAX_TOTAL_LOG = 32 * 1024 * 1024
+MEASUREMENT_LOG = 3 * 1024 * 1024 * 1024
+MEASUREMENT_TOTAL_LOG = 4 * 1024 * 1024 * 1024
 MAX_LOG_FILES = 24
 DATABASE = "arena_day35_fixture"
 TOKEN_NAMES = ("ARENA_STORAGE_AUTH_TOKEN", "ARENA_STORAGE_LOBBY_TOKEN",
@@ -149,8 +151,18 @@ class FixtureConfig:
     max_run_seconds: float = 240
     observation_environment: dict = field(default_factory=dict)
     storage_workers: int = 4
+    public_measurement_logs: bool = False
+
+    @property
+    def log_file_limit_bytes(self):
+        return MEASUREMENT_LOG if self.public_measurement_logs else MAX_LOG
+
+    @property
+    def log_total_limit_bytes(self):
+        return MEASUREMENT_TOTAL_LOG if self.public_measurement_logs else MAX_TOTAL_LOG
 
     def __post_init__(self):
+        require(type(self.public_measurement_logs) is bool, "invalid fixture log profile")
         require(type(self.storage_workers) is int and 1 <= self.storage_workers <= 16,
                 "invalid fixture Storage worker bound")
         for name in ("repository", "build", "python", "pg_bin", "root"):
@@ -705,10 +717,14 @@ class PublicProcessFixture:
         require(self.started_at is not None and self._now() - self.started_at <= self.config.max_run_seconds,
                 "fixture lifetime exceeded original deadline")
         files = list(self.logs.iterdir())
-        require(len(files) <= MAX_LOG_FILES and all(path.is_file() and not path.is_symlink()
-                and path.stat().st_size <= MAX_LOG for path in files), "fixture log bounds exceeded")
-        require(sum(path.stat().st_size for path in files) <= MAX_TOTAL_LOG,
-                "fixture total log bound exceeded")
+        require(len(files) <= MAX_LOG_FILES, "fixture log bounds exceeded")
+        sizes = []
+        for path in files:
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= self.config.log_file_limit_bytes,
+                    "fixture log bounds exceeded")
+            sizes.append(info.st_size)
+        require(sum(sizes) <= self.config.log_total_limit_bytes, "fixture total log bound exceeded")
         for owned in (self.postgres, self.launcher):
             if owned is not None:
                 require(owned["process"].poll() is None, "fixture owner exited unexpectedly")

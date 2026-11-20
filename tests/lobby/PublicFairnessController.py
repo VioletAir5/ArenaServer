@@ -3,7 +3,7 @@
 NORMAL final durable ACKs, actual AH HOT offers and public transport evidence
 remain separate. This controller cannot qualify the pending observer heap bound.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 import json
@@ -24,6 +24,10 @@ from PublicCohort import PublicCohort
 from PublicProducerControl import PublicProducerControl, ProducerConfig
 
 SECOND = 1_000_000_000
+ORIGINAL_SETUP_SECONDS = 200
+OBSERVATION_RESERVE_SECONDS = 100
+MAX_SETUP_SECONDS = 500
+PRODUCER_MAX_SECONDS = ORIGINAL_SETUP_SECONDS + OBSERVATION_RESERVE_SECONDS
 TOTAL = 6_000_000
 NORMAL = 1_200_000
 U64 = (1 << 64) - 1
@@ -329,14 +333,29 @@ class RunSpec:
     producer: ProducerConfig
     operations_port: int
     playing_workers: int = 32
+    measurement_setup_seconds: int | None = None
+
+    @property
+    def setup_guard_seconds(self):
+        if self.measurement_setup_seconds is None:
+            return ORIGINAL_SETUP_SECONDS
+        return self.measurement_setup_seconds
+
+    @property
+    def whole_guard_seconds(self):
+        return self.setup_guard_seconds + OBSERVATION_RESERVE_SECONDS
 
     def __post_init__(self):
         require(type(self.playing_workers) is int and 2 <= self.playing_workers <= 32,
                 "invalid Playing setup workers")
         require(self.fixture.storage_workers >= 2,
                 "public setup requires a reserved Storage worker")
+        require(self.measurement_setup_seconds is None or
+                (type(self.measurement_setup_seconds) is int and
+                 ORIGINAL_SETUP_SECONDS < self.measurement_setup_seconds <= MAX_SETUP_SECONDS),
+                "invalid bounded measurement setup")
         f, p = self.fixture, self.producer
-        require(f.repository == ROOT and f.max_run_seconds == 300 and
+        require(f.repository == ROOT and f.max_run_seconds == self.whole_guard_seconds and
                 p.repository == f.repository and p.root == f.root
                 and type(self.operations_port) is int and 0 < self.operations_port <= 65535
                 and self.operations_port not in f.ports.values(), "invalid immutable run configuration")
@@ -506,21 +525,37 @@ def read_artifact(directory, filename, size):
 
 
 def gateway_admission(fixture):
-    from PublicProcessFixture import bounded_bytes
-    rows = []
     files = tuple(fixture.logs.glob("gateway-*-0.log"))
-    require(len(files) == 1 and not files[0].is_symlink(), "Gateway lifetime log differs")
-    for line in bounded_bytes(files[0]).decode(errors="replace").splitlines():
-        if line.startswith("connection_admission "):
-            pairs = [word.split("=", 1) for word in line.split()[1:]]
+    require(len(files) == 1, "Gateway lifetime log differs")
+    row = None
+    fd = os.open(files[0], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_size <= fixture.config.log_file_limit_bytes,
+                "Gateway lifetime log exceeds its read bound")
+        remaining = info.st_size
+        while remaining:
+            maximum = min(remaining, 4096)
+            line = stream.readline(maximum + 1)
+            require(0 < len(line) <= maximum and line.endswith(b"\n"),
+                    "invalid Gateway log line")
+            remaining -= len(line)
+            if not line.startswith(b"connection_admission "):
+                continue
+            require(row is None, "duplicate Gateway admission summary")
+            pairs = [word.split(b"=", 1) for word in line.split()[1:]]
             require(all(len(x) == 2 and x[1].isdigit() for x in pairs),
                     "invalid Gateway connection evidence")
-            row = dict((key, int(value)) for key, value in pairs)
-            require(set(row) == {"active", "peak", "rejected", "global", "per_ip", "local", "not_ready"},
+            row = {key.decode("ascii"): int(value) for key, value in pairs}
+            require(len(pairs) == len(row) and
+                    set(row) == {"active", "peak", "rejected", "global", "per_ip", "local", "not_ready"},
                     "Gateway connection evidence fields differ")
-            rows.append(row)
-    require(len(rows) == 1, "missing unique Gateway admission summary")
-    return rows[0]
+        after = os.fstat(stream.fileno())
+        require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                "Gateway log changed while reading")
+    require(row is not None, "missing unique Gateway admission summary")
+    return row
 
 
 def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCohort,
@@ -529,20 +564,25 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         now_ns=time.monotonic_ns, sleep=time.sleep):
     """Execute one public run; every owner is retained before its fallible start."""
     original = now_ns()
-    deadline = original + 300 * SECOND
+    bounded_setup = spec.measurement_setup_seconds is not None
+    setup_deadline = original + spec.setup_guard_seconds * SECOND
+    deadline = original + spec.whole_guard_seconds * SECOND
     fixture = cohort = producer = operations = monitor = None
     normal = hot = member = binding = produced = warm_status = None
     result = {"scope": "fully public load evidence; observer heap qualification is separate",
               "full_day35_acceptance": False, "observer_heap_qualified": False,
               "original_load_gates": False, "phases": [], "cleanup_errors": [],
-               "setup_playing_workers": spec.playing_workers}
+              "setup_playing_workers": spec.playing_workers,
+              "setup_profile": "bounded-setup" if bounded_setup else "original-300s",
+              "setup_guard_seconds": spec.setup_guard_seconds,
+              "whole_guard_seconds": spec.whole_guard_seconds}
     failure = None
     def phase(name):
-        require(now_ns() < deadline, "original whole fixture deadline expired")
+        require(now_ns() < deadline, "whole fixture deadline expired")
         result["phases"].append(name)
     try:
         phase("prepare")
-        fixture = fixture_factory(spec.fixture)
+        fixture = fixture_factory(replace(spec.fixture, public_measurement_logs=bounded_setup))
         fixture.prepare()
         phase("six-role-start")
         fixture.start()
@@ -557,9 +597,10 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         cohort = cohort_factory(fixture.seed, spec.fixture.ports["gateway"],
                                 workers=setup_workers, playing_workers=spec.playing_workers,
                                  match_join_slots=2,
-                                deadline_monotonic=deadline / SECOND)
+                                deadline_monotonic=(setup_deadline if bounded_setup else deadline) / SECOND)
         phase("public-cohort")
         rooms = tuple(cohort.start())
+        result["cohort_elapsed_ns"] = now_ns() - original
         require(len(rooms) == 1001 and len(cohort.players) == 2002,
                 "public cohort cardinality differs")
         require(len({(room.room, room.incarnation) for room in rooms}) == 1001 and
@@ -582,11 +623,19 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
                       normal=normal, hot=(hot.room, hot.incarnation), member0=member.player,
                       member0_session=member.session, member0_session_epoch=member.epoch,
                       member0_membership_epoch=hot.snapshot["players"][member.player]["epoch"])
-        producer = producer_factory(spec.producer, deadline)
+        producer_deadline = deadline
+        if bounded_setup:
+            setup_now = now_ns()
+            require(setup_now <= setup_deadline, "bounded setup deadline exceeded before takeover")
+            producer_deadline = min(deadline, setup_now + PRODUCER_MAX_SECONDS * SECOND)
+        producer = producer_factory(spec.producer, producer_deadline)
         phase("takeover")
         producer.start(cohort, member.player)
+        result["takeover_elapsed_ns"] = now_ns() - original
         fixture.snapshot()
-        require(deadline - now_ns() >= 100 * SECOND, "insufficient original run guard before ARM")
+        pre_arm = now_ns()
+        result["pre_arm_elapsed_ns"] = pre_arm - original
+        require(pre_arm <= setup_deadline, "insufficient original run guard before ARM")
         operations = operations_factory(spec, fixture, binding, deadline, now_ns=now_ns)
         phase("single-arm")
         raw = operations.call("lobby.normal_ack.arm",
@@ -600,7 +649,11 @@ def run(spec, *, fixture_factory=PublicProcessFixture, cohort_factory=PublicCoho
         while True:
             phase("warm")
             s = warm_status
-            require(not any(s.errors) and s.flags & 24 == 0 and s.tail <= deadline,
+            result["normal_warm_status"] = {
+                "warm_rooms": s.warm_rooms, "flags": s.flags, "errors": s.errors,
+                "warm_ns": s.warm, "start_ns": s.start, "end_ns": s.end, "tail_ns": s.tail,
+            }
+            require(not any(s.errors) and s.flags & 24 == 0 and s.tail <= producer_deadline,
                     "NORMAL warmup failed or original tail exceeds guard")
             if s.flags & 7 == 7 and s.warm_rooms == 1000:
                 break
@@ -720,7 +773,8 @@ def main():
     raw = bounded_bytes(Path(args.spec), 1024 * 1024)
     value = json.loads(raw)
     required = {"fixture", "producer", "operations_port"}
-    require(isinstance(value, dict) and required <= value.keys() <= required | {"playing_workers"},
+    optional = {"playing_workers", "measurement_setup_seconds"}
+    require(isinstance(value, dict) and required <= value.keys() <= required | optional,
             "controller spec fields differ")
     f = value["fixture"]
     for key in ("repository", "build", "python", "pg_bin", "root", "pg_share", "pg_lib"):
@@ -731,7 +785,8 @@ def main():
         p[key] = Path(p[key])
     p["nonce"], p["source_pin"] = bytes.fromhex(p["nonce"]), bytes.fromhex(p["source_pin"])
     result = run(RunSpec(FixtureConfig(**f), ProducerConfig(**p), value["operations_port"],
-                         playing_workers=value.get("playing_workers", 32)))
+                         playing_workers=value.get("playing_workers", 32),
+                         measurement_setup_seconds=value.get("measurement_setup_seconds")))
     print(json.dumps({k: result[k] for k in ("scope", "original_load_gates", "full_day35_acceptance",
                                             "observer_heap_qualified")}, sort_keys=True))
     return 0 if result["original_load_gates"] else 1
