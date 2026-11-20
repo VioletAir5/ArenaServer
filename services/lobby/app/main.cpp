@@ -78,7 +78,11 @@ void writeFormationTiming(
            << ",\"data_bytes_peak\":" << stats.roomDataBytesPeak
            << ",\"data_byte_rejected\":" << stats.roomDataByteRejected
            << ",\"ready_dispatch_advances\":"
-           << stats.readyDispatchAdvances;
+           << stats.readyDispatchAdvances
+           << ",\"first_roster_dispatch_advances\":"
+           << stats.firstRosterDispatchAdvances
+           << ",\"room_queries_on_publication\":"
+           << stats.roomQueriesOnPublication;
     const auto field =
         [&](std::string_view name,
             const arena::persistence::DurationStats& timing)

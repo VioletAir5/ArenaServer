@@ -100,6 +100,9 @@ public:
         /// Warm Ready cutoff jobs admitted ahead of the ordinary
         /// cursor.
         std::uint64_t readyDispatchAdvances{0};
+        /// First-roster jobs admitted through the same bounded
+        /// advance.
+        std::uint64_t firstRosterDispatchAdvances{0};
         /// Qualified current process instances, never inferred from
         /// endpoints.
         std::size_t healthyWorkers{0};

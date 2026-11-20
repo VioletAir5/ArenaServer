@@ -84,6 +84,8 @@ public:
         /// Maximum independent receipt lookups per existing owner
         /// poll.
         std::size_t hotOfferPollBudget{64};
+        /// Periodic fallback for background work and room waiters.
+        std::chrono::milliseconds pollInterval{25};
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;
@@ -109,6 +111,9 @@ public:
         std::uint64_t committedRevision{0};
         /// Applied Ready receipts selected by a directory wake.
         std::uint64_t readyReceiptsOnPublication{0};
+        /// Successful current-image queries selected by a directory
+        /// publication wake.
+        std::uint64_t roomQueriesOnPublication{0};
         /// Coordinator Data capture-credit usage and pre-copy
         /// refusals.
         std::size_t roomDataBytes{0}, roomDataBytesPeak{0};
@@ -116,6 +121,8 @@ public:
         /// Ready-associated warm cutoff admissions advanced by the
         /// coordinator.
         std::uint64_t readyDispatchAdvances{0};
+        /// First-roster cutoff admissions advanced by Coordinator.
+        std::uint64_t firstRosterDispatchAdvances{0};
         /// From first durable Ready receipt observed by Lobby through
         /// the final reply callback or abandonment on the service
         /// strand.

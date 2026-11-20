@@ -34,6 +34,9 @@ namespace
 {
 std::atomic<bool> holdLobbySync{false}, lobbySyncHeld{false},
     failLobbySync{false};
+std::atomic<bool> holdProjectionSync{false},
+    projectionSyncHeld{false};
+std::atomic<std::size_t> projectionSyncAfter{0};
 std::mutex lobbySyncMutex;
 std::condition_variable lobbySyncChanged;
 bool releaseLobbySync{true};
@@ -41,6 +44,7 @@ std::string lobbySyncMarker;
 void unblockLobbySync()
 {
     std::lock_guard lock(lobbySyncMutex);
+    holdProjectionSync = false;
     releaseLobbySync = true;
     lobbySyncChanged.notify_all();
 }
@@ -83,7 +87,44 @@ extern "C" int __wrap_fdatasync(int descriptor)
         errno = EIO;
         return -1;
     }
-    return __real_fdatasync(descriptor);
+    const auto result = __real_fdatasync(descriptor);
+    if (result == 0 && count > 0 && holdProjectionSync.load() &&
+        std::string_view(path.data(), static_cast<std::size_t>(count))
+            .ends_with("/lobby/authority.wal"))
+    {
+        std::unique_lock lock(lobbySyncMutex);
+        std::ifstream journal(link, std::ios::binary | std::ios::ate);
+        const auto end = static_cast<std::streamoff>(journal.tellg());
+        const auto after = projectionSyncAfter.load();
+        if (end >= 0 && static_cast<std::uint64_t>(end) >= after &&
+            static_cast<std::uint64_t>(end) - after <=
+                4 * 1024 * 1024)
+        {
+            journal.seekg(static_cast<std::streamoff>(after));
+            std::string bytes(
+                static_cast<std::size_t>(end) - after,
+                '\0'
+            );
+            journal.read(
+                bytes.data(),
+                static_cast<std::streamsize>(bytes.size())
+            );
+            // Only a newly appended actual Apply replay extent can
+            // select this successful-sync gate.
+            if (journal && bytes.find("room-directory/replay/") !=
+                               std::string::npos)
+            {
+                holdProjectionSync = false;
+                projectionSyncHeld = true;
+                lobbySyncChanged.notify_all();
+                lobbySyncChanged.wait(
+                    lock,
+                    [] { return releaseLobbySync; }
+                );
+            }
+        }
+    }
+    return result;
 }
 
 namespace service::lobby
@@ -2756,6 +2797,109 @@ TEST(LobbyServiceTest, CommittedReadsCannotRenewExpiredTransportOrJwt)
         EXPECT_EQ(h.service->stats().committedRevision, before);
         EXPECT_EQ(h.dependencies.authCalls, 1u);
     }
+}
+
+TEST(
+    LobbyServiceTest,
+    FirstRosterQueryWakesOnDurablePublicationBeforeServicePoll
+)
+{
+    Harness h(false);
+    h.config.pollInterval = 1000ms;
+    h.start();
+    const auto alice = h.login("alice", 1, "first-roster-query-01");
+    const auto bob = h.login("bob", 2, "first-roster-query-02");
+    auto reads = std::make_shared<
+        std::array<std::optional<Execute>, 2>>();
+    struct ReleaseProjection
+    {
+        ~ReleaseProjection()
+        {
+            unblockLobbySync();
+        }
+    } release;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        projectionSyncAfter = h.service->stats()
+                                  .authority.journal.fileBytes;
+        projectionSyncHeld = false;
+        releaseLobbySync = false;
+        holdProjectionSync = true;
+    }
+    for (const auto* session : {&alice, &bob})
+    {
+        auto join = h.request(session == &alice ? 1 : 2, session);
+        join.mutable_message()
+            ->mutable_match_join_request()
+            ->set_join_key(9);
+        const auto joined = h.execute(std::move(join));
+        ASSERT_TRUE(joined);
+        ASSERT_TRUE(joined->message().has_match_join_response());
+    }
+    ASSERT_TRUE(h.until([] { return projectionSyncHeld.load(); }));
+    const auto before = h.service->stats();
+    for (std::size_t index = 0; index != reads->size(); ++index)
+    {
+        auto query = h.request(1, &alice);
+        if (index)
+            query.mutable_message()->mutable_room_status_request();
+        else
+            query.mutable_message()->mutable_room_snapshot_request();
+        const auto read = h.service->execute(
+            std::move(query),
+            Harness::context(),
+            [reads, index](auto result)
+            { (*reads)[index].emplace(std::move(result)); }
+        );
+        ASSERT_TRUE(read);
+    }
+    h.pump(20ms);
+    EXPECT_FALSE((*reads)[0].has_value());
+    EXPECT_FALSE((*reads)[1].has_value());
+    EXPECT_EQ(
+        h.service->stats().roomQueriesOnPublication,
+        before.roomQueriesOnPublication
+    );
+    EXPECT_EQ(
+        h.service->stats().committedRevision,
+        before.committedRevision
+    );
+    unblockLobbySync();
+    // The configured fallback is one second. Counter provenance
+    // separately proves both reads were selected by publication.
+    ASSERT_TRUE(h.until(
+        [&] {
+            return (*reads)[0].has_value() && (*reads)[1].has_value();
+        },
+        500ms
+    ));
+    ASSERT_TRUE((*reads)[0].value());
+    ASSERT_TRUE((*reads)[1].value());
+    const auto& snapshot = (*reads)[0].value()->message();
+    const auto& status = (*reads)[1].value()->message();
+    ASSERT_TRUE(snapshot.has_room_snapshot_response());
+    ASSERT_TRUE(status.has_room_status_response());
+    EXPECT_EQ(
+        snapshot.room_snapshot_response().state().players_size(),
+        2
+    );
+    EXPECT_EQ(
+        status.room_status_response().state().snapshot().players_size(
+        ),
+        2
+    );
+    EXPECT_EQ(
+        h.service->stats().roomQueriesOnPublication,
+        before.roomQueriesOnPublication + 2
+    );
+    EXPECT_GT(
+        (*reads)[0].value()->committed_revision(),
+        before.committedRevision
+    );
+    EXPECT_GT(
+        (*reads)[1].value()->committed_revision(),
+        before.committedRevision
+    );
 }
 
 TEST(

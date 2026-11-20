@@ -380,6 +380,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         Activate, ///< Grant a cold canonical cutoff its ownership.
         Execute   ///< Execute an already installed canonical cutoff.
     };
+    /** @brief A bounded advance can release a public room waiter. */
+    enum class DispatchAdvance : std::uint8_t
+    {
+        None,
+        FirstRoster,
+        Ready
+    };
     /** @brief Owns a semantic choice and a non-owning record
      * identity. */
     struct WorkItem
@@ -392,10 +399,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::string target;
         /// Weak identity cannot keep an old route payload alive.
         std::weak_ptr<const RoomRouteRecord> record;
-        /// An installed route must execute its pending cutoff before
-        /// any durable Ready in its inbox can become an applied
-        /// receipt.
-        bool readyWaiting{false};
+        /// Whether the pending cutoff can unblock a public reply.
+        DispatchAdvance advance{DispatchAdvance::None};
     };
     /** @brief Summarizes only applied receipts over one time
      * interval. */
@@ -444,8 +449,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Control candidates remain runnable when all Data RPCs are
         /// full.
         bool hasControlWork{false};
-        /// A warm Data candidate can advance a pending Ready.
-        bool hasReadyWork{false};
+        /// An existing Data candidate can unblock projection or
+        /// Ready.
+        bool hasPriorityWork{false};
     };
     static_assert(
         sizeof(WorkView) <= 384,
@@ -875,27 +881,33 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                         route->owner &&
                                     grant->second.epoch ==
                                         route->ownerEpoch;
-                // Older cutoffs still have to run before a Ready
-                // command that arrived behind them. Leave a route
-                // with due Control work in its normal per-room order.
-                const bool readyWaiting =
-                    active && !expired &&
-                    std::any_of(
-                        route->inbox.begin(),
-                        route->inbox.end(),
-                        [](const auto& input) {
-                            return input.operation.kind ==
-                                   RoomIngressKind::Ready;
-                        }
-                    );
+                // Keep due same-room Control work in its normal
+                // order. A first roster still needs the original
+                // activation and Execute. A later Ready may wait
+                // behind its cutoff.
+                auto advance = DispatchAdvance::None;
+                if (!expired)
+                {
+                    if (!route->image.logicalTick &&
+                        route->lifecycle ==
+                            RoomRouteLifecycle::Active)
+                        advance = DispatchAdvance::FirstRoster;
+                    else if (active && std::any_of(
+                        route->inbox.begin(), route->inbox.end(),
+                        [](const auto& input)
+                        { return input.operation.kind == RoomIngressKind::Ready; }
+                    ))
+                        advance = DispatchAdvance::Ready;
+                }
                 next->items.push_back(
                     {id,
                      active ? WorkKind::Execute : WorkKind::Activate,
                      {},
                      record,
-                     readyWaiting}
+                     advance}
                 );
-                next->hasReadyWork |= readyWaiting;
+                next->hasPriorityWork |= advance !=
+                                         DispatchAdvance::None;
                 const auto nodeIndex = static_cast<std::size_t>(
                     observed - next->qualified.nodes.data()
                 );
@@ -955,6 +967,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         counts.dataBytesPeak = dataCredits->peak();
         counts.dataByteRejected = dataCredits->rejected();
         counts.readyDispatchAdvances = readyDispatchAdvances;
+        counts.firstRosterDispatchAdvances =
+            firstRosterDispatchAdvances;
         counts.cacheHintPending = pendingHints.size();
         counts.cacheHintInflight = hintTransports;
         counts.healthyWorkers = healthy;
@@ -3161,15 +3175,19 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         if (promoted)
         {
-            readyAfter = item.room;
-            mayAdvanceReadyDispatch = false;
-            if (readyDispatchAdvances != UINT64_MAX)
-                ++readyDispatchAdvances;
+            priorityAfter = item.room;
+            mayAdvancePriorityDispatch = false;
+            auto& advances = item.advance ==
+                                     DispatchAdvance::FirstRoster
+                                 ? firstRosterDispatchAdvances
+                                 : readyDispatchAdvances;
+            if (advances != UINT64_MAX)
+                ++advances;
         }
         else
         {
             routeAfter = item.room;
-            mayAdvanceReadyDispatch = true;
+            mayAdvancePriorityDispatch = true;
         }
         try
         {
@@ -3268,8 +3286,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const bool dataAvailable = dataRpcAvailable(*view);
         if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
-            const auto walk =
-                [&](std::optional<RoomIdentity> after, bool readyOnly)
+            const auto walk = [&](std::optional<RoomIdentity> after,
+                                  bool priorityOnly)
             {
                 auto start = after ? std::upper_bound(
                                          items.begin(),
@@ -3288,7 +3306,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     const auto& item = *current;
                     if (++current == items.end())
                         current = items.begin();
-                    if (readyOnly && !item.readyWaiting)
+                    if (priorityOnly &&
+                        item.advance == DispatchAdvance::None)
                         continue;
                     const bool data = item.kind ==
                                           WorkKind::Activate ||
@@ -3335,9 +3354,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                                 item,
                                 *route,
                                 snapshot->revision,
-                                readyOnly
+                                priorityOnly
                             ) &&
-                            readyOnly)
+                            priorityOnly)
                             return true;
                         break;
                     }
@@ -3345,9 +3364,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 return true;
             };
             const bool advance = dataAvailable &&
-                                 mayAdvanceReadyDispatch &&
-                                 view->hasReadyWork;
-            if ((advance && !walk(readyAfter, true)) ||
+                                 mayAdvancePriorityDispatch &&
+                                 view->hasPriorityWork;
+            if ((advance && !walk(priorityAfter, true)) ||
                 !walk(routeAfter, false))
             {
                 invalidate();
@@ -3768,11 +3787,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
-    std::optional<RoomIdentity> routeAfter, readyAfter;
-    /// One Ready dispatch may advance between ordinary Data
+    std::optional<RoomIdentity> routeAfter, priorityAfter;
+    /// First roster and Ready share one advance between ordinary Data
     /// admissions.
-    bool mayAdvanceReadyDispatch{true};
-    std::uint64_t readyDispatchAdvances{0};
+    bool mayAdvancePriorityDispatch{true};
+    std::uint64_t readyDispatchAdvances{0},
+        firstRosterDispatchAdvances{0};
     /// Pending Data publications retain at most the existing 2I Data
     /// loans.
     std::deque<std::shared_ptr<Action>> dataActions;

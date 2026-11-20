@@ -257,7 +257,8 @@ LobbyService::Config validated(LobbyService::Config config)
         config.settlementMaxAttempts > 64 ||
         config.settlementMaxElapsed < 1s ||
         config.settlementMaxElapsed > 1h || config.retryBase < 1ms ||
-        config.retryMax < config.retryBase || config.retryMax > 30s)
+        config.retryMax < config.retryBase || config.retryMax > 30s ||
+        config.pollInterval < 1ms || config.pollInterval > 1000ms)
     {
         arena::security::eraseSecret(config.auth.token);
         arena::security::eraseSecret(config.storage.token);
@@ -1326,6 +1327,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         std::string operationId;
         /// Owner-only start for the applied Ready receipt waiter.
         std::optional<Clock::time_point> readyWaitStarted;
+        /// Owner-only identity of the image that could not yet
+        /// project this query's roster. No old image is retained.
+        std::weak_ptr<const service::room::RuntimeImage> queryImage;
+        /// Owner-only membership in the weak publication index.
+        bool publicationWatched{false};
         std::vector<std::uint64_t> revoked;
         ~Job()
         {
@@ -1406,7 +1412,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                         self->stopOwners();
                     }
                     if (!self->stopping.load())
-                        self->subscribeReadyReplies();
+                        self->subscribeRoomReplies();
                     self->poll();
                 }
             );
@@ -1456,9 +1462,16 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     {
         if (status != rpc::OK)
             notify(job, status);
-        if (job->execute.message().has_room_ready_request() &&
-            readyWaiters.erase(job->id) && readyWaiters.empty())
-            hasReadyWaiters.store(false, std::memory_order_release);
+        if (job->publicationWatched)
+        {
+            job->publicationWatched = false;
+            roomPublicationWaiters.erase(job->id);
+            if (roomPublicationWaiters.empty())
+                hasRoomPublicationWaiters.store(
+                    false,
+                    std::memory_order_release
+                );
+        }
         std::lock_guard lock(mutex);
         if (job->readyWaitStarted)
         {
@@ -2079,9 +2092,32 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     void pollRoom(
         const std::shared_ptr<Job>&, bool fromPublication = false
     );
-    void subscribeReadyReplies() noexcept;
-    void wakeReadyReplies() noexcept;
-    void readRoom(const std::shared_ptr<Job>&);
+    void subscribeRoomReplies() noexcept;
+    void wakeRoomReplies() noexcept;
+    void readRoom(
+        const std::shared_ptr<Job>&, bool fromPublication = false
+    );
+    /** @brief Indexes an existing Ready or Query job without owning
+     * its lifetime; periodic polling remains the fallback.
+     */
+    void watchRoomPublication(const std::shared_ptr<Job>& job
+    ) noexcept
+    {
+        if (!roomPublication || job->publicationWatched)
+            return;
+        try
+        {
+            roomPublicationWaiters.try_emplace(job->id, job);
+            job->publicationWatched = true;
+            hasRoomPublicationWaiters.store(
+                true,
+                std::memory_order_release
+            );
+        }
+        catch (...)
+        {
+        }
+    }
     void probes();
     void reserveIds();
     void settlements();
@@ -2105,10 +2141,13 @@ struct LobbyService::State : std::enable_shared_from_this<State>
      * publication. */
     void stopOwners() noexcept
     {
-        if (auto cancel = std::exchange(readyPublication, {}))
+        if (auto cancel = std::exchange(roomPublication, {}))
             cancel();
-        readyWaiters.clear();
-        hasReadyWaiters.store(false, std::memory_order_release);
+        roomPublicationWaiters.clear();
+        hasRoomPublicationWaiters.store(
+            false,
+            std::memory_order_release
+        );
         try
         {
             auth.stop();
@@ -2221,13 +2260,17 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     arena::persistence::DurationStats readyWaitCompleted,
         readyWaitAbandoned;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs;
-    /// Non-owning owner-only index bounded by the same admitted jobs.
-    std::map<std::uint64_t, std::weak_ptr<Job>> readyWaiters;
-    LobbyAuthority::Cancellation readyPublication;
+    /// Ready and Query waiters; non-owning owner-only index bounded
+    /// by the same admitted jobs.
+    std::map<std::uint64_t, std::weak_ptr<Job>>
+        roomPublicationWaiters;
+    LobbyAuthority::Cancellation roomPublication;
     /// Cross-strand callback coalesces one wake without accessing
     /// jobs.
-    std::atomic<bool> hasReadyWaiters{false}, readyWakePosted{false};
+    std::atomic<bool> hasRoomPublicationWaiters{false},
+        roomWakePosted{false};
     std::atomic<std::uint64_t> readyReceiptsOnPublication{0};
+    std::atomic<std::uint64_t> roomQueriesOnPublication{0};
     std::uint64_t nextJob{0};
     std::atomic<std::size_t> active{0}, background{0};
     std::atomic<bool> stopping{false}, stopped{false}, fatal{false};
@@ -2839,21 +2882,7 @@ void LobbyService::State::completeIngressBusiness(
         {
             if (normalAck)
                 job->readyWaitStarted = Clock::now();
-            if (readyPublication)
-            {
-                try
-                {
-                    readyWaiters.emplace(job->id, job);
-                    hasReadyWaiters.store(
-                        true,
-                        std::memory_order_release
-                    );
-                }
-                catch (...)
-                {
-                    // The periodic owner poll still checks this job.
-                }
-            }
+            watchRoomPublication(job);
         }
         coordinator.wake();
         pollRoom(job);
@@ -3462,7 +3491,9 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
 }
 /** @brief Reads one coherent published image; gateway heartbeats own
  * lease renewal. */
-void LobbyService::State::readRoom(const std::shared_ptr<Job>& job)
+void LobbyService::State::readRoom(
+    const std::shared_ptr<Job>& job, bool fromPublication
+)
 {
     const auto status = abandoned(job);
     if (status != rpc::OK)
@@ -3584,12 +3615,29 @@ void LobbyService::State::readRoom(const std::shared_ptr<Job>& job)
     else if (!queryImageCurrent(*image->second, context))
     {
         job->roomWait = Job::RoomWait::Query;
+        job->room = route->identity;
+        job->queryImage = image->second;
+        watchRoomPublication(job);
+        // Publication may have raced the initial read before this
+        // job became visible to the wake callback.
+        const auto current = authority.snapshot();
+        if (current)
+        {
+            const auto latest = current->roomImages.find(job->room);
+            if (latest == current->roomImages.end() ||
+                job->queryImage.owner_before(latest->second) ||
+                latest->second.owner_before(job->queryImage))
+                wakeRoomReplies();
+        }
         coordinator.wake();
         return;
     }
-    finish(encodeRoomReply(command, result, *image->second));
+    auto reply = encodeRoomReply(command, result, *image->second);
+    if (fromPublication && permitted && reply && !reply->has_error())
+        ++roomQueriesOnPublication;
+    finish(std::move(reply));
 }
-void LobbyService::State::subscribeReadyReplies() noexcept
+void LobbyService::State::subscribeRoomReplies() noexcept
 {
     try
     {
@@ -3597,11 +3645,11 @@ void LobbyService::State::subscribeReadyReplies() noexcept
             [weak = weak_from_this()]
             {
                 if (const auto self = weak.lock())
-                    self->wakeReadyReplies();
+                    self->wakeRoomReplies();
             }
         );
         if (registered)
-            readyPublication = std::move(*registered);
+            roomPublication = std::move(*registered);
     }
     catch (...)
     {
@@ -3609,11 +3657,11 @@ void LobbyService::State::subscribeReadyReplies() noexcept
     }
 }
 
-void LobbyService::State::wakeReadyReplies() noexcept
+void LobbyService::State::wakeRoomReplies() noexcept
 {
     if (stopping.load() ||
-        !hasReadyWaiters.load(std::memory_order_acquire) ||
-        readyWakePosted.exchange(true))
+        !hasRoomPublicationWaiters.load(std::memory_order_acquire) ||
+        roomWakePosted.exchange(true))
         return;
     try
     {
@@ -3624,10 +3672,11 @@ void LobbyService::State::wakeReadyReplies() noexcept
                 const auto self = weak.lock();
                 if (!self)
                     return;
-                self->readyWakePosted.store(false);
+                self->roomWakePosted.store(false);
                 if (self->stopping.load())
                     return;
-                auto& waiting = self->readyWaiters;
+                const auto snapshot = self->authority.snapshot();
+                auto& waiting = self->roomPublicationWaiters;
                 for (auto it = waiting.begin(); it != waiting.end();)
                 {
                     // pollRoom may retire the current job.
@@ -3640,6 +3689,21 @@ void LobbyService::State::wakeReadyReplies() noexcept
                     }
                     try
                     {
+                        if (job->roomWait == Job::RoomWait::Query &&
+                            snapshot &&
+                            self->abandoned(job) == rpc::OK)
+                        {
+                            const auto image = snapshot->roomImages
+                                                   .find(job->room);
+                            if (image != snapshot->roomImages.end() &&
+                                !job->queryImage.owner_before(
+                                    image->second
+                                ) &&
+                                !image->second.owner_before(
+                                    job->queryImage
+                                ))
+                                continue;
+                        }
                         self->pollRoom(job, true);
                     }
                     catch (...)
@@ -3647,7 +3711,7 @@ void LobbyService::State::wakeReadyReplies() noexcept
                         self->retire(job, rpc::INTERNAL);
                     }
                 }
-                self->hasReadyWaiters.store(
+                self->hasRoomPublicationWaiters.store(
                     !waiting.empty(),
                     std::memory_order_release
                 );
@@ -3656,7 +3720,7 @@ void LobbyService::State::wakeReadyReplies() noexcept
     }
     catch (...)
     {
-        readyWakePosted.store(false);
+        roomWakePosted.store(false);
     }
 }
 
@@ -3668,7 +3732,7 @@ void LobbyService::State::pollRoom(
         return;
     if (job->roomWait == Job::RoomWait::Query)
     {
-        readRoom(job);
+        readRoom(job, fromPublication);
         return;
     }
     const auto status = abandoned(job);
@@ -3883,7 +3947,7 @@ void LobbyService::State::poll()
         }
         stopOwners();
     }
-    timer.expires_after(25ms);
+    timer.expires_after(config.pollInterval);
     timer.async_wait(
         [self = shared_from_this()](auto error)
         {
@@ -4719,6 +4783,8 @@ LobbyService::Stats LobbyService::stats() const noexcept
     result.stopped = state->stopped.load();
     result.readyReceiptsOnPublication =
         state->readyReceiptsOnPublication.load();
+    result.roomQueriesOnPublication = state->roomQueriesOnPublication
+                                          .load();
     result.authInflight = state->auth.inflight();
     result.storageInflight = state->storage.inflight();
     const auto rooms = state->coordinator.stats();
@@ -4727,6 +4793,8 @@ LobbyService::Stats LobbyService::stats() const noexcept
     result.roomDataBytesPeak = rooms.dataBytesPeak;
     result.roomDataByteRejected = rooms.dataByteRejected;
     result.readyDispatchAdvances = rooms.readyDispatchAdvances;
+    result.firstRosterDispatchAdvances =
+        rooms.firstRosterDispatchAdvances;
     if (state->normalAck)
     {
         std::lock_guard lock(state->mutex);
