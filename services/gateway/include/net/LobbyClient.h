@@ -35,6 +35,8 @@ namespace service::gateway
  */
 class LobbyClient final
 {
+    struct State;
+
 public:
     struct Config
     {
@@ -53,6 +55,11 @@ public:
         std::string gatewayInstance;
         /// Maximum concurrent business execute/detach calls.
         std::size_t maxInflight{64};
+        /// Absent/zero keeps every business request on unary RPC.
+        std::uint16_t inputMuxPort{0};
+        /// Reserved inside maxInflight, with one unary slot
+        /// remaining.
+        std::size_t inputMuxWindow{16};
         /// Maximum retained physical connection projections.
         std::size_t maxConnections{65536};
         /// One propagated RPC budget in the inclusive range [1ms,
@@ -108,9 +115,32 @@ public:
         /// All business types refused while acquiring a physical
         /// connection.
         std::uint64_t businessRpcConnectionOverloaded{0};
+        /// Fixed RoomInput-only routing and validated reply proof.
+        std::uint64_t roomInputMuxRequests{0},
+            roomInputMuxAdmitted{0}, roomInputMuxReplies{0},
+            roomInputMuxCompletions{0};
+        /// Physical native entries and connector callback loans.
+        std::size_t roomInputMuxActive{0},
+            roomInputMuxConnectorPending{0}, roomInputMuxWindow{0};
+        bool roomInputMuxEnabled{false}, roomInputMuxConnected{false},
+            roomInputMuxStopped{true};
     };
     using Context = arena::internal_rpc::Context;
-    using Call = arena::internal_rpc::Call;
+    /** @brief Keeps the existing copyable cancel handle for either
+     * native transport without retaining a connection owner. */
+    class Call
+    {
+    public:
+        Call() = default;
+        void cancel() const noexcept;
+
+    private:
+        friend struct State;
+        explicit Call(arena::internal_rpc::Call);
+        explicit Call(std::shared_ptr<std::function<void()>>);
+        arena::internal_rpc::Call m_unary;
+        std::shared_ptr<std::function<void()>> m_mux;
+    };
     using Status = arena::rpc::Status;
     using ExecuteResult = std::
         expected<arena::lobby::ExecuteReply, Status>;
@@ -165,7 +195,6 @@ public:
     Stats stats() const noexcept;
 
 private:
-    struct State;
     /// Callbacks retain state through real physical RPC completion.
     std::shared_ptr<State> m_state;
 };

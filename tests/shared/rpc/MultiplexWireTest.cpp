@@ -45,11 +45,15 @@ TEST(
     MultiplexedChannel channel(
         std::move(accepted),
         MultiplexSide::Server,
-        {bodyBytes, 2, wireReply.size()},
+        {bodyBytes, 2, wireReply.size(), 100ms, 500ms},
         [&](auto frame) { request.emplace(std::move(frame)); },
         [&](auto error) { closed.emplace(error); }
     );
     channel.start();
+    // An idle persistent connection has no partial-frame deadline.
+    io.run_for(125ms);
+    EXPECT_TRUE(channel.stats().accepting);
+    EXPECT_FALSE(closed);
 
     constexpr std::array<char, 18> wireRequest{
         0,

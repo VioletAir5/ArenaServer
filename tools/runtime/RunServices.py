@@ -32,6 +32,8 @@ MAX_HEALTH_BODY = 16384
 MAX_PATH = 4096
 RESTART_LIMIT = 5
 RESTART_WINDOW_SECONDS = 60.0
+INPUT_MUX_PORT = "ARENA_LOBBY_INPUT_MUX_PORT"
+INPUT_MUX_WINDOW = "ARENA_LOBBY_INPUT_MUX_WINDOW"
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
                 "ARENA_MAX_PENDING_REQUESTS": 1024,
@@ -39,6 +41,7 @@ NUMERIC_ENV = {
                 "ARENA_LOBBY_MAX_INFLIGHT": 1024,
                 "ARENA_LOBBY_TIMEOUT_MS": 1000,
                 "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": 1024,
+                INPUT_MUX_WINDOW: 256,
                 "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 1024,
                 "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 64,
                 "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 1,
@@ -380,6 +383,17 @@ def configuration(args, environment):
     all_ports = (*ports.values(), *health.values())
     if len(set(all_ports)) != len(all_ports):
         raise ConfigurationError("listener ports must not overlap")
+    input_mux = {}
+    mux_window = 0
+    if INPUT_MUX_PORT in environment:
+        mux_port = bounded_int(environment[INPUT_MUX_PORT], 65535, INPUT_MUX_PORT)
+        mux_window = bounded_int(environment.get(INPUT_MUX_WINDOW, "16"), 256, INPUT_MUX_WINDOW)
+        if mux_port in all_ports:
+            raise ConfigurationError("RoomInput mux port must not overlap listeners")
+        all_ports = (*all_ports, mux_port)
+        input_mux = {INPUT_MUX_PORT: str(mux_port), INPUT_MUX_WINDOW: str(mux_window)}
+    elif INPUT_MUX_WINDOW in environment:
+        raise ConfigurationError(INPUT_MUX_WINDOW + " requires " + INPUT_MUX_PORT)
     workers = bounded_int(args.storage_workers, 16, "storage workers")
     credentials = {name: secret(environment, name) for name in TOKENS}
     credentials["ARENA_JWT_KEY"] = secret(environment, "ARENA_JWT_KEY", 4096)
@@ -420,10 +434,17 @@ def configuration(args, environment):
     outbound_name = "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT" if \
         "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT" in environment else "ARENA_LOBBY_MAX_INFLIGHT"
     outbound = bounded_int(environment.get(outbound_name, "64"), 1024, outbound_name)
+    if input_mux:
+        lobby_active = bounded_int(environment.get("ARENA_LOBBY_MAX_INFLIGHT", "128"),
+                                   1024, "ARENA_LOBBY_MAX_INFLIGHT") + 1
+        lobby_peers = bounded_int(environment.get("ARENA_LOBBY_MAX_PEERS", "64"),
+                                  4096, "ARENA_LOBBY_MAX_PEERS")
+        if mux_window >= min(outbound, lobby_active) or lobby_peers < 2:
+            raise ConfigurationError("RoomInput mux exceeds the existing RPC budget")
     heartbeat = bounded_int(environment.get("ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT", "1"),
                             64, "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT")
     for name, maximum, capacity in (
-            ("ARENA_LOBBY_RPC_IDLE_CONNECTIONS", 1024, outbound),
+            ("ARENA_LOBBY_RPC_IDLE_CONNECTIONS", 1024, outbound - mux_window),
             ("ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS", 64, heartbeat),
             ("ARENA_ROOM_RPC_IDLE_CONNECTIONS", 4096,
              sum(row["maxInflight"] for row in json.loads(profiles)) if profiles else 256)):
@@ -446,6 +467,8 @@ def configuration(args, environment):
                 bounded_int(environment[name], maximum, name,
                             minimum=NUMERIC_MINIMUMS.get(name, 1))
                 child[name] = environment[name]
+        if service in ("gateway", "lobby"):
+            child.update(input_mux)
         if role == "storage":
             child.update(pg)
             child["ARENA_STORAGE_CALLER_TOKENS"] = json.dumps({

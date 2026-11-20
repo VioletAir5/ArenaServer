@@ -120,6 +120,7 @@ struct LobbyRpcLimits
         probeIdle{0};
     std::size_t idleTimeoutMs{100}, heartbeatMaxInflight{1},
         heartbeatIntervalMs{250}, heartbeatTimeoutMs{1000};
+    std::size_t inputMuxPort{0}, inputMuxWindow{16};
 };
 
 /** @brief Freezes all RPC limits before clients, threads or listeners
@@ -192,7 +193,37 @@ LobbyRpcLimits lobbyRpcLimits(Getenv lookup = std::getenv)
         1000,
         lookup
     );
-    if (result.businessIdle > result.maxInflight)
+    const auto muxPort = lookup("ARENA_LOBBY_INPUT_MUX_PORT");
+    if (!muxPort && lookup("ARENA_LOBBY_INPUT_MUX_WINDOW"))
+        throw std::invalid_argument(
+            "ARENA_LOBBY_INPUT_MUX_WINDOW requires its port"
+        );
+    if (muxPort)
+    {
+        result.inputMuxPort = unsignedLimit(
+            "ARENA_LOBBY_INPUT_MUX_PORT",
+            0,
+            1,
+            65535,
+            lookup
+        );
+        result.inputMuxWindow = unsignedLimit(
+            "ARENA_LOBBY_INPUT_MUX_WINDOW",
+            16,
+            1,
+            256,
+            lookup
+        );
+        if (result.inputMuxWindow >= result.maxInflight)
+            throw std::invalid_argument(
+                "invalid ARENA_LOBBY_INPUT_MUX_WINDOW"
+            );
+    }
+    const auto unaryLimit = result.maxInflight -
+                            (result.inputMuxPort
+                                 ? result.inputMuxWindow
+                                 : 0);
+    if (result.businessIdle > unaryLimit)
         throw std::invalid_argument(
             "invalid ARENA_LOBBY_RPC_IDLE_CONNECTIONS"
         );

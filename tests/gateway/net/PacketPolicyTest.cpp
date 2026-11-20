@@ -497,4 +497,56 @@ TEST(
             std::invalid_argument
         );
 }
+TEST_F(
+    PacketPolicyTest,
+    InputMuxStartupIsExplicitAndCarvesBusinessCapacity
+)
+{
+    std::map<std::string, std::string> values;
+    const auto lookup = [&](const char* name) -> const char*
+    {
+        const auto found = values.find(name);
+        return found == values.end() ? nullptr
+                                     : found->second.c_str();
+    };
+    const auto disabled = app::lobbyRpcLimits(lookup);
+    EXPECT_EQ(disabled.inputMuxPort, 0u);
+    EXPECT_EQ(disabled.inputMuxWindow, 16u);
+    values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = "1";
+    EXPECT_THROW(app::lobbyRpcLimits(lookup), std::invalid_argument);
+    values["ARENA_LOBBY_INPUT_MUX_PORT"] = "17012";
+    values.erase("ARENA_LOBBY_INPUT_MUX_WINDOW");
+    auto enabled = app::lobbyRpcLimits(lookup);
+    EXPECT_EQ(enabled.inputMuxPort, 17012u);
+    EXPECT_EQ(enabled.inputMuxWindow, 16u);
+    for (const auto* bad : {"", "0", "-1", "+1", "65536", " 1"})
+    {
+        values["ARENA_LOBBY_INPUT_MUX_PORT"] = bad;
+        EXPECT_THROW(
+            app::lobbyRpcLimits(lookup),
+            std::invalid_argument
+        );
+    }
+    values["ARENA_LOBBY_INPUT_MUX_PORT"] = "17012";
+    for (const auto* bad : {"", "0", "-1", "+1", "257", " 1"})
+    {
+        values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = bad;
+        EXPECT_THROW(
+            app::lobbyRpcLimits(lookup),
+            std::invalid_argument
+        );
+    }
+    values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = "63";
+    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "1";
+    EXPECT_NO_THROW(app::lobbyRpcLimits(lookup));
+    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "2";
+    EXPECT_THROW(app::lobbyRpcLimits(lookup), std::invalid_argument);
+    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "0";
+    values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = "64";
+    EXPECT_THROW(app::lobbyRpcLimits(lookup), std::invalid_argument);
+    values["ARENA_GATEWAY_LOBBY_MAX_INFLIGHT"] = "1000";
+    values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = "256";
+    enabled = app::lobbyRpcLimits(lookup);
+    EXPECT_EQ(enabled.inputMuxWindow, 256u);
+}
 } // namespace

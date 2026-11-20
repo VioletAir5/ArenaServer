@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -69,6 +70,12 @@ public:
         /// All outbound encoded bytes, including frame prefixes and
         /// the active write.
         std::size_t maxQueuedBytes{1024 * 1024};
+        /// Absolute limit from the first received bytes of a frame.
+        /// Zero leaves streaming reads governed by the adapter.
+        std::chrono::milliseconds readTimeout{0};
+        /// Absolute limit from the first active write of a frame.
+        /// Zero leaves streaming writes governed by the adapter.
+        std::chrono::milliseconds writeTimeout{0};
     };
 
     struct Stats

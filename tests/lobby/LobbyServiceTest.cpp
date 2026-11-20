@@ -3567,7 +3567,7 @@ TEST(LobbyServiceTest, MultiplexedRoomInputsReplyFromDurableReceipts)
         std::move(peer),
         std::move(config),
         {{"lobby.execute",
-          ::service::lobby::makeLobbyExecuteHandler(service)}}
+          ::service::lobby::makeLobbyRoomInputHandler(service)}}
     );
     MultiplexedClient client(std::move(socket), {});
     struct Drain

@@ -16,4 +16,10 @@ class LobbyService;
  */
 arena::internal_rpc::Server::Handler
 makeLobbyExecuteHandler(std::weak_ptr<LobbyService> service);
+
+/** @brief Uses the same decoder and durable handler, accepting only
+ * typed RoomInput messages on the private transport.
+ */
+arena::internal_rpc::Server::Handler
+makeLobbyRoomInputHandler(std::weak_ptr<LobbyService> service);
 } // namespace service::lobby

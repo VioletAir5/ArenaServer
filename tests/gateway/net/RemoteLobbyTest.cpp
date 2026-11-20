@@ -20,6 +20,7 @@
 #include "protocol/EnvelopeCodec.hpp"
 
 #include "ProtocolTestHarness.h"
+#include "rpc/MultiplexedServer.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeConfig.h"
 
@@ -100,6 +101,9 @@ struct Network
     };
     boost::asio::io_context io;
     std::unique_ptr<Server> server;
+    std::unique_ptr<boost::asio::ip::tcp::acceptor> muxListener;
+    std::unique_ptr<arena::internal_rpc::MultiplexedServer> muxServer;
+    unsigned muxCalls{0};
     std::shared_ptr<LobbyClient> client;
     std::vector<Held> held;
     std::vector<arena::lobby::ExecuteRequest> received;
@@ -124,7 +128,8 @@ struct Network
         bool wrongRole = false,
         std::shared_ptr<arena::runtime::ConfigStore> runtime = {},
         bool reuse = false,
-        std::function<void(LobbyClient::Config&)> customize = {}
+        std::function<void(LobbyClient::Config&)> customize = {},
+        std::size_t muxWindow = 0
     )
     {
         Server::Config configured;
@@ -282,6 +287,60 @@ struct Network
                 return {};
             }
         );
+        std::uint16_t muxPort = 0;
+        if (muxWindow)
+        {
+            using Tcp = boost::asio::ip::tcp;
+            muxListener = std::make_unique<Tcp::acceptor>(
+                io,
+                Tcp::endpoint(
+                    boost::asio::ip::address_v4::loopback(),
+                    0
+                )
+            );
+            muxPort = muxListener->local_endpoint().port();
+            auto muxConfig = configured;
+            muxConfig.maxActive = muxWindow;
+            Server::Handlers muxHandlers;
+            muxHandlers.emplace(
+                "lobby.execute",
+                [this,
+                 execute = handlers.at("lobby.execute"
+                 )](auto request, auto parent, auto complete) mutable
+                {
+                    ++muxCalls;
+                    return execute(
+                        std::move(request),
+                        std::move(parent),
+                        std::move(complete)
+                    );
+                }
+            );
+            muxListener->async_accept(
+                [this,
+                 muxConfig = std::move(muxConfig),
+                 muxHandlers = std::move(muxHandlers),
+                 muxWindow](auto error, Tcp::socket socket) mutable
+                {
+                    if (error)
+                        return;
+                    muxServer = std::make_unique<
+                        arena::internal_rpc::MultiplexedServer>(
+                        std::move(socket),
+                        std::move(muxConfig),
+                        std::move(muxHandlers),
+                        arena::internal_rpc::MultiplexedChannel::
+                            Limits{
+                                16 * 1024,
+                                2 * muxWindow + 1,
+                                256 * 1024,
+                                250ms,
+                                250ms}
+                    );
+                    muxServer->start();
+                }
+            );
+        }
         server = std::make_unique<Server>(
             io.get_executor(),
             std::move(configured),
@@ -293,6 +352,9 @@ struct Network
         config.gatewayInstance = std::string(32, 'a');
         config.maxInflight = maxInflight;
         config.maxConnections = maxConnections;
+        config.inputMuxPort = muxPort;
+        if (muxWindow)
+            config.inputMuxWindow = muxWindow;
         config.runtime = std::move(runtime);
         if (customize)
             customize(config);
@@ -338,16 +400,27 @@ struct Network
     ~Network()
     {
         client->stop();
+        if (muxListener)
+        {
+            boost::system::error_code ignored;
+            muxListener->close(ignored);
+        }
+        if (muxServer)
+            muxServer->stop();
         release();
         releaseHeartbeats();
         server->stop();
         EXPECT_TRUE(until(
-            [&] {
+            [&]
+            {
                 return client->stats().stopped &&
-                       server->stats().stopped;
+                       server->stats().stopped &&
+                       (!muxServer || muxServer->stats().stopped);
             }
         ));
         client.reset();
+        muxServer.reset();
+        muxListener.reset();
         server.reset();
         io.restart();
         io.poll();
@@ -1478,5 +1551,210 @@ TEST(
     EXPECT_EQ(base.heartbeatTimeout, 1000ms);
     EXPECT_EQ(base.heartbeatMaxInflight, 1u);
     EXPECT_EQ(base.businessCache.maxIdleConnections, 0u);
+}
+TEST(RemoteLobbyClient, InputMuxCarriesOnlyInputAndExactParentContext)
+{
+    const auto baseline = descriptors();
+    {
+        Network n(4, 600, false, {}, false, {}, 2);
+        ASSERT_TRUE(n.until(
+            [&] { return n.client->stats().roomInputMuxConnected; }
+        ));
+        std::optional<LobbyClient::ExecuteResult> ordinary, input;
+        ASSERT_TRUE(n.client->execute(
+            command(wire::MSG_SESSION_STATE_REQUEST, 801),
+            context(),
+            [&](auto reply) { ordinary.emplace(std::move(reply)); }
+        ));
+        ASSERT_TRUE(n.until([&] { return ordinary.has_value(); }));
+        ASSERT_TRUE(*ordinary);
+        auto parent = context("mux-exact-parent");
+        const auto expectedDeadline = parent.deadline;
+        auto request = command(wire::MSG_ROOM_INPUT_REQUEST, 802);
+        auto* body = request.mutable_message()
+                         ->mutable_room_input_request();
+        body->set_seq(17);
+        body->set_actor_incarnation(88);
+        body->set_membership_epoch(9);
+        body->set_dx(-1);
+        body->set_dy(1);
+        ASSERT_TRUE(n.client->execute(
+            std::move(request),
+            std::move(parent),
+            [&](auto reply) { input.emplace(std::move(reply)); }
+        ));
+        ASSERT_TRUE(n.until([&] { return input.has_value(); }));
+        ASSERT_TRUE(*input);
+        ASSERT_EQ(n.received.size(), 2u);
+        EXPECT_EQ(n.muxCalls, 1u);
+        const auto& received = n.received.back();
+        EXPECT_EQ(received.gateway_instance(), std::string(32, 'a'));
+        EXPECT_EQ(received.connection_id(), 1u);
+        EXPECT_EQ(received.player_id(), 42u);
+        EXPECT_EQ(received.session_epoch(), 7u);
+        EXPECT_EQ(received.message().request_id(), 802u);
+        EXPECT_EQ(received.message().room_input_request().seq(), 17u);
+        EXPECT_EQ(received.message().room_input_request().dx(), -1);
+        EXPECT_EQ(n.parents.back().correlationId, "mux-exact-parent");
+        EXPECT_EQ(
+            n.parents.back().servicePath,
+            (std::vector<std::string>{"gateway", "lobby"})
+        );
+        EXPECT_LE(n.parents.back().deadline, expectedDeadline + 2ms);
+        EXPECT_TRUE(n.metadata.back().service_token().empty());
+        const auto stats = n.client->stats();
+        EXPECT_EQ(stats.roomInputMuxRequests, 1u);
+        EXPECT_EQ(stats.roomInputMuxAdmitted, 1u);
+        EXPECT_EQ(stats.roomInputMuxReplies, 1u);
+        EXPECT_EQ(stats.roomInputMuxCompletions, 1u);
+    }
+    EXPECT_EQ(descriptors(), baseline);
+}
+
+TEST(
+    RemoteLobbyClient, InputMuxWindowCarvesUnaryCapacityAndCancelsOne
+)
+{
+    Network n(3, 600, false, {}, false, {}, 1);
+    ASSERT_TRUE(n.until(
+        [&] { return n.client->stats().roomInputMuxConnected; }
+    ));
+    n.hold = true;
+    std::array<std::optional<LobbyClient::ExecuteResult>, 3> replies;
+    for (std::size_t index = 0; index != 2; ++index)
+        ASSERT_TRUE(n.client->execute(
+            command(wire::MSG_SESSION_STATE_REQUEST, 900 + index),
+            context(),
+            [&, index](auto reply)
+            { replies[index].emplace(std::move(reply)); }
+        ));
+    bool rejectedCalled = false;
+    const auto fullUnary = n.client->execute(
+        command(wire::MSG_SESSION_STATE_REQUEST, 902),
+        context(),
+        [&](auto) { rejectedCalled = true; }
+    );
+    ASSERT_FALSE(fullUnary);
+    EXPECT_EQ(fullUnary.error(), arena::rpc::OVERLOADED);
+    auto accepted = n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 903),
+        context(),
+        [&](auto reply) { replies[2].emplace(std::move(reply)); }
+    );
+    ASSERT_TRUE(accepted);
+    ASSERT_TRUE(n.until([&] { return n.held.size() == 3; }));
+    EXPECT_EQ(n.client->stats().businessInflight, 3u);
+    const auto fullMux = n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 904),
+        context(),
+        [&](auto) { rejectedCalled = true; }
+    );
+    ASSERT_FALSE(fullMux);
+    EXPECT_EQ(fullMux.error(), arena::rpc::OVERLOADED);
+    const auto copied = *accepted;
+    copied.cancel();
+    accepted->cancel();
+    ASSERT_TRUE(n.until([&] { return replies[2].has_value(); }));
+    ASSERT_FALSE(*replies[2]);
+    EXPECT_EQ(replies[2]->error(), arena::rpc::CANCELLED);
+    EXPECT_FALSE(replies[0].has_value());
+    EXPECT_FALSE(replies[1].has_value());
+    EXPECT_FALSE(rejectedCalled);
+    n.release();
+    ASSERT_TRUE(n.until(
+        [&]
+        { return replies[0].has_value() && replies[1].has_value(); }
+    ));
+    EXPECT_TRUE(*replies[0]);
+    EXPECT_TRUE(*replies[1]);
+    EXPECT_EQ(n.muxCalls, 1u);
+    EXPECT_EQ(n.client->stats().roomInputMuxAdmitted, 1u);
+    EXPECT_EQ(n.client->stats().roomInputMuxCompletions, 1u);
+}
+
+TEST(RemoteLobbyClient, InputMuxUnreadyNeverFallsBackOrReplays)
+{
+    Network n(4, 600, false, {}, false, {}, 2);
+    bool called = false;
+    const auto early = n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 1001),
+        context(),
+        [&](auto) { called = true; }
+    );
+    ASSERT_FALSE(early);
+    EXPECT_EQ(early.error(), arena::rpc::UNAVAILABLE);
+    ASSERT_TRUE(n.until(
+        [&] { return n.client->stats().roomInputMuxConnected; }
+    ));
+    EXPECT_TRUE(n.received.empty());
+    EXPECT_FALSE(called);
+    std::optional<LobbyClient::ExecuteResult> result;
+    ASSERT_TRUE(n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 1002),
+        context(),
+        [&](auto reply) { result.emplace(std::move(reply)); }
+    ));
+    ASSERT_TRUE(n.until([&] { return result.has_value(); }));
+    ASSERT_TRUE(*result);
+    ASSERT_EQ(n.received.size(), 1u);
+    EXPECT_EQ(n.received.front().message().request_id(), 1002u);
+    EXPECT_EQ(n.muxCalls, 1u);
+    EXPECT_EQ(n.client->stats().roomInputMuxRequests, 2u);
+    EXPECT_EQ(n.client->stats().roomInputMuxAdmitted, 1u);
+}
+
+TEST(RemoteLobbyClient, InputMuxDeadlinePreservesOtherEntryAndDrains)
+{
+    Network n(4, 600, false, {}, false, {}, 2);
+    ASSERT_TRUE(n.until(
+        [&] { return n.client->stats().roomInputMuxConnected; }
+    ));
+    n.hold = true;
+    std::optional<LobbyClient::ExecuteResult> expired, success;
+    unsigned expiredCallbacks = 0;
+    auto shortParent = context("mux-short");
+    shortParent.deadline = Clock::now() + 30ms;
+    ASSERT_TRUE(n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 1101),
+        shortParent,
+        [&](auto reply)
+        {
+            ++expiredCallbacks;
+            expired.emplace(std::move(reply));
+        }
+    ));
+    ASSERT_TRUE(n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 1102),
+        context("mux-long"),
+        [&](auto reply) { success.emplace(std::move(reply)); }
+    ));
+    ASSERT_TRUE(n.until([&] { return n.held.size() == 2; }));
+    ASSERT_TRUE(n.until([&] { return expired.has_value(); }));
+    ASSERT_FALSE(*expired);
+    EXPECT_EQ(expired->error(), arena::rpc::DEADLINE_EXCEEDED);
+    EXPECT_FALSE(success.has_value());
+    n.release();
+    ASSERT_TRUE(n.until([&] { return success.has_value(); }));
+    ASSERT_TRUE(*success);
+    EXPECT_EQ(expiredCallbacks, 1u);
+    EXPECT_EQ(n.client->stats().roomInputMuxCompletions, 2u);
+}
+
+TEST(RemoteLobbyClient, InputMuxStopBeforeOwnerStartsHasNoHiddenWork)
+{
+    const auto baseline = descriptors();
+    {
+        Network n(4, 600, false, {}, false, {}, 2);
+        n.client->stop();
+        ASSERT_TRUE(n.until([&] { return n.client->stats().stopped; })
+        );
+        const auto stats = n.client->stats();
+        EXPECT_EQ(stats.roomInputMuxAdmitted, 0u);
+        EXPECT_EQ(stats.roomInputMuxActive, 0u);
+        EXPECT_EQ(stats.roomInputMuxConnectorPending, 0u);
+        EXPECT_TRUE(stats.roomInputMuxStopped);
+        EXPECT_EQ(n.muxCalls, 0u);
+    }
+    EXPECT_EQ(descriptors(), baseline);
 }
 } // namespace

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,7 @@
 #include "../src/RoomCapacityPlan.h"
 #include "HotOfferOperations.h"
 #include "NormalAckOperationsServer.h"
+#include "RoomInputMultiplexListener.h"
 #include "lobby/LobbyRpcHandlers.h"
 #include "lobby/LobbyService.h"
 #include "room/RoomWire.h"
@@ -387,6 +389,8 @@ struct InboundLifetime
     Server& business;
     std::unique_ptr<service::lobby::app::NormalAckOperationsServer>&
         operations;
+    std::unique_ptr<service::lobby::app::RoomInputMultiplexListener>&
+        inputMux;
     Service& service;
     boost::asio::signal_set& signals;
     boost::asio::steady_timer& poll;
@@ -395,7 +399,8 @@ struct InboundLifetime
     {
         return business.stats().stopped &&
                (!operations || (operations->stats().stopped &&
-                                !operations->commandPending()));
+                                !operations->commandPending())) &&
+               (!inputMux || inputMux->stats().stopped);
     }
     ~InboundLifetime()
     {
@@ -406,6 +411,8 @@ struct InboundLifetime
         business.stop();
         if (operations)
             operations->stop();
+        if (inputMux)
+            inputMux->stop();
         while (!stopped())
         {
             if (io.stopped())
@@ -468,6 +475,31 @@ try
         128,
         1024
     );
+    const auto inputMuxPort = []() -> std::optional<unsigned>
+    {
+        if (!std::getenv("ARENA_LOBBY_INPUT_MUX_PORT"))
+        {
+            if (std::getenv("ARENA_LOBBY_INPUT_MUX_WINDOW"))
+                throw std::invalid_argument(
+                    "ARENA_LOBBY_INPUT_MUX_WINDOW requires port"
+                );
+            return std::nullopt;
+        }
+        return startupSetting("ARENA_LOBBY_INPUT_MUX_PORT", 0, 65535);
+    }();
+    const auto
+        inputMuxWindow = inputMuxPort
+                             ? startupSetting(
+                                   "ARENA_LOBBY_INPUT_MUX_WINDOW",
+                                   16,
+                                   256
+                               )
+                             : 0;
+    if (inputMuxPort &&
+        (rpcMaxPeers < 2 || inputMuxWindow >= maxJobs + 1))
+        throw std::invalid_argument(
+            "private RoomInput capacity must fit original RPC limits"
+        );
     const auto normalAckConfig = []
     {
         try
@@ -664,6 +696,11 @@ try
     if (service->stats().failed)
         throw std::runtime_error("Lobby durable recovery failed");
     auto listenerReady = std::make_shared<std::atomic<bool>>(false);
+    auto inputMuxReady = inputMuxPort
+                             ? std::make_shared<std::atomic<bool>>(
+                                   false
+                               )
+                             : nullptr;
     auto weakService = std::weak_ptr<Service>(service);
     arena::runtime::RuntimeControl::Config controlConfig;
     controlConfig.service = "lobby";
@@ -671,10 +708,13 @@ try
     controlConfig.store = store;
     controlConfig.configFile = path;
     controlConfig.healthPort = static_cast<std::uint16_t>(healthPort);
-    controlConfig.dependencyReady = [weakService, listenerReady]
+    controlConfig.dependencyReady =
+        [weakService, listenerReady, inputMuxReady]
     {
         auto owner = weakService.lock();
-        return listenerReady->load() && owner && owner->stats().ready;
+        return listenerReady->load() &&
+               (!inputMuxReady || inputMuxReady->load()) && owner &&
+               owner->stats().ready;
     };
     controlConfig.inflight = [weakService]
     {
@@ -984,6 +1024,14 @@ try
         }
     );
 
+    std::optional<Server::Config> inputMuxRpcConfig;
+    if (inputMuxPort)
+    {
+        inputMuxRpcConfig = rpcConfig;
+        inputMuxRpcConfig->maxActive = inputMuxWindow;
+        rpcConfig.maxActive -= inputMuxWindow;
+        --rpcConfig.maxPeers;
+    }
     Server server(
         io.get_executor(),
         std::move(rpcConfig),
@@ -991,6 +1039,8 @@ try
     );
     std::unique_ptr<service::lobby::app::NormalAckOperationsServer>
         normalOperations;
+    std::unique_ptr<service::lobby::app::RoomInputMultiplexListener>
+        inputMux;
     boost::asio::signal_set signals(io, SIGINT, SIGTERM, SIGHUP);
     boost::asio::steady_timer poll(io);
     bool stopping = false;
@@ -1002,6 +1052,7 @@ try
         io,
         server,
         normalOperations,
+        inputMux,
         *service,
         signals,
         poll,
@@ -1020,6 +1071,25 @@ try
             throw std::invalid_argument(
                 "invalid ARENA_NORMAL_ACK_OPERATIONS_PORT"
             );
+    }
+    if (inputMuxPort)
+    {
+        if (*inputMuxPort == server.port() ||
+            *inputMuxPort == control->port() ||
+            (normalOperations &&
+             *inputMuxPort == normalOperations->port()))
+            throw std::invalid_argument(
+                "private RoomInput listener overlaps"
+            );
+        inputMux = std::make_unique<
+            service::lobby::app::RoomInputMultiplexListener>(
+            io.get_executor(),
+            static_cast<std::uint16_t>(*inputMuxPort),
+            inputMuxWindow,
+            std::move(*inputMuxRpcConfig),
+            service::lobby::makeLobbyRoomInputHandler(weakService),
+            inputMuxReady
+        );
     }
     waitStopped = [&]
     {
@@ -1070,6 +1140,8 @@ try
                     server.stop(grace);
                     if (normalOperations)
                         normalOperations->stop(grace);
+                    if (inputMux)
+                        inputMux->stop();
                     waitStopped();
                 }
             }
@@ -1083,11 +1155,33 @@ try
     if (normalOperations)
         std::cout << ",\"operations_port\":"
                   << normalOperations->port();
+    if (inputMux)
+        std::cout << ",\"room_input_mux_port\":" << inputMux->port()
+                  << ",\"room_input_mux_window\":" << inputMuxWindow;
     std::cout << "}" << std::endl;
     if (io.stopped())
         io.restart();
     io.run();
     const auto stats = service->stats();
+    if (inputMux)
+    {
+        const auto mux = inputMux->stats();
+        std::cout << "{\"service\":\"lobby\",\"event\":\"lobby_room_"
+                     "input_mux\","
+                  << "\"accepted\":" << mux.accepted
+                  << ",\"completed\":" << mux.completed
+                  << ",\"cancelled\":" << mux.cancelled
+                  << ",\"active\":" << mux.active
+                  << ",\"sessions\":" << mux.sessions
+                  << ",\"ready\":" << (mux.ready ? "true" : "false")
+                  << ",\"stopped\":"
+                  << (mux.stopped ? "true" : "false") << "}"
+                  << std::endl;
+        if (!mux.stopped || mux.active)
+            throw std::runtime_error(
+                "private RoomInput listener did not drain"
+            );
+    }
     std::cout << "{\"service\":\"lobby\",\"event\":\"lobby_room_"
                  "input_admission\","
                  "\"service_overloaded\":"

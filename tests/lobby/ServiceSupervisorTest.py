@@ -633,6 +633,35 @@ class ServiceSupervisorTest(unittest.TestCase):
         self.assertEqual(configured.ports, original.ports)
         self.assertFalse(self.launchers)
 
+    def test_room_input_mux_configuration_is_private_and_partitions_capacity(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        with patch.object(module.subprocess, "Popen") as spawn:
+            baseline = module.configuration(args, self.environment)
+            port = next(port for port in range(30000, 31000) if port not in baseline.ports)
+            enabled = {module.INPUT_MUX_PORT: str(port), module.INPUT_MUX_WINDOW: "0016"}
+            plan = module.configuration(args, dict(self.environment, **enabled))
+            self.assertEqual(plan.ports, (*baseline.ports, port))
+            before = {child.role: child for child in baseline.specs}
+            for child in plan.specs:
+                self.assertEqual(child.command, before[child.role].command)
+                expected = dict(before[child.role].environment)
+                if child.role in ("lobby", "gateway"):
+                    expected.update(enabled, **{module.INPUT_MUX_WINDOW: "16"})
+                self.assertEqual(child.environment, expected)
+            for overrides in (
+                {module.INPUT_MUX_WINDOW: "16"},
+                dict(enabled, **{module.INPUT_MUX_PORT: str(baseline.ports[0])}),
+                dict(enabled, ARENA_LOBBY_MAX_PEERS="1"),
+                dict(enabled, ARENA_GATEWAY_LOBBY_MAX_INFLIGHT="16"),
+                dict(enabled, ARENA_GATEWAY_LOBBY_MAX_INFLIGHT="17",
+                     ARENA_LOBBY_RPC_IDLE_CONNECTIONS="2")
+            ):
+                with self.subTest(settings=sorted(overrides)):
+                    with self.assertRaises(module.ConfigurationError):
+                        module.configuration(args, dict(self.environment, **overrides))
+            spawn.assert_not_called()
+
     def test_public_flow_limits_are_optional_and_have_literal_role_owners(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])

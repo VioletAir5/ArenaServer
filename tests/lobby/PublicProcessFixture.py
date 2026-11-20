@@ -152,6 +152,30 @@ class FixtureConfig:
     observation_environment: dict = field(default_factory=dict)
     storage_workers: int = 4
     public_measurement_logs: bool = False
+    input_mux_enabled: bool = False
+
+    def input_mux_environment(self):
+        """Derive the private endpoint only from explicit fixture-owned ports."""
+        port_name, window_name = "ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW"
+        require(type(self.input_mux_enabled) is bool, "invalid fixture input mux opt-in")
+        require(port_name not in self.capacity_environment,
+                "fixture input mux endpoint must come from owned ports")
+        if not self.input_mux_enabled:
+            require("lobby-input-mux" not in self.ports and
+                    window_name not in self.capacity_environment,
+                    "fixture input mux settings require explicit opt-in")
+            return {}
+        expected = set(ROLES) | {role + "-health" for role in ROLES} | {
+            "gateway-ws", "lobby-input-mux"}
+        require(set(self.ports) == expected and
+                all(type(port) is int and 0 < port <= 65535 for port in self.ports.values()) and
+                len(set(self.ports.values())) == len(expected),
+                "invalid or overlapping private input mux ports")
+        window = self.capacity_environment.get(window_name, "16")
+        require(isinstance(window, str) and window.isascii() and window.isdecimal() and
+                len(window) <= 10 and 1 <= int(window) <= 256,
+                "invalid " + window_name)
+        return {port_name: str(self.ports["lobby-input-mux"]), window_name: str(int(window))}
 
     @property
     def log_file_limit_bytes(self):
@@ -172,6 +196,7 @@ class FixtureConfig:
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         require(set(self.observation_environment) <= set(OBSERVATION_ENV),
                 "fixture observation settings cannot replace credentials or endpoints")
+        self.input_mux_environment()
 
 
 @dataclass(frozen=True)
@@ -244,6 +269,11 @@ class PublicProcessFixture:
                          "nonce": self.nonce, "source_commit": config.source_commit,
                          "source_pins": dict(config.source_pins),
                          "artifact_pins": dict(config.artifact_pins), "processes": []}
+        if config.input_mux_enabled:
+            mux = config.input_mux_environment()
+            self.manifest["lobby_input_mux"] = dict(
+                port=int(mux["ARENA_LOBBY_INPUT_MUX_PORT"]),
+                window=int(mux["ARENA_LOBBY_INPUT_MUX_WINDOW"]))
 
     @property
     def logs(self):
@@ -452,10 +482,13 @@ class PublicProcessFixture:
         c = self.config
         require(re.fullmatch(r"[0-9a-f]{40}", c.source_commit) is not None,
                 "invalid expected source commit")
-        require(set(c.ports) == set(ROLES) | {r + "-health" for r in ROLES} |
-                {"gateway-ws"}, "fixture needs exact six-role ports")
+        expected_ports = set(ROLES) | {r + "-health" for r in ROLES} | {"gateway-ws"}
+        if c.input_mux_enabled:
+            expected_ports.add("lobby-input-mux")
+        require(set(c.ports) == expected_ports, "fixture needs exact six-role ports")
         require(all(type(p) is int and 0 < p <= 65535 for p in c.ports.values()) and
-                len(set(c.ports.values())) == 13, "invalid or overlapping fixture ports")
+                len(set(c.ports.values())) == len(expected_ports),
+                "invalid or overlapping fixture ports")
         require(0 < c.startup_timeout <= 120 and 0 < c.stop_timeout <= 30 and
                 1 <= c.max_run_seconds <= 600, "invalid fixture deadlines")
         require(0 < len(c.source_pins) <= 256 and len(c.artifact_pins) == 5,
@@ -620,6 +653,7 @@ class PublicProcessFixture:
         environment.pop("LD_LIBRARY_PATH", None)
         environment.update(self.tokens)
         environment.update(self.config.capacity_environment)
+        environment.update(self.config.input_mux_environment())
         environment.update(self._observation_environment())
         return environment
 
@@ -648,6 +682,13 @@ class PublicProcessFixture:
                 module.arguments(self.launcher_command()[2:]), self._launcher_environment())
             require(tuple(child.role for child in self.launcher_plan.specs) == ROLES,
                     "launcher plan must own exactly six roles")
+            mux = self.config.input_mux_environment()
+            mux_names = ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW")
+            for child in self.launcher_plan.specs:
+                actual = {name: child.environment[name] for name in mux_names
+                          if name in child.environment}
+                require(actual == (mux if child.role in ("gateway", "lobby") else {}),
+                        "launcher input mux settings differ from exact role binding")
         except FixtureError:
             raise
         except Exception:

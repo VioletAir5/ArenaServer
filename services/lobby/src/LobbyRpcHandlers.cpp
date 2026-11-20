@@ -7,11 +7,15 @@
 
 namespace service::lobby
 {
-arena::internal_rpc::Server::Handler
-makeLobbyExecuteHandler(std::weak_ptr<LobbyService> weakService)
+namespace
+{
+arena::internal_rpc::Server::Handler makeExecuteHandler(
+    std::weak_ptr<LobbyService> weakService, bool inputOnly
+)
 {
     using Server = arena::internal_rpc::Server;
-    return [weakService](auto request, auto context, auto complete)
+    return [weakService,
+            inputOnly](auto request, auto context, auto complete)
     {
         if (request.caller_service() != "gateway")
         {
@@ -25,7 +29,12 @@ makeLobbyExecuteHandler(std::weak_ptr<LobbyService> weakService)
         const bool decoded = typed.ParseFromString(request.payload());
         arena::security::eraseSecret(*request.mutable_payload());
         auto owner = weakService.lock();
-        if (!decoded || !owner)
+        const bool allowed = decoded &&
+                             (!inputOnly ||
+                              (typed.has_message() &&
+                               typed.message().has_room_input_request(
+                               )));
+        if (!allowed || !owner)
         {
             if (typed.has_message() &&
                 typed.message().has_login_request())
@@ -36,7 +45,7 @@ makeLobbyExecuteHandler(std::weak_ptr<LobbyService> weakService)
                 );
             arena::rpc::Response result;
             result.set_status(
-                decoded ? arena::rpc::UNAVAILABLE
+                allowed ? arena::rpc::UNAVAILABLE
                         : arena::rpc::INVALID_ARGUMENT
             );
             complete(std::move(result));
@@ -77,5 +86,17 @@ makeLobbyExecuteHandler(std::weak_ptr<LobbyService> weakService)
         complete(std::move(result));
         return Server::Cancellation{};
     };
+}
+} // namespace
+
+arena::internal_rpc::Server::Handler
+makeLobbyExecuteHandler(std::weak_ptr<LobbyService> service)
+{
+    return makeExecuteHandler(std::move(service), false);
+}
+arena::internal_rpc::Server::Handler
+makeLobbyRoomInputHandler(std::weak_ptr<LobbyService> service)
+{
+    return makeExecuteHandler(std::move(service), true);
 }
 } // namespace service::lobby

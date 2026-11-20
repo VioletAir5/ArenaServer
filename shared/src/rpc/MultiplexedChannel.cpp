@@ -1,5 +1,6 @@
 #include "rpc/MultiplexedChannel.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
 #include "MultiplexFrame.h"
@@ -24,6 +26,8 @@ namespace
 {
 using Tcp = boost::asio::ip::tcp;
 using Error = boost::system::error_code;
+using Clock = std::chrono::steady_clock;
+constexpr auto noDeadline = Clock::time_point::max();
 using arena::security::eraseSecret;
 using boost::system::errc::make_error_code;
 using detail::multiplexHeaderBytes;
@@ -50,6 +54,7 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
               owner ? std::move(*owner)
                     : boost::asio::make_strand(socket.get_executor())
           )
+        , watchdog(strand)
         , side(role)
         , limits(caps)
         , receive(std::move(frame))
@@ -63,7 +68,10 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
             limits.maxQueuedFrames > 4096 ||
             limits.maxQueuedBytes < multiplexHeaderBytes ||
             limits.maxQueuedBytes > 64 * 1024 * 1024 ||
-            !socket.is_open() ||
+            limits.readTimeout.count() < 0 ||
+            limits.readTimeout.count() > 1000 ||
+            limits.writeTimeout.count() < 0 ||
+            limits.writeTimeout.count() > 1000 || !socket.is_open() ||
             !socket.local_endpoint().address().is_loopback() ||
             !socket.remote_endpoint().address().is_loopback())
             throw std::invalid_argument(
@@ -234,8 +242,11 @@ private:
                     closeLocked(
                         error ? error : Error(boost::asio::error::eof)
                     );
-                else
+                else if (checkReadDeadlineLocked())
+                {
                     consumeLocked(count, next);
+                    watchLocked();
+                }
             }
         }
         if (next)
@@ -256,6 +267,21 @@ private:
                 readLocked();
         }
         finishClose();
+    }
+
+    bool checkReadDeadlineLocked() noexcept
+    {
+        if (!limits.readTimeout.count())
+            return true;
+        const auto now = Clock::now();
+        if (readDue == noDeadline)
+            readDue = now + limits.readTimeout;
+        else if (now >= readDue)
+        {
+            closeLocked(boost::asio::error::timed_out);
+            return false;
+        }
+        return true;
     }
 
     void consumeLocked(
@@ -307,10 +333,13 @@ private:
             std::move(body)});
         body = {};
         currentHeader.reset();
+        readDue = noDeadline;
     }
 
     void writeLocked()
     {
+        if (!writeOffset && limits.writeTimeout.count())
+            writeDue = Clock::now() + limits.writeTimeout;
         const auto& frame = outbox[firstFrame];
         const auto buffer = boost::asio::buffer(
             frame.storage.get() + writeOffset,
@@ -328,6 +357,7 @@ private:
                 )
             );
             writing = true;
+            watchLocked();
         }
         catch (...)
         {
@@ -354,6 +384,11 @@ private:
                                 )
                     );
             }
+            else if (writeDue != noDeadline && Clock::now() >= writeDue)
+            {
+                retired = popLocked();
+                closeLocked(boost::asio::error::timed_out);
+            }
             else
             {
                 writeOffset += count;
@@ -375,7 +410,63 @@ private:
         firstFrame = (firstFrame + 1) % outbox.size();
         --frameCount;
         writeOffset = 0;
+        writeDue = noDeadline;
         return std::move(frame.loan);
+    }
+
+    /** @brief Maintains one watchdog even when many short frames
+     * complete before its first deadline.
+     */
+    void watchLocked() noexcept
+    {
+        const auto due = std::min(readDue, writeDue);
+        if (closing || due == noDeadline)
+            return;
+        if (watchPending)
+        {
+            // The canceled callback re-arms on its own strand.
+            // Later deadlines can reuse the earlier wake.
+            if (due < watchDue)
+            {
+                Error ignored;
+                watchdog.cancel(ignored);
+            }
+            return;
+        }
+        try
+        {
+            watchdog.expires_at(due);
+            watchdog.async_wait([self = shared_from_this()](
+                                    Error error
+                                ) { self->watchDone(error); });
+            watchDue = due;
+            watchPending = true;
+        }
+        catch (...)
+        {
+            closeLocked(
+                make_error_code(boost::system::errc::no_buffer_space)
+            );
+        }
+    }
+
+    void watchDone(Error error)
+    {
+        {
+            std::lock_guard lock(mutex);
+            watchPending = false;
+            if (!closing)
+            {
+                const auto due = std::min(readDue, writeDue);
+                if (due != noDeadline && Clock::now() >= due)
+                    closeLocked(boost::asio::error::timed_out);
+                else if (error && error != boost::asio::error::operation_aborted)
+                    closeLocked(error);
+                else
+                    watchLocked();
+            }
+        }
+        finishClose();
     }
 
     void closeLocked(Error error) noexcept
@@ -389,6 +480,8 @@ private:
         // this lock.
         Error ignored;
         socket.close(ignored);
+        if (watchPending)
+            watchdog.cancel(ignored);
         // finishClose releases discarded buffers and loans outside
         // the mutex, after the active write has physically retired.
         if (!started)
@@ -404,7 +497,7 @@ private:
         {
             std::lock_guard lock(mutex);
             if (!closing || !closed || reading || writing ||
-                pumpPosted)
+                pumpPosted || watchPending)
                 return;
             releaseBytes(body);
             discarded.swap(outbox);
@@ -437,6 +530,7 @@ private:
 
     Tcp::socket socket;
     Owner strand;
+    boost::asio::steady_timer watchdog;
     const MultiplexSide side;
     const Limits limits;
     Receive receive;
@@ -468,6 +562,9 @@ private:
     std::string body;
     std::size_t readOffset{0};
     Error closeReason;
+    Clock::time_point readDue{noDeadline}, writeDue{noDeadline},
+        watchDue{noDeadline};
+    bool watchPending{false};
     bool started{false}, pumpPosted{false}, readStarted{false},
         reading{false}, writing{false}, closing{false},
         stopped{false};

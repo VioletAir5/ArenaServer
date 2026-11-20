@@ -350,6 +350,17 @@ void printLobby(const LobbyClient& client)
               << stats.roomInputRpcCompletionOverloaded
               << " rpc_physical_connection_overloaded="
               << stats.businessRpcConnectionOverloaded << '\n';
+    std::cerr << "gateway_room_input_mux enabled="
+              << stats.roomInputMuxEnabled
+              << " window=" << stats.roomInputMuxWindow
+              << " requests=" << stats.roomInputMuxRequests
+              << " admitted=" << stats.roomInputMuxAdmitted
+              << " replies=" << stats.roomInputMuxReplies
+              << " completions=" << stats.roomInputMuxCompletions
+              << " inflight=" << stats.roomInputMuxActive
+              << " connector_pending="
+              << stats.roomInputMuxConnectorPending
+              << " stopped=" << stats.roomInputMuxStopped << '\n';
 }
 } // namespace
 int main(int argc, char** argv)
@@ -454,6 +465,10 @@ try
         config.runtime = runtimeConfig;
         config.gatewayInstance = gatewayInstance();
         config.maxInflight = lobbyRpcLimits.maxInflight;
+        config.inputMuxPort = static_cast<std::uint16_t>(
+            lobbyRpcLimits.inputMuxPort
+        );
+        config.inputMuxWindow = lobbyRpcLimits.inputMuxWindow;
         const auto idleTimeout = std::chrono::milliseconds(
             lobbyRpcLimits.idleTimeoutMs
         );

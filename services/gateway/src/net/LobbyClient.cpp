@@ -13,10 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "rpc/MultiplexedClient.h"
 #include "runtime/RuntimeConfig.h"
 #include "security/SecureErase.h"
 
@@ -28,6 +30,24 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Status = arena::rpc::Status;
 using Binding = service::lobby::SessionBinding;
+using Tcp = boost::asio::ip::tcp;
+using MuxClient = arena::internal_rpc::MultiplexedClient;
+void increment(std::atomic<std::uint64_t>& value) noexcept
+{
+    auto current = value.load(std::memory_order_relaxed);
+    while (current != UINT64_MAX && !value.compare_exchange_weak(
+                                        current,
+                                        current + 1,
+                                        std::memory_order_relaxed
+                                    ))
+    {
+    }
+}
+std::size_t unaryCapacity(const LobbyClient::Config& config)
+{
+    return config.maxInflight -
+           (config.inputMuxPort ? config.inputMuxWindow : 0);
+}
 bool validCache(
     const arena::internal_rpc::Client::Config& cache,
     std::size_t maximum
@@ -52,6 +72,10 @@ LobbyClient::Config validated(LobbyClient::Config config)
             }
         ) ||
         config.maxInflight < 1 || config.maxInflight > 1024 ||
+        (config.inputMuxPort &&
+         (config.inputMuxWindow < 1 || config.inputMuxWindow > 256 ||
+          config.inputMuxWindow >= config.maxInflight ||
+          config.inputMuxPort == config.endpoint.port())) ||
         config.maxConnections < 1 || config.maxConnections > 100000 ||
         config.timeout < 1ms || config.timeout > 1000ms ||
         config.heartbeatInterval < 1ms ||
@@ -60,7 +84,7 @@ LobbyClient::Config validated(LobbyClient::Config config)
         config.heartbeatTimeout > 1000ms ||
         config.heartbeatMaxInflight < 1 ||
         config.heartbeatMaxInflight > 64 ||
-        !validCache(config.businessCache, config.maxInflight) ||
+        !validCache(config.businessCache, unaryCapacity(config)) ||
         !validCache(
             config.heartbeatCache,
             config.heartbeatMaxInflight
@@ -205,6 +229,13 @@ bool validReply(
 
 struct LobbyClient::State : std::enable_shared_from_this<State>
 {
+    struct Route
+    {
+        boost::asio::ip::tcp::endpoint endpoint;
+        std::uint64_t version;
+        std::string nodeId;
+        bool operator==(const Route&) const = default;
+    };
     struct Tracked
     {
         Binding binding;
@@ -229,6 +260,36 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     std::atomic<std::size_t> businessActive{0}, controlActive{0},
         posts{0};
     std::uint64_t cursor{0}, heartbeats{0}, revoked{0};
+    /// Connector and publication use this owner; readers borrow only
+    /// the current fully started native client under muxMutex.
+    struct MuxConnect
+    {
+        Tcp::socket socket;
+        boost::asio::steady_timer timer;
+        Route route;
+        Clock::time_point deadline;
+        bool connected{false}, connectDone{false}, timerDone{false};
+        MuxConnect(
+            boost::asio::strand<boost::asio::any_io_executor>
+                executor,
+            Route selected
+        )
+            : socket(executor)
+            , timer(executor)
+            , route(std::move(selected))
+            , deadline(Clock::now() + 250ms)
+        {
+        }
+    };
+    mutable std::mutex muxMutex;
+    std::shared_ptr<MuxClient> inputMux;
+    std::optional<Route> inputMuxRoute;
+    std::shared_ptr<MuxConnect> muxConnect;
+    std::atomic<bool> muxWakePosted{false};
+    std::atomic<std::size_t> muxConnectorPending{0};
+    std::atomic<Clock::duration::rep> muxRetryAfter{0};
+    std::atomic<std::uint64_t> muxRequests{0}, muxAdmitted{0},
+        muxReplies{0}, muxCompletions{0};
 
     State(boost::asio::any_io_executor executor, Config configured)
         : config(validated(std::move(configured)))
@@ -236,7 +297,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         , business(
               strand,
               config.endpoint,
-              config.maxInflight,
+              unaryCapacity(config),
               config.diagnostics,
               config.businessCache
           )
@@ -261,13 +322,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     {
         arena::security::eraseSecret(config.serviceToken);
     }
-    struct Route
-    {
-        boost::asio::ip::tcp::endpoint endpoint;
-        std::uint64_t version;
-        std::string nodeId;
-        bool operator==(const Route&) const = default;
-    };
+
     std::optional<Route> route() const
     {
         if (!config.runtime)
@@ -280,6 +335,282 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
             {boost::asio::ip::make_address(node->host), node->port},
             snapshot->version(),
             node->id};
+    }
+    void stopMux() noexcept
+    {
+        std::shared_ptr<MuxClient> current;
+        {
+            std::lock_guard lock(muxMutex);
+            current = inputMux;
+        }
+        if (current)
+            current->stop();
+        if (muxConnect)
+        {
+            boost::system::error_code ignored;
+            muxConnect->socket.close(ignored);
+            muxConnect->timer.cancel(ignored);
+        }
+    }
+    void finishMuxConnect(const std::shared_ptr<MuxConnect>& attempt
+    ) noexcept
+    {
+        if (muxConnect != attempt || !attempt->connectDone ||
+            !attempt->timerDone)
+            return;
+        try
+        {
+            const auto selected = route();
+            if (attempt->connected && !stopping.load() && selected &&
+                *selected == attempt->route)
+            {
+                MuxClient::Config configured;
+                configured.maxActive = config.inputMuxWindow;
+                configured.channel = {
+                    16 * 1024,
+                    2 * config.inputMuxWindow + 1,
+                    256 * 1024,
+                    250ms,
+                    250ms};
+                auto connected = std::make_shared<MuxClient>(
+                    std::move(attempt->socket),
+                    configured
+                );
+                connected->start();
+                std::lock_guard lock(muxMutex);
+                if (stopping.load())
+                    connected->stop();
+                inputMux = std::move(connected);
+                inputMuxRoute = attempt->route;
+            }
+        }
+        catch (...)
+        {
+            // No queued business entry exists on a connector failure.
+        }
+        boost::system::error_code ignored;
+        attempt->socket.close(ignored);
+        muxConnect.reset();
+        muxRetryAfter.store(
+            (Clock::now() + config.heartbeatInterval)
+                .time_since_epoch()
+                .count(),
+            std::memory_order_release
+        );
+    }
+    void maintainMux() noexcept
+    {
+        if (!config.inputMuxPort)
+            return;
+        try
+        {
+            if (stopping.load())
+            {
+                stopMux();
+                return;
+            }
+            const auto selected = route();
+            std::shared_ptr<MuxClient> current;
+            std::optional<Route> published;
+            {
+                std::lock_guard lock(muxMutex);
+                current = inputMux;
+                published = inputMuxRoute;
+            }
+            if (current)
+            {
+                if (selected && published &&
+                    *selected == *published &&
+                    !current->stats().stopped)
+                    return;
+                current->stop();
+                if (!current->stats().stopped)
+                    return;
+                std::lock_guard lock(muxMutex);
+                if (inputMux == current)
+                {
+                    inputMux.reset();
+                    inputMuxRoute.reset();
+                }
+            }
+            if (muxConnect)
+            {
+                if (!selected || *selected != muxConnect->route)
+                {
+                    boost::system::error_code ignored;
+                    muxConnect->socket.close(ignored);
+                    muxConnect->timer.cancel(ignored);
+                }
+                return;
+            }
+            if (!selected ||
+                !selected->endpoint.address().is_loopback() ||
+                selected->endpoint.port() == config.inputMuxPort ||
+                Clock::now().time_since_epoch().count() <
+                    muxRetryAfter.load(std::memory_order_acquire))
+                return;
+            auto attempt = std::make_shared<MuxConnect>(
+                strand,
+                *selected
+            );
+            muxConnect = attempt;
+            attempt->timer.expires_at(attempt->deadline);
+            ++muxConnectorPending;
+            try
+            {
+                attempt->timer.async_wait(boost::asio::bind_executor(
+                    strand,
+                    [self = shared_from_this(), attempt](auto error)
+                    {
+                        struct Done
+                        {
+                            std::atomic<std::size_t>& count;
+                            ~Done()
+                            {
+                                --count;
+                            }
+                        } done{self->muxConnectorPending};
+                        attempt->timerDone = true;
+                        if (!error && !attempt->connectDone)
+                        {
+                            boost::system::error_code ignored;
+                            attempt->socket.close(ignored);
+                        }
+                        self->finishMuxConnect(attempt);
+                    }
+                ));
+            }
+            catch (...)
+            {
+                --muxConnectorPending;
+                attempt->timerDone = attempt->connectDone = true;
+                finishMuxConnect(attempt);
+                return;
+            }
+            ++muxConnectorPending;
+            try
+            {
+                attempt->socket.async_connect(
+                    {selected->endpoint.address(),
+                     config.inputMuxPort},
+                    boost::asio::bind_executor(
+                        strand,
+                        [self = shared_from_this(),
+                         attempt](auto error)
+                        {
+                            struct Done
+                            {
+                                std::atomic<std::size_t>& count;
+                                ~Done()
+                                {
+                                    --count;
+                                }
+                            } done{self->muxConnectorPending};
+                            attempt->connectDone = true;
+                            attempt->connected = !error &&
+                                                 Clock::now() <
+                                                     attempt
+                                                         ->deadline;
+                            boost::system::error_code ignored;
+                            attempt->timer.cancel(ignored);
+                            self->finishMuxConnect(attempt);
+                        }
+                    )
+                );
+            }
+            catch (...)
+            {
+                --muxConnectorPending;
+                attempt->connectDone = true;
+                boost::system::error_code ignored;
+                attempt->timer.cancel(ignored);
+                finishMuxConnect(attempt);
+            }
+        }
+        catch (...)
+        {
+            stopMux();
+            if (!muxConnectorPending.load())
+                muxConnect.reset();
+        }
+    }
+    void requestMuxWake() noexcept
+    {
+        if (stopping.load() || !config.inputMuxPort ||
+            muxConnectorPending.load() ||
+            Clock::now().time_since_epoch().count() <
+                muxRetryAfter.load(std::memory_order_acquire) ||
+            muxWakePosted.exchange(true))
+            return;
+        ++posts;
+        try
+        {
+            boost::asio::post(
+                strand,
+                [self = shared_from_this()]
+                {
+                    --self->posts;
+                    self->muxWakePosted = false;
+                    self->maintainMux();
+                }
+            );
+        }
+        catch (...)
+        {
+            --posts;
+            muxWakePosted = false;
+        }
+    }
+    std::expected<Call, Status> sendMux(
+        arena::rpc::Request request,
+        arena::internal_rpc::Options options,
+        const Route& selected,
+        arena::internal_rpc::Client::Completion complete
+    )
+    {
+        struct Cleanup
+        {
+            arena::rpc::Request& value;
+            ~Cleanup()
+            {
+                if (!value.payload().empty())
+                    arena::security::eraseSecret(
+                        *value.mutable_payload()
+                    );
+                if (!value.service_token().empty())
+                    arena::security::eraseSecret(
+                        *value.mutable_service_token()
+                    );
+            }
+        } cleanup{request};
+        auto cancellation = std::make_shared<std::function<void()>>();
+        std::unique_lock lock(muxMutex);
+        if (stopping.load() || !inputMux || !inputMuxRoute ||
+            *inputMuxRoute != selected || inputMux->stats().stopped)
+        {
+            lock.unlock();
+            requestMuxWake();
+            return std::unexpected(arena::rpc::UNAVAILABLE);
+        }
+        options.endpoint = Tcp::endpoint{
+            selected.endpoint.address(),
+            config.inputMuxPort};
+        auto accepted = inputMux->call(
+            std::move(request),
+            std::move(options),
+            std::move(complete)
+        );
+        if (!accepted)
+        {
+            const auto status = accepted.error();
+            lock.unlock();
+            if (status == arena::rpc::UNAVAILABLE)
+                requestMuxWake();
+            return std::unexpected(status);
+        }
+        *cancellation = std::move(*accepted);
+        increment(muxAdmitted);
+        return Call(std::move(cancellation));
     }
     void probe()
     {
@@ -393,10 +724,18 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         Completion completion
     )
     {
+        bool roomInput = false;
+        if constexpr (std::is_same_v<
+                          Request,
+                          arena::lobby::ExecuteRequest>)
+            roomInput = input.message().has_room_input_request();
+        const bool useMux = roomInput && config.inputMuxPort;
+        if (useMux)
+            increment(muxRequests);
         if (stopping.load())
             return std::unexpected(arena::rpc::UNAVAILABLE);
         const auto endpoint = route();
-        if (!endpoint)
+        if (!endpoint || !endpoint->endpoint.address().is_loopback())
             return std::unexpected(arena::rpc::UNAVAILABLE);
         arena::rpc::Request request;
         if constexpr (std::is_same_v<
@@ -425,11 +764,6 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                                     : config.timeout;
         options.context = std::move(context);
         options.endpoint = endpoint->endpoint;
-        bool roomInput = false;
-        if constexpr (std::is_same_v<
-                          Request,
-                          arena::lobby::ExecuteRequest>)
-            roomInput = input.message().has_room_input_request();
         auto& count = heartbeat ? controlActive : businessActive;
         struct Admission
         {
@@ -446,75 +780,88 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     --count;
             }
         } admission{count};
-        auto accepted =
-            (heartbeat ? control : business)
-                .call(
-                    std::move(request),
-                    std::move(options),
-                    [self = shared_from_this(),
-                     heartbeat,
-                     roomInput,
-                     validate = std::move(validate),
-                     completion = std::move(completion
-                     )](arena::rpc::Response response) mutable
-                    {
-                        struct Done
-                        {
-                            std::atomic<std::size_t>& count;
-                            ~Done()
-                            {
-                                --count;
-                            }
-                        } done{
-                            heartbeat ? self->controlActive
-                                      : self->businessActive};
-                        ResponseCleanup cleanup{response};
-                        if (roomInput && response.status() ==
-                                             arena::rpc::OVERLOADED)
-                            self->roomInputRpcCompletionOverloaded
-                                .fetch_add(
-                                    1,
-                                    std::memory_order_relaxed
-                                );
-                        if (response.status() != arena::rpc::OK)
-                            return completion(
-                                std::unexpected(response.status())
-                            );
-                        Reply reply;
-                        if (!reply.ParseFromString(response.payload()
-                            ) ||
-                            !validate(reply))
-                        {
-                            if constexpr (std::is_same_v<
-                                              Reply,
-                                              arena::lobby::
-                                                  ExecuteReply>)
-                                if (reply.has_message())
-                                    scrub(*reply.mutable_message());
-                            return completion(
-                                std::unexpected(arena::rpc::INTERNAL)
-                            );
-                        }
-                        if constexpr (std::is_same_v<
-                                          Reply,
-                                          arena::lobby::ExecuteReply>)
-                        {
-                            struct Cleanup
-                            {
-                                Reply& value;
-                                ~Cleanup()
-                                {
-                                    if (value.has_message())
-                                        scrub(*value.mutable_message()
-                                        );
-                                }
-                            } owned{reply};
-                            completion(std::move(reply));
-                        }
-                        else
-                            completion(std::move(reply));
-                    }
+        auto onReply = [self = shared_from_this(),
+                        heartbeat,
+                        roomInput,
+                        useMux,
+                        validate = std::move(validate),
+                        completion = std::move(completion
+                        )](arena::rpc::Response response) mutable
+        {
+            struct Done
+            {
+                std::atomic<std::size_t>& count;
+                ~Done()
+                {
+                    --count;
+                }
+            } done{
+                heartbeat ? self->controlActive
+                          : self->businessActive};
+            ResponseCleanup cleanup{response};
+            if (useMux)
+                increment(self->muxCompletions);
+            if (roomInput &&
+                response.status() == arena::rpc::OVERLOADED)
+                self->roomInputRpcCompletionOverloaded.fetch_add(
+                    1,
+                    std::memory_order_relaxed
                 );
+            if (response.status() != arena::rpc::OK)
+                return completion(std::unexpected(response.status()));
+            Reply reply;
+            if (!reply.ParseFromString(response.payload()) ||
+                !validate(reply))
+            {
+                if constexpr (std::is_same_v<
+                                  Reply,
+                                  arena::lobby::ExecuteReply>)
+                    if (reply.has_message())
+                        scrub(*reply.mutable_message());
+                return completion(std::unexpected(arena::rpc::INTERNAL
+                ));
+            }
+            if (useMux)
+                increment(self->muxReplies);
+            if constexpr (std::is_same_v<
+                              Reply,
+                              arena::lobby::ExecuteReply>)
+            {
+                struct Cleanup
+                {
+                    Reply& value;
+                    ~Cleanup()
+                    {
+                        if (value.has_message())
+                            scrub(*value.mutable_message());
+                    }
+                } owned{reply};
+                completion(std::move(reply));
+            }
+            else
+                completion(std::move(reply));
+        };
+        std::expected<Call, Status> accepted;
+        if (useMux)
+            accepted = sendMux(
+                std::move(request),
+                std::move(options),
+                *endpoint,
+                std::move(onReply)
+            );
+        else
+        {
+            auto unary = (heartbeat ? control : business)
+                             .call(
+                                 std::move(request),
+                                 std::move(options),
+                                 std::move(onReply)
+                             );
+            if (unary)
+                accepted = Call(std::move(*unary));
+            else
+                accepted = std::unexpected(unary.error());
+        }
         admission.transferred = bool(accepted);
         if (roomInput && !accepted &&
             accepted.error() == arena::rpc::OVERLOADED)
@@ -677,6 +1024,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 if (error || self->stopping.load())
                     return;
                 self->probe();
+                self->maintainMux();
                 arena::lobby::HeartbeatRequest request;
                 std::uint64_t nextCursor;
                 {
@@ -736,6 +1084,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 {
                     --self->posts;
                     self->probe();
+                    self->maintainMux();
                     self->arm();
                 }
             );
@@ -774,6 +1123,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     --self->posts;
                     boost::system::error_code ignored;
                     self->timer.cancel(ignored);
+                    self->stopMux();
                 }
             );
         }
@@ -789,6 +1139,32 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     }
 };
 
+LobbyClient::Call::Call(arena::internal_rpc::Call call)
+    : m_unary(std::move(call))
+{
+}
+LobbyClient::Call::Call(
+    std::shared_ptr<std::function<void()>> cancellation
+)
+    : m_mux(std::move(cancellation))
+{
+}
+void LobbyClient::Call::cancel() const noexcept
+{
+    try
+    {
+        if (m_mux)
+        {
+            if (*m_mux)
+                (*m_mux)();
+        }
+        else
+            m_unary.cancel();
+    }
+    catch (...)
+    {
+    }
+}
 LobbyClient::LobbyClient(
     boost::asio::any_io_executor executor, Config config
 )
@@ -972,6 +1348,35 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
                                  std::memory_order_acquire
                              ) == version;
     result.ownerPosts = state->posts.load();
+    result.roomInputMuxEnabled = state->config.inputMuxPort != 0;
+    result.roomInputMuxWindow = result.roomInputMuxEnabled
+                                    ? state->config.inputMuxWindow
+                                    : 0;
+    result.roomInputMuxRequests = state->muxRequests.load();
+    result.roomInputMuxAdmitted = state->muxAdmitted.load();
+    result.roomInputMuxReplies = state->muxReplies.load();
+    result.roomInputMuxCompletions = state->muxCompletions.load();
+    result.roomInputMuxConnectorPending = state->muxConnectorPending
+                                              .load();
+    bool muxStopped = true;
+    {
+        std::lock_guard lock(state->muxMutex);
+        if (state->inputMux)
+        {
+            const auto native = state->inputMux->stats();
+            result.roomInputMuxActive = native.active;
+            muxStopped = native.stopped;
+            result.roomInputMuxConnected = !native.stopped &&
+                                           !state->stopping.load();
+        }
+    }
+    result
+        .roomInputMuxStopped = !result.roomInputMuxEnabled ||
+                               (state->stopping.load() &&
+                                muxStopped &&
+                                !result
+                                     .roomInputMuxConnectorPending &&
+                                !state->muxWakePosted.load());
     result.accepting = !state->stopping.load();
     result.stopped = !result.accepting && !result.businessInflight &&
                      !result.heartbeatInflight &&
@@ -979,7 +1384,8 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
                      !state->timerPending.load() &&
                      result.businessRpc.stopped &&
                      result.heartbeatRpc.stopped &&
-                     result.probeRpc.stopped;
+                     result.probeRpc.stopped &&
+                     result.roomInputMuxStopped;
     return result;
 }
 } // namespace service::gateway

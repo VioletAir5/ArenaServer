@@ -157,6 +157,141 @@ class PublicProcessFixtureTest(unittest.TestCase):
                 instance._popen.assert_not_called()
                 self.assertFalse(instance.root_owned)
 
+    def mux_config(self, **changes):
+        ports = dict(config(self.root).ports, **{"lobby-input-mux": 45000})
+        values = dict(input_mux_enabled=True, ports=ports)
+        values.update(changes)
+        return config(self.root, **values)
+
+    def mux_launcher(self, instance, owners=("lobby", "gateway")):
+        source = instance.config.repository / "tools/runtime/RunServices.py"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            'from types import SimpleNamespace\n'
+            'NUMERIC_ENV = {"gateway": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256},\n'
+            '    "lobby": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256}}\n'
+            'def arguments(argv): return argv\n'
+            'def configuration(args, environment):\n'
+            '    roles = ("storage", "auth", "room-a", "room-b", "lobby", "gateway")\n'
+            '    owners = ' + repr(owners) + '\n'
+            '    names = ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW")\n'
+            '    return SimpleNamespace(specs=tuple(SimpleNamespace(role=role,\n'
+            '        command=("bound", role), environment={name: environment[name]\n'
+            '        for name in names if role in owners}) for role in roles))\n')
+        instance._record_binding(source)
+
+    def test_input_mux_default_preserves_thirteen_ports_environment_and_argv(self):
+        instance = self.make()
+        self.assertIs(instance.config.input_mux_enabled, False)
+        self.assertEqual(len(instance.config.ports), 13)
+        self.assertEqual(instance.config.input_mux_environment(), {})
+        self.assertNotIn("lobby_input_mux", instance.manifest)
+        for name in ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW"):
+            self.assertNotIn(name, instance._launcher_environment())
+            self.assertNotIn(name, instance.environment())
+            self.assertNotIn(name, instance.launcher_command())
+        self.assertEqual(instance.launcher_command().count("--room-node"), 2)
+        self.assertFalse(instance.config.root.exists())
+        instance._popen.assert_not_called()
+
+    def test_input_mux_opt_in_owns_unique_port_default_window_and_frozen_mapping(self):
+        ports = dict(config(self.root).ports, **{"lobby-input-mux": 45000})
+        c = self.mux_config(ports=ports)
+        ports["lobby-input-mux"] = 45001
+        instance = self.make(config=c)
+        expected = {"ARENA_LOBBY_INPUT_MUX_PORT": "45000",
+                    "ARENA_LOBBY_INPUT_MUX_WINDOW": "16"}
+        self.assertEqual(c.input_mux_environment(), expected)
+        self.assertEqual(len(c.ports), 14)
+        self.assertEqual(instance.manifest["lobby_input_mux"], {"port": 45000, "window": 16})
+        environment = instance._launcher_environment()
+        self.assertEqual({name: environment[name] for name in expected}, expected)
+        self.assertTrue(set(expected).isdisjoint(instance.environment()))
+        self.assertEqual(instance.launcher_command(),
+                         self.make().launcher_command())
+        with self.assertRaises(TypeError):
+            c.ports["lobby-input-mux"] = 45001
+        instance._popen.assert_not_called()
+        self.assertFalse(c.root.exists())
+
+    def test_input_mux_window_accepts_exact_finite_boundaries_and_canonicalizes_decimal(self):
+        for window in ("1", "16", "256", "00016"):
+            with self.subTest(window=window):
+                instance = self.make(config=self.mux_config(
+                    capacity_environment={"ARENA_LOBBY_INPUT_MUX_WINDOW": window}))
+                self.assertEqual(instance._launcher_environment()["ARENA_LOBBY_INPUT_MUX_WINDOW"],
+                                 str(int(window)))
+                self.assertEqual(instance.manifest["lobby_input_mux"]["window"], int(window))
+                instance._popen.assert_not_called()
+        self.assertFalse((self.root / "run").exists())
+
+    def test_input_mux_rejects_disabled_settings_endpoint_override_and_invalid_window(self):
+        for changes in (
+                {"input_mux_enabled": 1}, {"input_mux_enabled": "true"},
+                {"ports": dict(config(self.root).ports, **{"lobby-input-mux": 45000})},
+                {"capacity_environment": {"ARENA_LOBBY_INPUT_MUX_WINDOW": "16"}},
+                {"capacity_environment": {"ARENA_LOBBY_INPUT_MUX_PORT": "45000"}}):
+            with self.subTest(changes=changes), self.assertRaises(fixture.FixtureError):
+                config(self.root, **changes)
+        for value in ("0", "257", "-1", "+16", " 16", "１６", "", None, 16, "0" * 11,
+                      "private-invalid-window"):
+            with self.subTest(value=value), self.assertRaises(fixture.FixtureError) as raised:
+                self.mux_config(capacity_environment={"ARENA_LOBBY_INPUT_MUX_WINDOW": value})
+            self.assertNotIn("private-invalid-window", str(raised.exception))
+        with self.assertRaisesRegex(fixture.FixtureError, "owned ports"):
+            self.mux_config(capacity_environment={"ARENA_LOBBY_INPUT_MUX_PORT": "45000"})
+        self.assertFalse((self.root / "run").exists())
+
+    def test_input_mux_rejects_missing_extra_duplicate_and_noninteger_private_ports(self):
+        original = dict(config(self.root).ports)
+        for value in (*original.values(), 0, 65536, True, False, "45000", 45000.0, None):
+            with self.subTest(value=value), self.assertRaises(fixture.FixtureError):
+                self.mux_config(ports=dict(original, **{"lobby-input-mux": value}))
+        for ports in (original,
+                      dict(original, **{"lobby-input-mux": 45000, "foreign-extra": 45001}),
+                      {name: value for name, value in self.mux_config().ports.items()
+                       if name != "room-a"}):
+            with self.subTest(ports=ports), self.assertRaises(fixture.FixtureError):
+                self.mux_config(ports=ports)
+        self.assertFalse((self.root / "run").exists())
+
+    def test_input_mux_pinned_preflight_requires_literal_gateway_and_lobby_roles_only(self):
+        instance = self.make(config=self.mux_config())
+        self.mux_launcher(instance)
+        instance._validate_launcher()
+        expected_by_role = {
+            "storage": {}, "auth": {}, "room-a": {}, "room-b": {},
+            "lobby": {"ARENA_LOBBY_INPUT_MUX_PORT": "45000",
+                      "ARENA_LOBBY_INPUT_MUX_WINDOW": "16"},
+            "gateway": {"ARENA_LOBBY_INPUT_MUX_PORT": "45000",
+                        "ARENA_LOBBY_INPUT_MUX_WINDOW": "16"}}
+        self.assertEqual({child.role: child.environment
+                          for child in instance.launcher_plan.specs}, expected_by_role)
+        instance._popen.assert_not_called()
+
+    def test_input_mux_preflight_rejects_missing_or_unrelated_role_forwarding(self):
+        for owners in (("gateway",), ("lobby",),
+                       ("gateway", "lobby", "room-a"),
+                       ("gateway", "lobby", "auth"),
+                       ("gateway", "lobby", "storage")):
+            with self.subTest(owners=owners), tempfile.TemporaryDirectory() as temporary:
+                other = Path(temporary)
+                ports = dict(config(other).ports, **{"lobby-input-mux": 45000})
+                instance = self.make(config=config(other, input_mux_enabled=True, ports=ports))
+                self.mux_launcher(instance, owners)
+                with self.assertRaisesRegex(fixture.FixtureError, "exact role binding"):
+                    instance._validate_launcher()
+                instance._popen.assert_not_called()
+                self.assertFalse(instance.config.root.exists())
+
+    def test_input_mux_port_cannot_overlap_private_observation_listener(self):
+        values = self.observation(ARENA_NORMAL_ACK_OPERATIONS_PORT="45000")
+        instance = self.make(config=self.mux_config(observation_environment=values))
+        with self.assertRaisesRegex(fixture.FixtureError, "overlap fixture listeners"):
+            instance._observation_environment(prepare=True)
+        instance._popen.assert_not_called()
+        self.assertFalse(instance.config.root.exists())
+
     def test_seed_has_2002_unique_parameterized_account_player_pairs(self):
         connection = FakeConnection()
         credentials = fixture.seed_players(connection, "f" * 32, "private-fixture-password")
