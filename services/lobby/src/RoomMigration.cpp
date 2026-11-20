@@ -335,9 +335,18 @@ private:
     std::size_t m_size{0};
 };
 
+/** @brief Borrows an already validated append for exact wire sizing.
+ */
+struct RoomAppend
+{
+    const RoomOperation& operation;
+    std::int64_t expiresAt;
+};
 /** @brief Counts the canonical room encoding, saturated at
  * wireLimit+1. */
-std::size_t roomWireSize(const RoomRouteRecord& room)
+std::size_t roomWireSize(
+    const RoomRouteRecord& room, const RoomAppend* append = nullptr
+)
 {
     RoomWireSize image;
     image.uint64Field(room.image.tick);
@@ -352,37 +361,69 @@ std::size_t roomWireSize(const RoomRouteRecord& room)
     size.bytesField(room.owner);
     size.uint64Field(room.ownerEpoch);
     size.messageField(image.size()); // Image is always present.
-    size.uint64Field(room.nextSequence);
-    size.uint64Field(room.admittedTick);
+    size.uint64Field(room.nextSequence + (append ? 1 : 0));
+    size.uint64Field(
+        append && append->operation.kind == RoomIngressKind::Tick
+            ? append->operation.tick
+            : room.admittedTick
+    );
     size.uint64Field(room.initialTick);
     size.uint64Field(room.migrationWatermark);
     size.uint32Field(static_cast<std::uint32_t>(room.lifecycle));
-    for (const auto& input : room.inbox)
+    const auto addInput =
+        [&](std::uint64_t sequence, const RoomOperation& input)
     {
         RoomWireSize operation;
-        operation.bytesField(input.operation.id);
-        operation.uint32Field(
-            static_cast<std::uint32_t>(input.operation.kind)
-        );
-        operation.uint64Field(input.operation.tick);
-        operation.bytesField(input.operation.payload);
+        operation.bytesField(input.id);
+        operation.uint32Field(static_cast<std::uint32_t>(input.kind));
+        operation.uint64Field(input.tick);
+        operation.bytesField(input.payload);
         RoomWireSize row;
-        row.uint64Field(input.sequence);
+        row.uint64Field(sequence);
         // Operation is always present.
         row.messageField(operation.size());
         size.messageField(row.size());
-    }
-    for (const auto& [id, receipt] : room.receipts)
+    };
+    for (const auto& input : room.inbox)
+        addInput(input.sequence, input.operation);
+    if (append)
+        addInput(room.nextSequence, append->operation);
+
+    const auto addReceipt = [&](std::string_view id,
+                                std::uint64_t sequence,
+                                std::size_t fingerprintBytes,
+                                std::int64_t expiresAt,
+                                bool applied,
+                                std::string_view response)
     {
         RoomWireSize row;
         row.bytesField(id);
-        row.uint64Field(receipt.sequence);
-        row.bytesField(receipt.fingerprint);
-        row.sint64Field(receipt.expiresAt);
-        row.uint32Field(receipt.applied ? 1 : 0);
-        row.bytesField(receipt.response);
+        row.uint64Field(sequence);
+        if (fingerprintBytes)
+            row.messageField(fingerprintBytes);
+        row.sint64Field(expiresAt);
+        row.uint32Field(applied ? 1 : 0);
+        row.bytesField(response);
         size.messageField(row.size());
-    }
+    };
+    for (const auto& [id, receipt] : room.receipts)
+        addReceipt(
+            id,
+            receipt.sequence,
+            receipt.fingerprint.size(),
+            receipt.expiresAt,
+            receipt.applied,
+            receipt.response
+        );
+    if (append)
+        addReceipt(
+            append->operation.id,
+            room.nextSequence,
+            SHA256_DIGEST_LENGTH,
+            append->expiresAt,
+            false,
+            {}
+        );
     if (room.handoff)
     {
         const auto& handoff = *room.handoff;
@@ -539,10 +580,11 @@ bool terminal(RoomMigrationPhase phase)
     return phase == RoomMigrationPhase::Committed ||
            phase == RoomMigrationPhase::Aborted;
 }
-/** @brief Applies the shared ordered Accept validation to one private
- * record. */
-std::expected<void, Error> applyAccept(
-    RoomRouteRecord& room,
+/** @brief Checks an ordered Accept against one immutable seed.
+ * Returns false for an exact retry that needs no append.
+ */
+std::expected<bool, Error> validateAccept(
+    const RoomRouteRecord& room,
     const RoomAccept& c,
     const RoomDirectoryLimits& limits,
     std::int64_t now
@@ -556,12 +598,14 @@ std::expected<void, Error> applyAccept(
         return std::unexpected(Error::Phase);
     if (!validOperation(c.operation, limits))
         return std::unexpected(Error::Invalid);
-    const auto fingerprint = operationFingerprint(c.operation);
     if (const auto receipt = room.receipts.find(c.operation.id);
         receipt != room.receipts.end())
-        return receipt->second.fingerprint == fingerprint
-                   ? std::expected<void, Error>{}
-                   : std::unexpected(Error::Conflict);
+    {
+        if (receipt->second.fingerprint !=
+            operationFingerprint(c.operation))
+            return std::unexpected(Error::Conflict);
+        return false;
+    }
     if (room.inbox.size() >= limits.maxInbox ||
         room.receipts.size() >= limits.maxReceipts)
         return std::unexpected(Error::Capacity);
@@ -570,20 +614,34 @@ std::expected<void, Error> applyAccept(
     if (now > std::numeric_limits<std::int64_t>::max() -
                   limits.receiptRetentionNanos)
         return std::unexpected(Error::Exhausted);
+    if (c.operation.kind == RoomIngressKind::Tick &&
+        (room.admittedTick == maximum ||
+         c.operation.tick != room.admittedTick + 1))
+        return std::unexpected(Error::Invalid);
+    return true;
+}
+std::expected<void, Error> applyAccept(
+    RoomRouteRecord& room,
+    const RoomAccept& c,
+    const RoomDirectoryLimits& limits,
+    std::int64_t now
+)
+{
+    auto checked = validateAccept(room, c, limits, now);
+    if (!checked)
+        return std::unexpected(checked.error());
+    if (!*checked)
+        return {};
+    auto fingerprint = operationFingerprint(c.operation);
     if (c.operation.kind == RoomIngressKind::Tick)
-    {
-        if (room.admittedTick == maximum ||
-            c.operation.tick != room.admittedTick + 1)
-            return std::unexpected(Error::Invalid);
         room.admittedTick = c.operation.tick;
-    }
     const auto sequence = room.nextSequence++;
     room.inbox.push_back({sequence, c.operation});
     room.receipts.emplace(
         c.operation.id,
         RoomReceipt{
             sequence,
-            fingerprint,
+            std::move(fingerprint),
             now + limits.receiptRetentionNanos,
             false,
             {}}
@@ -1136,24 +1194,26 @@ RoomMigration::acceptCost(
         const auto* original = seeded.find(command.room);
         if (!original)
             return std::unexpected(Error::NotFound);
-        auto room = *original;
-        const auto
-            applied = applyAccept(room, command, m_limits, now);
-        if (!applied)
-            return std::unexpected(applied.error());
+        const auto checked = validateAccept(
+            *original,
+            command,
+            m_limits,
+            now
+        );
+        if (!checked)
+            return std::unexpected(checked.error());
         AcceptCost result;
         result.roomKey = roomKey(command.room);
-        result.changesRoom = room.nextSequence !=
-                             original->nextSequence;
+        result.changesRoom = *checked;
         if (!result.changesRoom)
             return result;
-        if (!validRoom(room, m_limits))
-            return std::unexpected(Error::Invalid);
-        // A new Accept advances nextSequence beyond this seed and
-        // its durable predecessor. The room value will be replaced.
-        // The final planner checks the exact size against its
-        // encoding.
-        const auto bytes = roomWireSize(room);
+        // Count the appended rows and adjusted cursors on the
+        // immutable seed. The committing planner still validates
+        // and encodes the complete replacement.
+        const RoomAppend append{
+            command.operation,
+            now + m_limits.receiptRetentionNanos};
+        const auto bytes = roomWireSize(*original, &append);
         if (bytes > wireLimit)
             return std::unexpected(Error::Capacity);
         result.roomValueBytes = bytes;
