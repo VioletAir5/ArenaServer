@@ -1,0 +1,82 @@
+/** @file
+ * @brief Owns the optional process-level nonblocking JSON log.
+ */
+#pragma once
+
+#include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <thread>
+
+#include "logging/UnixDatagramSink.h"
+
+namespace arena::logging
+{
+/** @brief Runs bounded log drains outside the RPC owner threads. */
+class ProcessStructuredLog final
+{
+public:
+    /** @brief Enables logging when the collector socket is
+     * configured.
+     * @param[in] service Fixed service identity recorded in each
+     * event.
+     */
+    explicit ProcessStructuredLog(Service service)
+    {
+        const auto* path = std::getenv("ARENA_STRUCTURED_LOG_SOCKET");
+        if (!path)
+            return;
+        m_log = std::make_shared<StructuredLog>(
+            StructuredLog::Config{service},
+            unixDatagramWriter(path)
+        );
+        m_drain = std::jthread(
+            [log = m_log](std::stop_token stop)
+            {
+                while (!stop.stop_requested())
+                {
+                    log->drain();
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(10)
+                    );
+                }
+            }
+        );
+    }
+
+    /** @brief Releases the sink on exception and partial startup. */
+    ~ProcessStructuredLog()
+    {
+        close();
+    }
+
+    /** @brief Shares the existing RPC diagnostic interface. */
+    const std::shared_ptr<StructuredLog>& logger() const noexcept
+    {
+        return m_log;
+    }
+
+    /** @brief Stops the drain thread and reports remaining records.
+     * Call after RPC owners finish so terminal events can drain.
+     */
+    std::optional<Stats> close() noexcept
+    {
+        if (!m_log)
+            return std::nullopt;
+        m_drain = std::jthread{};
+        m_log->close();
+        m_log->drain(4096);
+        const auto result = m_log->stats();
+        m_log.reset();
+        return result;
+    }
+
+private:
+    /// Shared by configured callers and the single drain thread.
+    std::shared_ptr<StructuredLog> m_log;
+    /// Stopped and joined before the final close-time drain.
+    std::jthread m_drain;
+};
+} // namespace arena::logging

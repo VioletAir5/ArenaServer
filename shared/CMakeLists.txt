@@ -93,3 +93,6 @@ target_compile_options(arena_logging PRIVATE
 
 # RPC diagnostics use the concrete typed logger, never the sink transport.
 target_link_libraries(arena_shared PUBLIC arena_logging)
+
+# The concrete transport reuses arena_shared's RAII descriptor owner.
+target_sources(arena_shared PRIVATE src/logging/UnixDatagramSink.cpp)

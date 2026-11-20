@@ -27,6 +27,7 @@
 #include "HotOfferOperations.h"
 #include "NormalAckOperationsServer.h"
 #include "lobby/LobbyService.h"
+#include "logging/ProcessStructuredLog.h"
 #include "room/RoomWire.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
@@ -403,6 +404,9 @@ try
             "invalid ARENA_ROOM_RPC_IDLE_CONNECTIONS"
         );
     }
+    arena::logging::ProcessStructuredLog structuredLog(
+        arena::logging::Service::Lobby
+    );
     boost::asio::io_context io;
     const auto port = setting("ARENA_LOBBY_PORT", 7102, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
@@ -571,6 +575,7 @@ try
     if (port && port == control->port())
         throw std::invalid_argument("Lobby listeners overlap");
     Server::Config rpcConfig;
+    rpcConfig.diagnostics = structuredLog.logger();
     rpcConfig.service = "lobby";
     rpcConfig.allowConnectionReuse = rpcReuse;
     rpcConfig.maxPeers = rpcMaxPeers;
@@ -1127,6 +1132,13 @@ try
         << ",\"archive_closed\":"
         << (stats.archive.closed ? "true" : "false") << "}"
         << std::endl;
+    if (const auto stats = structuredLog.close())
+        std::cerr << "structured_log_close service=lobby"
+                  << " written=" << stats->recordsWritten
+                  << " pending=" << stats->pending
+                  << " dropped=" << stats->dropped
+                  << " critical_pending=" << stats->pendingCritical
+                  << " sink_failures=" << stats->sinkFailures << '\n';
     return 0;
 }
 catch (...)

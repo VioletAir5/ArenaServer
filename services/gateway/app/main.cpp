@@ -44,6 +44,7 @@
 #include "os/FileDescriptor.h"
 
 #include "StartupLimits.h"
+#include "logging/ProcessStructuredLog.h"
 #include "runtime/RuntimeConfig.h"
 #include "runtime/RuntimeControl.h"
 
@@ -379,6 +380,7 @@ try
     // The executor must outlive every passive client and
     // control/route callback, including early configuration failures
     // and exception unwinding.
+    std::optional<arena::logging::ProcessStructuredLog> structuredLog;
     std::unique_ptr<GatewayLobbyRuntime> remoteRuntime;
     std::shared_ptr<arena::runtime::RuntimeControl> control;
     std::shared_ptr<const MessageRegistry> handshakeRegistry;
@@ -431,7 +433,9 @@ try
     }
     if (protocol == "handshake")
     {
+        structuredLog.emplace(arena::logging::Service::Gateway);
         LobbyClient::Config config;
+        config.diagnostics = structuredLog->logger();
         config.endpoint = {
             boost::asio::ip::address_v4::loopback(),
             listenerPort("ARENA_LOBBY_PORT", 7102)};
@@ -772,6 +776,16 @@ try
     if (control)
         control->stop();
     printAdmission(*admission);
+    if (structuredLog)
+        if (const auto stats = structuredLog->close())
+            std::cerr << "structured_log_close service=gateway"
+                      << " written=" << stats->recordsWritten
+                      << " pending=" << stats->pending
+                      << " dropped=" << stats->dropped
+                      << " critical_pending="
+                      << stats->pendingCritical
+                      << " sink_failures=" << stats->sinkFailures
+                      << '\n';
     if (protocol == "handshake")
     {
         const auto counts = defaultRejectionCounters()->snapshot();
