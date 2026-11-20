@@ -595,6 +595,7 @@ class ServiceSupervisorTest(unittest.TestCase):
         profiles = json.dumps(rows, indent=1)
         numeric = {
             "ARENA_MAX_PENDING_REQUESTS": "1024",
+            "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE": "1",
             "ARENA_LOBBY_MAX_PEERS": "4096",
             "ARENA_PACKET_RATE_CAPACITY": "1000000",
             "ARENA_PACKET_RATE_PER_SECOND": "1000000",
@@ -615,7 +616,9 @@ class ServiceSupervisorTest(unittest.TestCase):
                 ARENA_ROOM_WORKER_PROFILES=profiles))
             spawn.assert_not_called()
         before = {child.role: child for child in original.specs}
-        owners = {"gateway": ("ARENA_MAX_PENDING_REQUESTS", "ARENA_PACKET_RATE_CAPACITY", "ARENA_PACKET_RATE_PER_SECOND"),
+        owners = {"gateway": ("ARENA_MAX_PENDING_REQUESTS", "ARENA_PACKET_RATE_CAPACITY",
+                              "ARENA_PACKET_RATE_PER_SECOND",
+                              "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"),
                   "lobby": ("ARENA_LOBBY_MAX_PEERS", "ARENA_LOBBY_ROOM_COMMANDS", "ARENA_LOBBY_COORDINATOR_DATA_BYTES"),
                   "room": ("ARENA_ROOM_MAX_INFLIGHT", "ARENA_ROOM_COMPUTE_THREADS",
                            "ARENA_ROOM_MAX_ROOM_JOBS", "ARENA_ROOM_MAX_PENDING_BYTES",

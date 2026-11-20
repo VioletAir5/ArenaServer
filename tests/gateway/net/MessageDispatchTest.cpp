@@ -91,7 +91,8 @@ struct MessageDispatchTest : testing::Test
         std::shared_ptr<spdlog::logger> logger = {},
         RequestAdmission admission = {},
         std::optional<std::size_t> maxPendingRequests = {},
-        bool preLogin = false
+        bool preLogin = false,
+        std::shared_ptr<RoomInputLog> inputLog = {}
     )
     {
         registry->seal();
@@ -105,13 +106,16 @@ struct MessageDispatchTest : testing::Test
                         std::move(registry),
                         {},
                         std::move(admission),
-                        *maxPendingRequests
+                        *maxPendingRequests,
+                        inputLog
                     );
                 return makePreLoginHandshakeHandler(
                     context,
                     std::move(registry),
                     {},
-                    std::move(admission)
+                    std::move(admission),
+                    RequestDispatcher::kMaxPendingRequests,
+                    inputLog
                 );
             }
             if (maxPendingRequests)
@@ -121,14 +125,17 @@ struct MessageDispatchTest : testing::Test
                     {},
                     std::move(logger),
                     std::move(admission),
-                    *maxPendingRequests
+                    *maxPendingRequests,
+                    inputLog
                 );
             return makeArenaProtocolHandler(
                 context,
                 std::move(registry),
                 {},
                 std::move(logger),
-                std::move(admission)
+                std::move(admission),
+                RequestDispatcher::kMaxPendingRequests,
+                inputLog
             );
         }();
         runtime = std::make_shared<ConnectionHost>(
@@ -1534,6 +1541,214 @@ TEST_F(
     EXPECT_EQ(calls, 64);
     EXPECT_EQ(deadlines.size(), 64);
     EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
+}
+
+} // namespace
+
+namespace
+{
+struct CloseLoggedHost
+{
+    std::shared_ptr<ConnectionHost>& host;
+    ~CloseLoggedHost()
+    {
+        if (host)
+        {
+            host->close();
+            host->transportClosed();
+            host.reset();
+        }
+    }
+};
+
+TEST_F(
+    MessageDispatchTest,
+    RoomInputSamplingKeepsExactWireCodesAndCompleteLogPairs
+)
+{
+    std::ostringstream output;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(
+        output
+    );
+    auto logger = std::make_shared<spdlog::logger>(
+        "input-sampling",
+        sink
+    );
+    auto log = std::make_shared<RoomInputLog>();
+    auto registry = std::make_shared<MessageRegistry>();
+    RequestCompletion held;
+    CloseLoggedHost closeBeforeOutput{runtime};
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto complete) { held = std::move(complete); },
+        MessageRouteOptions{false}
+    );
+    registry->registerHandler(
+        wire::MSG_ROOM_INPUT_REQUEST,
+        [](auto, auto)
+        { ADD_FAILURE() << "full dispatcher invoked input"; },
+        MessageRouteOptions{false}
+    );
+    start(registry, logger, {}, 1, false, log);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(100);
+    request.mutable_ping();
+    receive(request);
+    for (std::uint64_t i = 1; i <= 32; ++i)
+    {
+        transport->output.clear();
+        request.Clear();
+        request.set_msg_id(wire::MSG_ROOM_INPUT_REQUEST);
+        request.set_request_id(100 + i);
+        request.mutable_room_input_request()->set_seq(i);
+        receive(request);
+        EXPECT_EQ(
+            response().error().code(),
+            wire::ERR_TOO_MANY_REQUESTS
+        );
+    }
+    runtime->close();
+    runtime->transportClosed();
+    const auto counts = log->stats();
+    EXPECT_EQ(counts.started, 32u);
+    EXPECT_EQ(counts.ended, 32u);
+    EXPECT_EQ(counts.replied[5], 32u);
+    EXPECT_EQ(
+        context->rejections->count(
+            RejectionReason::RoomInputPendingLimit
+        ),
+        32u
+    );
+    EXPECT_EQ(counts.retainedPairs + counts.suppressedPairs, 32u);
+    const auto contents = output.str();
+    std::size_t starts = 0, ends = 0;
+    std::istringstream lines(contents);
+    for (std::string line; std::getline(lines, line);)
+        if (line.find("msg_id=50 ") != std::string::npos)
+        {
+            starts += line.find("event=request_start ") !=
+                      std::string::npos;
+            ends += line.find("event=request_end ") !=
+                    std::string::npos;
+            EXPECT_NE(
+                line.find("deferred=1 started_monotonic_ns="),
+                std::string::npos
+            );
+        }
+    EXPECT_EQ(starts, counts.retainedPairs);
+    EXPECT_EQ(ends, counts.retainedPairs);
+    std::ostringstream summary;
+    EXPECT_TRUE(log->closeAndWriteSummary(summary));
+    EXPECT_TRUE(log->stats().drained());
+}
+TEST_F(
+    MessageDispatchTest,
+    DefaultRoomInputStartRemainsImmediateAndUnsampled
+)
+{
+    std::ostringstream output;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(
+        output
+    );
+    auto logger = std::make_shared<spdlog::logger>(
+        "input-default",
+        sink
+    );
+    auto registry = std::make_shared<MessageRegistry>();
+    RequestCompletion held;
+    CloseLoggedHost closeBeforeOutput{runtime};
+    registry->registerHandler(
+        wire::MSG_ROOM_INPUT_REQUEST,
+        [&](auto, auto complete) { held = std::move(complete); },
+        MessageRouteOptions{false}
+    );
+    start(registry, logger);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_ROOM_INPUT_REQUEST);
+    request.set_request_id(123);
+    request.mutable_room_input_request()->set_seq(1);
+    receive(request);
+    EXPECT_NE(
+        output.str().find("event=request_start connection_id=1 "
+                          "request_id=123 msg_id=50"),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        output.str().find("event=request_end"),
+        std::string::npos
+    );
+    held(std::unexpected(wire::ERR_TOO_MANY_REQUESTS));
+    for (auto& post : posts)
+        post();
+    posts.clear();
+    EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
+    EXPECT_NE(
+        output.str().find("event=request_end connection_id=1 "
+                          "request_id=123 msg_id=50 code=1005"),
+        std::string::npos
+    );
+    EXPECT_EQ(output.str().find("deferred="), std::string::npos);
+    runtime->close();
+    runtime->transportClosed();
+}
+
+TEST_F(
+    MessageDispatchTest,
+    RoomInputSamplingCountsHandlerAdmissionWithoutHandlerLogFlood
+)
+{
+    std::ostringstream output;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(
+        output
+    );
+    auto logger = std::make_shared<spdlog::logger>(
+        "input-handler-sampling",
+        sink
+    );
+    auto log = std::make_shared<RoomInputLog>();
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_ROOM_INPUT_REQUEST,
+        [](auto, auto complete)
+        { complete(std::unexpected(wire::ERR_TOO_MANY_REQUESTS)); },
+        MessageRouteOptions{false}
+    );
+    CloseLoggedHost closeBeforeOutput{runtime};
+    start(registry, logger, {}, {}, false, log);
+    for (std::uint64_t i = 1; i <= 32; ++i)
+    {
+        transport->output.clear();
+        wire::Envelope request;
+        request.set_msg_id(wire::MSG_ROOM_INPUT_REQUEST);
+        request.set_request_id(i);
+        request.mutable_room_input_request()->set_seq(i);
+        receive(request);
+        EXPECT_EQ(
+            response().error().code(),
+            wire::ERR_TOO_MANY_REQUESTS
+        );
+    }
+    runtime->close();
+    runtime->transportClosed();
+    const auto counts = log->stats();
+    EXPECT_EQ(counts.started, 32u);
+    EXPECT_EQ(counts.ended, 32u);
+    EXPECT_EQ(counts.handlerEvents, 32u);
+    EXPECT_EQ(counts.replied[5], 32u);
+    EXPECT_EQ(
+        context->rejections->count(
+            RejectionReason::RoomInputPendingLimit
+        ),
+        0u
+    );
+    EXPECT_EQ(
+        output.str().find("event=request_handler"),
+        std::string::npos
+    );
+    std::ostringstream summary;
+    EXPECT_TRUE(log->closeAndWriteSummary(summary));
+    EXPECT_TRUE(log->stats().drained());
 }
 
 } // namespace

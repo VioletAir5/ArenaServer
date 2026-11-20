@@ -18,6 +18,7 @@ ConnectionHandler makePreLoginHandshakeHandler(
     PacketPolicyFactory policies = {},
     RequestAdmission admission = {},
     std::size_t maxPendingRequests =
-        RequestDispatcher::kMaxPendingRequests
+        RequestDispatcher::kMaxPendingRequests,
+    std::shared_ptr<RoomInputLog> inputLog = {}
 );
 } // namespace service::gateway

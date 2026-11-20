@@ -378,6 +378,7 @@ try
                      "[raw|packet|handshake] [ws-origin]\n";
         return 2;
     }
+    std::shared_ptr<RoomInputLog> inputLog;
     app::PacketRateLimits packetRateLimits;
     app::LobbyRpcLimits lobbyRpcLimits;
     std::size_t
@@ -387,6 +388,15 @@ try
         packetRateLimits = app::packetRateLimits();
         maxPendingRequests = app::pendingRequestLimit();
         lobbyRpcLimits = app::lobbyRpcLimits();
+        if (app::roomInputLogAggregation())
+        {
+            if (protocol != "handshake")
+                throw std::invalid_argument(
+                    "RoomInput log aggregation requires handshake "
+                    "mode"
+                );
+            inputLog = std::make_shared<RoomInputLog>();
+        }
     }
     catch (const std::exception& error)
     {
@@ -620,18 +630,19 @@ try
         return 2;
     }
     if (handshakeRegistry)
-        handlerFactory =
-            [registry = std::move(handshakeRegistry),
-             packetPolicies,
-             requestAdmission,
-             maxPendingRequests](ConnectionContext::Ptr connection)
+        handlerFactory = [registry = std::move(handshakeRegistry),
+                          packetPolicies,
+                          requestAdmission,
+                          maxPendingRequests,
+                          inputLog](ConnectionContext::Ptr connection)
         {
             return makePreLoginHandshakeHandler(
                 std::move(connection),
                 registry,
                 packetPolicies,
                 requestAdmission,
-                maxPendingRequests
+                maxPendingRequests,
+                inputLog
             );
         };
     const auto drainGrace = [&]
@@ -699,6 +710,8 @@ try
         if (control)
             control->stop();
         printAdmission(*admission);
+        if (inputLog && !inputLog->closeAndWriteSummary(std::cerr))
+            std::cerr << "gateway_room_input_log_summary_failed\n";
         return 0;
     }
 
@@ -809,6 +822,8 @@ try
                          )
                       << " count=" << counts[i] << '\n';
     }
+    if (inputLog && !inputLog->closeAndWriteSummary(std::cerr))
+        std::cerr << "gateway_room_input_log_summary_failed\n";
 }
 catch (const std::exception&)
 {

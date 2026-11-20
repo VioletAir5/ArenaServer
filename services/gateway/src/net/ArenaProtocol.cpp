@@ -234,7 +234,8 @@ ArenaProtocol::ArenaProtocol(
     PacketPolicyFactory policies,
     std::shared_ptr<spdlog::logger> logger,
     RequestAdmission admission,
-    std::size_t maxPendingRequests
+    std::size_t maxPendingRequests,
+    std::shared_ptr<RoomInputLog> inputLog
 )
     : m_context(std::move(context))
     , m_dispatcher(
@@ -243,7 +244,8 @@ ArenaProtocol::ArenaProtocol(
           sendReply,
           std::move(logger),
           std::move(admission),
-          maxPendingRequests
+          maxPendingRequests,
+          std::move(inputLog)
       )
 {
     PacketPolicyChain chain;
@@ -327,7 +329,8 @@ ConnectionHandler makeArenaProtocolHandler(
     PacketPolicyFactory policies,
     std::shared_ptr<spdlog::logger> logger,
     RequestAdmission admission,
-    std::size_t maxPendingRequests
+    std::size_t maxPendingRequests,
+    std::shared_ptr<RoomInputLog> inputLog
 )
 {
     auto protocol = std::make_shared<ArenaProtocol>(
@@ -336,7 +339,8 @@ ConnectionHandler makeArenaProtocolHandler(
         std::move(policies),
         std::move(logger),
         std::move(admission),
-        maxPendingRequests
+        maxPendingRequests,
+        std::move(inputLog)
     );
     ConnectionHandler handler;
     handler.onMessage = [protocol](
