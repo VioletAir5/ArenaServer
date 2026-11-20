@@ -72,6 +72,9 @@ LobbyClient::Config validated(LobbyClient::Config config)
             }
         ) ||
         config.maxInflight < 1 || config.maxInflight > 1024 ||
+        (config.inputMuxResultWindow &&
+         (!config.inputMuxPort ||
+          config.inputMuxResultWindow >= config.inputMuxWindow)) ||
         (config.inputMuxPort &&
          (config.inputMuxWindow < 1 || config.inputMuxWindow > 256 ||
           config.inputMuxWindow >= config.maxInflight ||
@@ -366,6 +369,11 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
             {
                 MuxClient::Config configured;
                 configured.maxActive = config.inputMuxWindow;
+                if (config.inputMuxResultWindow)
+                    configured
+                        .maxPendingOffers = config.inputMuxWindow -
+                                            config
+                                                .inputMuxResultWindow;
                 configured.channel = {
                     16 * 1024,
                     2 * config.inputMuxWindow + 1,

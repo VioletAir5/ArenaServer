@@ -31,6 +31,8 @@ public:
         /// construction.
         std::uint64_t sessions{0};
         bool ready{false}, stopped{false};
+        std::size_t reservedResults{0};
+        std::uint64_t admissionNotices{0};
     };
     /** @brief Binds loopback with backlog one and starts one accept
      * plus a fixed watchdog. Readiness is published only after owner
@@ -42,7 +44,8 @@ public:
         std::size_t window,
         arena::internal_rpc::Server::Config,
         arena::internal_rpc::Server::Handler roomInput,
-        std::shared_ptr<std::atomic<bool>> ready
+        std::shared_ptr<std::atomic<bool>> ready,
+        std::size_t resultWindow = 0
     );
     ~RoomInputMultiplexListener() noexcept;
     RoomInputMultiplexListener(const RoomInputMultiplexListener&) =

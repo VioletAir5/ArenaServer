@@ -250,6 +250,8 @@ LobbyService::Config validated(LobbyService::Config config)
         config.coordinatorDataBytes >
             detail::CapacityPlan::maxDataBytes ||
         !config.maxJobs || config.maxJobs > 4096 ||
+        (config.reservedRoomInputJobs &&
+         config.reservedRoomInputJobs >= config.maxJobs) ||
         config.transportLease < 100ms ||
         config.transportLease > 30s || config.receiptRetention < 1s ||
         config.receiptRetention > 1h ||
@@ -1273,8 +1275,31 @@ settlementRequest(const service::room::RuntimeManaged& match)
 
 struct LobbyService::State : std::enable_shared_from_this<State>
 {
+    /** @brief Counts physical job ownership beyond map removal. */
+    struct JobCredits
+    {
+        std::atomic<std::size_t> ordinary{0}, phased{0};
+    };
+    struct JobLoan
+    {
+        std::shared_ptr<JobCredits> credits;
+        const bool phased;
+        JobLoan(std::shared_ptr<JobCredits> owner, bool roomInput)
+            : credits(std::move(owner))
+            , phased(roomInput)
+        {
+            ++(phased ? credits->phased : credits->ordinary);
+        }
+        ~JobLoan()
+        {
+            --(phased ? credits->phased : credits->ordinary);
+        }
+    };
     struct Job
     {
+        // Declared first: return job credit after every owned
+        // capture.
+        std::shared_ptr<JobLoan> physical;
         enum class Kind
         {
             Execute,
@@ -1339,6 +1364,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     State(boost::asio::any_io_executor executor, Config options)
         : strand(boost::asio::make_strand(executor))
         , config(validated(std::move(options)))
+        , jobCredits(
+              config.reservedRoomInputJobs
+                  ? std::make_shared<JobCredits>()
+                  : nullptr
+          )
         , auth(strand, config.auth)
         , storage(strand, config.storage)
         , archive(openArchive(strand, config))
@@ -1537,6 +1567,12 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             }
         };
     }
+    std::size_t physicalJobs() const noexcept
+    {
+        return jobCredits ? jobCredits->ordinary.load() +
+                                jobCredits->phased.load()
+                          : active.load();
+    }
     Admission admit(std::shared_ptr<Job> job)
     {
         if (job->context.deadline <= Clock::now())
@@ -1545,7 +1581,20 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             std::lock_guard lock(mutex);
             if (stopping.load())
                 return std::unexpected(rpc::UNAVAILABLE);
-            if (jobs.size() >= config.maxJobs)
+            const bool phased = jobCredits &&
+                                job->context.resultAdmission &&
+                                job->kind == Job::Kind::Execute &&
+                                job->execute.message()
+                                    .has_room_input_request();
+            const bool full =
+                jobCredits
+                    ? (phased ? jobCredits->phased.load() >=
+                                    config.reservedRoomInputJobs
+                              : jobCredits->ordinary.load() >=
+                                    config.maxJobs -
+                                        config.reservedRoomInputJobs)
+                    : jobs.size() >= config.maxJobs;
+            if (full)
             {
                 if (job->kind == Job::Kind::Execute &&
                     job->execute.message().has_room_input_request())
@@ -1566,6 +1615,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
             }
             if (nextJob == UINT64_MAX)
                 return std::unexpected(rpc::OVERLOADED);
+            if (jobCredits)
+                job->physical = std::make_shared<JobLoan>(
+                    jobCredits,
+                    phased
+                );
             job->id = ++nextJob;
             jobs.emplace(job->id, job);
             active = jobs.size();
@@ -2288,6 +2342,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     /// or mutex-protected.
     boost::asio::strand<boost::asio::any_io_executor> strand;
     Config config;
+    const std::shared_ptr<JobCredits> jobCredits;
     AuthClient auth;
     StorageClient storage;
     /// Constructed before Authority, destroyed after it; shared by
@@ -3033,7 +3088,8 @@ void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
             std::move(intent),
             deadline,
             std::move(complete),
-            std::move(cancelled)
+            std::move(cancelled),
+            job->context.resultAdmission.get()
         );
     }
     catch (...)
@@ -3072,6 +3128,8 @@ void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
         return;
     }
     job->transaction = std::move(*accepted);
+    if (const auto& admission = job->context.resultAdmission)
+        admission->accepted();
 }
 
 void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
@@ -4090,7 +4148,8 @@ void LobbyService::State::poll()
                 active = 0;
                 background = 0;
             }
-            if (!active.load() && !background.load() &&
+            if (!active.load() && !physicalJobs() &&
+                !background.load() &&
                 (!normalAck ||
                  !normalAck->pending.load(std::memory_order_acquire)
                 ) &&
@@ -4991,7 +5050,7 @@ LobbyService::Stats LobbyService::stats() const noexcept
     }
     result.coordinatorPending = rooms.inflight + rooms.walInflight +
                                 rooms.migrations;
-    result.active = state->active.load() + state->background.load() +
+    result.active = state->physicalJobs() + state->background.load() +
                     result.coordinatorPending +
                     result.archiver.pending + result.archive.pending +
                     (state->normalAck &&

@@ -34,6 +34,7 @@
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
 #include "room/RoomWire.h"
+#include "rpc/Client.h"
 #include "storage.pb.h"
 
 namespace service::lobby
@@ -5418,6 +5419,23 @@ LobbyAuthority::submitIngress(
     IngressCompletion completion,
     std::shared_ptr<const std::atomic<int>> externalCancellation
 )
+{
+    return submitIngress(
+        std::move(ingress),
+        deadline,
+        std::move(completion),
+        std::move(externalCancellation),
+        nullptr
+    );
+}
+std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+LobbyAuthority::submitIngress(
+    RoomIngress ingress,
+    Clock::time_point deadline,
+    IngressCompletion completion,
+    std::shared_ptr<const std::atomic<int>> externalCancellation,
+    arena::internal_rpc::ResultAdmission* resultAdmission
+)
 try
 {
     if (!completion || ingress.gatewayInstance.size() > 128 ||
@@ -5467,6 +5485,13 @@ try
         {
             if (job->ingressQosLoan)
                 state->ingressQos.release(*job->ingressQosLoan, true);
+            return std::unexpected(Error::Capacity);
+        }
+        if (resultAdmission && !resultAdmission->reserve())
+        {
+            if (job->ingressQosLoan)
+                state->ingressQos.release(*job->ingressQosLoan, true);
+            ++state->counts.rejected;
             return std::unexpected(Error::Capacity);
         }
         job->roomSequence = state->lastRoomSequence + 1;

@@ -168,16 +168,18 @@ class PublicProcessFixtureTest(unittest.TestCase):
         source.parent.mkdir(parents=True)
         source.write_text(
             'from types import SimpleNamespace\n'
-            'NUMERIC_ENV = {"gateway": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256},\n'
+            'NUMERIC_ENV = {"gateway": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256,\n'
+            '    "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW": 255},\n'
             '    "lobby": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256}}\n'
             'def arguments(argv): return argv\n'
             'def configuration(args, environment):\n'
             '    roles = ("storage", "auth", "room-a", "room-b", "lobby", "gateway")\n'
             '    owners = ' + repr(owners) + '\n'
-            '    names = ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW")\n'
+            '    names = ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW",\n'
+            '             "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW")\n'
             '    return SimpleNamespace(specs=tuple(SimpleNamespace(role=role,\n'
             '        command=("bound", role), environment={name: environment[name]\n'
-            '        for name in names if role in owners}) for role in roles))\n')
+            '        for name in names if role in owners and name in environment}) for role in roles))\n')
         instance._record_binding(source)
 
     def test_input_mux_default_preserves_thirteen_ports_environment_and_argv(self):
@@ -268,6 +270,18 @@ class PublicProcessFixtureTest(unittest.TestCase):
         self.assertEqual({child.role: child.environment
                           for child in instance.launcher_plan.specs}, expected_by_role)
         instance._popen.assert_not_called()
+
+    def test_input_mux_result_window_is_bound_to_the_two_private_peers(self):
+        result_name = "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"
+        instance = self.make(config=self.mux_config(
+            capacity_environment={result_name: "08"}))
+        self.mux_launcher(instance)
+        instance._validate_launcher()
+        self.assertEqual(instance.manifest["lobby_input_mux"]["result_window"], 8)
+        self.assertEqual({child.role: child.environment[result_name]
+                          for child in instance.launcher_plan.specs
+                          if result_name in child.environment},
+                         {"lobby": "8", "gateway": "8"})
 
     def test_input_mux_preflight_rejects_missing_or_unrelated_role_forwarding(self):
         for owners in (("gateway",), ("lobby",),

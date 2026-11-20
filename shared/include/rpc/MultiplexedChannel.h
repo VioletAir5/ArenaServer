@@ -29,7 +29,8 @@ enum class MultiplexFrameKind : std::uint8_t
 {
     Request = 1,
     Response = 2,
-    Cancel = 3
+    Cancel = 3,
+    Admission = 4
 };
 
 struct MultiplexFrame
@@ -76,6 +77,8 @@ public:
         /// Absolute limit from the first active write of a frame.
         /// Zero leaves streaming writes governed by the adapter.
         std::chrono::milliseconds writeTimeout{0};
+        /// Permits the server to send a correlated admission notice.
+        bool admissionNotices{false};
     };
 
     struct Stats

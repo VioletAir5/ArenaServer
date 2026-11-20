@@ -28,6 +28,11 @@
 #include "persistence/DurationStats.h"
 #include "room/RoomRuntime.h"
 
+namespace arena::internal_rpc
+{
+class ResultAdmission;
+}
+
 namespace service::lobby
 {
 using arena::persistence::AtomicJournal;
@@ -471,6 +476,17 @@ public:
         IngressCompletion,
         std::shared_ptr<const std::atomic<int>> externalCancellation =
             {}
+    );
+    /** @brief Reserves a deferred result only at real ingress
+     * admission. The capability is borrowed for this synchronous
+     * call. A failed reservation is a real Capacity rejection and
+     * queues no work. */
+    std::expected<Cancellation, Error> submitIngress(
+        RoomIngress,
+        Clock::time_point deadline,
+        IngressCompletion,
+        std::shared_ptr<const std::atomic<int>> externalCancellation,
+        arena::internal_rpc::ResultAdmission* resultAdmission
     );
     /** @brief Returns immutable per-job typed admission limits.
      * Active queue occupancy may still cause a transient Capacity

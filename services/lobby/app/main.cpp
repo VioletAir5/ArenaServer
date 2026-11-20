@@ -483,9 +483,11 @@ try
     {
         if (!std::getenv("ARENA_LOBBY_INPUT_MUX_PORT"))
         {
-            if (std::getenv("ARENA_LOBBY_INPUT_MUX_WINDOW"))
+            if (std::getenv("ARENA_LOBBY_INPUT_MUX_WINDOW") ||
+                std::getenv("ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"))
                 throw std::invalid_argument(
-                    "ARENA_LOBBY_INPUT_MUX_WINDOW requires port"
+                    "private RoomInput windows require "
+                    "ARENA_LOBBY_INPUT_MUX_PORT"
                 );
             return std::nullopt;
         }
@@ -499,6 +501,20 @@ try
                                    256
                                )
                              : 0;
+    const auto inputMuxResultWindow =
+        std::getenv("ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW")
+            ? startupSetting(
+                  "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW",
+                  0,
+                  255
+              )
+            : 0;
+    if (inputMuxResultWindow &&
+        (inputMuxResultWindow >= inputMuxWindow ||
+         inputMuxWindow >= maxJobs))
+        throw std::invalid_argument(
+            "invalid ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"
+        );
     if (inputMuxPort &&
         (rpcMaxPeers < 2 || inputMuxWindow >= maxJobs + 1))
         throw std::invalid_argument(
@@ -633,6 +649,8 @@ try
         1000000
     );
     config.maxJobs = maxJobs;
+    if (inputMuxResultWindow)
+        config.reservedRoomInputJobs = inputMuxWindow;
     config.transportLease = std::chrono::milliseconds(
         setting("ARENA_TRANSPORT_LEASE_MS", 1000, 30000)
     );
@@ -1092,7 +1110,8 @@ try
             inputMuxWindow,
             std::move(*inputMuxRpcConfig),
             service::lobby::makeLobbyRoomInputHandler(weakService),
-            inputMuxReady
+            inputMuxReady,
+            inputMuxResultWindow
         );
     }
     waitStopped = [&]
@@ -1176,12 +1195,14 @@ try
                   << ",\"completed\":" << mux.completed
                   << ",\"cancelled\":" << mux.cancelled
                   << ",\"active\":" << mux.active
+                  << ",\"reserved_results\":" << mux.reservedResults
+                  << ",\"admission_notices\":" << mux.admissionNotices
                   << ",\"sessions\":" << mux.sessions
                   << ",\"ready\":" << (mux.ready ? "true" : "false")
                   << ",\"stopped\":"
                   << (mux.stopped ? "true" : "false") << "}"
                   << std::endl;
-        if (!mux.stopped || mux.active)
+        if (!mux.stopped || mux.active || mux.reservedResults)
             throw std::runtime_error(
                 "private RoomInput listener did not drain"
             );

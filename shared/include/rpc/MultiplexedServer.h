@@ -37,6 +37,10 @@ public:
         /// The channel and every admitted handler/callback loan
         /// drained.
         bool stopped{false};
+        /// Results holding a physical loan on the private stream.
+        std::size_t reservedResults{0};
+        /// Admission notices queued to the private stream.
+        std::uint64_t admissionNotices{0};
     };
 
     /** @brief Takes one connected loopback socket and the existing
@@ -49,7 +53,8 @@ public:
         boost::asio::ip::tcp::socket,
         Server::Config,
         Server::Handlers,
-        MultiplexedChannel::Limits = {}
+        MultiplexedChannel::Limits = {},
+        std::size_t maxAwaitingResults = 0
     );
     ~MultiplexedServer() noexcept;
     MultiplexedServer(const MultiplexedServer&) = delete;

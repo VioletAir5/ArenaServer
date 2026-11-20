@@ -60,6 +60,8 @@ public:
         /// Reserved inside maxInflight, with one unary slot
         /// remaining.
         std::size_t inputMuxWindow{16};
+        /// Deferred result slots within the private transport window.
+        std::size_t inputMuxResultWindow{0};
         /// Maximum retained physical connection projections.
         std::size_t maxConnections{65536};
         /// One propagated RPC budget in the inclusive range [1ms,

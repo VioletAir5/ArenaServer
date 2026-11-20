@@ -30,6 +30,20 @@ struct Operation;
 struct ClientState;
 } // namespace detail
 
+/** @brief Reserves space for a deferred result at the receiving
+ * service. */
+class ResultAdmission
+{
+public:
+    virtual ~ResultAdmission() = default;
+
+    /** @brief Acquires one result slot before accepting work. */
+    virtual bool reserve() noexcept = 0;
+
+    /** @brief Publishes admission after the service owns the work. */
+    virtual void accepted() noexcept = 0;
+};
+
 /** @brief Carries the parent's monotonic deadline and correlation
  * identity. */
 struct Context
@@ -42,6 +56,8 @@ struct Context
     /// Validated visited services, including the current handler's
     /// owner.
     std::vector<std::string> servicePath{};
+    /// Optional local capability for handlers with deferred results.
+    std::shared_ptr<ResultAdmission> resultAdmission{};
 };
 
 struct Options

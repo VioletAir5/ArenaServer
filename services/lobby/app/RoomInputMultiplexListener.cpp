@@ -76,7 +76,8 @@ struct RoomInputMultiplexListener::State
         std::size_t slots,
         Server::Config options,
         Server::Handler handler,
-        std::shared_ptr<std::atomic<bool>> readiness
+        std::shared_ptr<std::atomic<bool>> readiness,
+        std::size_t maxResults
     )
         : owner(boost::asio::make_strand(executor))
         , listener(owner)
@@ -84,10 +85,12 @@ struct RoomInputMultiplexListener::State
         , config(std::move(options))
         , input(std::move(handler))
         , window(slots)
+        , resultWindow(maxResults)
         , ready(std::move(readiness))
         , pending(std::make_shared<std::atomic<std::size_t>>(0))
     {
-        if (!port || !window || window > 256 || !input || !ready)
+        if (!port || !window || window > 256 ||
+            resultWindow >= window || !input || !ready)
             throw std::invalid_argument(
                 "invalid private RoomInput listener"
             );
@@ -151,6 +154,8 @@ struct RoomInputMultiplexListener::State
         {
             const auto current = session->stats();
             result.active = current.active;
+            result.reservedResults = current.reservedResults;
+            add(result.admissionNotices, current.admissionNotices);
             add(result.accepted, current.accepted);
             add(result.completed, current.completed);
             add(result.cancelled, current.cancelled);
@@ -210,7 +215,8 @@ struct RoomInputMultiplexListener::State
                                 2 * self->window + 1,
                                 256 * 1024,
                                 250ms,
-                                250ms}
+                                250ms},
+                        self->resultWindow
                     );
                     {
                         std::lock_guard lock(self->mutex);
@@ -265,6 +271,8 @@ struct RoomInputMultiplexListener::State
                         add(totals.accepted, status.accepted);
                         add(totals.completed, status.completed);
                         add(totals.cancelled, status.cancelled);
+                        add(totals.admissionNotices,
+                            status.admissionNotices);
                         session.reset();
                     }
                     // Release the drained wrapper before accepting
@@ -299,7 +307,7 @@ struct RoomInputMultiplexListener::State
     boost::asio::steady_timer watchdog;
     Server::Config config;
     const Server::Handler input;
-    const std::size_t window;
+    const std::size_t window, resultWindow;
     const std::shared_ptr<std::atomic<bool>> ready;
     const std::shared_ptr<std::atomic<std::size_t>> pending;
     mutable std::mutex mutex;
@@ -319,7 +327,8 @@ RoomInputMultiplexListener::RoomInputMultiplexListener(
     std::size_t window,
     Server::Config config,
     Server::Handler handler,
-    std::shared_ptr<std::atomic<bool>> ready
+    std::shared_ptr<std::atomic<bool>> ready,
+    std::size_t resultWindow
 )
     : m_state(std::make_shared<State>(
           executor,
@@ -327,7 +336,8 @@ RoomInputMultiplexListener::RoomInputMultiplexListener(
           window,
           std::move(config),
           std::move(handler),
-          std::move(ready)
+          std::move(ready),
+          resultWindow
       ))
 {
     m_state->start();

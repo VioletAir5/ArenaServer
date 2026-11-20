@@ -157,12 +157,14 @@ class FixtureConfig:
     def input_mux_environment(self):
         """Derive the private endpoint only from explicit fixture-owned ports."""
         port_name, window_name = "ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW"
+        result_name = "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"
         require(type(self.input_mux_enabled) is bool, "invalid fixture input mux opt-in")
         require(port_name not in self.capacity_environment,
                 "fixture input mux endpoint must come from owned ports")
         if not self.input_mux_enabled:
             require("lobby-input-mux" not in self.ports and
-                    window_name not in self.capacity_environment,
+                    window_name not in self.capacity_environment and
+                    result_name not in self.capacity_environment,
                     "fixture input mux settings require explicit opt-in")
             return {}
         expected = set(ROLES) | {role + "-health" for role in ROLES} | {
@@ -175,7 +177,14 @@ class FixtureConfig:
         require(isinstance(window, str) and window.isascii() and window.isdecimal() and
                 len(window) <= 10 and 1 <= int(window) <= 256,
                 "invalid " + window_name)
-        return {port_name: str(self.ports["lobby-input-mux"]), window_name: str(int(window))}
+        settings = {port_name: str(self.ports["lobby-input-mux"]), window_name: str(int(window))}
+        if result_name in self.capacity_environment:
+            result_window = self.capacity_environment[result_name]
+            require(isinstance(result_window, str) and result_window.isascii() and
+                    result_window.isdecimal() and len(result_window) <= 10 and
+                    1 <= int(result_window) < int(window), "invalid " + result_name)
+            settings[result_name] = str(int(result_window))
+        return settings
 
     @property
     def log_file_limit_bytes(self):
@@ -274,6 +283,9 @@ class PublicProcessFixture:
             self.manifest["lobby_input_mux"] = dict(
                 port=int(mux["ARENA_LOBBY_INPUT_MUX_PORT"]),
                 window=int(mux["ARENA_LOBBY_INPUT_MUX_WINDOW"]))
+            if "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW" in mux:
+                self.manifest["lobby_input_mux"]["result_window"] = int(
+                    mux["ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"])
 
     @property
     def logs(self):
@@ -683,7 +695,8 @@ class PublicProcessFixture:
             require(tuple(child.role for child in self.launcher_plan.specs) == ROLES,
                     "launcher plan must own exactly six roles")
             mux = self.config.input_mux_environment()
-            mux_names = ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW")
+            mux_names = ("ARENA_LOBBY_INPUT_MUX_PORT", "ARENA_LOBBY_INPUT_MUX_WINDOW",
+                         "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW")
             for child in self.launcher_plan.specs:
                 actual = {name: child.environment[name] for name in mux_names
                           if name in child.environment}

@@ -115,7 +115,8 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
                 kind,
                 callId,
                 payload.size(),
-                limits.maxPayloadBytes
+                limits.maxPayloadBytes,
+                limits.admissionNotices
             ))
             return std::unexpected(MultiplexSendError::Invalid);
         const auto bytes = multiplexHeaderBytes + payload.size();
@@ -370,7 +371,8 @@ private:
                 currentHeader = detail::decodeMultiplexHeader(
                     prefix,
                     side,
-                    limits.maxPayloadBytes
+                    limits.maxPayloadBytes,
+                    limits.admissionNotices
                 );
                 if (!currentHeader)
                     return closeLocked(make_error_code(

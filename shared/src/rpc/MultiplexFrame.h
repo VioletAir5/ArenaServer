@@ -34,7 +34,8 @@ inline bool validMultiplexSend(
     MultiplexFrameKind kind,
     std::uint64_t callId,
     std::size_t payloadBytes,
-    std::size_t maxPayloadBytes
+    std::size_t maxPayloadBytes,
+    bool admissionNotices
 ) noexcept
 {
     constexpr auto
@@ -49,7 +50,11 @@ inline bool validMultiplexSend(
                ) ||
                (kind == MultiplexFrameKind::Cancel && !payloadBytes);
     case MultiplexSide::Server:
-        return kind == MultiplexFrameKind::Response && payloadBytes;
+        return (kind == MultiplexFrameKind::Response && payloadBytes
+               ) ||
+               (admissionNotices &&
+                kind == MultiplexFrameKind::Admission &&
+                !payloadBytes);
     }
     return false;
 }
@@ -60,7 +65,8 @@ inline bool validMultiplexSend(
 inline std::optional<MultiplexHeader> decodeMultiplexHeader(
     std::span<const char, multiplexHeaderBytes> input,
     MultiplexSide receiver,
-    std::size_t maxPayloadBytes
+    std::size_t maxPayloadBytes,
+    bool admissionNotices
 ) noexcept
 {
     std::uint32_t length = 0;
@@ -95,7 +101,8 @@ inline std::optional<MultiplexHeader> decodeMultiplexHeader(
             kind,
             callId,
             payloadBytes,
-            maxPayloadBytes
+            maxPayloadBytes,
+            admissionNotices
         ))
         return std::nullopt;
     return MultiplexHeader{kind, callId, payloadBytes};

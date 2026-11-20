@@ -86,6 +86,9 @@ public:
         std::size_t hotOfferPollBudget{64};
         /// Periodic fallback for background work and room waiters.
         std::chrono::milliseconds pollInterval{25};
+        /// Optional physical job partition for phased RoomInput RPCs.
+        /// Zero preserves the original shared job admission path.
+        std::size_t reservedRoomInputJobs{0};
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;
@@ -118,8 +121,9 @@ public:
         std::uint64_t roomQueriesOnPublication{0};
         /// Waiting MatchStatus replies selected by durable release.
         std::uint64_t matchStatusesOnPublication{0};
-        /// Shape-valid RoomInput calls refused by Service maxJobs;
-        /// excludes Server, ID, posting and Authority refusals.
+        /// Shape-valid RoomInput calls refused by the Service job
+        /// budget; excludes Server, ID, posting and Authority
+        /// refusals.
         std::uint64_t roomInputServiceOverloaded{0};
         /// Coordinator Data capture-credit usage and pre-copy
         /// refusals.

@@ -50,7 +50,11 @@ struct NativePair
     std::unique_ptr<MultiplexedClient> client;
     std::unique_ptr<MultiplexedServer> server;
 
-    explicit NativePair(std::size_t maxServerActive = 4)
+    explicit NativePair(
+        std::size_t maxServerActive = 4,
+        std::size_t resultWindow = 0,
+        std::size_t offerWindow = 0
+    )
     {
         Tcp::acceptor listener(
             io,
@@ -72,6 +76,7 @@ struct NativePair
              [this](auto request, Context context, auto complete)
                  -> Server::Cancellation
              {
+                 auto admission = std::move(context.resultAdmission);
                  received.push_back(
                      {std::move(request),
                       std::move(context),
@@ -79,6 +84,17 @@ struct NativePair
                  );
                  const auto payload = received.back().request.payload(
                  );
+                 if (admission)
+                 {
+                     if (!admission->reserve())
+                     {
+                         arena::rpc::Response response;
+                         response.set_status(arena::rpc::OVERLOADED);
+                         complete(std::move(response));
+                         return {};
+                     }
+                     admission->accepted();
+                 }
                  if (payload.starts_with("held/"))
                  {
                      held.push_back(std::move(complete));
@@ -89,13 +105,17 @@ struct NativePair
              }}};
         client = std::make_unique<MultiplexedClient>(
             std::move(front),
-            MultiplexedClient::Config{8, limits}
+            MultiplexedClient::Config{
+                offerWindow ? maxServerActive : 8,
+                limits,
+                offerWindow}
         );
         server = std::make_unique<MultiplexedServer>(
             std::move(back),
             std::move(config),
             std::move(handlers),
-            limits
+            limits,
+            resultWindow
         );
         client->start();
         server->start();
@@ -436,5 +456,65 @@ TEST(
     EXPECT_EQ(pair.server->stats().cancelled, 1u);
     pair.stopAndDrain();
     EXPECT_EQ(pair.replies.size(), 3u);
+}
+TEST(
+    MultiplexedRpc, AdmissionReturnsOfferWhileFinalResultKeepsItsLoan
+)
+{
+    NativePair pair(3, 2, 1);
+    const auto deadline = Clock::now() + 1s;
+    ASSERT_TRUE(pair.call("held/first", "first", deadline));
+    ASSERT_EQ(pair.client->stats().pendingOffers, 1u);
+    ASSERT_TRUE(pair.until(
+        [&] { return pair.client->stats().admissionNotices == 1; }
+    ));
+    EXPECT_EQ(pair.client->stats().pendingOffers, 0u);
+    EXPECT_EQ(pair.client->stats().active, 1u);
+    EXPECT_EQ(pair.server->stats().reservedResults, 1u);
+    EXPECT_TRUE(pair.replies.empty());
+
+    ASSERT_TRUE(pair.call("held/second", "second", deadline));
+    ASSERT_TRUE(pair.until(
+        [&] { return pair.client->stats().admissionNotices == 2; }
+    ));
+    EXPECT_EQ(pair.server->stats().reservedResults, 2u);
+    EXPECT_TRUE(pair.replies.empty());
+
+    ASSERT_TRUE(pair.call("normal/third", "third", deadline));
+    ASSERT_TRUE(pair.until([&] { return pair.replies.size() == 1; }));
+    EXPECT_EQ(pair.replies.front().correlation_id(), "third");
+    EXPECT_EQ(pair.replies.front().status(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(pair.server->stats().reservedResults, 2u);
+    EXPECT_EQ(pair.client->stats().pendingOffers, 0u);
+
+    pair.release(0, "first result");
+    pair.release(1, "second result");
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.replies.size() == 3 &&
+                   pair.server->stats().active == 0;
+        }
+    ));
+    EXPECT_EQ(pair.replies[1].correlation_id(), "first");
+    EXPECT_EQ(pair.replies[1].payload(), "first result");
+    EXPECT_EQ(pair.replies[2].correlation_id(), "second");
+    EXPECT_EQ(pair.replies[2].payload(), "second result");
+
+    ASSERT_TRUE(pair.call("normal/fourth", "fourth", deadline));
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.replies.size() == 4 &&
+                   pair.server->stats().active == 0;
+        }
+    ));
+    EXPECT_EQ(pair.replies.back().status(), arena::rpc::OK);
+    EXPECT_EQ(pair.replies.back().correlation_id(), "fourth");
+    EXPECT_EQ(pair.client->stats().admissionNotices, 3u);
+    EXPECT_EQ(pair.server->stats().admissionNotices, 3u);
+    EXPECT_EQ(pair.server->stats().reservedResults, 0u);
+    EXPECT_EQ(pair.client->stats().pendingOffers, 0u);
+    pair.stopAndDrain();
 }
 } // namespace arena::internal_rpc

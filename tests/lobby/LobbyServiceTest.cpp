@@ -187,6 +187,25 @@ namespace wire = arena::protocol;
 namespace rpc = arena::rpc;
 namespace dto = arena::storage;
 using Execute = LobbyService::Result<arena::lobby::ExecuteReply>;
+struct ResultAdmissionProbe final
+    : arena::internal_rpc::ResultAdmission
+{
+    explicit ResultAdmissionProbe(bool available = true)
+        : available(available)
+    {
+    }
+    bool reserve() noexcept override
+    {
+        ++reserved;
+        return available;
+    }
+    void accepted() noexcept override
+    {
+        ++admitted;
+    }
+    const bool available;
+    std::size_t reserved{0}, admitted{0};
+};
 const std::string gatewayId(32, '1');
 const std::string password = "lobby-private-password-fixture";
 
@@ -3515,6 +3534,329 @@ TEST(
         before.readyWaitAbandoned.count
     );
     EXPECT_EQ(after.roomInputServiceOverloaded, 0u);
+}
+
+TEST(
+    LobbyServiceTest,
+    PhasedRoomInputAdmissionPrecedesDurableReceiptAndRetainsJobCredit
+)
+{
+    std::optional<Execute> completed, nextCompleted;
+    std::optional<rpc::Status> reentryError;
+    bool reentryAccepted = false, refusedCallback = false;
+    std::size_t activeInCallback = 0;
+    auto admission = std::make_shared<ResultAdmissionProbe>();
+    auto reentryAdmission = std::make_shared<ResultAdmissionProbe>();
+    Harness h(false);
+    h.config.maxJobs = 8;
+    h.config.reservedRoomInputJobs = 1;
+    h.config.authority.rooms.battleDurationTicks = 1000;
+    h.start();
+    const auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto response = h.roomStatus(1, match.alice);
+            return response &&
+                   response->message().has_room_status_response() &&
+                   response->message()
+                           .room_status_response()
+                           .state()
+                           .phase() == wire::ROOM_PHASE_PLAYING;
+        }
+    ));
+    const auto makeInput = [&](std::uint64_t sequence)
+    {
+        auto input = h.request(1, &match.alice);
+        auto* command = input.mutable_message()
+                            ->mutable_room_input_request();
+        command->set_actor_incarnation(match.incarnation);
+        command->set_membership_epoch(match.aliceEpoch);
+        command->set_seq(sequence);
+        command->set_dx(1);
+        command->set_dy(-1);
+        return input;
+    };
+    auto reentry = makeInput(2);
+    auto reentryContext = Harness::context();
+    reentryContext.resultAdmission = reentryAdmission;
+    struct ReleaseProjection
+    {
+        ~ReleaseProjection()
+        {
+            unblockLobbySync();
+        }
+    } release;
+    const auto before = h.service->stats();
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        projectionSyncAfter = before.authority.journal.fileBytes;
+        projectionSyncHeld = false;
+        releaseLobbySync = false;
+        holdProjectionSync = true;
+    }
+    auto context = Harness::context();
+    context.resultAdmission = admission;
+    ASSERT_TRUE(h.service->execute(
+        makeInput(1),
+        std::move(context),
+        [&,
+         reentry = std::move(reentry),
+         reentryContext = std::move(reentryContext)](auto response
+        ) mutable
+        {
+            activeInCallback = h.service->stats().active;
+            const auto accepted = h.service->execute(
+                std::move(reentry),
+                std::move(reentryContext),
+                [&](auto) { refusedCallback = true; }
+            );
+            reentryAccepted = accepted.has_value();
+            if (!accepted)
+                reentryError = accepted.error();
+            completed.emplace(std::move(response));
+        }
+    ));
+    ASSERT_TRUE(h.until(
+        [&] {
+            return admission->admitted == 1 &&
+                   projectionSyncHeld.load();
+        }
+    ));
+    EXPECT_EQ(admission->reserved, 1u);
+    EXPECT_FALSE(completed.has_value());
+    EXPECT_GE(h.service->stats().active, 1u);
+    h.pump(10ms);
+    EXPECT_FALSE(completed.has_value());
+    EXPECT_EQ(admission->admitted, 1u);
+    unblockLobbySync();
+    ASSERT_TRUE(h.until([&] { return completed.has_value(); }));
+    ASSERT_TRUE(*completed);
+    ASSERT_TRUE((*completed)->message().has_room_input_response());
+    EXPECT_EQ(
+        (*completed)->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    EXPECT_GT(
+        (*completed)->committed_revision(),
+        before.committedRevision
+    );
+    EXPECT_GE(activeInCallback, 1u);
+    EXPECT_FALSE(reentryAccepted);
+    ASSERT_TRUE(reentryError);
+    EXPECT_EQ(*reentryError, rpc::OVERLOADED);
+    EXPECT_EQ(reentryAdmission->reserved, 0u);
+    EXPECT_EQ(reentryAdmission->admitted, 0u);
+    EXPECT_FALSE(refusedCallback);
+    EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 1u);
+
+    // A callback cannot refund its own live job. A later owner turn
+    // can reuse the same single physical slot after all captures
+    // retire.
+    h.pump(5ms);
+    auto nextAdmission = std::make_shared<ResultAdmissionProbe>();
+    auto nextContext = Harness::context();
+    nextContext.resultAdmission = nextAdmission;
+    ASSERT_TRUE(h.service->execute(
+        makeInput(2),
+        std::move(nextContext),
+        [&](auto response)
+        { nextCompleted.emplace(std::move(response)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return nextCompleted.has_value(); }));
+    ASSERT_TRUE(*nextCompleted);
+    ASSERT_TRUE((*nextCompleted)->message().has_room_input_response()
+    );
+    EXPECT_EQ(
+        (*nextCompleted)->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    EXPECT_EQ(nextAdmission->reserved, 1u);
+    EXPECT_EQ(nextAdmission->admitted, 1u);
+}
+
+TEST(
+    LobbyServiceTest,
+    PhasedRoomInputResultCapacityRejectsAtRealAuthorityBoundary
+)
+{
+    std::optional<Execute> rejected, completed;
+    auto admission = std::make_shared<ResultAdmissionProbe>(false);
+    Harness h(false);
+    h.config.reservedRoomInputJobs = 2;
+    h.config.authority.rooms.battleDurationTicks = 1000;
+    h.start();
+    const auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto response = h.roomStatus(1, match.alice);
+            return response &&
+                   response->message().has_room_status_response() &&
+                   response->message()
+                           .room_status_response()
+                           .state()
+                           .phase() == wire::ROOM_PHASE_PLAYING;
+        }
+    ));
+    const auto makeInput = [&]
+    {
+        auto input = h.request(1, &match.alice);
+        auto* command = input.mutable_message()
+                            ->mutable_room_input_request();
+        command->set_actor_incarnation(match.incarnation);
+        command->set_membership_epoch(match.aliceEpoch);
+        command->set_seq(1);
+        command->set_dx(1);
+        command->set_dy(-1);
+        return input;
+    };
+    const auto before = h.service->stats();
+    auto context = Harness::context();
+    context.resultAdmission = admission;
+    ASSERT_TRUE(h.service->execute(
+        makeInput(),
+        std::move(context),
+        [&](auto response) { rejected.emplace(std::move(response)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return rejected.has_value(); }));
+    ASSERT_FALSE(*rejected);
+    EXPECT_EQ(rejected->error(), rpc::OVERLOADED);
+    EXPECT_EQ(admission->reserved, 1u);
+    EXPECT_EQ(admission->admitted, 0u);
+    const auto after = h.service->stats();
+    EXPECT_EQ(
+        after.authority.rejected,
+        before.authority.rejected + 1
+    );
+    EXPECT_EQ(
+        after.authority.ingressQosRejected,
+        before.authority.ingressQosRejected
+    );
+    EXPECT_EQ(
+        after.roomInputServiceOverloaded,
+        before.roomInputServiceOverloaded
+    );
+
+    auto available = std::make_shared<ResultAdmissionProbe>();
+    context = Harness::context();
+    context.resultAdmission = available;
+    ASSERT_TRUE(h.service->execute(
+        makeInput(),
+        std::move(context),
+        [&](auto response) { completed.emplace(std::move(response)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return completed.has_value(); }));
+    ASSERT_TRUE(*completed);
+    ASSERT_TRUE((*completed)->message().has_room_input_response());
+    EXPECT_EQ(
+        (*completed)->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    EXPECT_EQ(available->reserved, 1u);
+    EXPECT_EQ(available->admitted, 1u);
+}
+
+TEST(
+    LobbyServiceTest,
+    ReservedRoomInputJobsDoNotBorrowOrdinaryPhysicalCapacity
+)
+{
+    using Heartbeat = LobbyService::Result<
+        arena::lobby::HeartbeatReply>;
+    std::optional<Heartbeat> heartbeatResult;
+    std::optional<Execute> completed;
+    bool refusedCallback = false;
+    auto admission = std::make_shared<ResultAdmissionProbe>();
+    Harness h(false);
+    h.config.maxJobs = 2;
+    h.config.reservedRoomInputJobs = 1;
+    h.config.authority.rooms.battleDurationTicks = 1000;
+    h.start();
+    const auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto response = h.roomStatus(1, match.alice);
+            return response &&
+                   response->message().has_room_status_response() &&
+                   response->message()
+                           .room_status_response()
+                           .state()
+                           .phase() == wire::ROOM_PHASE_PLAYING;
+        }
+    ));
+    struct ReleaseSync
+    {
+        ~ReleaseSync()
+        {
+            unblockLobbySync();
+        }
+    } release;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncMarker.clear();
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    arena::lobby::HeartbeatRequest heartbeat;
+    heartbeat.set_gateway_instance(gatewayId);
+    heartbeat.add_connection_ids(1);
+    ASSERT_TRUE(h.service->heartbeat(
+        heartbeat,
+        Harness::context(),
+        [&](auto response)
+        { heartbeatResult.emplace(std::move(response)); }
+    ));
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    const auto ordinary = h.service->heartbeat(
+        heartbeat,
+        Harness::context(),
+        [&](auto) { refusedCallback = true; }
+    );
+    ASSERT_FALSE(ordinary);
+    EXPECT_EQ(ordinary.error(), rpc::OVERLOADED);
+    auto input = h.request(1, &match.alice);
+    auto* command = input.mutable_message()
+                        ->mutable_room_input_request();
+    command->set_actor_incarnation(match.incarnation);
+    command->set_membership_epoch(match.aliceEpoch);
+    command->set_seq(1);
+    command->set_dx(1);
+    command->set_dy(-1);
+    auto context = Harness::context();
+    context.resultAdmission = admission;
+    ASSERT_TRUE(h.service->execute(
+        std::move(input),
+        std::move(context),
+        [&](auto response) { completed.emplace(std::move(response)); }
+    ));
+    ASSERT_TRUE(h.until([&] { return admission->admitted == 1; }));
+    EXPECT_EQ(admission->reserved, 1u);
+    EXPECT_FALSE(heartbeatResult.has_value());
+    EXPECT_FALSE(completed.has_value());
+    EXPECT_FALSE(refusedCallback);
+    EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 0u);
+    unblockLobbySync();
+    ASSERT_TRUE(h.until(
+        [&] {
+            return heartbeatResult.has_value() &&
+                   completed.has_value();
+        }
+    ));
+    ASSERT_TRUE(*heartbeatResult);
+    ASSERT_TRUE(*completed);
+    ASSERT_TRUE((*completed)->message().has_room_input_response());
+    EXPECT_EQ(
+        (*completed)->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    EXPECT_EQ(admission->admitted, 1u);
+    EXPECT_FALSE(refusedCallback);
 }
 
 TEST(LobbyServiceTest, MultiplexedRoomInputsReplyFromDurableReceipts)

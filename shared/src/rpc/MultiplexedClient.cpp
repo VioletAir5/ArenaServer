@@ -81,6 +81,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         Clock::time_point deadline;
         Completion complete;
         bool cancelled{false}, selected{false}, peerTerminal{false};
+        bool offerPending{false};
     };
 
     State(
@@ -95,6 +96,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
     {
         const auto prefix = MultiplexedChannel::framePrefixBytes;
         if (!config.maxActive || config.maxActive > 4096 ||
+            config.maxPendingOffers >= config.maxActive ||
             config.channel.maxQueuedFrames <= config.maxActive ||
             config.channel.maxQueuedBytes <=
                 (config.maxActive + 1) * prefix)
@@ -149,7 +151,9 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         std::lock_guard lock(mutex);
         if (!started || stopping)
             return std::unexpected(arena::rpc::UNAVAILABLE);
-        if (entries.size() >= config.maxActive)
+        if (entries.size() >= config.maxActive ||
+            (config.maxPendingOffers &&
+             pendingOffers >= config.maxPendingOffers))
             return std::unexpected(arena::rpc::OVERLOADED);
         if (sequence == std::numeric_limits<std::uint64_t>::max())
             return std::unexpected(arena::rpc::INTERNAL);
@@ -223,6 +227,11 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             }
             // This same lock orders ID assignment and frame enqueue.
             sequence = id;
+            if (config.maxPendingOffers)
+            {
+                entry->offerPending = true;
+                ++pendingOffers;
+            }
             entry->complete = std::move(completion);
             return std::move(cancel);
         }
@@ -278,7 +287,11 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
     Stats stats() const noexcept
     {
         std::lock_guard lock(mutex);
-        return {entries.size(), stopped};
+        return {
+            entries.size(),
+            stopped,
+            pendingOffers,
+            admissionNotices};
     }
 
     void postPumpLocked()
@@ -335,8 +348,30 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             entries.erase(entry->id);
     }
 
+    void releaseOffer(Entry& entry) noexcept
+    {
+        if (!entry.offerPending)
+            return;
+        entry.offerPending = false;
+        --pendingOffers;
+    }
+
     void receive(MultiplexFrame frame) noexcept
     {
+        if (frame.kind == MultiplexFrameKind::Admission)
+        {
+            std::lock_guard lock(mutex);
+            const auto found = entries.find(frame.callId);
+            if (found == entries.end() ||
+                !found->second->offerPending)
+            {
+                failLocked();
+                return;
+            }
+            releaseOffer(*found->second);
+            ++admissionNotices;
+            return;
+        }
         StringCleanup cleanup{frame.payload};
         try
         {
@@ -368,6 +403,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                     return;
                 }
                 entry = found->second;
+                releaseOffer(*entry);
                 entry->peerTerminal = true;
                 if (!entry->selected)
                 {
@@ -488,6 +524,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                     after = found->first;
                     if (channelDrained)
                     {
+                        releaseOffer(*entry);
                         entry->peerTerminal = true;
                         if (!entry->selected)
                         {
@@ -551,6 +588,8 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
     std::map<std::uint64_t, std::shared_ptr<Entry>> entries;
     std::shared_ptr<State> keepAlive;
     std::uint64_t sequence{0};
+    std::size_t pendingOffers{0};
+    std::uint64_t admissionNotices{0};
     Clock::time_point timerDue{};
     bool started{false}, stopping{false}, explicitStop{false},
         channelDrained{false}, stopped{false}, pumpPosted{false},
@@ -561,6 +600,7 @@ MultiplexedClient::MultiplexedClient(
     Tcp::socket socket, Config config
 )
 {
+    config.channel.admissionNotices = config.maxPendingOffers != 0;
     auto owner = boost::asio::make_strand(socket.get_executor());
     auto state = std::make_shared<State>(
         std::move(owner),

@@ -28,6 +28,9 @@ public:
         std::size_t maxActive{32};
         /// Data admission reserves one Cancel prefix per active cap.
         MultiplexedChannel::Limits channel;
+        /// Zero uses the single-stage window. Otherwise caps offers
+        /// still awaiting peer admission or a terminal response.
+        std::size_t maxPendingOffers{0};
     };
     using Completion = Client::Completion;
     using Cancellation = std::function<void()>;
@@ -38,6 +41,10 @@ public:
         std::size_t active{0};
         /// Channel, owner pump, timer and callbacks have drained.
         bool stopped{false};
+        /// Offers for which the peer still owes a decision.
+        std::size_t pendingOffers{0};
+        /// Peer notices observed on the configured private stream.
+        std::uint64_t admissionNotices{0};
     };
 
     /** @brief Takes an already connected loopback socket. */

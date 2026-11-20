@@ -469,6 +469,8 @@ try
             lobbyRpcLimits.inputMuxPort
         );
         config.inputMuxWindow = lobbyRpcLimits.inputMuxWindow;
+        config.inputMuxResultWindow = lobbyRpcLimits
+                                          .inputMuxResultWindow;
         const auto idleTimeout = std::chrono::milliseconds(
             lobbyRpcLimits.idleTimeoutMs
         );

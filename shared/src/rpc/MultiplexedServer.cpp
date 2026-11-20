@@ -48,9 +48,10 @@ void increment(std::atomic<std::uint64_t>& value) noexcept
 }
 struct Counters
 {
-    std::atomic<std::size_t> active{0}, callbacks{0};
+    std::atomic<std::size_t> active{0}, callbacks{0},
+        reservedResults{0};
     std::atomic<std::uint64_t> accepted{0}, completed{0},
-        cancelled{0};
+        cancelled{0}, admissionNotices{0};
     std::atomic<bool> drainReady{false};
 };
 /** @brief Releases handler credit only after every borrowed token
@@ -64,9 +65,32 @@ struct PhysicalLoan
     }
     ~PhysicalLoan()
     {
+        if (resultReserved)
+            --counters->reservedResults;
         --counters->active;
     }
+
+    bool reserveResult(std::size_t limit) noexcept
+    {
+        if (resultReserved)
+            return true;
+        auto used = counters->reservedResults.load();
+        while (used < limit)
+        {
+            if (counters->reservedResults
+                    .compare_exchange_weak(used, used + 1))
+            {
+                resultReserved = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
     const std::shared_ptr<Counters> counters;
+    // Access is under the completion gate mutex until the loan
+    // retires.
+    bool resultReserved{false};
 };
 /** @brief Counts a posted handler through destruction of its
  * captures. */
@@ -123,14 +147,16 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
 {
     /** @brief Claims one actual completion without unbounded owner
      * posts. */
-    struct Gate
+    struct Gate final : ResultAdmission
     {
         // Credit survives storage, callback copies and the weak wake
         // owner.
         const std::shared_ptr<PhysicalLoan> physical;
         std::weak_ptr<State> owner;
         const std::size_t capacity;
-        std::atomic<bool> claimed{false}, ready{false};
+        const std::size_t resultLimit;
+        std::atomic<bool> claimed{false}, ready{false},
+            admitted{false};
         std::mutex mutex;
         std::array<char, 512> small{};
         std::unique_ptr<char[]> large;
@@ -140,17 +166,38 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         Gate(
             std::shared_ptr<PhysicalLoan> loan,
             std::weak_ptr<State> state,
-            std::size_t maximum
+            std::size_t maximum,
+            std::size_t maxResults
         )
             : physical(std::move(loan))
             , owner(std::move(state))
             , capacity(maximum)
+            , resultLimit(maxResults)
         {
         }
-        ~Gate()
+        ~Gate() override
         {
             release();
         }
+        bool reserve() noexcept override
+        {
+            std::lock_guard lock(mutex);
+            return !claimed.load() &&
+                   physical->reserveResult(resultLimit);
+        }
+
+        void accepted() noexcept override
+        {
+            {
+                std::lock_guard lock(mutex);
+                if (!physical->resultReserved ||
+                    admitted.exchange(true))
+                    return;
+            }
+            if (const auto state = owner.lock())
+                state->wake();
+        }
+
         char* data() noexcept
         {
             return large ? large.get() : small.data();
@@ -215,7 +262,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         Server::Cancellation cancel;
         detail::RpcTrace trace;
         bool returned{false}, cancelNeeded{false}, cancelSent{false},
-            responded{false};
+            responded{false}, admissionSent{false};
 
         Job(std::shared_ptr<PhysicalLoan> loan,
             std::shared_ptr<Gate> completion,
@@ -237,12 +284,14 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         Owner executor,
         Server::Config options,
         Server::Handlers routes,
-        MultiplexedChannel::Limits caps
+        MultiplexedChannel::Limits caps,
+        std::size_t maxResults
     )
         : owner(std::move(executor))
         , config(std::move(options))
         , handlers(std::move(routes))
         , limits(caps)
+        , maxAwaitingResults(maxResults)
         , counters(std::make_shared<Counters>())
         , poll(owner)
     {
@@ -251,7 +300,9 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             config.callerTokens.empty() ||
             config.callerTokens.size() > 32 || config.maxPeers < 1 ||
             config.maxPeers > 4096 || config.maxActive < 1 ||
-            config.maxActive > 4096 || config.maxFrame < 128 ||
+            config.maxActive > 4096 ||
+            maxAwaitingResults >= config.maxActive ||
+            config.maxFrame < 128 ||
             config.maxFrame > Client::maxFrame ||
             config.maxBudget < 1ms || config.maxBudget > 30s ||
             config.readTimeout < 1ms || config.readTimeout > 1s ||
@@ -271,6 +322,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                 throw std::invalid_argument(
                     "invalid RPC handler registration"
                 );
+        limits.admissionNotices = maxAwaitingResults != 0;
         limits.maxPayloadBytes = std::min(
             limits.maxPayloadBytes,
             config.maxFrame
@@ -380,7 +432,9 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             counters->cancelled.load(),
             counters->drainReady.load() &&
                 !counters->callbacks.load() &&
-                channel->stats().stopped};
+                channel->stats().stopped,
+            counters->reservedResults.load(),
+            counters->admissionNotices.load()};
     }
     void stopTransport() noexcept
     {
@@ -571,7 +625,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             auto gate = std::make_shared<Gate>(
                 physical,
                 weak_from_this(),
-                limits.maxPayloadBytes
+                limits.maxPayloadBytes,
+                maxAwaitingResults
             );
             job = std::make_shared<Job>(
                 physical,
@@ -608,6 +663,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         increment(counters->accepted);
         try
         {
+            if (maxAwaitingResults)
+                context->resultAdmission = job->gate;
             job->cancel = handler->second(
                 std::move(request),
                 std::move(*context),
@@ -665,9 +722,36 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         }
         invokeCancel(job);
     }
+    void publishAdmission(const std::shared_ptr<Job>& job)
+    {
+        if (job->admissionSent || job->responded || stopping.load() ||
+            !job->gate->admitted.load())
+            return;
+        if (!channel->trySend(
+                MultiplexFrameKind::Admission,
+                job->id,
+                {},
+                job->physical
+            ))
+        {
+            stopTransport();
+            return;
+        }
+        job->admissionSent = true;
+        increment(counters->admissionNotices);
+    }
+
     bool drain(const std::shared_ptr<Job>& job)
     {
-        if (!job->gate->ready.load(std::memory_order_acquire))
+        const bool ready = job->gate->ready.load(
+            std::memory_order_acquire
+        );
+        // Even when the final result is already ready, queue the
+        // admission notice before its terminal response on the
+        // strand.
+        if (maxAwaitingResults)
+            publishAdmission(job);
+        if (!ready)
             return false;
         arena::rpc::Response response;
         ResponseCleanup cleanup{response};
@@ -778,6 +862,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
     Server::Config config;
     const Server::Handlers handlers;
     MultiplexedChannel::Limits limits;
+    const std::size_t maxAwaitingResults;
     const std::shared_ptr<Counters> counters;
     logging::TraceSource* traceSource{nullptr};
     std::unique_ptr<MultiplexedChannel> channel;
@@ -795,7 +880,8 @@ MultiplexedServer::MultiplexedServer(
     Tcp::socket socket,
     Server::Config config,
     Server::Handlers handlers,
-    MultiplexedChannel::Limits limits
+    MultiplexedChannel::Limits limits,
+    std::size_t maxAwaitingResults
 )
 {
     auto owner = boost::asio::make_strand(socket.get_executor());
@@ -803,7 +889,8 @@ MultiplexedServer::MultiplexedServer(
         std::move(owner),
         std::move(config),
         std::move(handlers),
-        limits
+        limits,
+        maxAwaitingResults
     );
     m_state->attach(std::move(socket));
 }
