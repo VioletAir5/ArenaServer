@@ -26,10 +26,17 @@ from WebSocketIntegrationTest import packet
 
 PLAYERS = 2002
 ROOMS = 1001
+RETRYABLE_SETUP_ROUTES = {44: "match_status", 54: "ready"}
+SETUP_TIMEOUT_CODE = 1004
+SETUP_TIMEOUT_RETRIES = 2
 
 
 class CohortError(RuntimeError):
     """A fixed diagnostic; never includes password, token or account text."""
+
+
+class PublicSetupTimeout(CohortError):
+    """A correlated, complete server timeout on a repeatable setup request."""
 
 
 def require(value, message):
@@ -90,6 +97,9 @@ class PublicPeer(Bot):
                         scalar(parse(scalar(reply, 14)), 1) == error,
                         "unexpected public setup error")
                 return None
+            if message in RETRYABLE_SETUP_ROUTES and scalar(reply, 4) == 14:
+                if scalar(parse(scalar(reply, 14)), 1) == SETUP_TIMEOUT_CODE:
+                    raise PublicSetupTimeout("public repeatable setup request timed out")
             require(scalar(reply, 4) == response_msg, "public setup route rejected request")
             return scalar(reply, response_msg)
 
@@ -171,6 +181,7 @@ class PublicCohort:
         self._stop = threading.Event()
         self._maintenance = None
         self._failure = None
+        self._setup_retries = dict.fromkeys(RETRYABLE_SETUP_ROUTES.values(), 0)
         self._hot = None
         self._started = self.ready = self.closed = False
 
@@ -241,6 +252,24 @@ class PublicCohort:
         finally:
             self._join_slots.release()
 
+    @property
+    def setup_retries(self):
+        with self._mutex:
+            return dict(self._setup_retries)
+
+    def _repeatable_setup(self, deadline, operation, action, *args):
+        for attempt in range(SETUP_TIMEOUT_RETRIES + 1):
+            self._check()
+            require(self.now() < deadline, "public repeatable setup budget expired")
+            if attempt:
+                with self._mutex:
+                    self._setup_retries[operation] += 1
+            try:
+                return action(*args)
+            except PublicSetupTimeout:
+                if attempt == SETUP_TIMEOUT_RETRIES:
+                    raise
+
     def _playing(self, signed):
         self._check()
         deadline = self.now() + 9
@@ -255,7 +284,8 @@ class PublicCohort:
             require(self.now() < deadline, "public ticket assignment exceeded 9s")
             require(scalar(ticket, 4) in (1, 2), "public ticket ended without assignment")
             self._stop.wait(.01)
-            ticket = signed.peer.match_status(ticket_id)
+            ticket = self._repeatable_setup(
+                deadline, "match_status", signed.peer.match_status, ticket_id)
             require(self.now() < deadline, "public ticket assignment exceeded 9s")
         room, match = scalar(ticket, 13), scalar(ticket, 9)
         require(room > 0 and match > 0 and scalar(ticket, 1) == signed.player,
@@ -264,7 +294,10 @@ class PublicCohort:
         require(state["snapshot"]["room"] == room and state["match"] == match,
                 "public ticket and room disagree")
         deadline = self.now() + 9
-        signed.peer.ready(state, signed.player)
+        # Repeating Ready=true with the original incarnation and member epoch
+        # sets the same flag. A transport timeout has no matching response and
+        # propagates without sending another request on that stream.
+        self._repeatable_setup(deadline, "ready", signed.peer.ready, state, signed.player)
         require(self.now() < deadline, "public Ready/Playing exceeded 9s")
         while True:
             self._check()

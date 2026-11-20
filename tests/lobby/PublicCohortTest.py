@@ -165,6 +165,28 @@ class PublicCohortTests(unittest.TestCase):
         cohort.close()
         self.assertEqual(transport.closes, 1)
 
+    def test_correlated_setup_timeout_retries_without_altering_the_request_body(self):
+        for operation, route in (("match_status", 44), ("ready", 54)):
+            with self.subTest(operation=operation):
+                transport = FakeSocket()
+                encoded_timeout = unsigned_field(1, 1004)
+                transport.incoming.extend(packet(envelope(14, 1, 14, encoded_timeout), 2))
+                transport.incoming.extend(packet(envelope(route + 1, 2, route + 1, b"result"), 2))
+                cohort = PublicCohort(seed(), 12345)
+                peer = PublicPeer(12345, lambda value: cohort._register(0, value),
+                                  connect=lambda *_args: transport)
+                try:
+                    self.assertEqual(cohort._repeatable_setup(
+                        cohort.now() + 9, operation, peer.rpc, route, b"unchanged", route + 1),
+                        b"result")
+                    self.assertEqual(len(transport.sent), 2)
+                    self.assertEqual(cohort.setup_retries[operation], 1)
+                    first, second = (parse(encoded[15:]) for encoded in transport.sent)
+                    self.assertEqual((scalar(first, 1), scalar(second, 1)), (1, 2))
+                    self.assertEqual(scalar(first, route), scalar(second, route))
+                finally:
+                    cohort.close()
+
     def test_staging_defaults_keep_legacy_worker_limits_and_validate_new_bounds(self):
         for workers in (1, 4, 32):
             cohort = PublicCohort(seed(), 12345, workers=workers)
