@@ -3115,7 +3115,164 @@ protected:
         pending.cancel = std::move(*accepted);
         return pending;
     }
+    void checkReadySuccessorWithOlderIngress(bool sameRoom)
+    {
+        open();
+        const auto id = match();
+        const auto other = manual(55);
+        login(9, other.room);
+        call(
+            [other](auto& work, auto complete)
+            {
+                auto* rooms = work.meta.mutable_pending_rooms();
+                for (int i = 0; i < rooms->size(); ++i)
+                    if (rooms->Get(i).room_id() == other.room)
+                    {
+                        rooms->DeleteSubrange(i, 1);
+                        break;
+                    }
+                complete(pong());
+            }
+        );
+        close();
+        config.autoTicks = true;
+        milliseconds = 777;
+        open();
+        ASSERT_TRUE(until(
+            [&]
+            {
+                const auto snapshot = authority->snapshot();
+                return snapshot->directory->find(id)->admittedTick ==
+                           1 &&
+                       snapshot->directory->find(other)
+                               ->admittedTick == 1 &&
+                       !authority->stats().writeInFlight;
+            }
+        ));
+
+        const auto firstApply = prepareAcceptedCutoff(id);
+        auto ready = workerCommand(
+            id,
+            service::room::RuntimeCommandKind::Ready,
+            7
+        );
+        ready.ready = true;
+        const auto encoded = service::room::wire::encodeCommand(ready
+        );
+        ASSERT_TRUE(encoded);
+        const auto epoch = authority->snapshot()
+                               ->directory->find(id)
+                               ->ownerEpoch;
+        auto before = blockedRound(
+            {RoomAccept{
+                id,
+                epoch,
+                {"late-ready/7",
+                 RoomIngressKind::Ready,
+                 0,
+                 *encoded}}},
+            {}
+        );
+
+        const auto due = authority->stats().autoDue;
+        const auto source = authority->snapshot();
+        const auto player = sameRoom ? 8u : 9u;
+        Authority::RoomIngress ingress;
+        ingress.kind = sameRoom ? Authority::RoomIngress::Kind::Ready
+                                : Authority::RoomIngress::Kind::Input;
+        ingress.actorIncarnation = sameRoom ? id.incarnation
+                                            : other.incarnation;
+        ingress.player = player;
+        ingress.transportLease = 30s;
+        ingress.ready = true;
+        ingress.sequence = 1;
+        ingress.dx = 1;
+        for (const auto& row : source->meta.transports())
+            if (row.player_id() == player)
+            {
+                ingress.gatewayInstance = row.gateway_instance();
+                ingress.externalConnection = row.connection_id();
+                ingress.sessionEpoch = row.epoch();
+            }
+        for (const auto& row : source->core.registry.entries)
+            if (row.snapshot.playerId.value() == player)
+                ingress.membershipEpoch = row.snapshot.roomEpoch;
+
+        using IngressResult = std::
+            expected<Authority::IngressCommit, Authority::Error>;
+        auto
+            accepted = std::make_shared<std::optional<IngressResult>>(
+            );
+        ASSERT_TRUE(authority->submitIngress(
+            std::move(ingress),
+            Authority::Clock::now() + 3s,
+            [accepted](auto result)
+            { accepted->emplace(std::move(result)); }
+        ));
+        auto apply = queuedApply(firstApply);
+        ASSERT_TRUE(
+            until([&] { return authority->stats().autoDue > due; })
+        );
+        ASSERT_FALSE(accepted->has_value());
+        unblockSync();
+
+        const auto barrier = await(before);
+        ASSERT_TRUE(barrier);
+        const auto committed = await(apply);
+        ASSERT_TRUE(committed);
+        const auto* route = committed->committed->directory->find(id);
+        ASSERT_TRUE(route);
+        EXPECT_EQ(route->image, firstApply.image);
+        ASSERT_FALSE(route->inbox.empty());
+        EXPECT_EQ(
+            route->inbox.front().operation.kind,
+            RoomIngressKind::Ready
+        );
+        EXPECT_EQ(route->admittedTick, sameRoom ? 1u : 2u);
+        EXPECT_EQ(route->inbox.size(), sameRoom ? 1u : 2u);
+
+        ASSERT_TRUE(until([&] { return accepted->has_value(); }));
+        ASSERT_TRUE(**accepted);
+        const auto& ingressCommit = accepted->value().value();
+        ASSERT_TRUE(ingressCommit.receipt);
+        const auto received = *ingressCommit.receipt;
+        EXPECT_EQ(received.room, (sameRoom ? id : other));
+        EXPECT_GT(
+            ingressCommit.commit.committed->revision,
+            committed->committed->revision
+        );
+        if (sameRoom)
+        {
+            const auto* next = ingressCommit.commit.committed
+                                   ->directory->find(id);
+            const auto tick = std::find_if(
+                next->inbox.begin(),
+                next->inbox.end(),
+                [](const auto& input) {
+                    return input.operation.kind ==
+                           RoomIngressKind::Tick;
+                }
+            );
+            ASSERT_NE(tick, next->inbox.end());
+            EXPECT_EQ(tick->operation.tick, 2u);
+            EXPECT_LT(received.sequence, tick->sequence);
+        }
+    }
 };
+
+TEST_F(
+    SameRoomTickBatchTest,
+    OlderDisjointIngressAllowsReadySuccessorToShareWal
+)
+{
+    checkReadySuccessorWithOlderIngress(false);
+}
+TEST_F(
+    SameRoomTickBatchTest, OlderSameRoomIngressKeepsItsCanonicalOrder
+)
+{
+    checkReadySuccessorWithOlderIngress(true);
+}
 
 TEST_F(
     SameRoomTickBatchTest,

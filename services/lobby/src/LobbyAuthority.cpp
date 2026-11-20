@@ -2393,7 +2393,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<RoomIdentity>& blocked,
         std::optional<RoomIdentity>& after,
         const RoomDirectory& seeded,
-        detail::CutoffBudget& budget
+        detail::CutoffBudget& budget,
+        std::span<const std::uint64_t> dueIngress
     )
     {
         const auto prefix = roomChanges.size();
@@ -2438,6 +2439,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             const auto id = position->first;
             if (++position == views.end())
                 position = views.begin();
+            if (std::binary_search(
+                    dueIngress.begin(),
+                    dueIngress.end(),
+                    id.incarnation
+                ))
+                continue;
             auto selected = schedules.find(id);
             if (selected == schedules.end())
                 continue;
@@ -2500,6 +2507,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     },
                     change
                 );
+            // With an older ingress turn still queued, only reuse a
+            // predecessor Apply already in this batch. An unrelated
+            // cutoff remains in its original owner turn.
+            if (!dueIngress.empty() && !applied)
+                continue;
             const auto* route = admittedRoute;
             if (applied && !changed)
             {
@@ -2536,6 +2548,16 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 // Mixed same-room Accept/Apply ordering is left to
                 // the original following-turn path.
                 if (acceptedHere)
+                    continue;
+                if (!dueIngress.empty() &&
+                    std::none_of(
+                        planned->inbox.begin(),
+                        planned->inbox.end(),
+                        [](const auto& input) {
+                            return input.operation.kind ==
+                                   RoomIngressKind::Ready;
+                        }
+                    ))
                     continue;
                 route = planned;
             }
@@ -3320,7 +3342,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     void transact(
         std::vector<std::shared_ptr<Job>> jobs,
         bool tick,
-        bool shareCutoffs
+        bool shareCutoffs,
+        std::span<const std::uint64_t> dueIngress
     )
     {
         const auto maintenanceThrough = tick ? maintenanceRequested
@@ -3735,7 +3758,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     blocked,
                     after,
                     preparedDirectory->planned(),
-                    budget
+                    budget,
+                    dueIngress
                 );
                 if (!maintenance && jobs.empty() && changes.empty())
                 {
@@ -3937,6 +3961,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::vector<std::shared_ptr<Job>> jobs;
         bool tick = false;
         bool shareCutoffs = false;
+        std::vector<std::uint64_t> dueIngress;
         {
             std::lock_guard lock(mutex);
             if (!counts.ready)
@@ -4023,11 +4048,41 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         );
                         controlJobs.pop_front();
                     }
-                    // Do not jump ahead of a due ingress prefix.
-                    // The control reservation and maintenance debt
-                    // still belong to their original lanes.
-                    shareCutoffs = !eligibleJobs && schedulingOpen &&
+                    shareCutoffs = schedulingOpen &&
                                    scheduledCutoffWork(*source, true);
+                    if (shareCutoffs && eligibleJobs)
+                    {
+                        // A typed ingress can only append to its
+                        // validated actor incarnation. Keep every
+                        // affected incarnation in the older turn.
+                        try
+                        {
+                            for (const auto& job : roomJobs)
+                            {
+                                if (job->roomSequence >
+                                    roomDueThrough)
+                                    break;
+                                if (!job->ingress ||
+                                    !job->ingress->actorIncarnation)
+                                {
+                                    shareCutoffs = false;
+                                    dueIngress.clear();
+                                    break;
+                                }
+                                dueIngress.push_back(
+                                    job->ingress->actorIncarnation
+                                );
+                            }
+                        }
+                        catch (const std::bad_alloc&)
+                        {
+                            // The selected control jobs must still
+                            // commit if optional cutoff work cannot
+                            // be prepared.
+                            shareCutoffs = false;
+                            dueIngress.clear();
+                        }
+                    }
                 }
             }
         }
@@ -4059,7 +4114,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 return;
             }
         }
-        transact(std::move(jobs), tick, shareCutoffs);
+        std::sort(dueIngress.begin(), dueIngress.end());
+        dueIngress.erase(
+            std::unique(dueIngress.begin(), dueIngress.end()),
+            dueIngress.end()
+        );
+        transact(std::move(jobs), tick, shareCutoffs, dueIngress);
     }
     catch (...)
     {
