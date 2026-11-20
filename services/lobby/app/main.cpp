@@ -100,6 +100,10 @@ void writeFormationTiming(
     field("ready_wait_completed", stats.readyWaitCompleted);
     field("ready_wait_abandoned", stats.readyWaitAbandoned);
     const auto& authority = stats.authority.timing;
+    output << ",\"heartbeat_lease_batches\":"
+           << authority.heartbeatLeaseBatches
+           << ",\"heartbeat_fallback_batches\":"
+           << authority.heartbeatFallbackBatches;
     using Authority = service::lobby::LobbyAuthority;
     static constexpr std::array<
         std::string_view,
