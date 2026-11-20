@@ -18,6 +18,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "lobby/RoomInputMuxLimits.h"
 #include "rpc/MultiplexedClient.h"
 #include "runtime/RuntimeConfig.h"
 #include "security/SecureErase.h"
@@ -76,7 +77,8 @@ LobbyClient::Config validated(LobbyClient::Config config)
          (!config.inputMuxPort ||
           config.inputMuxResultWindow >= config.inputMuxWindow)) ||
         (config.inputMuxPort &&
-         (config.inputMuxWindow < 1 || config.inputMuxWindow > 256 ||
+         (config.inputMuxWindow < 1 ||
+          config.inputMuxWindow > lobby::roomInputMux::maxWindow ||
           config.inputMuxWindow >= config.maxInflight ||
           config.inputMuxPort == config.endpoint.port())) ||
         config.maxConnections < 1 || config.maxConnections > 100000 ||
@@ -376,12 +378,10 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                         .maxPendingOffers = config.inputMuxWindow -
                                             config
                                                 .inputMuxResultWindow;
-                configured.channel = {
-                    16 * 1024,
-                    2 * config.inputMuxWindow + 1,
-                    256 * 1024,
-                    250ms,
-                    250ms};
+                configured
+                    .channel = lobby::roomInputMux::channelLimits(
+                    config.inputMuxWindow
+                );
                 auto connected = std::make_shared<MuxClient>(
                     std::move(attempt->socket),
                     configured

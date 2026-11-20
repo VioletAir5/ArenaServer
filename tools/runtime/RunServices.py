@@ -35,6 +35,8 @@ RESTART_WINDOW_SECONDS = 60.0
 INPUT_MUX_PORT = "ARENA_LOBBY_INPUT_MUX_PORT"
 INPUT_MUX_WINDOW = "ARENA_LOBBY_INPUT_MUX_WINDOW"
 INPUT_MUX_RESULT_WINDOW = "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"
+INPUT_MUX_MAX_WINDOW = 1024
+INPUT_MUX_MAX_RESULT_WINDOW = INPUT_MUX_MAX_WINDOW - 1
 GATEWAY_ROOM_INPUT_LOG_AGGREGATE = "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
@@ -43,8 +45,8 @@ NUMERIC_ENV = {
                 "ARENA_LOBBY_MAX_INFLIGHT": 1024,
                 "ARENA_LOBBY_TIMEOUT_MS": 1000,
                 "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": 1024,
-                INPUT_MUX_WINDOW: 256,
-                INPUT_MUX_RESULT_WINDOW: 255,
+                INPUT_MUX_WINDOW: INPUT_MUX_MAX_WINDOW,
+                INPUT_MUX_RESULT_WINDOW: INPUT_MUX_MAX_RESULT_WINDOW,
                 GATEWAY_ROOM_INPUT_LOG_AGGREGATE: 1,
                 "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 1024,
                 "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 64,
@@ -396,13 +398,14 @@ def configuration(args, environment):
     mux_window = 0
     if INPUT_MUX_PORT in environment:
         mux_port = bounded_int(environment[INPUT_MUX_PORT], 65535, INPUT_MUX_PORT)
-        mux_window = bounded_int(environment.get(INPUT_MUX_WINDOW, "16"), 256, INPUT_MUX_WINDOW)
+        mux_window = bounded_int(environment.get(INPUT_MUX_WINDOW, "16"),
+                                 INPUT_MUX_MAX_WINDOW, INPUT_MUX_WINDOW)
         if mux_port in all_ports:
             raise ConfigurationError("RoomInput mux port must not overlap listeners")
         all_ports = (*all_ports, mux_port)
         input_mux = {INPUT_MUX_PORT: str(mux_port), INPUT_MUX_WINDOW: str(mux_window)}
         if INPUT_MUX_RESULT_WINDOW in environment:
-            result_window = bounded_int(environment[INPUT_MUX_RESULT_WINDOW], 255,
+            result_window = bounded_int(environment[INPUT_MUX_RESULT_WINDOW], INPUT_MUX_MAX_RESULT_WINDOW,
                                         INPUT_MUX_RESULT_WINDOW)
             if result_window >= mux_window:
                 raise ConfigurationError("RoomInput result window must fit the private window")

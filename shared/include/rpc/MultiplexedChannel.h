@@ -60,6 +60,7 @@ class MultiplexedChannel final
 public:
     using Owner = boost::asio::strand<boost::asio::any_io_executor>;
     static constexpr std::size_t framePrefixBytes = 13;
+    static constexpr std::size_t maximumQueuedFrames = 4096;
 
     struct Limits
     {

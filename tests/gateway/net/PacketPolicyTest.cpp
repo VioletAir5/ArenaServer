@@ -528,7 +528,7 @@ TEST_F(
         );
     }
     values["ARENA_LOBBY_INPUT_MUX_PORT"] = "17012";
-    for (const auto* bad : {"", "0", "-1", "+1", "257", " 1"})
+    for (const auto* bad : {"", "0", "-1", "+1", "1025", " 1"})
     {
         values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = bad;
         EXPECT_THROW(
@@ -548,5 +548,15 @@ TEST_F(
     values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = "256";
     enabled = app::lobbyRpcLimits(lookup);
     EXPECT_EQ(enabled.inputMuxWindow, 256u);
+
+    values["ARENA_LOBBY_INPUT_MUX_WINDOW"] = "768";
+    values["ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"] = "64";
+    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "232";
+    enabled = app::lobbyRpcLimits(lookup);
+    EXPECT_EQ(enabled.inputMuxWindow, 768u);
+    EXPECT_EQ(enabled.inputMuxResultWindow, 64u);
+    EXPECT_EQ(enabled.maxInflight - enabled.inputMuxWindow, 232u);
+    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "233";
+    EXPECT_THROW(app::lobbyRpcLimits(lookup), std::invalid_argument);
 }
 } // namespace

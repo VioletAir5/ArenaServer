@@ -654,6 +654,19 @@ class ServiceSupervisorTest(unittest.TestCase):
                 if child.role in ("lobby", "gateway"):
                     expected.update(enabled, **{module.INPUT_MUX_WINDOW: "16"})
                 self.assertEqual(child.environment, expected)
+            large_mux = {
+                module.INPUT_MUX_PORT: str(port),
+                module.INPUT_MUX_WINDOW: "0768",
+                module.INPUT_MUX_RESULT_WINDOW: "064",
+                "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": "1000",
+                "ARENA_LOBBY_MAX_INFLIGHT": "1024",
+            }
+            large = module.configuration(args, dict(self.environment, **large_mux))
+            self.assertEqual(
+                {child.role: (child.environment[module.INPUT_MUX_WINDOW],
+                              child.environment[module.INPUT_MUX_RESULT_WINDOW])
+                 for child in large.specs if module.INPUT_MUX_PORT in child.environment},
+                {"gateway": ("768", "64"), "lobby": ("768", "64")})
             for overrides in (
                 {module.INPUT_MUX_WINDOW: "16"},
                 dict(enabled, **{module.INPUT_MUX_PORT: str(baseline.ports[0])}),

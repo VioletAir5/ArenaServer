@@ -19,6 +19,8 @@
 #include "net/PacketTypePolicy.h"
 #include "net/RequestDispatcher.h"
 
+#include "lobby/RoomInputMuxLimits.h"
+
 namespace service::gateway::app
 {
 /** @brief Reads one positive decimal startup value without accepting
@@ -233,7 +235,7 @@ LobbyRpcLimits lobbyRpcLimits(Getenv lookup = std::getenv)
             "ARENA_LOBBY_INPUT_MUX_WINDOW",
             16,
             1,
-            256,
+            lobby::roomInputMux::maxWindow,
             lookup
         );
         if (result.inputMuxWindow >= result.maxInflight)
@@ -246,7 +248,7 @@ LobbyRpcLimits lobbyRpcLimits(Getenv lookup = std::getenv)
                 "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW",
                 0,
                 1,
-                255,
+                lobby::roomInputMux::maxResultWindow,
                 lookup
             );
             if (result.inputMuxResultWindow >= result.inputMuxWindow)

@@ -33,6 +33,7 @@
 #include "RoomInputMultiplexListener.h"
 #include "lobby/LobbyRpcHandlers.h"
 #include "lobby/LobbyService.h"
+#include "lobby/RoomInputMuxLimits.h"
 #include "room/RoomWire.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
@@ -530,20 +531,19 @@ try
         }
         return startupSetting("ARENA_LOBBY_INPUT_MUX_PORT", 0, 65535);
     }();
-    const auto
-        inputMuxWindow = inputMuxPort
-                             ? startupSetting(
-                                   "ARENA_LOBBY_INPUT_MUX_WINDOW",
-                                   16,
-                                   256
-                               )
-                             : 0;
+    const auto inputMuxWindow =
+        inputMuxPort ? startupSetting(
+                           "ARENA_LOBBY_INPUT_MUX_WINDOW",
+                           16,
+                           service::lobby::roomInputMux::maxWindow
+                       )
+                     : 0;
     const auto inputMuxResultWindow =
         std::getenv("ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW")
             ? startupSetting(
                   "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW",
                   0,
-                  255
+                  service::lobby::roomInputMux::maxResultWindow
               )
             : 0;
     if (inputMuxResultWindow &&

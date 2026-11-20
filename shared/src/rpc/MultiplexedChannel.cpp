@@ -67,7 +67,8 @@ struct MultiplexedChannel::State : std::enable_shared_from_this<State>
             !receive || !closed || !limits.maxPayloadBytes ||
             limits.maxPayloadBytes > 256 * 1024 ||
             !limits.maxQueuedFrames ||
-            limits.maxQueuedFrames > 4096 ||
+            limits.maxQueuedFrames >
+                MultiplexedChannel::maximumQueuedFrames ||
             limits.maxQueuedBytes < multiplexHeaderBytes ||
             limits.maxQueuedBytes > 64 * 1024 * 1024 ||
             limits.readTimeout.count() < 0 ||

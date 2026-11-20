@@ -16,6 +16,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "lobby/RoomInputMuxLimits.h"
 #include "rpc/MultiplexedServer.h"
 #include "security/SecureErase.h"
 
@@ -89,7 +90,7 @@ struct RoomInputMultiplexListener::State
         , ready(std::move(readiness))
         , pending(std::make_shared<std::atomic<std::size_t>>(0))
     {
-        if (!port || !window || window > 256 ||
+        if (!port || !window || window > roomInputMux::maxWindow ||
             resultWindow >= window || !input || !ready)
             throw std::invalid_argument(
                 "invalid private RoomInput listener"
@@ -100,7 +101,7 @@ struct RoomInputMultiplexListener::State
             port};
         config.maxPeers = 1;
         config.maxActive = window;
-        config.maxFrame = 16 * 1024;
+        config.maxFrame = roomInputMux::maxPayloadBytes;
         config.allowConnectionReuse = false;
         config.strictRequestWire = true;
         listener.open(Tcp::v4());
@@ -209,13 +210,7 @@ struct RoomInputMultiplexListener::State
                         std::move(socket),
                         self->config,
                         std::move(handlers),
-                        arena::internal_rpc::MultiplexedChannel::
-                            Limits{
-                                16 * 1024,
-                                2 * self->window + 1,
-                                256 * 1024,
-                                250ms,
-                                250ms},
+                        roomInputMux::channelLimits(self->window),
                         self->resultWindow
                     );
                     {

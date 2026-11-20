@@ -168,9 +168,9 @@ class PublicProcessFixtureTest(unittest.TestCase):
         source.parent.mkdir(parents=True)
         source.write_text(
             'from types import SimpleNamespace\n'
-            'NUMERIC_ENV = {"gateway": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256,\n'
-            '    "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW": 255},\n'
-            '    "lobby": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 256}}\n'
+            'NUMERIC_ENV = {"gateway": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 1024,\n'
+            '    "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW": 1023},\n'
+            '    "lobby": {"ARENA_LOBBY_INPUT_MUX_WINDOW": 1024}}\n'
             'def arguments(argv): return argv\n'
             'def configuration(args, environment):\n'
             '    roles = ("storage", "auth", "room-a", "room-b", "lobby", "gateway")\n'
@@ -217,7 +217,7 @@ class PublicProcessFixtureTest(unittest.TestCase):
         self.assertFalse(c.root.exists())
 
     def test_input_mux_window_accepts_exact_finite_boundaries_and_canonicalizes_decimal(self):
-        for window in ("1", "16", "256", "00016"):
+        for window in ("1", "16", "256", "0768", "1024"):
             with self.subTest(window=window):
                 instance = self.make(config=self.mux_config(
                     capacity_environment={"ARENA_LOBBY_INPUT_MUX_WINDOW": window}))
@@ -235,7 +235,7 @@ class PublicProcessFixtureTest(unittest.TestCase):
                 {"capacity_environment": {"ARENA_LOBBY_INPUT_MUX_PORT": "45000"}}):
             with self.subTest(changes=changes), self.assertRaises(fixture.FixtureError):
                 config(self.root, **changes)
-        for value in ("0", "257", "-1", "+16", " 16", "１６", "", None, 16, "0" * 11,
+        for value in ("0", "1025", "-1", "+16", " 16", "１６", "", None, 16, "0" * 11,
                       "private-invalid-window"):
             with self.subTest(value=value), self.assertRaises(fixture.FixtureError) as raised:
                 self.mux_config(capacity_environment={"ARENA_LOBBY_INPUT_MUX_WINDOW": value})
@@ -274,14 +274,14 @@ class PublicProcessFixtureTest(unittest.TestCase):
     def test_input_mux_result_window_is_bound_to_the_two_private_peers(self):
         result_name = "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"
         instance = self.make(config=self.mux_config(
-            capacity_environment={result_name: "08"}))
+            capacity_environment={"ARENA_LOBBY_INPUT_MUX_WINDOW": "768", result_name: "064"}))
         self.mux_launcher(instance)
         instance._validate_launcher()
-        self.assertEqual(instance.manifest["lobby_input_mux"]["result_window"], 8)
+        self.assertEqual(instance.manifest["lobby_input_mux"]["result_window"], 64)
         self.assertEqual({child.role: child.environment[result_name]
                           for child in instance.launcher_plan.specs
                           if result_name in child.environment},
-                         {"lobby": "8", "gateway": "8"})
+                         {"lobby": "64", "gateway": "64"})
 
     def test_input_mux_preflight_rejects_missing_or_unrelated_role_forwarding(self):
         for owners in (("gateway",), ("lobby",),

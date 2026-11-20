@@ -175,7 +175,7 @@ class FixtureConfig:
                 "invalid or overlapping private input mux ports")
         window = self.capacity_environment.get(window_name, "16")
         require(isinstance(window, str) and window.isascii() and window.isdecimal() and
-                len(window) <= 10 and 1 <= int(window) <= 256,
+                len(window) <= 10 and 1 <= int(window) <= 1024,
                 "invalid " + window_name)
         settings = {port_name: str(self.ports["lobby-input-mux"]), window_name: str(int(window))}
         if result_name in self.capacity_environment:
