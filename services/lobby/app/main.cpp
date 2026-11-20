@@ -82,7 +82,9 @@ void writeFormationTiming(
            << ",\"first_roster_dispatch_advances\":"
            << stats.firstRosterDispatchAdvances
            << ",\"room_queries_on_publication\":"
-           << stats.roomQueriesOnPublication;
+           << stats.roomQueriesOnPublication
+           << ",\"match_statuses_on_publication\":"
+           << stats.matchStatusesOnPublication;
     const auto field =
         [&](std::string_view name,
             const arena::persistence::DurationStats& timing)

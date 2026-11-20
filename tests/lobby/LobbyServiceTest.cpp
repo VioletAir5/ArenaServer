@@ -14,13 +14,17 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/write.hpp>
 #include <gtest/gtest.h>
 
 #include "lobby/ReplayArchive.h"
@@ -37,6 +41,8 @@ std::atomic<bool> holdLobbySync{false}, lobbySyncHeld{false},
 std::atomic<bool> holdProjectionSync{false},
     projectionSyncHeld{false};
 std::atomic<std::size_t> projectionSyncAfter{0};
+std::atomic<bool> holdCreateSync{false}, createSyncHeld{false};
+std::atomic<std::size_t> createSyncAfter{0};
 std::mutex lobbySyncMutex;
 std::condition_variable lobbySyncChanged;
 bool releaseLobbySync{true};
@@ -45,6 +51,7 @@ void unblockLobbySync()
 {
     std::lock_guard lock(lobbySyncMutex);
     holdProjectionSync = false;
+    holdCreateSync = false;
     releaseLobbySync = true;
     lobbySyncChanged.notify_all();
 }
@@ -116,6 +123,44 @@ extern "C" int __wrap_fdatasync(int descriptor)
             {
                 holdProjectionSync = false;
                 projectionSyncHeld = true;
+                lobbySyncChanged.notify_all();
+                lobbySyncChanged.wait(
+                    lock,
+                    [] { return releaseLobbySync; }
+                );
+            }
+        }
+    }
+
+    if (result == 0 && count > 0 && holdCreateSync.load() &&
+        std::string_view(path.data(), static_cast<std::size_t>(count))
+            .ends_with("/lobby/authority.wal"))
+    {
+        std::unique_lock lock(lobbySyncMutex);
+        std::ifstream journal(link, std::ios::binary | std::ios::ate);
+        const auto end = static_cast<std::streamoff>(journal.tellg());
+        const auto after = createSyncAfter.load();
+        if (end >= 0 && static_cast<std::uint64_t>(end) >= after &&
+            static_cast<std::uint64_t>(end) - after <=
+                4 * 1024 * 1024)
+        {
+            journal.seekg(static_cast<std::streamoff>(after));
+            std::string bytes(
+                static_cast<std::size_t>(end) - after,
+                '\0'
+            );
+            journal.read(
+                bytes.data(),
+                static_cast<std::streamsize>(bytes.size())
+            );
+            // The initially empty directory gains its first actual
+            // Worker-validated room only in this successful WAL
+            // fence.
+            if (journal && bytes.find("room-directory/room/") !=
+                               std::string::npos)
+            {
+                holdCreateSync = false;
+                createSyncHeld = true;
                 lobbySyncChanged.notify_all();
                 lobbySyncChanged.wait(
                     lock,
@@ -459,6 +504,223 @@ struct Dependencies
         value.set_match_id(id);
         value.set_event_id("01020304-0506-5708-890a-0b0c0d0e0f10");
         value.set_replayed(true);
+    }
+};
+
+/** @brief Transparently forwards actual Worker frames while retaining
+ * the first successful Create reply before Authority submission. */
+class CreateReplyGate
+{
+    using Tcp = boost::asio::ip::tcp;
+    struct Peer : std::enable_shared_from_this<Peer>
+    {
+        CreateReplyGate& owner;
+        Tcp::socket front, back;
+        std::array<unsigned char, 4> header{};
+        std::string request, response, method;
+        bool closed{false};
+        explicit Peer(CreateReplyGate& value)
+            : owner(value)
+            , front(value.io)
+            , back(value.io)
+        {
+        }
+        std::uint32_t length() const
+        {
+            return (std::uint32_t(header[0]) << 24) |
+                   (std::uint32_t(header[1]) << 16) |
+                   (std::uint32_t(header[2]) << 8) | header[3];
+        }
+        void close()
+        {
+            if (std::exchange(closed, true))
+                return;
+            boost::system::error_code ignored;
+            front.close(ignored);
+            back.close(ignored);
+            owner.peers.erase(shared_from_this());
+        }
+        void readRequest()
+        {
+            const auto self = shared_from_this();
+            boost::asio::async_read(
+                front,
+                boost::asio::buffer(header),
+                [self](auto error, auto)
+                {
+                    const auto size = self->length();
+                    if (error || !size ||
+                        size > arena::internal_rpc::Client::maxFrame)
+                        return self->close();
+                    self->request.resize(size);
+                    boost::asio::async_read(
+                        self->front,
+                        boost::asio::buffer(self->request),
+                        [self](auto error, auto)
+                        {
+                            arena::rpc::Request parsed;
+                            if (error ||
+                                !parsed.ParseFromString(self->request
+                                ))
+                                return self->close();
+                            self->method = parsed.method();
+                            self->back.async_connect(
+                                self->owner.target,
+                                [self](auto error)
+                                {
+                                    if (error)
+                                        return self->close();
+                                    self->request.insert(
+                                        0,
+                                        reinterpret_cast<const char*>(
+                                            self->header.data()
+                                        ),
+                                        4
+                                    );
+                                    boost::asio::async_write(
+                                        self->back,
+                                        boost::asio::buffer(
+                                            self->request
+                                        ),
+                                        [self](auto error, auto)
+                                        {
+                                            if (error)
+                                                return self->close();
+                                            self->readResponse();
+                                        }
+                                    );
+                                }
+                            );
+                        }
+                    );
+                }
+            );
+        }
+        void readResponse()
+        {
+            const auto self = shared_from_this();
+            boost::asio::async_read(
+                back,
+                boost::asio::buffer(header),
+                [self](auto error, auto)
+                {
+                    const auto size = self->length();
+                    if (error || !size ||
+                        size > arena::internal_rpc::Client::maxFrame)
+                        return self->close();
+                    self->response.resize(size);
+                    boost::asio::async_read(
+                        self->back,
+                        boost::asio::buffer(self->response),
+                        [self](auto error, auto)
+                        {
+                            if (error)
+                                return self->close();
+                            arena::rpc::Response parsed;
+                            if (self->owner.hold &&
+                                self->method == "room.create" &&
+                                parsed.ParseFromString(self->response
+                                ) &&
+                                parsed.status() == rpc::OK)
+                            {
+                                if (self->owner.held)
+                                {
+                                    ADD_FAILURE()
+                                        << "unexpected second Create";
+                                    return self->close();
+                                }
+                                self->owner.held = self;
+                                return;
+                            }
+                            self->send();
+                        }
+                    );
+                }
+            );
+        }
+        void send()
+        {
+            const auto self = shared_from_this();
+            response.insert(
+                0,
+                reinterpret_cast<const char*>(header.data()),
+                4
+            );
+            boost::asio::async_write(
+                front,
+                boost::asio::buffer(response),
+                [self](auto, auto) { self->close(); }
+            );
+        }
+    };
+    boost::asio::io_context& io;
+    Tcp::acceptor acceptor;
+    Tcp::endpoint target;
+    std::set<std::shared_ptr<Peer>> peers;
+    std::shared_ptr<Peer> held;
+    bool hold{true};
+    void accept()
+    {
+        const auto peer = std::make_shared<Peer>(*this);
+        acceptor.async_accept(
+            peer->front,
+            [this, peer](auto error)
+            {
+                if (!error)
+                {
+                    peers.insert(peer);
+                    peer->readRequest();
+                    accept();
+                }
+            }
+        );
+    }
+
+public:
+    CreateReplyGate(
+        boost::asio::io_context& context, std::uint16_t port
+    )
+        : io(context)
+        , acceptor(
+              context, {boost::asio::ip::address_v4::loopback(), 0}
+          )
+        , target(boost::asio::ip::address_v4::loopback(), port)
+    {
+        accept();
+    }
+    std::uint16_t port() const
+    {
+        return acceptor.local_endpoint().port();
+    }
+    bool waiting() const
+    {
+        return bool(held);
+    }
+    arena::room::CreateReply reply() const
+    {
+        arena::rpc::Response envelope;
+        arena::room::CreateReply result;
+        if (!held || !envelope.ParseFromString(held->response) ||
+            envelope.status() != rpc::OK ||
+            !result.ParseFromString(envelope.payload()))
+            throw std::runtime_error(
+                "missing actual Worker Create reply"
+            );
+        return result;
+    }
+    void release()
+    {
+        hold = false;
+        if (const auto peer = std::exchange(held, {}))
+            peer->send();
+    }
+    ~CreateReplyGate()
+    {
+        boost::system::error_code ignored;
+        acceptor.close(ignored);
+        held.reset();
+        while (!peers.empty())
+            (*peers.begin())->close();
     }
 };
 
@@ -2900,6 +3162,266 @@ TEST(
         (*reads)[1].value()->committed_revision(),
         before.committedRevision
     );
+}
+
+TEST(
+    LobbyServiceTest,
+    MatchStatusCompletesOnExactDurableCreateWithoutSecondMutation
+)
+{
+    std::optional<Execute> result;
+    Harness h(false);
+    CreateReplyGate a(h.io, h.workers[0]->port());
+    CreateReplyGate b(h.io, h.workers[1]->port());
+    struct ReleaseAndStopBeforeGates
+    {
+        Harness& harness;
+        CreateReplyGate& a;
+        CreateReplyGate& b;
+        ~ReleaseAndStopBeforeGates()
+        {
+            unblockLobbySync();
+            a.release();
+            b.release();
+            harness.stop();
+        }
+    } cleanup{h, a, b};
+    h.config.rooms.nodes[0].endpoint.port(a.port());
+    h.config.rooms.nodes[1].endpoint.port(b.port());
+    h.config.pollInterval = 1000ms;
+    h.config.authority.observeTimings = true;
+    h.start();
+    const auto alice = h.login("alice", 1, "release-status-alice-01");
+    const auto bob = h.login("bob", 2, "release-status-bob-0001");
+    std::array<wire::MatchTicket, 2> admitted;
+    for (std::size_t i = 0; i < admitted.size(); ++i)
+    {
+        const auto& session = i ? bob : alice;
+        auto join = h.request(i + 1, &session);
+        join.mutable_message()
+            ->mutable_match_join_request()
+            ->set_join_key(29);
+        const auto joined = h.execute(std::move(join));
+        ASSERT_TRUE(joined);
+        ASSERT_TRUE(joined->message().has_match_join_response());
+        admitted[i] = joined->message().match_join_response().state();
+        ASSERT_NE(admitted[i].ticket_id(), 0u);
+    }
+    ASSERT_TRUE(h.until([&] { return a.waiting() || b.waiting(); }));
+    ASSERT_NE(a.waiting(), b.waiting());
+    const auto created = a.waiting() ? a.reply() : b.reply();
+    ASSERT_NE(created.image().room_id(), 0u);
+    ASSERT_NE(created.image().incarnation(), 0u);
+    ASSERT_EQ(h.service->stats().matchedPairs, 1u);
+    ASSERT_EQ(h.service->stats().roomActors, 0u);
+    const auto before = h.service->stats();
+    constexpr auto statusIndex = static_cast<std::size_t>(
+        LobbyAuthority::TimingJob::MatchStatus
+    );
+    ASSERT_EQ(
+        before.authority.timing.jobs[statusIndex]
+            .queuedToSelected.count,
+        0u
+    );
+    auto status = h.request(1, &alice);
+    const auto requestId = status.message().request_id();
+    status.mutable_message()
+        ->mutable_match_status_request()
+        ->set_ticket_id(admitted[0].ticket_id());
+    ASSERT_TRUE(h.service->execute(
+        std::move(status),
+        Harness::context(1s),
+        [&](auto value) { result.emplace(std::move(value)); }
+    ));
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.service->stats();
+            return stats.authority.timing.jobs[statusIndex]
+                           .queuedToSelected.count == 1 &&
+                   stats.committedRevision >
+                       before.committedRevision &&
+                   !stats.authority.pending &&
+                   !stats.authority.writeInFlight;
+        }
+    ));
+    ASSERT_FALSE(result.has_value());
+    ASSERT_EQ(h.service->stats().roomActors, 0u);
+    const auto waiting = h.service->stats();
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        createSyncAfter = waiting.authority.journal.fileBytes;
+        createSyncHeld = false;
+        releaseLobbySync = false;
+        holdCreateSync = true;
+    }
+    a.release();
+    b.release();
+    ASSERT_TRUE(h.until([] { return createSyncHeld.load(); }));
+    const auto unpublished = h.service->stats();
+    EXPECT_EQ(
+        unpublished.committedRevision,
+        waiting.committedRevision
+    );
+    EXPECT_EQ(unpublished.roomActors, 0u);
+    EXPECT_EQ(
+        unpublished.authority.timing.jobs[statusIndex]
+            .queuedToSelected.count,
+        1u
+    );
+    EXPECT_EQ(
+        unpublished.matchStatusesOnPublication,
+        before.matchStatusesOnPublication
+    );
+    EXPECT_FALSE(result.has_value());
+    const auto releaseRevision = unpublished.committedRevision + 1;
+    unblockLobbySync();
+    // The one-second fallback cannot explain the source-counted wake.
+    ASSERT_TRUE(h.until([&] { return result.has_value(); }, 500ms));
+    ASSERT_TRUE(*result);
+    ASSERT_TRUE((*result)->message().has_match_status_response());
+    EXPECT_EQ((*result)->message().request_id(), requestId);
+    EXPECT_EQ((*result)->committed_revision(), releaseRevision);
+    EXPECT_EQ(
+        (*result)->session().player_id(),
+        alice.session().player_id()
+    );
+    EXPECT_EQ(
+        (*result)->session().session_id(),
+        alice.session().session_id()
+    );
+    EXPECT_EQ((*result)->session().epoch(), alice.session().epoch());
+    const auto
+        ticket = (*result)->message().match_status_response().state();
+    EXPECT_EQ(ticket.player_id(), admitted[0].player_id());
+    EXPECT_EQ(ticket.ticket_id(), admitted[0].ticket_id());
+    EXPECT_EQ(ticket.join_key(), 29u);
+    EXPECT_EQ(ticket.mmr(), 1100u);
+    EXPECT_EQ(ticket.state(), wire::MATCH_TICKET_ASSIGNED);
+    EXPECT_FALSE(ticket.active());
+    EXPECT_EQ(ticket.remaining_ms(), 0u);
+    EXPECT_NE(ticket.match_id(), 0u);
+    EXPECT_EQ(ticket.room_id(), created.image().room_id());
+    EXPECT_EQ(ticket.opponent_player_id(), bob.session().player_id());
+    EXPECT_EQ(ticket.opponent_ticket_id(), admitted[1].ticket_id());
+    const auto completed = h.service->stats();
+    EXPECT_EQ(
+        completed.matchStatusesOnPublication,
+        before.matchStatusesOnPublication + 1
+    );
+    EXPECT_EQ(
+        completed.authority.timing.jobs[statusIndex]
+            .queuedToSelected.count,
+        1u
+    );
+    EXPECT_EQ(
+        completed.authority.timing.jobs[statusIndex]
+            .cancelledOrExpired,
+        0u
+    );
+
+    DurableRooms durable;
+    const auto metadata = durableMetadata(h, &durable);
+    ASSERT_EQ(durable.core.queue.entries.size(), 2u);
+    EXPECT_EQ(durable.core.queue.metrics.matchedPairs, 1u);
+    EXPECT_EQ(durable.core.queue.metrics.releasedPairs, 1u);
+    EXPECT_EQ(durable.core.queue.metrics.rejected, 0u);
+    const auto entry = std::find_if(
+        durable.core.queue.entries.begin(),
+        durable.core.queue.entries.end(),
+        [&](const auto& value)
+        { return value.ticketId.value() == ticket.ticket_id(); }
+    );
+    ASSERT_NE(entry, durable.core.queue.entries.end());
+    ASSERT_TRUE(entry->finished);
+    ASSERT_TRUE(entry->reclaimFrom);
+    ASSERT_TRUE(entry->roomId);
+    EXPECT_EQ(entry->playerId.value(), alice.session().player_id());
+    EXPECT_EQ(entry->sessionId.value(), alice.session().session_id());
+    EXPECT_EQ(entry->roomId->value(), ticket.room_id());
+    EXPECT_EQ(entry->matchId, ticket.match_id());
+    EXPECT_FALSE(entry->active);
+    const auto waited = std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            *entry->finished - entry->admitted
+    )
+                            .count();
+    ASSERT_GE(waited, 0);
+    EXPECT_EQ(ticket.waited_ms(), static_cast<std::uint64_t>(waited));
+    const auto& policy = durable.core.queue.policy;
+    const auto steps = static_cast<std::uint64_t>(waited) /
+                       static_cast<std::uint64_t>(
+                           policy.expansionInterval.count()
+                       );
+    const auto window = std::min<std::uint64_t>(
+        policy.maximumWindow,
+        policy.initialWindow + steps * policy.expansionStep
+    );
+    EXPECT_EQ(ticket.window(), window);
+    const RoomIdentity id{
+        created.image().room_id(),
+        created.image().incarnation()};
+    const auto image = durable.images.find(id);
+    ASSERT_NE(image, durable.images.end());
+    ASSERT_TRUE(image->second.managed);
+    const auto& allocation = image->second.managed->allocation;
+    EXPECT_EQ(allocation.matchId, ticket.match_id());
+    const std::array sessions{alice.session(), bob.session()};
+    for (const auto& session : sessions)
+    {
+        EXPECT_TRUE(std::any_of(
+            allocation.members.begin(),
+            allocation.members.end(),
+            [&](const auto& member)
+            {
+                return member.playerId.value() ==
+                           session.player_id() &&
+                       member.sessionId.value() ==
+                           session.session_id();
+            }
+        ));
+        const auto current = std::find_if(
+            durable.core.registry.entries.begin(),
+            durable.core.registry.entries.end(),
+            [&](const auto& value) {
+                return value.snapshot.playerId.value() ==
+                       session.player_id();
+            }
+        );
+        ASSERT_NE(current, durable.core.registry.entries.end());
+        EXPECT_EQ(
+            current->snapshot.sessionId.value(),
+            session.session_id()
+        );
+        ASSERT_TRUE(current->snapshot.roomId);
+        EXPECT_EQ(
+            current->snapshot.roomId->value(),
+            ticket.room_id()
+        );
+        EXPECT_TRUE(current->leaseValid);
+        EXPECT_EQ(current->snapshot.presence, Presence::Online);
+        EXPECT_TRUE(std::any_of(
+            allocation.members.begin(),
+            allocation.members.end(),
+            [&](const auto& member)
+            {
+                return member.playerId ==
+                           current->snapshot.playerId &&
+                       member.sessionId ==
+                           current->snapshot.sessionId &&
+                       member.epoch == current->snapshot.roomEpoch;
+            }
+        ));
+        const auto transport = std::find_if(
+            metadata.transports().begin(),
+            metadata.transports().end(),
+            [&](const auto& value)
+            { return value.player_id() == session.player_id(); }
+        );
+        ASSERT_NE(transport, metadata.transports().end());
+        EXPECT_EQ(transport->epoch(), session.epoch());
+        EXPECT_GT(transport->lease_deadline_nanos(), 0);
+    }
 }
 
 TEST(

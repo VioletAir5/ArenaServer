@@ -1330,6 +1330,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         /// Owner-only identity of the image that could not yet
         /// project this query's roster. No old image is retained.
         std::weak_ptr<const service::room::RuntimeImage> queryImage;
+        /// Frozen ticket fields from the first durable Status.
+        std::unique_ptr<service::match::TicketSnapshot> waitingStatus;
         /// Owner-only membership in the weak publication index.
         bool publicationWatched{false};
         std::vector<std::uint64_t> revoked;
@@ -1462,16 +1464,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     {
         if (status != rpc::OK)
             notify(job, status);
-        if (job->publicationWatched)
-        {
-            job->publicationWatched = false;
-            roomPublicationWaiters.erase(job->id);
-            if (roomPublicationWaiters.empty())
-                hasRoomPublicationWaiters.store(
-                    false,
-                    std::memory_order_release
-                );
-        }
+        unwatchRoomPublication(*job);
         std::lock_guard lock(mutex);
         if (job->readyWaitStarted)
         {
@@ -2092,6 +2085,17 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     void pollRoom(
         const std::shared_ptr<Job>&, bool fromPublication = false
     );
+    void pollMatchStatus(
+        const std::shared_ptr<Job>&,
+        const std::shared_ptr<const Snapshot>&,
+        bool fromPublication
+    );
+    bool completeReleasedMatchStatus(
+        const std::shared_ptr<Job>&,
+        const std::shared_ptr<const Snapshot>&,
+        const service::match::QueueEntryCheckpoint&,
+        bool fromPublication
+    );
     void subscribeRoomReplies() noexcept;
     void wakeRoomReplies() noexcept;
     void readRoom(
@@ -2117,6 +2121,18 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         catch (...)
         {
         }
+    }
+    void unwatchRoomPublication(Job& job) noexcept
+    {
+        if (!job.publicationWatched)
+            return;
+        job.publicationWatched = false;
+        roomPublicationWaiters.erase(job.id);
+        if (roomPublicationWaiters.empty())
+            hasRoomPublicationWaiters.store(
+                false,
+                std::memory_order_release
+            );
     }
     void probes();
     void reserveIds();
@@ -2260,8 +2276,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     arena::persistence::DurationStats readyWaitCompleted,
         readyWaitAbandoned;
     std::map<std::uint64_t, std::shared_ptr<Job>> jobs;
-    /// Ready and Query waiters; non-owning owner-only index bounded
-    /// by the same admitted jobs.
+    /// Ready, room Query and MatchStatus waiters; non-owning index
+    /// bounded by the same admitted jobs.
     std::map<std::uint64_t, std::weak_ptr<Job>>
         roomPublicationWaiters;
     LobbyAuthority::Cancellation roomPublication;
@@ -2270,7 +2286,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     std::atomic<bool> hasRoomPublicationWaiters{false},
         roomWakePosted{false};
     std::atomic<std::uint64_t> readyReceiptsOnPublication{0};
-    std::atomic<std::uint64_t> roomQueriesOnPublication{0};
+    std::atomic<std::uint64_t> roomQueriesOnPublication{0},
+        matchStatusesOnPublication{0};
     std::uint64_t nextJob{0};
     std::atomic<std::size_t> active{0}, background{0};
     std::atomic<bool> stopping{false}, stopped{false}, fatal{false};
@@ -3030,6 +3047,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
         Job::RoomWait kind{Job::RoomWait::None};
         RoomIdentity room;
         std::uint64_t sequence{0};
+        std::unique_ptr<service::match::TicketSnapshot> matchStatus;
     };
     auto admitted = std::make_shared<AdmissionValue>();
     const bool tick = job->kind == Job::Kind::Execute &&
@@ -3046,6 +3064,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
             // A cancelled peer can make Authority replay this
             // mutation from the previous committed snapshot.
             admitted->kind = Job::RoomWait::None;
+            admitted->matchStatus.reset();
             if (job->kind == Job::Kind::Detach)
             {
                 const auto& request = job->detach;
@@ -3427,6 +3446,11 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                     if (result->active)
                     {
                         admitted->kind = Job::RoomWait::Match;
+                        if (!cancel)
+                            admitted->matchStatus = std::make_unique<
+                                service::match::TicketSnapshot>(
+                                *result
+                            );
                         capture(internalReply());
                     }
                     else
@@ -3458,6 +3482,15 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                 job->roomWait = admitted->kind;
                 job->room = admitted->room;
                 job->operationId = std::to_string(admitted->sequence);
+                if (admitted->matchStatus)
+                {
+                    job->waitingStatus = std::move(
+                        admitted->matchStatus
+                    );
+                    self->watchRoomPublication(job);
+                }
+                // Read immediately after registration to cover an
+                // already-published Create.
                 self->coordinator.wake();
                 self->pollRoom(job);
                 return;
@@ -3724,6 +3757,136 @@ void LobbyService::State::wakeRoomReplies() noexcept
     }
 }
 
+/** @brief Completes a waiting Status from the durable room release
+ * and a current, live authorization. The first Status already
+ * renewed the transport; this same request needs no second renewal.
+ */
+bool LobbyService::State::completeReleasedMatchStatus(
+    const std::shared_ptr<Job>& job,
+    const std::shared_ptr<const Snapshot>& snapshot,
+    const service::match::QueueEntryCheckpoint& entry,
+    bool fromPublication
+)
+{
+    using service::match::TicketState;
+    const auto& frozen = *job->waitingStatus;
+    if (entry.lifecycle.state != TicketState::Assigned ||
+        entry.active || !entry.roomId || !entry.finished ||
+        !entry.reclaimFrom || *entry.reclaimFrom < *entry.finished ||
+        !entry.matchId || entry.matchId != frozen.matchId ||
+        entry.playerId != frozen.playerId ||
+        entry.sessionId != frozen.sessionId ||
+        entry.joinKey != frozen.joinKey || entry.mmr != frozen.mmr ||
+        entry.opponent != frozen.opponent ||
+        entry.opponentTicket != frozen.opponentTicket)
+        return false;
+    const auto now = config.authority.now();
+    const auto& queue = snapshot->core.queue;
+    if (!queue.lastNow || now < *queue.lastNow ||
+        *entry.reclaimFrom > now ||
+        *entry.reclaimFrom < Clock::time_point{} ||
+        now - *entry.reclaimFrom >= queue.policy.retention ||
+        !authority.stats().ready)
+        return false;
+    const auto wall = config.authority.wallNow();
+    const auto*
+        caller = queryCaller(*snapshot, job->execute, now, wall);
+    if (!caller || caller->snapshot.sessionId != entry.sessionId ||
+        caller->snapshot.roomId != entry.roomId)
+        return false;
+    const auto image = snapshot->roomImages.lower_bound(
+        {entry.roomId->value(), 0}
+    );
+    if (image == snapshot->roomImages.end() ||
+        image->first.room != entry.roomId->value() ||
+        !image->second->managed ||
+        image->second->managed->allocation.matchId != entry.matchId)
+        return false;
+    const auto* route = snapshot->directory->find(image->first);
+    if (!route || route->lifecycle != RoomRouteLifecycle::Active)
+        return false;
+    // Decline the shortcut if normal registry state would need to
+    // prune a cohort member, or the exact membership has changed.
+    const auto& members = image->second->managed->allocation.members;
+    if (std::none_of(
+            members.begin(),
+            members.end(),
+            [&](const auto& member)
+            {
+                return member.playerId == entry.playerId &&
+                       member.sessionId == entry.sessionId;
+            }
+        ) ||
+        !std::all_of(
+            members.begin(),
+            members.end(),
+            [&](const auto& member)
+            {
+                const auto* peer = player(
+                    *snapshot,
+                    member.playerId.value()
+                );
+                return peer && peer->leaseValid &&
+                       peer->expiresAt > wall &&
+                       peer->snapshot.presence == Presence::Online &&
+                       peer->snapshot.roomId == entry.roomId &&
+                       peer->snapshot.sessionId == member.sessionId &&
+                       peer->snapshot.roomEpoch == member.epoch;
+            }
+        ))
+        return false;
+    auto released = frozen;
+    released.active = false;
+    released.roomId = entry.roomId;
+    Envelope reply;
+    reply.set_msg_id(wire::MSG_MATCH_STATUS_RESPONSE);
+    encodeTicket(
+        released,
+        *reply.mutable_match_status_response()->mutable_state()
+    );
+    if (fromPublication && abandoned(job) == rpc::OK)
+        ++matchStatusesOnPublication;
+    executeReply(job, {std::move(reply), snapshot});
+    return true;
+}
+void LobbyService::State::pollMatchStatus(
+    const std::shared_ptr<Job>& job,
+    const std::shared_ptr<const Snapshot>& snapshot,
+    bool fromPublication
+)
+{
+    using service::match::TicketState;
+    const auto& frozen = *job->waitingStatus;
+    // Queue checkpoints retain canonical ascending ticket order.
+    const auto& tickets = snapshot->core.queue.entries;
+    const auto entry = std::lower_bound(
+        tickets.begin(),
+        tickets.end(),
+        frozen.ticketId.value(),
+        [](const auto& value, std::uint64_t id)
+        { return value.ticketId.value() < id; }
+    );
+    if (entry != tickets.end() && entry->ticketId == frozen.ticketId)
+    {
+        if (entry->lifecycle.state == TicketState::Assigned &&
+            entry->active && !entry->roomId &&
+            entry->matchId == frozen.matchId &&
+            entry->sessionId == frozen.sessionId &&
+            entry->playerId == frozen.playerId)
+            return;
+        if (completeReleasedMatchStatus(
+                job,
+                snapshot,
+                *entry,
+                fromPublication
+            ))
+            return;
+    }
+    unwatchRoomPublication(*job);
+    job->waitingStatus.reset();
+    job->roomWait = Job::RoomWait::None;
+    mutate(job);
+}
 void LobbyService::State::pollRoom(
     const std::shared_ptr<Job>& job, bool fromPublication
 )
@@ -3747,6 +3910,11 @@ void LobbyService::State::pollRoom(
         return;
     if (job->roomWait == Job::RoomWait::Match)
     {
+        if (job->waitingStatus)
+        {
+            pollMatchStatus(job, snapshot, fromPublication);
+            return;
+        }
         const auto& request = job->execute;
         const auto& message = request.message();
         const auto found = std::find_if(
@@ -4785,6 +4953,8 @@ LobbyService::Stats LobbyService::stats() const noexcept
         state->readyReceiptsOnPublication.load();
     result.roomQueriesOnPublication = state->roomQueriesOnPublication
                                           .load();
+    result.matchStatusesOnPublication =
+        state->matchStatusesOnPublication.load();
     result.authInflight = state->auth.inflight();
     result.storageInflight = state->storage.inflight();
     const auto rooms = state->coordinator.stats();

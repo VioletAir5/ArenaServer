@@ -114,6 +114,8 @@ public:
         /// Successful current-image queries selected by a directory
         /// publication wake.
         std::uint64_t roomQueriesOnPublication{0};
+        /// Waiting MatchStatus replies selected by durable release.
+        std::uint64_t matchStatusesOnPublication{0};
         /// Coordinator Data capture-credit usage and pre-copy
         /// refusals.
         std::size_t roomDataBytes{0}, roomDataBytesPeak{0};
