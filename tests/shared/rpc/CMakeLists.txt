@@ -46,6 +46,17 @@ target_link_options(arena_rpc_server_tests PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_rpc_server_tests)
 
+add_executable(arena_rpc_multiplex_tests
+    MultiplexedChannelTest.cpp
+    MultiplexWireTest.cpp
+)
+target_link_libraries(arena_rpc_multiplex_tests PRIVATE arena_shared GTest::gtest_main)
+target_compile_options(arena_rpc_multiplex_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_rpc_multiplex_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_rpc_multiplex_tests)
+
 # One full C++ run produces the independently checked trace witness.
 add_executable(arena_rpc_trace_tests RpcTraceTest.cpp)
 target_link_libraries(arena_rpc_trace_tests PRIVATE

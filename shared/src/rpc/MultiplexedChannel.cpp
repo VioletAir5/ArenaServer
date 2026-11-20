@@ -1,0 +1,505 @@
+#include "rpc/MultiplexedChannel.h"
+
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/bind_executor.hpp>
+#include <boost/asio/error.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/strand.hpp>
+
+#include "MultiplexFrame.h"
+#include "security/SecureErase.h"
+
+namespace arena::internal_rpc
+{
+namespace
+{
+using Tcp = boost::asio::ip::tcp;
+using Error = boost::system::error_code;
+using arena::security::eraseSecret;
+using boost::system::errc::make_error_code;
+using detail::multiplexHeaderBytes;
+
+void releaseBytes(std::string& value) noexcept
+{
+    eraseSecret(value);
+    std::string{}.swap(value);
+}
+} // namespace
+
+struct MultiplexedChannel::State : std::enable_shared_from_this<State>
+{
+    State(
+        Tcp::socket peer,
+        MultiplexSide role,
+        Limits caps,
+        Receive frame,
+        Closed done
+    )
+        : socket(std::move(peer))
+        , strand(boost::asio::make_strand(socket.get_executor()))
+        , side(role)
+        , limits(caps)
+        , receive(std::move(frame))
+        , closed(std::move(done))
+    {
+        if ((side != MultiplexSide::Client &&
+             side != MultiplexSide::Server) ||
+            !receive || !closed || !limits.maxPayloadBytes ||
+            limits.maxPayloadBytes > 256 * 1024 ||
+            !limits.maxQueuedFrames ||
+            limits.maxQueuedFrames > 4096 ||
+            limits.maxQueuedBytes < multiplexHeaderBytes ||
+            limits.maxQueuedBytes > 64 * 1024 * 1024 ||
+            !socket.is_open() ||
+            !socket.local_endpoint().address().is_loopback() ||
+            !socket.remote_endpoint().address().is_loopback())
+            throw std::invalid_argument(
+                "invalid multiplexed RPC channel"
+            );
+        socket.set_option(Tcp::no_delay(true));
+        outbox.resize(limits.maxQueuedFrames);
+    }
+
+    ~State()
+    {
+        releaseBytes(body);
+        for (auto& frame : outbox)
+            frame.release();
+    }
+
+    void start()
+    {
+        std::lock_guard lock(mutex);
+        if (started || closing)
+            return;
+        postPumpLocked();
+        started = true;
+    }
+
+    std::expected<void, MultiplexSendError> send(
+        MultiplexFrameKind kind,
+        std::uint64_t callId,
+        std::string_view payload
+    )
+    {
+        std::lock_guard lock(mutex);
+        if (!started || closing)
+            return std::unexpected(MultiplexSendError::Unavailable);
+        if (!detail::validMultiplexSend(
+                side,
+                kind,
+                callId,
+                payload.size(),
+                limits.maxPayloadBytes
+            ))
+            return std::unexpected(MultiplexSendError::Invalid);
+        const auto bytes = multiplexHeaderBytes + payload.size();
+        if (frameCount == outbox.size() ||
+            bytes > limits.maxQueuedBytes - frameBytes)
+            return std::unexpected(MultiplexSendError::Capacity);
+        // The pump already posted here cannot enter until admission
+        // releases the mutex. On an allocation failure it finds no
+        // extra frame.
+        try
+        {
+            if (!writing)
+                postPumpLocked();
+            auto& frame = outbox
+                [(firstFrame + frameCount) % outbox.size()];
+            frame.storage = std::make_unique_for_overwrite<char[]>(
+                bytes
+            );
+            frame.bytes = bytes;
+            detail::encodeMultiplexHeader(
+                std::span<char, multiplexHeaderBytes>(
+                    frame.storage.get(),
+                    multiplexHeaderBytes
+                ),
+                kind,
+                callId,
+                payload.size()
+            );
+            if (!payload.empty())
+                std::memcpy(
+                    frame.storage.get() + multiplexHeaderBytes,
+                    payload.data(),
+                    payload.size()
+                );
+            ++frameCount;
+            frameBytes += bytes;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return std::unexpected(MultiplexSendError::Capacity);
+        }
+        return {};
+    }
+
+    void stop() noexcept
+    {
+        std::lock_guard lock(mutex);
+        closeLocked(boost::asio::error::operation_aborted);
+    }
+
+    Stats stats() const noexcept
+    {
+        std::lock_guard lock(mutex);
+        return {frameCount, frameBytes, started && !closing, stopped};
+    }
+
+private:
+    void postPumpLocked()
+    {
+        if (pumpPosted)
+            return;
+        boost::asio::post(
+            strand,
+            [self = shared_from_this()] { self->pump(); }
+        );
+        pumpPosted = true;
+    }
+
+    void pump()
+    {
+        {
+            std::lock_guard lock(mutex);
+            pumpPosted = false;
+            if (!closing && !readStarted)
+            {
+                readStarted = true;
+                readLocked();
+            }
+            if (!closing && !writing && frameCount)
+                writeLocked();
+        }
+        finishClose();
+    }
+
+    void readLocked()
+    {
+        const auto buffer = currentHeader
+                                ? boost::asio::buffer(
+                                      body.data() + readOffset,
+                                      body.size() - readOffset
+                                  )
+                                : boost::asio::buffer(
+                                      prefix.data() + readOffset,
+                                      prefix.size() - readOffset
+                                  );
+        try
+        {
+            socket.async_read_some(
+                buffer,
+                boost::asio::bind_executor(
+                    strand,
+                    [self = shared_from_this(
+                     )](Error error, std::size_t count)
+                    { self->readDone(error, count); }
+                )
+            );
+            reading = true;
+        }
+        catch (...)
+        {
+            closeLocked(
+                make_error_code(boost::system::errc::no_buffer_space)
+            );
+        }
+    }
+
+    void readDone(Error error, std::size_t count)
+    {
+        std::optional<MultiplexFrame> next;
+        {
+            std::lock_guard lock(mutex);
+            reading = false;
+            if (!closing)
+            {
+                if (error || !count)
+                    closeLocked(
+                        error ? error : Error(boost::asio::error::eof)
+                    );
+                else
+                    consumeLocked(count, next);
+            }
+        }
+        if (next)
+        {
+            try
+            {
+                receive(std::move(*next));
+            }
+            catch (...)
+            {
+                std::lock_guard lock(mutex);
+                closeLocked(
+                    make_error_code(boost::system::errc::io_error)
+                );
+            }
+            std::lock_guard lock(mutex);
+            if (!closing)
+                readLocked();
+        }
+        finishClose();
+    }
+
+    void consumeLocked(
+        std::size_t count, std::optional<MultiplexFrame>& next
+    )
+    {
+        readOffset += count;
+        const auto expected = currentHeader ? body.size()
+                                            : prefix.size();
+        if (readOffset != expected)
+        {
+            readLocked();
+            return;
+        }
+        readOffset = 0;
+        if (!currentHeader)
+        {
+            currentHeader = detail::decodeMultiplexHeader(
+                prefix,
+                side,
+                limits.maxPayloadBytes
+            );
+            if (!currentHeader)
+                return closeLocked(make_error_code(
+                    boost::system::errc::protocol_error
+                ));
+            if (currentHeader->payloadBytes)
+            {
+                try
+                {
+                    body = std::string(
+                        currentHeader->payloadBytes,
+                        '\0'
+                    );
+                }
+                catch (const std::bad_alloc&)
+                {
+                    return closeLocked(make_error_code(
+                        boost::system::errc::no_buffer_space
+                    ));
+                }
+                readLocked();
+                return;
+            }
+        }
+        next.emplace(MultiplexFrame{
+            currentHeader->kind,
+            currentHeader->callId,
+            std::move(body)});
+        body = {};
+        currentHeader.reset();
+    }
+
+    void writeLocked()
+    {
+        const auto& frame = outbox[firstFrame];
+        const auto buffer = boost::asio::buffer(
+            frame.storage.get() + writeOffset,
+            frame.bytes - writeOffset
+        );
+        try
+        {
+            socket.async_write_some(
+                buffer,
+                boost::asio::bind_executor(
+                    strand,
+                    [self = shared_from_this(
+                     )](Error error, std::size_t count)
+                    { self->writeDone(error, count); }
+                )
+            );
+            writing = true;
+        }
+        catch (...)
+        {
+            closeLocked(
+                make_error_code(boost::system::errc::no_buffer_space)
+            );
+        }
+    }
+
+    void writeDone(Error error, std::size_t count)
+    {
+        {
+            std::lock_guard lock(mutex);
+            writing = false;
+            if (closing || error || !count)
+            {
+                popLocked();
+                if (!closing)
+                    closeLocked(
+                        error ? error
+                              : make_error_code(
+                                    boost::system::errc::io_error
+                                )
+                    );
+            }
+            else
+            {
+                writeOffset += count;
+                if (writeOffset == outbox[firstFrame].bytes)
+                    popLocked();
+                if (frameCount)
+                    writeLocked();
+            }
+        }
+        finishClose();
+    }
+
+    void popLocked() noexcept
+    {
+        auto& frame = outbox[firstFrame];
+        frameBytes -= frame.bytes;
+        frame.release();
+        firstFrame = (firstFrame + 1) % outbox.size();
+        --frameCount;
+        writeOffset = 0;
+    }
+
+    void closeLocked(Error error) noexcept
+    {
+        if (closing)
+            return;
+        closing = true;
+        closeReason = error;
+        // The mutex serializes raw member calls. Composed async_read
+        // or async_write would issue further member calls outside
+        // this lock.
+        Error ignored;
+        socket.close(ignored);
+        // Pending I/O still owns the active front, even after
+        // close().
+        const auto active = writing ? std::size_t{1} : 0;
+        while (frameCount > active)
+        {
+            auto& frame = outbox
+                [(firstFrame + frameCount - 1) % outbox.size()];
+            frameBytes -= frame.bytes;
+            frame.release();
+            --frameCount;
+        }
+        if (!started)
+            stopped = true;
+    }
+
+    void finishClose() noexcept
+    {
+        Closed callback;
+        Receive releasedReceive;
+        Error error;
+        {
+            std::lock_guard lock(mutex);
+            if (!closing || !closed || reading || writing ||
+                pumpPosted)
+                return;
+            releaseBytes(body);
+            callback = std::move(closed);
+            releasedReceive = std::move(receive);
+            error = closeReason;
+        }
+        releasedReceive = {};
+        try
+        {
+            callback(error);
+        }
+        catch (...)
+        {
+            // Closure is terminal. A handler cannot restart the
+            // channel.
+        }
+        callback = {};
+        std::lock_guard lock(mutex);
+        stopped = true;
+    }
+
+    Tcp::socket socket;
+    boost::asio::strand<boost::asio::any_io_executor> strand;
+    const MultiplexSide side;
+    const Limits limits;
+    Receive receive;
+    Closed closed;
+    /// Protects output credits and serializes all socket member
+    /// calls, including foreign-thread admission and shutdown.
+    mutable std::mutex mutex;
+    struct Outbound
+    {
+        /// The allocation's exact byte count is charged until
+        /// release.
+        std::unique_ptr<char[]> storage;
+        std::size_t bytes{0};
+
+        void release() noexcept
+        {
+            if (storage)
+                eraseSecret(std::span(storage.get(), bytes));
+            storage.reset();
+            bytes = 0;
+        }
+    };
+    std::vector<Outbound> outbox;
+    std::size_t firstFrame{0}, frameCount{0}, frameBytes{0},
+        writeOffset{0};
+    std::array<char, multiplexHeaderBytes> prefix{};
+    std::optional<detail::MultiplexHeader> currentHeader;
+    std::string body;
+    std::size_t readOffset{0};
+    Error closeReason;
+    bool started{false}, pumpPosted{false}, readStarted{false},
+        reading{false}, writing{false}, closing{false},
+        stopped{false};
+};
+
+MultiplexedChannel::MultiplexedChannel(
+    Tcp::socket socket,
+    MultiplexSide side,
+    Limits limits,
+    Receive receive,
+    Closed closed
+)
+    : m_state(std::make_shared<State>(
+          std::move(socket),
+          side,
+          limits,
+          std::move(receive),
+          std::move(closed)
+      ))
+{
+}
+MultiplexedChannel::~MultiplexedChannel() noexcept
+{
+    stop();
+}
+void MultiplexedChannel::start()
+{
+    m_state->start();
+}
+std::expected<void, MultiplexSendError> MultiplexedChannel::trySend(
+    MultiplexFrameKind kind,
+    std::uint64_t callId,
+    std::string_view payload
+)
+{
+    return m_state->send(kind, callId, payload);
+}
+void MultiplexedChannel::stop() noexcept
+{
+    m_state->stop();
+}
+MultiplexedChannel::Stats MultiplexedChannel::stats() const noexcept
+{
+    return m_state->stats();
+}
+} // namespace arena::internal_rpc

@@ -77,7 +77,11 @@ target_sources(arena_shared PRIVATE "${ARENA_PROTO_OUT}/rpc.pb.cc"
     src/runtime/OwnerScheduler.cpp)
 find_package(Boost 1.74 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
-target_sources(arena_shared PRIVATE src/rpc/Client.cpp src/rpc/Server.cpp)
+target_sources(arena_shared PRIVATE
+    src/rpc/Client.cpp
+    src/rpc/MultiplexedChannel.cpp
+    src/rpc/Server.cpp
+)
 target_link_libraries(arena_shared PUBLIC Boost::boost Threads::Threads)
 target_compile_definitions(arena_shared PUBLIC BOOST_ERROR_CODE_HEADER_ONLY)
 
