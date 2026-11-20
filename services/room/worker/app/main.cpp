@@ -20,6 +20,7 @@
 #include <openssl/crypto.h>
 
 #include "logging/ProcessStructuredLog.h"
+#include "metrics/ProcessMetrics.h"
 #include "room/RoomWorker.h"
 #include "runtime/RuntimeControl.h"
 
@@ -94,6 +95,9 @@ try
     arena::logging::ProcessStructuredLog structuredLog(
         arena::logging::Service::Room
     );
+    const auto metrics = arena::metrics::processMetrics(
+        arena::metrics::Service::Room
+    );
     const auto port = setting("ARENA_ROOM_PORT", 7103, 65535);
     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
     if (port && port == healthPort)
@@ -140,11 +144,29 @@ try
         auto worker = holder->load().lock();
         return worker ? worker->stats().activeJobs : 0;
     };
+    if (metrics)
+        controlConfig.prometheus = [metrics, holder]
+        {
+            if (const auto owner = holder->load().lock())
+            {
+                using arena::metrics::Gauge;
+                const auto work = owner->stats();
+                metrics->setGauge(Gauge::RpcActive, work.rpcActive);
+                metrics->setGauge(Gauge::RpcPeers, work.rpcPeers);
+                metrics->setGauge(
+                    Gauge::QueueDepth,
+                    work.pendingOperations
+                );
+                metrics->setGauge(Gauge::WorkersBusy, work.computing);
+            }
+            return metrics->expose();
+        };
     auto control = std::make_shared<arena::runtime::RuntimeControl>(
         std::move(controlConfig)
     );
     RoomWorker::Config config;
     config.diagnostics = structuredLog.logger();
+    config.metrics = metrics;
     config.allowRpcConnectionReuse = allowRpcConnectionReuse;
     config.nodeId = nodeId;
     config.token = std::move(token);
@@ -191,6 +213,18 @@ try
         16 * 1024 * 1024,
         16 * 1024 * 1024
     );
+    if (metrics)
+    {
+        using arena::metrics::Gauge;
+        metrics->setGauge(
+            Gauge::QueueCapacity,
+            config.maxPendingOperations
+        );
+        metrics->setGauge(
+            Gauge::WorkersCapacity,
+            config.computeThreads
+        );
+    }
     const auto
         weakControl = std::weak_ptr<arena::runtime::RuntimeControl>(
             control

@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "logging/StructuredLog.h"
+#include "metrics/Registry.h"
 #include "rpc/Server.h"
 
 namespace
@@ -42,6 +43,8 @@ protected:
     boost::asio::io_context io;
     std::string gatewayOutput, lobbyOutput;
     std::shared_ptr<StructuredLog> gateway, lobby;
+    std::shared_ptr<arena::metrics::Registry> gatewayMetrics,
+        lobbyMetrics;
     std::unique_ptr<Server> server;
     std::unique_ptr<Client> client;
     std::size_t calls{0}, waiting{0}, cancellations{0};
@@ -49,6 +52,10 @@ protected:
     std::optional<PlayerHash> playerHash;
 
     virtual bool reuseConnection() const
+    {
+        return false;
+    }
+    virtual bool metricsOnly() const
     {
         return false;
     }
@@ -65,30 +72,44 @@ protected:
     }
     void SetUp() override
     {
-        gateway = std::make_shared<StructuredLog>(
-            StructuredLog::Config{Service::Gateway, 64, 1},
-            [&](std::string_view bytes)
-            {
-                gatewayOutput.append(bytes);
-                return WriteResult{
-                    bytes.size(),
-                    WriteState::Progress};
-            }
-        );
-        lobby = std::make_shared<StructuredLog>(
-            StructuredLog::Config{Service::Lobby, 64, 1},
-            [&](std::string_view bytes)
-            {
-                lobbyOutput.append(bytes);
-                return WriteResult{
-                    bytes.size(),
-                    WriteState::Progress};
-            }
-        );
+        if (metricsOnly())
+        {
+            gatewayMetrics = std::make_shared<
+                arena::metrics::Registry>(
+                arena::metrics::Service::Gateway
+            );
+            lobbyMetrics = std::make_shared<arena::metrics::Registry>(
+                arena::metrics::Service::Lobby
+            );
+        }
+        else
+        {
+            gateway = std::make_shared<StructuredLog>(
+                StructuredLog::Config{Service::Gateway, 64, 1},
+                [&](std::string_view bytes)
+                {
+                    gatewayOutput.append(bytes);
+                    return WriteResult{
+                        bytes.size(),
+                        WriteState::Progress};
+                }
+            );
+            lobby = std::make_shared<StructuredLog>(
+                StructuredLog::Config{Service::Lobby, 64, 1},
+                [&](std::string_view bytes)
+                {
+                    lobbyOutput.append(bytes);
+                    return WriteResult{
+                        bytes.size(),
+                        WriteState::Progress};
+                }
+            );
+        }
         Server::Config config;
         config.service = "lobby";
         config.callerTokens = {{"gateway", std::string(48, 's')}};
         config.diagnostics = lobby;
+        config.metrics = lobbyMetrics;
         config.allowConnectionReuse = reuseConnection();
         Server::Handlers handlers;
         handlers.emplace(
@@ -149,7 +170,10 @@ protected:
                 server->port()},
             1,
             gateway,
-            ClientConfig{std::size_t{reuseConnection() ? 1u : 0u}, 1s}
+            ClientConfig{
+                std::size_t{reuseConnection() ? 1u : 0u},
+                1s},
+            gatewayMetrics
         );
     }
     void TearDown() override
@@ -213,6 +237,84 @@ protected:
         RecordProperty("lobby_ndjson_hex", hex(lobbyOutput));
     }
 };
+
+class RpcMetricsOnlyTest : public RpcTraceTest
+{
+protected:
+    bool metricsOnly() const override
+    {
+        return true;
+    }
+    bool reuseConnection() const override
+    {
+        return true;
+    }
+};
+
+TEST_F(
+    RpcMetricsOnlyTest,
+    RealReusedTransportCountsOnceWithoutLoggerOrCorrelationRewrite
+)
+{
+    ASSERT_FALSE(gateway);
+    ASSERT_FALSE(lobby);
+    for (const auto* correlation :
+         {"existing-parent-one", "existing-parent-two"})
+    {
+        const auto response = call(request(correlation));
+        EXPECT_EQ(response.status(), arena::rpc::OK);
+        EXPECT_EQ(response.correlation_id(), correlation);
+        EXPECT_EQ(response.payload(), "actual");
+    }
+    EXPECT_EQ(calls, 2U);
+    ASSERT_TRUE(until([&] { return server->stats().active == 0; }));
+    EXPECT_EQ(client->stats().opened, 1U);
+    EXPECT_EQ(client->stats().reused, 1U);
+    const auto gatewayText = gatewayMetrics->expose();
+    const auto lobbyText = lobbyMetrics->expose();
+    EXPECT_NE(
+        gatewayText.find("arena_rpc_client_duration_seconds_count{"
+                         "service=\"gateway\"} 2\n"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        gatewayText.find("arena_rpc_client_results_total{service="
+                         "\"gateway\",status=\"0\"} 2\n"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        lobbyText.find("arena_rpc_server_duration_seconds_count{"
+                       "service=\"lobby\"} 2\n"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        lobbyText.find("arena_rpc_server_results_total{service="
+                       "\"lobby\",status=\"0\"} 2\n"),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        gatewayText.find("arena_rpc_client_duration_seconds_sum{"
+                         "service=\"gateway\"} 0.000000000\n"),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        lobbyText.find("arena_rpc_server_duration_seconds_sum{"
+                       "service=\"lobby\"} 0.000000000\n"),
+        std::string::npos
+    );
+    EXPECT_EQ(gatewayText.find("existing-parent"), std::string::npos);
+    EXPECT_EQ(lobbyText.find("TOKEN_CANARY"), std::string::npos);
+    EXPECT_EQ(gatewayMetrics->expose(), gatewayText);
+    EXPECT_EQ(lobbyMetrics->expose(), lobbyText);
+    ::testing::Test::RecordProperty(
+        "metrics_only_gateway_hex",
+        hex(gatewayText)
+    );
+    ::testing::Test::RecordProperty(
+        "metrics_only_lobby_hex",
+        hex(lobbyText)
+    );
+}
 
 class ReusableRpcTraceTest : public RpcTraceTest
 {

@@ -152,6 +152,54 @@ std::size_t descriptors()
 
 TEST(
     RuntimeControlTest,
+    OptInMetricsScrapePreservesHealthAndDescriptorLifetime
+)
+{
+    const auto before = descriptors();
+    {
+        RuntimeControl other({});
+        EXPECT_TRUE(request(other.port(), "/metrics")
+                        .starts_with("HTTP/1.1 404"));
+        other.stop();
+    }
+    std::atomic<unsigned> observations{0};
+    RuntimeControl::Config config;
+    config.dependencyReady = [] { return false; };
+    config.prometheus = [&]
+    {
+        ++observations;
+        return std::string("# TYPE arena_ready gauge\narena_ready 0\n"
+        );
+    };
+    {
+        RuntimeControl owner(std::move(config));
+        for (unsigned attempt = 0; attempt < 2; ++attempt)
+        {
+            const auto report = request(owner.port(), "/metrics");
+            EXPECT_TRUE(report.starts_with("HTTP/1.1 200"));
+            EXPECT_NE(
+                report.find("Content-Type: text/plain; "
+                            "version=0.0.4; charset=utf-8"),
+                std::string::npos
+            );
+            EXPECT_TRUE(report.ends_with("arena_ready 0\n"));
+        }
+        EXPECT_EQ(observations, 2u);
+        const auto readiness = request(owner.port(), "/health/ready");
+        EXPECT_TRUE(readiness.starts_with("HTTP/1.1 503"));
+        EXPECT_NE(
+            readiness.find("Content-Type: application/json"),
+            std::string::npos
+        );
+        EXPECT_EQ(observations, 2u);
+        owner.stop();
+        EXPECT_EQ(owner.metrics().peers, 0u);
+    }
+    EXPECT_EQ(descriptors(), before);
+}
+
+TEST(
+    RuntimeControlTest,
     OwnNodeIntentIsReversibleAndIndependentOfDependencyAndDrain
 )
 {
@@ -257,23 +305,23 @@ TEST(
     const auto initial = store->snapshot();
     directory.write("{\"version\":\"2\"");
     ASSERT_TRUE(control.requestReload());
-    ASSERT_TRUE(until([&]
-                      { return control.metrics().rejected == 1; }));
+    ASSERT_TRUE(until([&] { return control.metrics().rejected == 1; })
+    );
     EXPECT_EQ(store->snapshot(), initial);
     directory.write(document(2, true, 7106));
     ASSERT_TRUE(control.requestReload());
-    ASSERT_TRUE(until([&]
-                      { return control.metrics().applied == 1; }));
+    ASSERT_TRUE(until([&] { return control.metrics().applied == 1; })
+    );
     EXPECT_EQ(store->snapshot()->resolve("storage")->port, 7106);
     directory.write(document(1));
     ASSERT_TRUE(control.requestReload());
-    ASSERT_TRUE(until([&]
-                      { return control.metrics().rejected == 2; }));
+    ASSERT_TRUE(until([&] { return control.metrics().rejected == 2; })
+    );
     EXPECT_EQ(store->snapshot()->version(), 2);
     directory.write(document(3, true, 7105));
     ASSERT_TRUE(control.requestReload());
-    ASSERT_TRUE(until([&]
-                      { return control.metrics().applied == 2; }));
+    ASSERT_TRUE(until([&] { return control.metrics().applied == 2; })
+    );
     EXPECT_EQ(store->snapshot()->resolve("storage")->port, 7105);
     EXPECT_EQ(initial->version(), 1);
     EXPECT_EQ(control.metrics().peakActive, 1);

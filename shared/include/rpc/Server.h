@@ -102,6 +102,9 @@ public:
         /// wire fields before protobuf allocation; opt-in
         /// closed-schema mode.
         bool strictRequestWire{false};
+        /// Optional decoded-request terminal metrics, independent of
+        /// logging and retained through peer completion.
+        std::shared_ptr<arena::metrics::Registry> metrics;
     };
 
     struct Stats

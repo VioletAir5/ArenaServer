@@ -17,6 +17,7 @@ from google.protobuf.message import DecodeError
 from shared.runtime.protocol import Protocol
 from shared.runtime.config import ConfigSnapshot, ConfigStore, ConfigReloader
 from shared.runtime.health import HealthServer
+from shared.runtime.metrics import Registry as MetricsRegistry
 from shared.runtime.process_structured_log import ProcessStructuredLog
 from shared.runtime.structured_log import Service as LogService
 from shared.runtime.rpc import (Server, Context, RpcError, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE,
@@ -530,12 +531,23 @@ async def _run_server(args, diagnostics=None):
     service = StorageService(protocol, database, max_workers=args.workers,
                              redis_store=projection, publish=args.publish)
     runtime = _RuntimeState(service,store,node_id) if controlled else None
+    metrics = MetricsRegistry('storage') if os.environ.get('ARENA_METRICS') == '1' else None
     server = Server(protocol, service.handlers, service_token=token,
                     service='storage' if caller_tokens is not None else '', caller_tokens=caller_tokens,
                     max_timeout=1 if caller_tokens is not None else 5,
                     admission=runtime.admit if runtime is not None else None,
-                    diagnostics=diagnostics)
-    health = HealthServer(runtime.status) if runtime is not None else None
+                    diagnostics=diagnostics, metrics=metrics)
+    def metrics_payload():
+        # These physical owner values remain valid while dependencies drain.
+        metrics.set_gauge('arena_rpc_active', server.inflight)
+        metrics.set_gauge('arena_rpc_peers', server.peers)
+        metrics.set_gauge('arena_workers_busy', service.worker.stats['active'])
+        metrics.set_gauge('arena_workers_capacity', service.worker.max_workers)
+        return metrics.render()
+    health = (HealthServer(runtime.status if runtime is not None else
+                           lambda: dict(alive=True, ready=False),
+                           metrics=metrics_payload if metrics is not None else None)
+              if runtime is not None or metrics is not None else None)
     if runtime is not None:
         runtime.server = server
         service._runtime_readiness = runtime.ready
@@ -553,8 +565,10 @@ async def _run_server(args, diagnostics=None):
         details = dict(service="storage", port=port, state="listening")
         if runtime is not None:
             runtime.start()
+        if health is not None:
             actual_health_port = await health.start(health_port if health_port is not None else 0)
-            details.update(health_port=actual_health_port,node_id=node_id,config_version=runtime.version())
+            details.update(health_port=actual_health_port, node_id=node_id,
+                           config_version=runtime.version() if runtime is not None else 0)
         print(json.dumps(details), flush=True)
         await stopped.wait()
     finally:

@@ -61,6 +61,8 @@ public:
         /// Optional shared diagnostics for actual outbound RPC
         /// operations.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Optional metrics independent of the logging sink.
+        std::shared_ptr<arena::metrics::Registry> metrics;
         /// Separate finite caches; zero keeps unary transport
         /// behavior.
         arena::internal_rpc::Client::Config businessCache{},

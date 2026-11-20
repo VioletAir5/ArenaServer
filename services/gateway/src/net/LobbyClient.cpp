@@ -236,21 +236,24 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
               config.endpoint,
               config.maxInflight,
               config.diagnostics,
-              config.businessCache
+              config.businessCache,
+              config.metrics
           )
         , control(
               strand,
               config.endpoint,
               config.heartbeatMaxInflight,
               config.diagnostics,
-              config.heartbeatCache
+              config.heartbeatCache,
+              config.metrics
           )
         , probeClient(
               strand,
               config.endpoint,
               1,
               config.diagnostics,
-              config.probeCache
+              config.probeCache,
+              config.metrics
           )
         , timer(strand)
     {

@@ -1772,6 +1772,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
         Server::Config c;
         c.service = "room";
         c.diagnostics = config.diagnostics;
+        c.metrics = config.metrics;
         c.endpoint = config.endpoint;
         c.callerTokens.emplace("lobby", config.token);
         c.maxActive = config.maxInflight + 1;

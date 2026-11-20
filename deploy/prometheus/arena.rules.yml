@@ -1,0 +1,65 @@
+groups:
+  - name: arena-slo
+    interval: 5s
+    rules:
+      # Use a 5s scrape interval for this group. Each ratio is a
+      # rolling 30s SLI and requires at least 20 observed outcomes.
+      - alert: ArenaRpcServerLatency
+        expr: |
+          (
+            sum by (service) (increase(arena_rpc_server_duration_seconds_bucket{le="0.1"}[30s]))
+            / sum by (service) (increase(arena_rpc_server_duration_seconds_count[30s]))
+          ) < 0.99
+          and sum by (service) (increase(arena_rpc_server_duration_seconds_count[30s])) >= 20
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: At least 99% of server RPCs should finish within 100 ms
+
+      - alert: ArenaRpcClientLatency
+        expr: |
+          (
+            sum by (service) (increase(arena_rpc_client_duration_seconds_bucket{le="0.2"}[30s]))
+            / sum by (service) (increase(arena_rpc_client_duration_seconds_count[30s]))
+          ) < 0.99
+          and sum by (service) (increase(arena_rpc_client_duration_seconds_count[30s])) >= 20
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: At least 99% of client RPCs should finish within 200 ms
+
+      - alert: ArenaTickDurableAckLatency
+        expr: |
+          (
+            sum by (service) (increase(arena_tick_durable_ack_lag_seconds_bucket{le="0.01"}[30s]))
+            / sum by (service) (increase(arena_tick_durable_ack_lag_seconds_count[30s]))
+          ) < 0.99
+          and sum by (service) (increase(arena_tick_durable_ack_lag_seconds_count[30s])) >= 20
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: At least 99% of automatic tick ACKs should arrive within 10 ms of original due
+
+      - alert: ArenaRpcServerErrorRate
+        expr: |
+          (
+            sum by (service) (increase(arena_rpc_server_results_total{status!="0"}[30s]))
+            / sum by (service) (increase(arena_rpc_server_results_total[30s]))
+          ) > 0.02
+          and sum by (service) (increase(arena_rpc_server_results_total[30s])) >= 20
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 2% of server RPC outcomes were non-OK
+
+      - alert: ArenaMetricsScrapeUnavailable
+        expr: up{job="arena"} == 0
+        for: 20s
+        labels:
+          severity: warning
+        annotations:
+          summary: The Arena metrics endpoint is unavailable

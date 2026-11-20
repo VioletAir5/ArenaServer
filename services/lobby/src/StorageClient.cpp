@@ -253,9 +253,8 @@ arena::internal_rpc::Client::Completion
 decode(StorageClient::Completion<Reply> completion, Validate validate)
 {
     return [complete = std::move(completion),
-            validate = std::move(validate)](
-               arena::rpc::Response response
-           ) mutable
+            validate = std::move(validate
+            )](arena::rpc::Response response) mutable
     {
         if (response.status() != arena::rpc::OK)
         {
@@ -288,7 +287,9 @@ StorageClient::StorageClient(
           std::move(executor),
           m_config.endpoint,
           m_config.maxInflight,
-          m_config.diagnostics
+          m_config.diagnostics,
+          {},
+          m_config.metrics
       )
 {
 }
@@ -321,8 +322,7 @@ StorageClient::Admission StorageClient::exchange(
             return std::unexpected(arena::rpc::UNAVAILABLE);
         endpoint = {
             boost::asio::ip::make_address(selected->host),
-            selected->port
-        };
+            selected->port};
     }
     request.set_caller_service("lobby");
     request.set_target_service("storage");
@@ -434,12 +434,8 @@ StorageClient::Admission StorageClient::saveResult(
             std::move(complete),
             [expected = std::move(expected)](const auto& reply)
             {
-                return reply.has_match() &&
-                               matchRecord(
-                                   reply.match(),
-                                   true,
-                                   true
-                               ) &&
+                return reply.has_match(
+                       ) && matchRecord(reply.match(), true, true) &&
                                sameMatch(reply.match(), expected) &&
                                reply.has_settlement() &&
                                settlementRecord(reply.settlement()) &&
@@ -529,8 +525,7 @@ StorageClient::Admission StorageClient::probe(
     return exchange(
         std::move(request),
         std::move(context),
-        [complete = std::move(complete)](
-            arena::rpc::Response response
+        [complete = std::move(complete)](arena::rpc::Response response
         ) mutable
         {
             const auto status = response.status() != arena::rpc::OK

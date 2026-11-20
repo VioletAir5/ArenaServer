@@ -79,6 +79,8 @@ public:
         /// Optional typed RPC terminal diagnostics; never a durable
         /// cache acknowledgment or a source of parent correlation.
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+        /// Optional metrics independent of the logging sink.
+        std::shared_ptr<arena::metrics::Registry> metrics;
     };
     /** @brief Measures physical Execute loans for one exact room
      * lifetime. */

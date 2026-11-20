@@ -177,6 +177,14 @@ public:
     /** @brief Observes published readiness and physical work from any
      * thread. */
     Stats stats() const noexcept;
+    struct QueueMetrics
+    {
+        std::size_t activeRequests{0}, authorityPending{0};
+        std::size_t queuedDataActions{0}, queuedControlActions{0};
+    };
+    /** @brief Samples bounded work counters without scanning room
+     * images. */
+    QueueMetrics queueMetrics() const;
 
 private:
     struct State;

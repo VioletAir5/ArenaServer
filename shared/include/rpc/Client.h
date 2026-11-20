@@ -17,6 +17,7 @@
 #include <boost/asio/ip/tcp.hpp>
 
 #include "logging/StructuredLog.h"
+#include "metrics/Registry.h"
 #include "rpc.pb.h"
 
 namespace arena::internal_rpc
@@ -131,13 +132,16 @@ public:
      * here.
      * @param[in] config Optional globally bounded sequential idle
      * cache.
+     * @param[in] metrics Optional terminal counters and duration;
+     * independent of logging and transport correlation.
      */
     Client(
         boost::asio::any_io_executor,
         boost::asio::ip::tcp::endpoint,
         std::size_t maxInflight = 128,
         std::shared_ptr<logging::StructuredLog> diagnostics = {},
-        Config config = {}
+        Config config = {},
+        std::shared_ptr<arena::metrics::Registry> metrics = {}
     );
     ~Client() noexcept;
     Client(const Client&) = delete;
