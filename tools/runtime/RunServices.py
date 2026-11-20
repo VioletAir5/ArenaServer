@@ -34,6 +34,7 @@ RESTART_LIMIT = 5
 RESTART_WINDOW_SECONDS = 60.0
 INPUT_MUX_PORT = "ARENA_LOBBY_INPUT_MUX_PORT"
 INPUT_MUX_WINDOW = "ARENA_LOBBY_INPUT_MUX_WINDOW"
+GATEWAY_ROOM_INPUT_LOG_AGGREGATE = "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
                 "ARENA_MAX_PENDING_REQUESTS": 1024,
@@ -42,6 +43,7 @@ NUMERIC_ENV = {
                 "ARENA_LOBBY_TIMEOUT_MS": 1000,
                 "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": 1024,
                 INPUT_MUX_WINDOW: 256,
+                GATEWAY_ROOM_INPUT_LOG_AGGREGATE: 1,
                 "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 1024,
                 "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 64,
                 "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 1,
@@ -78,6 +80,7 @@ NUMERIC_ENV = {
              "ARENA_ROOM_MESSAGE_BUDGET": 257},
 }
 NUMERIC_MINIMUMS = {"ARENA_ROOM_COMPUTE_THREADS": 2,
+                    GATEWAY_ROOM_INPUT_LOG_AGGREGATE: 0,
                     "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 0,
                     "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 0,
                     "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 0,
@@ -383,6 +386,9 @@ def configuration(args, environment):
     all_ports = (*ports.values(), *health.values())
     if len(set(all_ports)) != len(all_ports):
         raise ConfigurationError("listener ports must not overlap")
+    if GATEWAY_ROOM_INPUT_LOG_AGGREGATE in environment and \
+            environment[GATEWAY_ROOM_INPUT_LOG_AGGREGATE] not in ("0", "1"):
+        raise ConfigurationError("invalid " + GATEWAY_ROOM_INPUT_LOG_AGGREGATE)
     input_mux = {}
     mux_window = 0
     if INPUT_MUX_PORT in environment:

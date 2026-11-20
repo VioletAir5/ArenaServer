@@ -10,6 +10,7 @@
 
 #include "net/ConnectionChannel.h"
 #include "net/MessageRegistry.h"
+#include "net/RoomInputLog.h"
 
 namespace service::gateway
 {
@@ -26,6 +27,8 @@ struct ReplyMetadata
     /// Legacy clients require zero response msg_id when it was
     /// omitted.
     bool explicitMsgId;
+    /// Deferred legacy diagnostics do not retain another request.
+    mutable RoomInputLog::Ticket inputLogTicket{};
 };
 
 // The protocol owns encoding; return the error actually sent for
@@ -63,7 +66,8 @@ public:
         ReplySink,
         std::shared_ptr<spdlog::logger> logger = {},
         RequestAdmission admission = {},
-        std::size_t maxPendingRequests = kMaxPendingRequests
+        std::size_t maxPendingRequests = kMaxPendingRequests,
+        std::shared_ptr<RoomInputLog> inputLog = {}
     );
     ~RequestDispatcher();
     RequestDispatcher(const RequestDispatcher&) = delete;

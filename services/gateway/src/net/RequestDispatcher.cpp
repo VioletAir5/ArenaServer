@@ -38,6 +38,7 @@ struct RequestDispatcher::State
     std::shared_ptr<const MessageRegistry> registry;
     ReplySink reply;
     std::shared_ptr<spdlog::logger> logger;
+    std::shared_ptr<RoomInputLog> inputLog;
     RequestAdmission admission;
     /// Process nonce qualified before this dispatcher admits
     /// requests.
@@ -104,6 +105,56 @@ struct RequestDispatcher::State
         }
     }
 
+    void logEnd(
+        const ReplyMetadata& metadata,
+        ErrorCode code,
+        RoomInputLog::Outcome outcome = RoomInputLog::Outcome::Reply
+    ) noexcept
+    {
+        const auto& request = *metadata.request;
+        const auto spelling = outcome == RoomInputLog::Outcome::Reply
+                                  ? "reply"
+                                  : "cancelled";
+        if (!inputLog || !metadata.inputLogTicket.tracked())
+        {
+            log("request_end", request, code, spelling);
+            return;
+        }
+        if (!inputLog->finish(metadata.inputLogTicket, code, outcome))
+            return;
+        try
+        {
+            // Sampling retains a whole pair. Original receipt time is
+            // explicit because the start is emitted at the ending.
+            logger->info(
+                "event=request_start connection_id={} request_id={} "
+                "msg_id={} "
+                "code=0 outcome=reply deferred=1 "
+                "started_monotonic_ns={}",
+                request.connectionId,
+                request.requestId,
+                request.msgId,
+                metadata.inputLogTicket.startedNanos()
+            );
+            logger->info(
+                "event=request_end connection_id={} request_id={} "
+                "msg_id={} "
+                "code={} outcome={} deferred=1 "
+                "started_monotonic_ns={}",
+                request.connectionId,
+                request.requestId,
+                request.msgId,
+                static_cast<int>(code),
+                spelling,
+                metadata.inputLogTicket.startedNanos()
+            );
+        }
+        catch (...)
+        {
+            inputLog->recordLogFailure();
+        }
+    }
+
     void respond(
         ConnectionChannel& channel,
         const ReplyMetadata& metadata,
@@ -112,10 +163,11 @@ struct RequestDispatcher::State
     {
         if (!channel.connected() || context->session->superseded())
         {
-            log("request_end",
-                *metadata.request,
+            logEnd(
+                metadata,
                 arena::protocol::ERR_OK,
-                "cancelled");
+                RoomInputLog::Outcome::Cancelled
+            );
             return;
         }
         ++replyDepth;
@@ -130,7 +182,7 @@ struct RequestDispatcher::State
             throw;
         }
         --replyDepth;
-        log("request_end", *metadata.request, code);
+        logEnd(metadata, code);
     }
 
     void finish(
@@ -162,10 +214,11 @@ struct RequestDispatcher::State
         if (stopped || !channel.connected() ||
             context->session->superseded())
         {
-            log("request_end",
-                *entry.metadata.request,
+            logEnd(
+                entry.metadata,
                 arena::protocol::ERR_OK,
-                "cancelled");
+                RoomInputLog::Outcome::Cancelled
+            );
             return;
         }
         MessageReply result = std::unexpected(
@@ -206,10 +259,11 @@ struct RequestDispatcher::State
             (void)id;
             entry.timer.reset();
             entry.metadata.request->execution->retire(true);
-            log("request_end",
-                *entry.metadata.request,
+            logEnd(
+                entry.metadata,
                 arena::protocol::ERR_OK,
-                "cancelled");
+                RoomInputLog::Outcome::Cancelled
+            );
         }
     }
 };
@@ -220,7 +274,8 @@ RequestDispatcher::RequestDispatcher(
     ReplySink sink,
     std::shared_ptr<spdlog::logger> logger,
     RequestAdmission admission,
-    std::size_t maxPendingRequests
+    std::size_t maxPendingRequests,
+    std::shared_ptr<RoomInputLog> inputLog
 )
 {
     if (!maxPendingRequests ||
@@ -240,6 +295,7 @@ RequestDispatcher::RequestDispatcher(
     m_state->reply = std::move(sink);
     m_state->logger = logger ? std::move(logger)
                              : spdlog::default_logger();
+    m_state->inputLog = std::move(inputLog);
 }
 
 RequestDispatcher::~RequestDispatcher()
@@ -311,7 +367,13 @@ void RequestDispatcher::dispatch(
         );
         return;
     }
-    m_state->log("request_start", *request, arena::protocol::ERR_OK);
+    if (m_state->inputLog && validRequest &&
+        request->msgId == arena::protocol::MSG_ROOM_INPUT_REQUEST &&
+        request->envelope.has_room_input_request())
+        metadata.inputLogTicket = m_state->inputLog->begin();
+    if (!metadata.inputLogTicket.tracked())
+        m_state
+            ->log("request_start", *request, arena::protocol::ERR_OK);
     const auto reject = [&](ErrorCode code)
     {
         m_state->respond(channel, metadata, std::unexpected(code));
@@ -438,8 +500,14 @@ void RequestDispatcher::dispatch(
     }
     try
     {
-        m_state
-            ->log("request_handler", *owned, arena::protocol::ERR_OK);
+        if (m_state->inputLog && metadata.inputLogTicket.tracked())
+            m_state->inputLog->recordHandler();
+        else
+            m_state->log(
+                "request_handler",
+                *owned,
+                arena::protocol::ERR_OK
+            );
         route->handler(std::move(owned), complete);
     }
     catch (const BusinessError& error)

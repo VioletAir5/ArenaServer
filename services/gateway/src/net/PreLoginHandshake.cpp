@@ -44,7 +44,8 @@ ConnectionHandler makePreLoginHandshakeHandler(
     std::shared_ptr<const MessageRegistry> registry,
     PacketPolicyFactory policies,
     RequestAdmission admission,
-    std::size_t maxPendingRequests
+    std::size_t maxPendingRequests,
+    std::shared_ptr<RoomInputLog> inputLog
 )
 {
     return makeArenaProtocolHandler(
@@ -53,7 +54,8 @@ ConnectionHandler makePreLoginHandshakeHandler(
         std::move(policies),
         {},
         std::move(admission),
-        maxPendingRequests
+        maxPendingRequests,
+        std::move(inputLog)
     );
 }
 } // namespace service::gateway

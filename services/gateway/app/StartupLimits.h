@@ -71,6 +71,22 @@ std::size_t boundedLimit(
     return result;
 }
 
+/** @brief Enables only the explicit canonical RoomInput log policy.
+ */
+template <class Getenv = decltype(&std::getenv)>
+bool roomInputLogAggregation(Getenv lookup = std::getenv)
+{
+    const auto* raw = lookup("ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"
+    );
+    if (!raw || std::string_view(raw) == "0")
+        return false;
+    if (std::string_view(raw) != "1")
+        throw std::invalid_argument(
+            "invalid RoomInput log aggregation setting"
+        );
+    return true;
+}
+
 /** @brief Freezes the positive finite request count before a
  * connection can exist. */
 template <class Getenv = decltype(&std::getenv)>
