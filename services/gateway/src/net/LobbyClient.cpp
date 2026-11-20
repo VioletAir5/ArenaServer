@@ -287,6 +287,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
     };
     mutable std::mutex muxMutex;
     std::shared_ptr<MuxClient> inputMux;
+    MuxClient::OfferCredits retiredOfferCredits;
     std::optional<Route> inputMuxRoute;
     std::shared_ptr<MuxConnect> muxConnect;
     std::atomic<bool> muxWakePosted{false};
@@ -433,11 +434,13 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     !current->stats().stopped)
                     return;
                 current->stop();
-                if (!current->stats().stopped)
+                const auto drained = current->stats();
+                if (!drained.stopped)
                     return;
                 std::lock_guard lock(muxMutex);
                 if (inputMux == current)
                 {
+                    retiredOfferCredits.merge(drained.offerCredits);
                     inputMux.reset();
                     inputMuxRoute.reset();
                 }
@@ -592,10 +595,9 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                     );
             }
         } cleanup{request};
-        auto cancellation = std::make_shared<std::function<void()>>();
         std::unique_lock lock(muxMutex);
         if (stopping.load() || !inputMux || !inputMuxRoute ||
-            *inputMuxRoute != selected || inputMux->stats().stopped)
+            *inputMuxRoute != selected)
         {
             lock.unlock();
             requestMuxWake();
@@ -617,9 +619,8 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 requestMuxWake();
             return std::unexpected(status);
         }
-        *cancellation = std::move(*accepted);
         increment(muxAdmitted);
-        return Call(std::move(cancellation));
+        return Call(std::move(*accepted));
     }
     void probe()
     {
@@ -1165,9 +1166,7 @@ LobbyClient::Call::Call(arena::internal_rpc::Call call)
     : m_unary(std::move(call))
 {
 }
-LobbyClient::Call::Call(
-    std::shared_ptr<std::function<void()>> cancellation
-)
+LobbyClient::Call::Call(MuxClient::Cancellation cancellation)
     : m_mux(std::move(cancellation))
 {
 }
@@ -1176,10 +1175,7 @@ void LobbyClient::Call::cancel() const noexcept
     try
     {
         if (m_mux)
-        {
-            if (*m_mux)
-                (*m_mux)();
-        }
+            m_mux();
         else
             m_unary.cancel();
     }
@@ -1388,9 +1384,11 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
     bool muxStopped = true;
     {
         std::lock_guard lock(state->muxMutex);
+        result.roomInputOfferCredits = state->retiredOfferCredits;
         if (state->inputMux)
         {
             const auto native = state->inputMux->stats();
+            result.roomInputOfferCredits.merge(native.offerCredits);
             result.roomInputMuxActive = native.active;
             muxStopped = native.stopped;
             result.roomInputMuxConnected = !native.stopped &&

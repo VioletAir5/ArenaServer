@@ -365,6 +365,20 @@ void printLobby(const LobbyClient& client)
               << " connector_pending="
               << stats.roomInputMuxConnectorPending
               << " stopped=" << stats.roomInputMuxStopped << '\n';
+    if (stats.roomInputMuxEnabled)
+    {
+        const auto& offers = stats.roomInputOfferCredits;
+        std::cerr << "gateway_room_input_offer_credit"
+                  << " acquired=" << offers.acquired
+                  << " decided=" << offers.decided
+                  << " drained=" << offers.drained
+                  << " residence_ns=" << offers.residenceNanos
+                  << " max_residence_ns=" << offers.maxResidenceNanos
+                  << " peak_pending=" << offers.peakPending
+                  << " active_full=" << offers.activeFull
+                  << " offer_full=" << offers.offerFull
+                  << " outbox_full=" << offers.outboxFull << '\n';
+    }
 }
 } // namespace
 int main(int argc, char** argv)

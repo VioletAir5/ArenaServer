@@ -69,7 +69,33 @@ Status sendError(MultiplexSendError error) noexcept
     }
     return arena::rpc::INTERNAL;
 }
+void addSaturated(
+    std::uint64_t& total, std::uint64_t amount = 1
+) noexcept
+{
+    total += std::min(
+        amount,
+        std::numeric_limits<std::uint64_t>::max() - total
+    );
+}
 } // namespace
+
+void MultiplexedClient::OfferCredits::merge(const OfferCredits& input
+) noexcept
+{
+    addSaturated(acquired, input.acquired);
+    addSaturated(decided, input.decided);
+    addSaturated(drained, input.drained);
+    addSaturated(residenceNanos, input.residenceNanos);
+    maxResidenceNanos = std::max(
+        maxResidenceNanos,
+        input.maxResidenceNanos
+    );
+    peakPending = std::max(peakPending, input.peakPending);
+    addSaturated(activeFull, input.activeFull);
+    addSaturated(offerFull, input.offerFull);
+    addSaturated(outboxFull, input.outboxFull);
+}
 
 struct MultiplexedClient::State : std::enable_shared_from_this<State>
 {
@@ -81,7 +107,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         Clock::time_point deadline;
         Completion complete;
         bool cancelled{false}, selected{false}, peerTerminal{false};
-        bool offerPending{false};
+        std::optional<Clock::time_point> offerAcquiredAt{};
     };
 
     State(
@@ -151,10 +177,17 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         std::lock_guard lock(mutex);
         if (!started || stopping)
             return std::unexpected(arena::rpc::UNAVAILABLE);
-        if (entries.size() >= config.maxActive ||
-            (config.maxPendingOffers &&
-             pendingOffers >= config.maxPendingOffers))
+        if (entries.size() >= config.maxActive)
+        {
+            addSaturated(offerCredits.activeFull);
             return std::unexpected(arena::rpc::OVERLOADED);
+        }
+        if (config.maxPendingOffers &&
+            pendingOffers >= config.maxPendingOffers)
+        {
+            addSaturated(offerCredits.offerFull);
+            return std::unexpected(arena::rpc::OVERLOADED);
+        }
         if (sequence == std::numeric_limits<std::uint64_t>::max())
             return std::unexpected(arena::rpc::INTERNAL);
         const auto id = sequence + 1;
@@ -193,23 +226,22 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                 queued.pendingBytes > dataBytes ||
                 bytes.size() + prefix >
                     dataBytes - queued.pendingBytes)
+            {
+                addSaturated(offerCredits.outboxFull);
                 return std::unexpected(arena::rpc::OVERLOADED);
+            }
             auto entry = std::make_shared<Entry>(Entry{
                 id,
                 request.correlation_id(),
                 request.protocol_version(),
                 *deadline,
                 Completion{}});
-            Cancellation cancel = [weak = weak_from_this(), id]
-            {
-                if (const auto self = weak.lock())
-                    self->cancel(id);
-            };
             entries.emplace(id, entry);
             inserted = true;
-            // Allocate the one coalesced wake before any wire send.
-            // The owner observes it after this lock ends.
-            postPumpLocked();
+            // An earlier armed deadline already covers this call.
+            // Allocate any needed wake before the frame can escape.
+            if (!timerPending || *deadline < timerDue)
+                postPumpLocked();
             if (Clock::now() >= *deadline)
             {
                 entries.erase(id);
@@ -223,17 +255,24 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             if (!sent)
             {
                 entries.erase(id);
+                if (sent.error() == MultiplexSendError::Capacity)
+                    addSaturated(offerCredits.outboxFull);
                 return std::unexpected(sendError(sent.error()));
             }
             // This same lock orders ID assignment and frame enqueue.
             sequence = id;
             if (config.maxPendingOffers)
             {
-                entry->offerPending = true;
+                entry->offerAcquiredAt = Clock::now();
                 ++pendingOffers;
+                addSaturated(offerCredits.acquired);
+                offerCredits.peakPending = std::max(
+                    offerCredits.peakPending,
+                    pendingOffers
+                );
             }
             entry->complete = std::move(completion);
-            return std::move(cancel);
+            return Cancellation(weak_from_this(), id);
         }
         catch (const std::bad_alloc&)
         {
@@ -291,7 +330,8 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             entries.size(),
             stopped,
             pendingOffers,
-            admissionNotices};
+            admissionNotices,
+            offerCredits};
     }
 
     void postPumpLocked()
@@ -348,11 +388,29 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             entries.erase(entry->id);
     }
 
-    void releaseOffer(Entry& entry) noexcept
+    void releaseOffer(Entry& entry, bool peerDecision = true) noexcept
     {
-        if (!entry.offerPending)
+        if (!entry.offerAcquiredAt)
             return;
-        entry.offerPending = false;
+        if (peerDecision)
+        {
+            const auto duration = std::chrono::duration_cast<
+                std::chrono::nanoseconds>(
+                Clock::now() - *entry.offerAcquiredAt
+            );
+            const auto nanos = static_cast<std::uint64_t>(
+                duration.count()
+            );
+            addSaturated(offerCredits.decided);
+            addSaturated(offerCredits.residenceNanos, nanos);
+            offerCredits.maxResidenceNanos = std::max(
+                offerCredits.maxResidenceNanos,
+                nanos
+            );
+        }
+        else
+            addSaturated(offerCredits.drained);
+        entry.offerAcquiredAt.reset();
         --pendingOffers;
     }
 
@@ -363,7 +421,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             std::lock_guard lock(mutex);
             const auto found = entries.find(frame.callId);
             if (found == entries.end() ||
-                !found->second->offerPending)
+                !found->second->offerAcquiredAt)
             {
                 failLocked();
                 return;
@@ -427,8 +485,8 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                 deliver(entry, std::move(response));
             else if (!response.payload().empty())
                 eraseSecret(*response.mutable_payload());
-            std::lock_guard lock(mutex);
-            postPumpLocked();
+            // Removing a deadline cannot make the armed timer late.
+            // Cancellation and transport drain post their own wakes.
         }
         catch (...)
         {
@@ -524,7 +582,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                     after = found->first;
                     if (channelDrained)
                     {
-                        releaseOffer(*entry);
+                        releaseOffer(*entry, false);
                         entry->peerTerminal = true;
                         if (!entry->selected)
                         {
@@ -590,11 +648,25 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
     std::uint64_t sequence{0};
     std::size_t pendingOffers{0};
     std::uint64_t admissionNotices{0};
+    OfferCredits offerCredits;
     Clock::time_point timerDue{};
     bool started{false}, stopping{false}, explicitStop{false},
         channelDrained{false}, stopped{false}, pumpPosted{false},
         timerPending{false};
 };
+
+MultiplexedClient::Cancellation::Cancellation(
+    std::weak_ptr<State> state, std::uint64_t id
+) noexcept
+    : m_state(std::move(state))
+    , m_id(id)
+{
+}
+void MultiplexedClient::Cancellation::operator()() const noexcept
+{
+    if (const auto state = m_state.lock())
+        state->cancel(m_id);
+}
 
 MultiplexedClient::MultiplexedClient(
     Tcp::socket socket, Config config

@@ -21,6 +21,8 @@ namespace arena::internal_rpc
  */
 class MultiplexedClient final
 {
+    struct State;
+
 public:
     struct Config
     {
@@ -33,7 +35,41 @@ public:
         std::size_t maxPendingOffers{0};
     };
     using Completion = Client::Completion;
-    using Cancellation = std::function<void()>;
+    /** @brief Copyable cancellation identity without retaining the
+     * transport or allocating a callback. */
+    class Cancellation
+    {
+    public:
+        Cancellation() = default;
+        explicit operator bool() const noexcept
+        {
+            return m_id != 0;
+        }
+        void operator()() const noexcept;
+
+    private:
+        friend struct State;
+        Cancellation(std::weak_ptr<State>, std::uint64_t) noexcept;
+        std::weak_ptr<State> m_state;
+        std::uint64_t m_id{0};
+    };
+    struct OfferCredits
+    {
+        /// Offers with an acquired split-window credit.
+        std::uint64_t acquired{0};
+        /// Credits released by a correlated admission or response.
+        std::uint64_t decided{0};
+        /// Credits released by transport drain without a peer
+        /// decision.
+        std::uint64_t drained{0};
+        /// Monotonic residence from acquire to peer decision.
+        std::uint64_t residenceNanos{0}, maxResidenceNanos{0};
+        std::size_t peakPending{0};
+        /// First capacity gate which refused a call.
+        std::uint64_t activeFull{0}, offerFull{0}, outboxFull{0};
+
+        void merge(const OfferCredits&) noexcept;
+    };
     struct Stats
     {
         /// Physical entries, including terminal callback bodies and
@@ -45,6 +81,7 @@ public:
         std::size_t pendingOffers{0};
         /// Peer notices observed on the configured private stream.
         std::uint64_t admissionNotices{0};
+        OfferCredits offerCredits{};
     };
 
     /** @brief Takes an already connected loopback socket. */
@@ -70,7 +107,6 @@ public:
     Stats stats() const noexcept;
 
 private:
-    struct State;
     std::shared_ptr<State> m_state;
 };
 } // namespace arena::internal_rpc

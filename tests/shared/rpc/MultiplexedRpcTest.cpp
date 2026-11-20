@@ -136,7 +136,8 @@ struct NativePair
         return predicate();
     }
 
-    std::expected<std::function<void()>, arena::rpc::Status> call(
+    std::expected<MultiplexedClient::Cancellation, arena::rpc::Status>
+    call(
         std::string payload,
         std::string correlation,
         Clock::time_point deadline,
@@ -465,6 +466,14 @@ TEST(
     const auto deadline = Clock::now() + 1s;
     ASSERT_TRUE(pair.call("held/first", "first", deadline));
     ASSERT_EQ(pair.client->stats().pendingOffers, 1u);
+    const auto blocked = pair.call(
+        "not sent",
+        "offer-window-full",
+        deadline
+    );
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(pair.client->stats().offerCredits.offerFull, 1u);
     ASSERT_TRUE(pair.until(
         [&] { return pair.client->stats().admissionNotices == 1; }
     ));
@@ -512,9 +521,49 @@ TEST(
     EXPECT_EQ(pair.replies.back().status(), arena::rpc::OK);
     EXPECT_EQ(pair.replies.back().correlation_id(), "fourth");
     EXPECT_EQ(pair.client->stats().admissionNotices, 3u);
+    const auto credits = pair.client->stats().offerCredits;
+    EXPECT_EQ(credits.acquired, 4u);
+    EXPECT_EQ(credits.decided, 4u);
+    EXPECT_EQ(credits.drained, 0u);
+    EXPECT_EQ(credits.peakPending, 1u);
+    EXPECT_EQ(credits.activeFull, 0u);
+    EXPECT_EQ(credits.outboxFull, 0u);
+    EXPECT_GT(credits.maxResidenceNanos, 0u);
+    EXPECT_GE(credits.residenceNanos, credits.maxResidenceNanos);
     EXPECT_EQ(pair.server->stats().admissionNotices, 3u);
     EXPECT_EQ(pair.server->stats().reservedResults, 0u);
     EXPECT_EQ(pair.client->stats().pendingOffers, 0u);
+    pair.stopAndDrain();
+}
+
+TEST(MultiplexedRpc, ANewEarlierDeadlineRearmsWithoutWaitingForAReply)
+{
+    NativePair pair;
+    ASSERT_TRUE(pair.call("held/long", "long", Clock::now() + 1s));
+    ASSERT_TRUE(pair.until([&] { return pair.held.size() == 1; }));
+    ASSERT_TRUE(pair.call("held/short", "short", Clock::now() + 40ms)
+    );
+    ASSERT_TRUE(pair.until([&] { return pair.held.size() == 2; }));
+    ASSERT_TRUE(
+        pair.until([&] { return pair.replies.size() == 1; }, 400ms)
+    );
+    EXPECT_EQ(pair.replies.front().correlation_id(), "short");
+    EXPECT_EQ(
+        pair.replies.front().status(),
+        arena::rpc::DEADLINE_EXCEEDED
+    );
+
+    pair.release(0, "long result");
+    pair.release(1, "short result");
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.replies.size() == 2 &&
+                   pair.client->stats().active == 0;
+        }
+    ));
+    EXPECT_EQ(pair.replies.back().correlation_id(), "long");
+    EXPECT_EQ(pair.replies.back().status(), arena::rpc::OK);
     pair.stopAndDrain();
 }
 } // namespace arena::internal_rpc

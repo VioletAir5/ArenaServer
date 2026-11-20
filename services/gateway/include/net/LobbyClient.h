@@ -19,6 +19,7 @@
 #include "lobby.pb.h"
 #include "lobby/SessionBinding.h"
 #include "rpc/Client.h"
+#include "rpc/MultiplexedClient.h"
 
 namespace arena::runtime
 {
@@ -127,6 +128,8 @@ public:
         /// Physical native entries and connector callback loans.
         std::size_t roomInputMuxActive{0},
             roomInputMuxConnectorPending{0}, roomInputMuxWindow{0};
+        arena::internal_rpc::MultiplexedClient::OfferCredits
+            roomInputOfferCredits;
         bool roomInputMuxEnabled{false}, roomInputMuxConnected{false},
             roomInputMuxStopped{true};
     };
@@ -142,9 +145,11 @@ public:
     private:
         friend struct State;
         explicit Call(arena::internal_rpc::Call);
-        explicit Call(std::shared_ptr<std::function<void()>>);
+        explicit Call(
+            arena::internal_rpc::MultiplexedClient::Cancellation
+        );
         arena::internal_rpc::Call m_unary;
-        std::shared_ptr<std::function<void()>> m_mux;
+        arena::internal_rpc::MultiplexedClient::Cancellation m_mux;
     };
     using Status = arena::rpc::Status;
     using ExecuteResult = std::
