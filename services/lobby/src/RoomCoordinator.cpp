@@ -2700,18 +2700,19 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     } /** @brief Confirms one cache grant per worker instance and
          ownership epoch. */
     void
-    run(const RoomRouteRecord& route,
+    run(std::shared_ptr<const RoomRouteRecord> record,
         std::uint64_t revision,
         RpcAdmission admission,
         bool active)
     {
+        const auto& route = *record;
         const auto id = route.identity;
         if (active)
         {
             // Execute carries the current canonical base; advancing
             // an image does not grant ownership again. UUID/epoch
             // changes still activate.
-            execute(route, std::move(admission));
+            execute(std::move(record), std::move(admission));
             return;
         }
         const auto wire = dataLoans.at(currentJob).wire;
@@ -2741,8 +2742,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 );
             },
             [self = shared_from_this(),
-             route = route](auto result) mutable
+             record = std::move(record)](auto result) mutable
             {
+                const auto& route = *record;
                 if (!result || self->stopping.load())
                 {
                     self->done(route.identity);
@@ -2773,12 +2775,16 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     self->deferRpc(route.identity);
                     return;
                 }
-                self->execute(std::move(route), std::move(next));
+                self->execute(std::move(record), std::move(next));
             }
         );
     }
-    void execute(RoomRouteRecord route, RpcAdmission admission)
+    void execute(
+        std::shared_ptr<const RoomRouteRecord> record,
+        RpcAdmission admission
+    )
     {
+        const auto& route = *record;
         const auto id = route.identity;
         if (stopping.load())
         {
@@ -2846,17 +2852,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     .execute(request, context(), std::move(cb), wire);
             },
             [self = shared_from_this(),
-             route = std::move(route),
+             record = std::move(record),
              commands = std::move(commands),
              count](auto result) mutable
             {
                 if (!result || self->stopping.load())
                 {
-                    self->done(route.identity);
+                    self->done(record->identity);
                     return;
                 }
                 self->proposal(
-                    std::move(route),
+                    std::move(record),
                     std::move(commands),
                     count,
                     std::move(*result)
@@ -2865,12 +2871,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         );
     }
     void proposal(
-        RoomRouteRecord before,
+        std::shared_ptr<const RoomRouteRecord> record,
         std::vector<service::room::RuntimeCommand> commands,
         std::size_t count,
         pb::ExecuteReply reply
     )
     {
+        const auto& before = *record;
         const auto id = before.identity;
         auto image = rw::unpackImage(reply.image());
         if (!image ||
@@ -2958,13 +2965,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             action->parallelSafe = true;
             action->roomBudget = {1, reservedBytes};
             action->build =
-                [before = std::move(before),
+                [record = std::move(record),
                  apply = std::move(apply),
                  count](
                     const Authority::Snapshot& snapshot,
                     std::vector<RoomDirectoryCommand>& changes
                 )
             {
+                const auto& before = *record;
                 const auto* current = snapshot.directory->find(
                     before.identity
                 );
@@ -2996,7 +3004,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         else
         {
-            action->mutate = [before = std::move(before),
+            action->mutate = [record = std::move(record),
                               apply = std::move(apply),
                               count,
                               release,
@@ -3004,6 +3012,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                               proof,
                               image = std::move(*image)](Work& work)
             {
+                const auto& before = *record;
                 const auto* current = work.base->directory->find(
                     before.identity
                 );
@@ -3233,11 +3242,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
      */
     bool dispatchData(
         const WorkItem& item,
-        const RoomRouteRecord& route,
+        std::shared_ptr<const RoomRouteRecord> record,
         std::uint64_t revision,
         bool promoted
     )
     {
+        const auto& route = *record;
         if (!dataClientAvailable())
             return false;
         const bool active = item.kind == WorkKind::Execute;
@@ -3297,7 +3307,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         try
         {
-            run(route, revision, std::move(admission), active);
+            // The data loan still charges this immutable room record
+            // until the RPC and any retained Apply release it.
+            run(std::move(record),
+                revision,
+                std::move(admission),
+                active);
         }
         catch (...)
         {
@@ -3432,7 +3447,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                             config.now()
                         ))
                         return false;
-                    const auto route = item.record.lock();
+                    auto route = item.record.lock();
                     if (!route || route->identity != item.room)
                         return false;
                     switch (item.kind)
@@ -3456,7 +3471,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     case WorkKind::Execute:
                         if (dispatchData(
                                 item,
-                                *route,
+                                std::move(route),
                                 snapshot->revision,
                                 priorityOnly
                             ) &&
