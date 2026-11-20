@@ -1,0 +1,173 @@
+"""Tiny ordinary unit checks: no sockets, services, subprocesses or faults."""
+import argparse
+from concurrent.futures import Future
+import io
+import json
+from pathlib import Path
+import struct
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "load"))
+from BusinessLoad import Choices, Recorder, Spec, canonical, percentiles, plan, sample_window
+from BusinessProtocol import MAGIC, Peer, WireResult, fields, scalar
+
+
+class Clock:
+    def __init__(self):
+        self.value = 5_000_000_000
+
+    def now(self):
+        return self.value
+
+    def sleep(self, seconds):
+        self.value += round(seconds * 1_000_000_000)
+
+
+class BusinessLoadNormalTest(unittest.TestCase):
+    def test_versioned_choice_generator_has_independent_golden_values(self):
+        rng = Choices(0)
+        self.assertEqual([rng.next(), rng.next()],
+                         [0xE220A8397B1DCDAF, 0x6E789E6AA1B965F4])
+
+    def test_same_seed_plan_is_identical_and_sequence_is_per_bot(self):
+        first, digest = plan(Spec(seed=91, input_events=12, rate=7))
+        second, again = plan(Spec(seed=91, input_events=12, rate=7))
+        self.assertEqual(canonical(first), canonical(second))
+        self.assertEqual(digest, again)
+        self.assertNotEqual(digest, plan(Spec(seed=92, input_events=12, rate=7))[1])
+        self.assertEqual([row["sequence"] for row in first["inputs"] if row["bot"] == 0],
+                         list(range(1, 7)))
+        self.assertEqual([row["offset_ns"] for row in first["inputs"][:4]],
+                         [0, 142857142, 285714285, 428571428])
+
+    def sample(self, response_status=1, slow=False):
+        spec = Spec(seed=14, input_events=8, rate=7)
+        choices, _ = plan(spec)
+        actions = choices["inputs"][:4]
+        clock, observed, submissions = Clock(), [], []
+        origin = clock.now() + 100_000_000
+
+        class Held:
+            def __init__(self, outcome):
+                self.outcome = outcome
+
+            def done(self):
+                return False
+
+            def result(self):
+                return self.outcome
+
+        def submit(action, due, seen):
+            submissions.append((action["event"], due, seen))
+            outcome = dict(event=action["event"], bot=action["bot"], outcome="ok",
+                           code=0, input_status=response_status, sequence=action["sequence"],
+                           send_started_ns=seen + 100, write_completed_ns=seen + 200,
+                           intended_due_ns=due)
+            if slow:
+                return Held(outcome)
+            ready = Future()
+            ready.set_result(outcome)
+            return ready
+
+        value = sample_window(actions, origin, 7, origin + 10_000_000_000,
+                              submit, lambda _: True, observed.append,
+                              clock.now, clock.sleep)
+        return value, observed, submissions
+
+    def test_fixed_due_times_do_not_move_when_dispatch_completes(self):
+        value, refused, submissions = self.sample()
+        self.assertTrue(value["passed"])
+        self.assertEqual(refused, [])
+        origin = value["origin_ns"]
+        self.assertEqual([row[1] - origin for row in submissions],
+                         [0, 142857142, 285714285, 428571428])
+        self.assertEqual(value["send_attempts"], 4)
+        self.assertEqual(value["frame_writes_in_window"], 4)
+        self.assertEqual(value["arrival_rate_error_fraction"], 0)
+        self.assertEqual(value["maximum_dispatch_lag_ns"], 100)
+
+    def test_actual_outcomes_are_separate_from_same_seed_choices(self):
+        ordinary, _, _ = self.sample(1)
+        rejected, _, _ = self.sample(3)
+        self.assertTrue(ordinary["passed"])
+        self.assertFalse(rejected["passed"])
+        self.assertNotEqual(ordinary["normalized_outcomes_sha256"],
+                            rejected["normalized_outcomes_sha256"])
+
+    def test_bounded_peer_admission_records_every_unsent_event(self):
+        result, observed, submitted = self.sample(slow=True)
+        self.assertFalse(result["passed"])
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(result["planned"], len(submitted) + len(observed))
+        self.assertEqual({row["event"] for row in observed} | {row[0] for row in submitted},
+                         {0, 1, 2, 3})
+        self.assertTrue(all(row["outcome"] == "not_sent_busy" for row in observed))
+        self.assertTrue(all(row["send_started_ns"] is None for row in observed))
+
+    def test_terminal_and_reply_latencies_include_business_errors_without_payload(self):
+        stream = io.StringIO()
+        recorder = Recorder(stream)
+        wire = WireResult(7, 110, request_started_ns=100,
+                          write_completed_ns=115, reply_received_ns=160,
+                          terminal_ns=170, outcome="business_error", code=1005,
+                          body=b"PRIVATE-RESPONSE-BYTES")
+        recorder.observe(dict(phase="inputs", intended_due_ns=90, **wire.observation()))
+        self.assertNotIn("PRIVATE-RESPONSE-BYTES", stream.getvalue())
+        self.assertEqual(json.loads(stream.getvalue())["code"], 1005)
+        summary = recorder.summary()
+        self.assertEqual(summary["all_sent_terminal_ns"]["p99"], 60)
+        self.assertEqual(summary["all_received_reply_ns"]["p99"], 50)
+        self.assertEqual(summary["intended_due_to_reply_ns"]["p99"], 70)
+        self.assertEqual(percentiles([])["p99"], None)
+
+    def test_ordinary_fragmented_reply_preserves_literal_public_wire_contract(self):
+        # Literal Ping reply: Envelope request_id=1/msg_id=13/Pong nonce=7.
+        body = bytes.fromhex("0801200d6a020807")
+        reply = struct.pack("!IIHIB", MAGIC, len(body) + 7, 2, 7, 1) + body
+
+        class Socket:
+            def __init__(self):
+                self.incoming, self.outgoing = bytearray(reply), b""
+
+            def settimeout(self, _):
+                pass
+
+            def sendall(self, value):
+                self.outgoing += value
+
+            def recv(self, size):
+                count = min(size, 2)
+                value = bytes(self.incoming[:count])
+                del self.incoming[:count]
+                return value
+
+            def close(self):
+                pass
+
+        clock = Clock()
+        peer = Peer.__new__(Peer)
+        peer.socket, peer.request_id, peer.closed, peer.now_ns = Socket(), 0, False, clock.now
+        value = peer.exchange(12, bytes.fromhex("0807"), 13, clock.now() + 1_000_000_000)
+        self.assertEqual(value.outcome, "ok")
+        self.assertEqual(scalar(fields(value.body), 1), 7)
+        self.assertEqual(peer.socket.outgoing,
+                         bytes.fromhex("4152454e0000000f000100000007010801200c62020807"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(BusinessLoadNormalTest)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    report = dict(passed=result.wasSuccessful(), cases=result.testsRun,
+                  failures=len(result.failures), errors=len(result.errors),
+                  scope="pure normal choices, clocks, outcomes and public framing; no network")
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, sort_keys=True) + "\n")
+    print(json.dumps(report, sort_keys=True))
+    raise SystemExit(0 if result.wasSuccessful() else 1)
