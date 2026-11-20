@@ -117,7 +117,7 @@ bool validRequestWire(std::string_view bytes) noexcept
             return false;
         const auto field = key >> 3;
         const auto wire = key & 7;
-        if (!field || field > 12)
+        if (!field || field > 13)
             return false;
         const auto mask = 1U << field;
         if (field != 10 && (seen & mask))
@@ -154,6 +154,9 @@ bool validRequestWire(std::string_view bytes) noexcept
         case 11:
             limit = 32;
             break;
+        case 13:
+            limit = 55;
+            break;
         default:
             // Field6 is opaque: the existing frame limit bounds its
             // single allocation; do not parse its application
@@ -168,12 +171,17 @@ bool validRequestWire(std::string_view bytes) noexcept
     return true;
 }
 
-/** @brief Copies the validated parent's path; a child cannot remove
- * visited owners. */
-std::optional<arena::rpc::Status> prepareClientServicePath(
+std::optional<arena::rpc::Status> prepareClientRequestContext(
     arena::rpc::Request& request, const Options& options
 )
 {
+    if (options.context && options.context->traceParent)
+    {
+        const auto parent = options.context->traceParent->view();
+        request.set_traceparent(parent.data(), parent.size());
+    }
+    else
+        request.clear_traceparent();
     const bool versioned = request.protocol_version() ||
                            !request.caller_service().empty() ||
                            !request.target_service().empty() ||
@@ -264,6 +272,14 @@ std::expected<Context, arena::rpc::Status> serverRequestContext(
     const arena::rpc::Request& request, const Server::Config& config
 )
 {
+    std::optional<tracing::TraceParent> traceParent;
+    const auto& wireParent = request.traceparent();
+    if (!wireParent.empty())
+    {
+        traceParent = tracing::parseTraceParent(wireParent);
+        if (!traceParent)
+            return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+    }
     const auto
         now = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::system_clock::now().time_since_epoch()
@@ -279,7 +295,9 @@ std::expected<Context, arena::rpc::Status> serverRequestContext(
     Context context{
         Clock::now() + std::chrono::milliseconds(remaining),
         request.correlation_id(),
-        {}};
+        {},
+        {},
+        traceParent};
     context.servicePath.reserve(request.service_path_size() + 1);
     for (const auto& node : request.service_path())
         context.servicePath.push_back(node);
@@ -329,7 +347,10 @@ prepareMultiplexClientRequest(
         request.service_token().size() > 256 ||
         request.ByteSizeLong() > maxPayloadBytes)
         return std::unexpected(arena::rpc::INVALID_ARGUMENT);
-    if (const auto error = prepareClientServicePath(request, options))
+    if (const auto error = prepareClientRequestContext(
+            request,
+            options
+        ))
         return std::unexpected(*error);
     auto deadline = admitted + options.timeout;
     if (options.context)

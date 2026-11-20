@@ -432,10 +432,17 @@ protected:
     std::unique_ptr<Network> network;
     void SetUp() override
     {
+        startRemote(false);
+    }
+    void startRemote(bool emitTraceContext)
+    {
         network = std::make_unique<Network>();
         start(makeArenaProtocolHandler(
             context,
-            makeRemoteLobbyMessageRegistry(network->client)
+            makeRemoteLobbyMessageRegistry(
+                network->client,
+                emitTraceContext
+            )
         ));
     }
     void flush()
@@ -505,6 +512,54 @@ protected:
     }
 };
 
+class TracedRemoteLobbyTest : public RemoteLobbyTest
+{
+    void SetUp() override
+    {
+        startRemote(true);
+    }
+};
+
+TEST_F(
+    TracedRemoteLobbyTest,
+    CreatesDistinctParentsForSelectedPublicRoutes
+)
+{
+    std::set<std::string> traceIds;
+    std::uint64_t id = 1;
+    for (const auto message :
+         {wire::MSG_LOGIN_REQUEST,
+          wire::MSG_MATCH_JOIN_REQUEST,
+          wire::MSG_MATCH_STATUS_REQUEST,
+          wire::MSG_MATCH_CANCEL_REQUEST,
+          wire::MSG_SETTLEMENT_REQUEST,
+          wire::MSG_SESSION_STATE_REQUEST})
+    {
+        send(command(message, id).message());
+        ASSERT_TRUE(until([&] { return replies().size() == id; }));
+        ASSERT_EQ(network->parents.size(), id++);
+        EXPECT_EQ(
+            replies().back().msg_id(),
+            static_cast<unsigned>(message) + 1
+        );
+        const auto& parent = network->parents.back();
+        const auto& metadata = network->metadata.back();
+        EXPECT_FALSE(parent.correlationId.empty());
+        if (message == wire::MSG_SESSION_STATE_REQUEST)
+        {
+            EXPECT_FALSE(parent.traceParent);
+            EXPECT_TRUE(metadata.traceparent().empty());
+            continue;
+        }
+        ASSERT_TRUE(parent.traceParent);
+        EXPECT_EQ(parent.traceParent->view(), metadata.traceparent());
+        EXPECT_TRUE(parent.traceParent->view().ends_with("-00"));
+        EXPECT_TRUE(
+            traceIds.emplace(parent.traceParent->traceId()).second
+        );
+    }
+}
+
 TEST_F(
     RemoteLobbyTest,
     LoginStateRoomAndInputForwardOriginalPayloadWithOwnerProjection
@@ -536,6 +591,8 @@ TEST_F(
         (std::vector<std::string>{"gateway", "lobby"})
     );
     EXPECT_FALSE(network->parents[0].correlationId.empty());
+    EXPECT_FALSE(network->parents[0].traceParent);
+    EXPECT_TRUE(network->metadata[0].traceparent().empty());
     EXPECT_LE(network->parents[0].deadline, Clock::now() + 1000ms);
     auto state = command(wire::MSG_SESSION_STATE_REQUEST, 2);
     send(state.message());

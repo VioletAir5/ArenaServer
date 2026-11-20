@@ -12,6 +12,7 @@
 #include "net/RequestExecution.h"
 
 #include "security/SecureErase.h"
+#include "tracing/TraceParent.h"
 
 namespace service::gateway
 {
@@ -112,11 +113,30 @@ struct PreparedReply
     }
 };
 
-MessageHandler
-remoteHandler(std::shared_ptr<LobbyClient> client, bool login)
+bool carriesTraceContext(std::uint32_t message) noexcept
+{
+    switch (message)
+    {
+    case arena::protocol::MSG_LOGIN_REQUEST:
+    case arena::protocol::MSG_MATCH_JOIN_REQUEST:
+    case arena::protocol::MSG_MATCH_CANCEL_REQUEST:
+    case arena::protocol::MSG_MATCH_STATUS_REQUEST:
+    case arena::protocol::MSG_SETTLEMENT_REQUEST:
+        return true;
+    default:
+        return false;
+    }
+}
+
+MessageHandler remoteHandler(
+    std::shared_ptr<LobbyClient> client,
+    bool login,
+    bool emitTraceContext
+)
 {
     return [client = std::move(client),
-            login](auto request, auto complete)
+            login,
+            emitTraceContext](auto request, auto complete)
     {
         const auto execution = request->execution;
         if (!execution)
@@ -154,8 +174,11 @@ remoteHandler(std::shared_ptr<LobbyClient> client, bool login)
             LobbyClient::Context{
                 execution->deadline(),
                 execution->correlationId(),
-                {"gateway"}
-            },
+                {"gateway"},
+                {},
+                emitTraceContext
+                    ? arena::tracing::makeTraceParent(false)
+                    : std::nullopt},
             [client,
              execution,
              weakSession,
@@ -275,8 +298,9 @@ remoteHandler(std::shared_ptr<LobbyClient> client, bool login)
 }
 } // namespace
 
-std::shared_ptr<const MessageRegistry>
-makeRemoteLobbyMessageRegistry(std::shared_ptr<LobbyClient> client)
+std::shared_ptr<const MessageRegistry> makeRemoteLobbyMessageRegistry(
+    std::shared_ptr<LobbyClient> client, bool emitTraceContext
+)
 {
     if (!client)
         throw std::invalid_argument(
@@ -314,12 +338,12 @@ makeRemoteLobbyMessageRegistry(std::shared_ptr<LobbyClient> client)
             message,
             remoteHandler(
                 client,
-                message == arena::protocol::MSG_LOGIN_REQUEST
+                message == arena::protocol::MSG_LOGIN_REQUEST,
+                emitTraceContext && carriesTraceContext(message)
             ),
             MessageRouteOptions{
                 message != arena::protocol::MSG_LOGIN_REQUEST,
-                1000ms
-            }
+                1000ms}
         );
     routes->seal();
     return routes;

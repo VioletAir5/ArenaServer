@@ -149,7 +149,8 @@ struct NativePair
         std::string payload,
         std::string correlation,
         Clock::time_point deadline,
-        std::chrono::milliseconds timeout = 1000ms
+        std::chrono::milliseconds timeout = 1000ms,
+        std::optional<arena::tracing::TraceParent> traceParent = {}
     )
     {
         arena::rpc::Request request;
@@ -166,7 +167,9 @@ struct NativePair
         options.context = Context{
             deadline,
             std::move(correlation),
-            {"gateway", "lobby"}};
+            {"gateway", "lobby"},
+            {},
+            traceParent};
         return client->call(
             std::move(request),
             std::move(options),
@@ -322,10 +325,14 @@ TEST(
 {
     NativePair pair;
     const auto parentDeadline = Clock::now() + 800ms;
+    constexpr auto parent =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     const auto first = pair.call(
         "held/first",
         "multiplex-first",
-        parentDeadline
+        parentDeadline,
+        1000ms,
+        arena::tracing::parseTraceParent(parent)
     );
     const auto second = pair.call(
         "second",
@@ -345,6 +352,11 @@ TEST(
     ));
     EXPECT_EQ(pair.received[0].request.payload(), "held/first");
     EXPECT_EQ(pair.received[1].request.payload(), "second");
+    EXPECT_EQ(pair.received[0].request.traceparent(), parent);
+    ASSERT_TRUE(pair.received[0].context.traceParent);
+    EXPECT_EQ(pair.received[0].context.traceParent->view(), parent);
+    EXPECT_TRUE(pair.received[1].request.traceparent().empty());
+    EXPECT_FALSE(pair.received[1].context.traceParent);
     const auto firstId = pair.received[0].request.request_id();
     const auto secondId = pair.received[1].request.request_id();
     EXPECT_NE(firstId, 0u);

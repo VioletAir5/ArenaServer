@@ -20,6 +20,8 @@ message Request
     // Opt-in sequential reuse; a response must explicitly acknowledge
     // it.
     bool keep_alive = 12;
+    // Optional W3C version 00 context; absent preserves legacy bytes.
+    string traceparent = 13;
 }
 enum Status
 {

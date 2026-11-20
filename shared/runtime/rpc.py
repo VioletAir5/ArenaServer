@@ -10,6 +10,7 @@ import time
 from google.protobuf.message import DecodeError
 from shared.runtime import structured_log as _logging
 from shared.runtime.metrics import Registry as MetricsRegistry
+from shared.runtime.trace_context import TraceParent
 
 OK, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE, OVERLOADED = range(5)
 DEADLINE_EXCEEDED, CANCELLED, CONFLICT, INTERNAL, OUTCOME_UNKNOWN, UNAUTHENTICATED = range(5, 11)
@@ -124,6 +125,7 @@ class Context:
     deadline: float
     idempotency_key: str
     service_path: tuple[str, ...] = ()
+    trace_parent: TraceParent | None = None
 
     def remaining(self):
         return max(0.0, self.deadline - time.monotonic())
@@ -356,6 +358,10 @@ class Server:
             trace = _trace_start(self._diagnostics, self._trace_source, request.correlation_id, request.request_id)
             if not _metadata(request):
                 raise RpcError(INVALID_ARGUMENT)
+            try:
+                trace_parent = TraceParent(request.traceparent) if request.traceparent else None
+            except ValueError:
+                raise RpcError(INVALID_ARGUMENT) from None
             if self._token is not None and not hmac.compare_digest(request.service_token.encode(), self._token.encode()):
                 raise RpcError(UNAUTHENTICATED)
             path = _incoming_service_path(request, self._service, self._caller_tokens)
@@ -364,7 +370,7 @@ class Server:
             if remaining <= 0:
                 raise RpcError(DEADLINE_EXCEEDED)
             context = Context(request.request_id, request.correlation_id,
-                time.monotonic() + min(remaining, self.max_timeout), request.idempotency_key, path)
+                time.monotonic() + min(remaining, self.max_timeout), request.idempotency_key, path, trace_parent)
             handler = self.handlers.get(request.method)
             if handler is None:
                 raise RpcError(NOT_FOUND)
@@ -497,16 +503,22 @@ class Client:
                     correlation_id=None, idempotency_key=""):
         timeout = _timeout(timeout)
         deadline = time.monotonic() + timeout
+        trace_parent = None
         if context is not None:
             context.check()
             deadline = min(deadline, context.deadline)
             correlation_id = context.correlation_id
+            trace_parent = context.trace_parent
+            if trace_parent is not None and type(trace_parent) is not TraceParent:
+                raise RpcError(INVALID_ARGUMENT)
         self._sequence += 1
         request = self.protocol.Request(request_id=self._sequence,
             correlation_id=correlation_id or f"rpc-{self._sequence}", method=method,
             deadline_unix_ms=int(time.time() * 1000 +
                                  max(0, deadline - time.monotonic()) * 1000),
             idempotency_key=idempotency_key, payload=payload, service_token=self._token)
+        if trace_parent is not None:
+            request.traceparent = trace_parent.value
         trace = _trace_start(self._diagnostics, self._trace_source,
                              correlation_id or "", request.request_id,
                              context is not None or bool(correlation_id))

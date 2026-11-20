@@ -19,6 +19,7 @@
 #include "logging/StructuredLog.h"
 #include "metrics/Registry.h"
 #include "rpc.pb.h"
+#include "tracing/TraceParent.h"
 
 namespace arena::internal_rpc
 {
@@ -59,6 +60,8 @@ struct Context
     std::vector<std::string> servicePath{};
     /// Optional local capability for handlers with deferred results.
     std::shared_ptr<ResultAdmission> resultAdmission{};
+    /// Optional validated W3C parent, independent of correlationId.
+    std::optional<tracing::TraceParent> traceParent{};
 };
 
 struct Options

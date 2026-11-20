@@ -807,7 +807,7 @@ std::expected<Call, arena::rpc::Status> Client::call(
          !detail::validCorrelation(options.context->correlationId)) ||
         request.ByteSizeLong() > maxFrame)
         return reject(arena::rpc::INVALID_ARGUMENT);
-    if (const auto error = detail::prepareClientServicePath(
+    if (const auto error = detail::prepareClientRequestContext(
             request,
             options
         ))

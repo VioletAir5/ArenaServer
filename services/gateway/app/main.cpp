@@ -538,7 +538,11 @@ try
             std::move(config)
         );
         lobby = remoteRuntime->client();
-        handshakeRegistry = makeRemoteLobbyMessageRegistry(lobby);
+        const auto* traceContext = std::getenv("ARENA_TRACE_CONTEXT");
+        handshakeRegistry = makeRemoteLobbyMessageRegistry(
+            lobby,
+            traceContext && std::string_view(traceContext) == "1"
+        );
     }
     RequestAdmission requestAdmission;
     std::function<bool()> connectionAdmission;

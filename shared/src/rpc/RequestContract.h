@@ -37,9 +37,10 @@ std::expected<Context, arena::rpc::Status> serverRequestContext(
     const arena::rpc::Request& request, const Server::Config& config
 );
 
-/** @brief Copies the parent's validated path to the outgoing request.
+/** @brief Copies the parent's validated path and trace to the
+ * request.
  */
-std::optional<arena::rpc::Status> prepareClientServicePath(
+std::optional<arena::rpc::Status> prepareClientRequestContext(
     arena::rpc::Request& request, const Options& options
 );
 

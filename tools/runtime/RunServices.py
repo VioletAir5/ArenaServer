@@ -40,6 +40,7 @@ INPUT_MUX_MAX_RESULT_WINDOW = INPUT_MUX_MAX_WINDOW - 1
 GATEWAY_ROOM_INPUT_LOG_AGGREGATE = "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"
 STRUCTURED_LOG_SOCKET = "ARENA_STRUCTURED_LOG_SOCKET"
 METRICS = "ARENA_METRICS"
+TRACE_CONTEXT = "ARENA_TRACE_CONTEXT"
 STRUCTURED_LOG_PLAYER_KEY = "ARENA_STRUCTURED_LOG_PLAYER_KEY"
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
@@ -426,6 +427,9 @@ def configuration(args, environment):
     metrics = environment.get(METRICS, "0")
     if metrics not in ("0", "1"):
         raise ConfigurationError("invalid " + METRICS)
+    trace_context = environment.get(TRACE_CONTEXT, "0")
+    if trace_context not in ("0", "1"):
+        raise ConfigurationError("invalid " + TRACE_CONTEXT)
     log_socket = log_player_key = None
     if STRUCTURED_LOG_SOCKET in environment:
         log_socket = str(absolute_path(environment[STRUCTURED_LOG_SOCKET], STRUCTURED_LOG_SOCKET))
@@ -498,6 +502,8 @@ def configuration(args, environment):
         child = dict(base, ARENA_NODE_ID=role, ARENA_HEALTH_PORT=str(health[role]))
         if metrics == "1":
             child[METRICS] = metrics
+        if trace_context == "1" and service == "gateway":
+            child[TRACE_CONTEXT] = trace_context
         if log_socket is not None:
             child[STRUCTURED_LOG_SOCKET] = log_socket
             if log_player_key is not None and service in ("auth", "lobby"):

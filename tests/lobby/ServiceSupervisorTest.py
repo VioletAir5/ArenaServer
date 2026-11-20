@@ -693,6 +693,21 @@ class ServiceSupervisorTest(unittest.TestCase):
             with self.assertRaises(module.ConfigurationError):
                 module.configuration(args, dict(self.environment, ARENA_METRICS=invalid))
 
+    def test_trace_context_opt_in_reaches_gateway(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        base = module.configuration(args, self.environment)
+        enabled = module.configuration(args, dict(self.environment, ARENA_TRACE_CONTEXT="1"))
+        disabled = module.configuration(args, dict(self.environment, ARENA_TRACE_CONTEXT="0"))
+        for original, active, inactive in zip(base.specs, enabled.specs, disabled.specs, strict=True):
+            expected = dict(original.environment)
+            if expected["ARENA_NODE_ID"] == "gateway":
+                expected["ARENA_TRACE_CONTEXT"] = "1"
+            self.assertEqual(active.environment, expected)
+            self.assertEqual(inactive.environment, original.environment)
+        with self.assertRaises(module.ConfigurationError):
+            module.configuration(args, dict(self.environment, ARENA_TRACE_CONTEXT="true"))
+
     def test_structured_log_configuration_is_optional_and_role_scoped(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])
