@@ -29,6 +29,7 @@ ROOMS = 1001
 RETRYABLE_SETUP_ROUTES = {44: "match_status", 54: "ready"}
 SETUP_TIMEOUT_CODE = 1004
 SETUP_TIMEOUT_RETRIES = 2
+SETUP_ERROR_DRAIN_SECONDS = .1
 
 
 class CohortError(RuntimeError):
@@ -62,27 +63,30 @@ class PublicPeer(Bot):
         with self.lock:
             require(not self.closed and self.initialized and not self.handed_off,
                     "public peer is not available")
-            # One absolute client wait, including every partial prefix/body read.
-            # This does not refresh any Gateway or downstream intent deadline.
+            # Success still owes a complete frame within the original 1s.
+            # The two repeatable commands may consume a late server timeout
+            # that was generated at the same one-second budget boundary.
             deadline = time.monotonic() + 1
+            repeatable = error is None and message in RETRYABLE_SETUP_ROUTES
+            read_deadline = deadline + SETUP_ERROR_DRAIN_SECONDS if repeatable else deadline
             self.request_id += 1
             outgoing = packet(envelope(message, self.request_id, message, payload))
 
-            def remaining():
-                value = deadline - time.monotonic()
+            def remaining(until):
+                value = until - time.monotonic()
                 require(value > 0, "public setup exchange exceeded 1s")
                 self.socket.settimeout(value)
 
             def read_exact(size):
                 data = bytearray()
                 while len(data) < size:
-                    remaining()
+                    remaining(read_deadline)
                     part = self.socket.recv(size - len(data))
                     require(part, "public setup connection closed")
                     data.extend(part)
                 return bytes(data)
 
-            remaining()
+            remaining(deadline)
             self.socket.sendall(outgoing)
             prefix = read_exact(15)
             magic, length, kind, wire_id, version = struct.unpack("!IIHIB", prefix)
@@ -90,16 +94,18 @@ class PublicPeer(Bot):
             require((magic, kind, wire_id, version) == (0x4152454E, 2, 7, 1)
                     and 7 <= length <= 65536, "invalid public setup response frame")
             reply = parse(read_exact(length - 7))
-            require(time.monotonic() <= deadline and scalar(reply, 1) == self.request_id,
+            received = time.monotonic()
+            require(received <= read_deadline and scalar(reply, 1) == self.request_id,
                     "public setup response deadline or correlation failed")
             if error is not None:
                 require(scalar(reply, 4) == 14 and
                         scalar(parse(scalar(reply, 14)), 1) == error,
                         "unexpected public setup error")
                 return None
-            if message in RETRYABLE_SETUP_ROUTES and scalar(reply, 4) == 14:
+            if repeatable and scalar(reply, 4) == 14:
                 if scalar(parse(scalar(reply, 14)), 1) == SETUP_TIMEOUT_CODE:
                     raise PublicSetupTimeout("public repeatable setup request timed out")
+            require(received <= deadline, "public setup response deadline exceeded")
             require(scalar(reply, 4) == response_msg, "public setup route rejected request")
             return scalar(reply, response_msg)
 

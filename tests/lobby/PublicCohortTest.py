@@ -168,22 +168,38 @@ class PublicCohortTests(unittest.TestCase):
     def test_correlated_setup_timeout_retries_without_altering_the_request_body(self):
         for operation, route in (("match_status", 44), ("ready", 54)):
             with self.subTest(operation=operation):
-                transport = FakeSocket()
+                clock = [0.0]
+
+                class TimeoutAtBudgetBoundary(FakeSocket):
+                    def sendall(self, data):
+                        super().sendall(data)
+                        if len(self.sent) in (1, 3):
+                            clock[0] += 1.02
+
+                transport = TimeoutAtBudgetBoundary()
                 encoded_timeout = unsigned_field(1, 1004)
                 transport.incoming.extend(packet(envelope(14, 1, 14, encoded_timeout), 2))
                 transport.incoming.extend(packet(envelope(route + 1, 2, route + 1, b"result"), 2))
-                cohort = PublicCohort(seed(), 12345)
+                transport.incoming.extend(packet(envelope(route + 1, 3, route + 1, b"late result"), 2))
+                cohort = PublicCohort(seed(), 12345, monotonic=lambda: clock[0])
                 peer = PublicPeer(12345, lambda value: cohort._register(0, value),
                                   connect=lambda *_args: transport)
                 try:
-                    self.assertEqual(cohort._repeatable_setup(
-                        cohort.now() + 9, operation, peer.rpc, route, b"unchanged", route + 1),
-                        b"result")
+                    with patch("PublicCohort.time.monotonic", side_effect=lambda: clock[0]):
+                        self.assertEqual(cohort._repeatable_setup(
+                            cohort.now() + 9, operation, peer.rpc, route, b"unchanged", route + 1),
+                            b"result")
                     self.assertEqual(len(transport.sent), 2)
                     self.assertEqual(cohort.setup_retries[operation], 1)
                     first, second = (parse(encoded[15:]) for encoded in transport.sent)
                     self.assertEqual((scalar(first, 1), scalar(second, 1)), (1, 2))
                     self.assertEqual(scalar(first, route), scalar(second, route))
+                    with patch("PublicCohort.time.monotonic", side_effect=lambda: clock[0]):
+                        with self.assertRaisesRegex(CohortError, "response deadline exceeded"):
+                            cohort._repeatable_setup(
+                                cohort.now() + 9, operation, peer.rpc, route, b"next", route + 1)
+                    self.assertEqual(len(transport.sent), 3)
+                    self.assertEqual(cohort.setup_retries[operation], 1)
                 finally:
                     cohort.close()
 
