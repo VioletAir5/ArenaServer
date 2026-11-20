@@ -3170,25 +3170,22 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     auto admission = reserveRpc(route->owner, method);
                     if (!admission.allowed)
                         break;
-                    if (eligible(
-                            item.room,
-                            Lane::Data,
-                            route->owner,
-                            route->ownerEpoch
-                        ))
+                    // A local byte refusal owns no job and does
+                    // not install the remote-failure retry interval.
+                    const auto charge = dataCharge(*route);
+                    if (!charge)
                     {
-                        const auto charge = dataCharge(*route);
-                        auto loan = charge
-                                        ? dataCredits->acquire(*charge
-                                          )
-                                        : nullptr;
-                        if (!charge)
-                            dataCredits->reject();
-                        if (!loan)
-                        {
-                            done(item.room);
-                            break;
-                        }
+                        dataCredits->reject();
+                        break;
+                    }
+                    auto loan = dataCredits->acquire(*charge);
+                    if (loan && eligible(
+                                    item.room,
+                                    Lane::Data,
+                                    route->owner,
+                                    route->ownerEpoch
+                                ))
+                    {
                         try
                         {
                             dataLoans.emplace(
