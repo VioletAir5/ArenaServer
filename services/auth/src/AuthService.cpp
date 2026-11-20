@@ -159,7 +159,10 @@ struct AuthService::State : std::enable_shared_from_this<State>
         : config(std::move(configured))
         , strand(boost::asio::make_strand(std::move(executor)))
         , client(
-              strand, config.storageEndpoint, config.maxInflight + 1
+              strand,
+              config.storageEndpoint,
+              config.maxInflight + 1,
+              config.diagnostics
           )
         , timer(strand)
         , tokens(std::move(config.jwt))
@@ -245,8 +248,7 @@ struct AuthService::State : std::enable_shared_from_this<State>
             return std::nullopt;
         return Route{
             {boost::asio::ip::make_address(node->host), node->port},
-            node->id
-        };
+            node->id};
     }
 
     /** @brief Releases admission only after physical cleanup, then
@@ -363,8 +365,7 @@ struct AuthService::State : std::enable_shared_from_this<State>
             return finish(job, failure(status));
         }
         arena::storage::FindAccountReply record;
-        const bool decoded = record.ParseFromString(
-            response.payload()
+        const bool decoded = record.ParseFromString(response.payload()
         );
         clearSecret(*response.mutable_payload());
         const bool valid = decoded && record.has_account() &&
@@ -580,8 +581,7 @@ struct AuthService::State : std::enable_shared_from_this<State>
         options.context = arena::internal_rpc::Context{
             Clock::now() + options.timeout,
             "auth-health",
-            {"auth"}
-        };
+            {"auth"}};
         options.endpoint = endpoint->endpoint;
         auto accepted = client.call(
             std::move(request),
@@ -722,11 +722,9 @@ struct AuthService::State : std::enable_shared_from_this<State>
 AuthService::AuthService(
     boost::asio::any_io_executor executor, Config config
 )
-    : m_state(
-          std::make_shared<State>(
-              std::move(executor), std::move(config)
-          )
-      )
+    : m_state(std::make_shared<State>(
+          std::move(executor), std::move(config)
+      ))
 {
     m_state->start();
 }
@@ -806,8 +804,7 @@ AuthService::authenticate(
         ++state->rejected;
         return std::unexpected(arena::rpc::INTERNAL);
     }
-    return std::expected<Cancellation, Status>(
-        std::move(cancellation)
+    return std::expected<Cancellation, Status>(std::move(cancellation)
     );
 }
 
@@ -833,8 +830,7 @@ AuthService::Stats AuthService::stats() const
         ready,
         state->stopping,
         state->stopping && state->jobs.empty() && !alive && !rpc &&
-            state->probeStopped
-    };
+            state->probeStopped};
 }
 void AuthService::stop() noexcept
 {

@@ -28,3 +28,10 @@ target_link_options(arena_logging_sink_tests PRIVATE
 add_test(NAME StructuredLogUnixDatagram COMMAND arena_logging_sink_tests)
 set_tests_properties(StructuredLogUnixDatagram PROPERTIES
     TIMEOUT 20 LABELS "unit;logging;transport")
+
+add_test(NAME ProcessStructuredLogPython COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ProcessStructuredLogTest.py"
+    --repository-root "${PROJECT_SOURCE_DIR}"
+    --report "${CMAKE_CURRENT_BINARY_DIR}/process-structured-log-report.json")
+set_tests_properties(ProcessStructuredLogPython PROPERTIES
+    TIMEOUT 20 LABELS "unit;logging;transport")

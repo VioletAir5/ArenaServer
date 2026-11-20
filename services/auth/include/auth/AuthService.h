@@ -58,6 +58,8 @@ public:
         /// Child Storage budget additionally clipped by the caller's
         /// deadline.
         std::chrono::milliseconds rpcTimeout{1000};
+        /// Shared optional output for typed Storage RPC results.
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     };
     struct Stats
     {
