@@ -17,10 +17,43 @@
 #include "net/RequestExecution.h"
 
 #include "logging/StructuredLog.h"
+#include "rpc.pb.h"
 #include "runtime/OwnerScheduler.h"
 
 namespace service::gateway
 {
+namespace
+{
+/** @brief Maps public results to the existing diagnostic taxonomy.
+ * The exact public result remains available independently.
+ */
+arena::rpc::Status diagnosticStatus(ErrorCode code) noexcept
+{
+    switch (code)
+    {
+    case arena::protocol::ERR_OK:
+        return arena::rpc::OK;
+    case arena::protocol::ERR_UNKNOWN_MESSAGE:
+        return arena::rpc::NOT_FOUND;
+    case arena::protocol::ERR_INVALID_REQUEST:
+        return arena::rpc::INVALID_ARGUMENT;
+    case arena::protocol::ERR_UNAUTHENTICATED:
+        return arena::rpc::UNAUTHENTICATED;
+    case arena::protocol::ERR_TIMEOUT:
+        return arena::rpc::DEADLINE_EXCEEDED;
+    case arena::protocol::ERR_TOO_MANY_REQUESTS:
+        return arena::rpc::OVERLOADED;
+    case arena::protocol::ERR_DUPLICATE_REQUEST:
+    case arena::protocol::ERR_BUSINESS_FAILURE:
+        return arena::rpc::CONFLICT;
+    case arena::protocol::ERR_UNAVAILABLE:
+        return arena::rpc::UNAVAILABLE;
+    default:
+        return arena::rpc::INTERNAL;
+    }
+}
+} // namespace
+
 struct RequestDispatcher::State
 {
     explicit State(std::size_t maximum)
@@ -43,6 +76,9 @@ struct RequestDispatcher::State
     ReplySink reply;
     std::shared_ptr<spdlog::logger> logger;
     std::shared_ptr<RoomInputLog> inputLog;
+    /// Shared bounded opt-in sink. The process closes it after owners
+    /// drain.
+    std::shared_ptr<arena::logging::StructuredLog> diagnostics;
     RequestAdmission admission;
     /// Process nonce qualified before this dispatcher admits
     /// requests.
@@ -116,6 +152,63 @@ struct RequestDispatcher::State
         }
     }
 
+    void logPublicResult(
+        const ReplyMetadata& metadata,
+        ErrorCode code,
+        RoomInputLog::Outcome outcome
+    ) noexcept
+    {
+        if (!diagnostics)
+            return;
+        const auto& request = *metadata.request;
+        // Forwarded calls already own a root. Admission rejections
+        // never start business work and receive a root here.
+        const auto trace = request.execution
+                               ? arena::logging::readTraceId(
+                                     request.execution->correlationId(
+                                     )
+                                 )
+                               : traces->next();
+        if (!trace)
+            return;
+        const auto recordedCode = code == arena::protocol::ERR_OK
+                                      ? code
+                                      : normalizeErrorCode(code);
+        const auto messageId = arena::protocol::MsgId_IsValid(
+                                   static_cast<int>(request.msgId)
+                               )
+                                   ? request.msgId
+                                   : 0;
+        arena::logging::TypedEvent event;
+        event.kind = arena::logging::Kind::PublicResult;
+        event.operation = arena::logging::Operation::Connection;
+        event.requestId = trace->requestId();
+        event.trace = *trace;
+        event.status = outcome == RoomInputLog::Outcome::Cancelled
+                           ? arena::rpc::CANCELLED
+                           : diagnosticStatus(recordedCode);
+        event.timestampUnixMs = std::max<std::int64_t>(
+            0,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()
+            )
+                .count()
+        );
+        event.durationNs = std::max<std::int64_t>(
+            0,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                arena::runtime::OwnerClock::now() -
+                metadata.diagnosticStart
+            )
+                .count()
+        );
+        event.publicResponse = arena::logging::PublicResponse{
+            request.requestId,
+            messageId,
+            static_cast<std::uint32_t>(recordedCode)};
+        diagnostics->emit(event);
+    }
+
     void logEnd(
         const ReplyMetadata& metadata,
         ErrorCode code,
@@ -123,6 +216,7 @@ struct RequestDispatcher::State
     ) noexcept
     {
         const auto& request = *metadata.request;
+        logPublicResult(metadata, code, outcome);
         const auto spelling = outcome == RoomInputLog::Outcome::Reply
                                   ? "reply"
                                   : "cancelled";
@@ -190,6 +284,11 @@ struct RequestDispatcher::State
         catch (...)
         {
             --replyDepth;
+            logPublicResult(
+                metadata,
+                arena::protocol::ERR_INTERNAL,
+                RoomInputLog::Outcome::Reply
+            );
             throw;
         }
         --replyDepth;
@@ -384,7 +483,8 @@ RequestDispatcher::RequestDispatcher(
     std::shared_ptr<spdlog::logger> logger,
     RequestAdmission admission,
     std::size_t maxPendingRequests,
-    std::shared_ptr<RoomInputLog> inputLog
+    std::shared_ptr<RoomInputLog> inputLog,
+    std::shared_ptr<arena::logging::StructuredLog> diagnostics
 )
 {
     if (!maxPendingRequests ||
@@ -405,6 +505,7 @@ RequestDispatcher::RequestDispatcher(
     m_state->logger = logger ? std::move(logger)
                              : spdlog::default_logger();
     m_state->inputLog = std::move(inputLog);
+    m_state->diagnostics = std::move(diagnostics);
 }
 
 RequestDispatcher::~RequestDispatcher()
@@ -476,6 +577,8 @@ void RequestDispatcher::dispatch(
         );
         return;
     }
+    if (m_state->diagnostics)
+        metadata.diagnosticStart = arena::runtime::OwnerClock::now();
     if (m_state->inputLog && validRequest &&
         request->msgId == arena::protocol::MSG_ROOM_INPUT_REQUEST &&
         request->envelope.has_room_input_request())

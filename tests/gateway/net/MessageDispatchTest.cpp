@@ -21,6 +21,7 @@
 #include "protocol/PacketCodec.hpp"
 
 #include "../../../services/gateway/app/StartupLimits.h"
+#include "logging/StructuredLog.h"
 #include "runtime/OwnerScheduler.h"
 
 namespace
@@ -92,7 +93,9 @@ struct MessageDispatchTest : testing::Test
         RequestAdmission admission = {},
         std::optional<std::size_t> maxPendingRequests = {},
         bool preLogin = false,
-        std::shared_ptr<RoomInputLog> inputLog = {}
+        std::shared_ptr<RoomInputLog> inputLog = {},
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics =
+            {}
     )
     {
         registry->seal();
@@ -107,7 +110,8 @@ struct MessageDispatchTest : testing::Test
                         {},
                         std::move(admission),
                         *maxPendingRequests,
-                        inputLog
+                        inputLog,
+                        diagnostics
                     );
                 return makePreLoginHandshakeHandler(
                     context,
@@ -115,7 +119,8 @@ struct MessageDispatchTest : testing::Test
                     {},
                     std::move(admission),
                     RequestDispatcher::kMaxPendingRequests,
-                    inputLog
+                    inputLog,
+                    diagnostics
                 );
             }
             if (maxPendingRequests)
@@ -126,7 +131,8 @@ struct MessageDispatchTest : testing::Test
                     std::move(logger),
                     std::move(admission),
                     *maxPendingRequests,
-                    inputLog
+                    inputLog,
+                    diagnostics
                 );
             return makeArenaProtocolHandler(
                 context,
@@ -135,7 +141,8 @@ struct MessageDispatchTest : testing::Test
                 std::move(logger),
                 std::move(admission),
                 RequestDispatcher::kMaxPendingRequests,
-                inputLog
+                inputLog,
+                diagnostics
             );
         }();
         runtime = std::make_shared<ConnectionHost>(
@@ -322,6 +329,83 @@ TEST_F(MessageDispatchTest, ResponseRespectsOuterPacketBudget)
     ASSERT_TRUE(reply.has_error());
     EXPECT_EQ(reply.error().code(), wire::ERR_INTERNAL);
     EXPECT_TRUE(runtime->connected());
+}
+TEST_F(
+    MessageDispatchTest,
+    PublicResultSharesExecutionTraceAndCoversRejection
+)
+{
+    using namespace arena::logging;
+    std::string output;
+    auto diagnostics = std::make_shared<StructuredLog>(
+        StructuredLog::Config{Service::Gateway},
+        [&](std::string_view bytes)
+        {
+            output.append(bytes);
+            return WriteResult{bytes.size(), WriteState::Progress};
+        }
+    );
+    std::string forwardedTrace;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto request, auto complete)
+        {
+            forwardedTrace = request->execution->correlationId();
+            wire::Envelope reply;
+            reply.mutable_pong()->set_nonce(
+                request->envelope.ping().nonce()
+            );
+            complete(std::move(reply));
+        },
+        MessageRouteOptions{false}
+    );
+    bool admitted = true;
+    start(
+        registry,
+        {},
+        [&](auto) { return admitted; },
+        {},
+        false,
+        {},
+        diagnostics
+    );
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(101);
+    request.mutable_ping()->set_nonce(17);
+    receive(request);
+    ASSERT_EQ(response().pong().nonce(), 17u);
+    transport->output.clear();
+    admitted = false;
+    request.set_request_id(102);
+    receive(request);
+    ASSERT_EQ(response().error().code(), wire::ERR_UNAVAILABLE);
+    diagnostics->drain();
+    ASSERT_TRUE(readTraceId(forwardedTrace));
+    ASSERT_EQ(diagnostics->stats().recordsWritten, 2u);
+    const auto end = output.find('\n');
+    ASSERT_NE(end, std::string::npos);
+    EXPECT_NE(
+        output.substr(0, end).find(forwardedTrace),
+        std::string::npos
+    );
+    EXPECT_NE(
+        output.substr(0, end).find("\"public_request_id\":101"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        output.substr(end + 1).find("\"public_request_id\":102"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        output.substr(end + 1).find("\"public_error_code\":2002"),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        output.substr(end + 1).find(forwardedTrace),
+        std::string::npos
+    );
 }
 TEST_F(
     MessageDispatchTest,

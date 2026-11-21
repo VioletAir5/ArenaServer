@@ -58,12 +58,13 @@ constexpr std::array<ErrorDescriptor, rpcStatusCount> catalog{
      {"CALL_CYCLE", Severity::Error, Retryability::Never, true}}};
 constexpr std::array<std::string_view, 6> services{
     "gateway", "lobby", "room", "storage", "auth", "match"};
-constexpr std::array<std::string_view, 5> kinds{
+constexpr std::array<std::string_view, 6> kinds{
     "rpc_request",
     "rpc_result",
     "lifecycle",
     "diagnostic",
-    "error_summary"};
+    "error_summary",
+    "public_result"};
 constexpr std::array<std::string_view, 4> operations{
     "rpc", "connection", "process", "persistence"};
 constexpr std::array<std::string_view, 4> severities{
@@ -441,7 +442,13 @@ std::expected<Record, EncodeError> encode(
         (event.playerHash && event.playerHash->view().size() != 64) ||
         ((event.kind == Kind::ErrorSummary) != (summary != nullptr)
         ) ||
-        (summary && event.status != 0))
+        (summary && event.status != 0) ||
+        ((event.kind == Kind::PublicResult) !=
+         bool(event.publicResponse)) ||
+        (event.publicResponse &&
+         (service != Service::Gateway ||
+          event.operation != Operation::Connection ||
+          event.rpcRequestId != 0)))
         return std::unexpected(EncodeError::InvalidEvent);
     Writer out;
     out.append("{\"schema_version\":1,\"service\":");
@@ -486,6 +493,15 @@ std::expected<Record, EncodeError> encode(
     out.number(event.timestampUnixMs);
     out.append(",\"duration_ns\":");
     out.number(event.durationNs);
+    if (event.publicResponse)
+    {
+        out.append(",\"public_request_id\":");
+        out.number(event.publicResponse->requestId);
+        out.append(",\"public_message_id\":");
+        out.number(event.publicResponse->messageId);
+        out.append(",\"public_error_code\":");
+        out.number(event.publicResponse->errorCode);
+    }
     if (summary)
     {
         out.append(",\"totals\":{");

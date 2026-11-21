@@ -12,6 +12,11 @@
 #include "net/MessageRegistry.h"
 #include "net/RoomInputLog.h"
 
+namespace arena::logging
+{
+class StructuredLog;
+}
+
 namespace service::gateway
 {
 /** @brief Carries correlation data from protocol decoding to reply
@@ -29,6 +34,8 @@ struct ReplyMetadata
     bool explicitMsgId;
     /// Deferred legacy diagnostics do not retain another request.
     mutable RoomInputLog::Ticket inputLogTicket{};
+    /// Monotonic observation start set only for an enabled sink.
+    std::chrono::steady_clock::time_point diagnosticStart{};
 };
 
 // The protocol owns encoding; return the error actually sent for
@@ -67,7 +74,9 @@ public:
         std::shared_ptr<spdlog::logger> logger = {},
         RequestAdmission admission = {},
         std::size_t maxPendingRequests = kMaxPendingRequests,
-        std::shared_ptr<RoomInputLog> inputLog = {}
+        std::shared_ptr<RoomInputLog> inputLog = {},
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics =
+            {}
     );
     ~RequestDispatcher();
     RequestDispatcher(const RequestDispatcher&) = delete;

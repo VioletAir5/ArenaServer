@@ -33,7 +33,8 @@ enum class Kind
     RpcResult,
     Lifecycle,
     Diagnostic,
-    ErrorSummary
+    ErrorSummary,
+    PublicResult
 };
 enum class Operation
 {
@@ -205,6 +206,16 @@ private:
     std::size_t m_keySize{0};
 };
 
+struct PublicResponse
+{
+    /// Logical ID echoed to the client after protocol decoding.
+    std::uint64_t requestId{0};
+    /// Registered protocol message ID, or zero for an unknown route.
+    std::uint32_t messageId{0};
+    /// Exact public protocol response code.
+    std::uint32_t errorCode{0};
+};
+
 struct TypedEvent
 {
     /// Fixed diagnostic family, with no free-form payload.
@@ -222,6 +233,8 @@ struct TypedEvent
     bool retryableHint{false};
     /// Supplied observation timestamps; no domain clock is consulted.
     std::uint64_t timestampUnixMs{0}, durationNs{0};
+    /// Present only on Gateway public results.
+    std::optional<PublicResponse> publicResponse{};
 };
 struct CodeCounters
 {

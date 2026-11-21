@@ -34,7 +34,7 @@ BASE_FIELDS = {
 }
 COUNTERS = {"seen", "emitted", "suppressed", "dropped", "pending"}
 SERVICES = {"gateway", "lobby", "room", "storage", "auth", "match"}
-EVENTS = {"rpc_request", "rpc_result", "lifecycle", "diagnostic", "error_summary"}
+EVENTS = {"rpc_request", "rpc_result", "lifecycle", "diagnostic", "error_summary", "public_result"}
 OPERATIONS = {"rpc", "connection", "process", "persistence"}
 MAX_U64 = (1 << 64) - 1
 MODULE = None
@@ -72,7 +72,11 @@ def validate_record(raw):
     if type(value) is not dict:
         raise ValueError("record is not an object")
     summary = value.get("event") == "error_summary"
-    if set(value) != BASE_FIELDS | ({"totals", "errors"} if summary else set()):
+    public = value.get("event") == "public_result"
+    extra = {"totals", "errors"} if summary else set()
+    if public:
+        extra = {"public_request_id", "public_message_id", "public_error_code"}
+    if set(value) != BASE_FIELDS | extra:
         raise ValueError("unexpected log fields")
     if value["schema_version"] != 1 or type(value["schema_version"]) is not int:
         raise ValueError("unsupported schema")
@@ -103,6 +107,11 @@ def validate_record(raw):
         raise ValueError("catalog mismatch")
     if type(value["retryable"]) is not bool or (retryability == "never" and value["retryable"]):
         raise ValueError("invalid peer retry hint")
+    if public:
+        if (value["service"] != "gateway" or value["operation"] != "connection" or
+                value["rpc_request_id"] or not all(u64(value[name]) for name in extra) or
+                value["public_message_id"] >= 1 << 32 or value["public_error_code"] >= 1 << 32):
+            raise ValueError("invalid public result metadata")
     if summary:
         if code != 0 or type(value["totals"]) is not dict or set(value["totals"]) != COUNTERS:
             raise ValueError("invalid summary totals")
@@ -362,8 +371,8 @@ def main():
     xml_bytes = args.xml.read_bytes()
     tree = ET.fromstring(xml_bytes)
     cases = tree.findall(".//testcase")
-    if len(cases) != 14 or tree.findall(".//failure") or tree.findall(".//error") or tree.findall(".//skipped"):
-        raise RuntimeError("actual complete successful 14-case C++ XML is required")
+    if len(cases) != 15 or tree.findall(".//failure") or tree.findall(".//error") or tree.findall(".//skipped"):
+        raise RuntimeError("actual complete successful 15-case C++ XML is required")
     for prop in tree.findall(".//properties/property"):
         if prop.attrib["name"] in WITNESSES:
             raise RuntimeError("duplicate C++ witness name")

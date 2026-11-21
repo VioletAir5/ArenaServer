@@ -656,7 +656,9 @@ try
                           packetPolicies,
                           requestAdmission,
                           maxPendingRequests,
-                          inputLog](ConnectionContext::Ptr connection)
+                          inputLog,
+                          diagnostics = structuredLog->logger(
+                          )](ConnectionContext::Ptr connection)
         {
             return makePreLoginHandshakeHandler(
                 std::move(connection),
@@ -664,7 +666,8 @@ try
                 packetPolicies,
                 requestAdmission,
                 maxPendingRequests,
-                inputLog
+                inputLog,
+                diagnostics
             );
         };
     const auto drainGrace = [&]

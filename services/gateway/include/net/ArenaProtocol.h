@@ -22,7 +22,9 @@ public:
         RequestAdmission admission = {},
         std::size_t maxPendingRequests =
             RequestDispatcher::kMaxPendingRequests,
-        std::shared_ptr<RoomInputLog> inputLog = {}
+        std::shared_ptr<RoomInputLog> inputLog = {},
+        std::shared_ptr<arena::logging::StructuredLog> diagnostics =
+            {}
     );
     /** @brief Installs the durable owner endpoint used by session
      * replacement. */
@@ -57,6 +59,7 @@ ConnectionHandler makeArenaProtocolHandler(
     RequestAdmission admission = {},
     std::size_t maxPendingRequests =
         RequestDispatcher::kMaxPendingRequests,
-    std::shared_ptr<RoomInputLog> inputLog = {}
+    std::shared_ptr<RoomInputLog> inputLog = {},
+    std::shared_ptr<arena::logging::StructuredLog> diagnostics = {}
 );
 } // namespace service::gateway

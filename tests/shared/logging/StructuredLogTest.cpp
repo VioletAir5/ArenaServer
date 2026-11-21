@@ -115,6 +115,33 @@ StructuredLog::Write appendTo(std::string& target)
 } // namespace
 
 TEST(
+    StructuredLogCatalog, PublicResultKeepsBothIdDomainsAndExactError
+)
+{
+    auto value = event(7, 5);
+    value.kind = Kind::PublicResult;
+    value.operation = Operation::Connection;
+    value.rpcRequestId = 0;
+    value.publicResponse = PublicResponse{29, 12, 1004};
+    const auto encoded = encode(Service::Gateway, value);
+    ASSERT_TRUE(encoded);
+    EXPECT_NE(
+        encoded->view().find("\"public_request_id\":29"),
+        std::string_view::npos
+    );
+    EXPECT_NE(
+        encoded->view().find("\"public_message_id\":12"),
+        std::string_view::npos
+    );
+    EXPECT_NE(
+        encoded->view().find("\"public_error_code\":1004"),
+        std::string_view::npos
+    );
+    EXPECT_FALSE(encode(Service::Lobby, value));
+    record("public_result_ndjson_hex", encoded->view());
+}
+
+TEST(
     StructuredLogCatalog,
     CoversAllWireStatusesWithoutInventingAutomaticRetries
 )
