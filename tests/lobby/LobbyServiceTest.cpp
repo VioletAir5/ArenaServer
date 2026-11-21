@@ -5499,69 +5499,6 @@ TEST(
 
 TEST(
     LobbyServiceTest,
-    AdjacentHeartbeatsShareOneDurableRevisionAndKeepSeparateReplies
-)
-{
-    auto now = Clock::time_point{};
-    using Heartbeat = LobbyService::Result<
-        arena::lobby::HeartbeatReply>;
-    std::array<std::optional<Heartbeat>, 2> replies{};
-    Harness h(false);
-    h.config.authority.now = [&] { return now; };
-    h.config.authority.autoTicks = false;
-    h.config.authority.observeTimings = true;
-    h.config.transportLease = 1000ms;
-    h.start();
-    h.login("alice", 1, "batched-heartbeat-alice-01");
-    h.login("bob", 2, "batched-heartbeat-bob-0001");
-    h.heartbeat({});
-
-    const auto before = h.service->stats();
-    now += 200ms;
-    for (std::size_t i = 0; i < replies.size(); ++i)
-    {
-        arena::lobby::HeartbeatRequest request;
-        request.set_gateway_instance(gatewayId);
-        request.add_connection_ids(i + 1);
-        request.add_connection_ids(i + 98);
-        ASSERT_TRUE(h.service->heartbeat(
-            std::move(request),
-            Harness::context(),
-            [&, i](auto result)
-            { replies[i].emplace(std::move(result)); }
-        ));
-    }
-    ASSERT_TRUE(h.until(
-        [&]
-        { return replies[0].has_value() && replies[1].has_value(); }
-    ));
-    for (std::size_t i = 0; i < replies.size(); ++i)
-    {
-        ASSERT_TRUE(*replies[i]);
-        const auto& reply = **replies[i];
-        EXPECT_EQ(
-            reply.committed_revision(),
-            before.committedRevision + 1
-        );
-        ASSERT_EQ(reply.revoked_connection_ids_size(), 1);
-        EXPECT_EQ(reply.revoked_connection_ids(0), i + 98);
-    }
-    EXPECT_EQ(
-        h.service->stats().authority.timing.heartbeatLeaseBatches,
-        before.authority.timing.heartbeatLeaseBatches + 1
-    );
-    EXPECT_EQ(
-        h.service->stats().authority.timing.heartbeatJobs,
-        before.authority.timing.heartbeatJobs + 2
-    );
-    const auto metadata = durableMetadata(h);
-    ASSERT_EQ(metadata.transports_size(), 2);
-    for (const auto& transport : metadata.transports())
-        EXPECT_EQ(transport.lease_deadline_nanos(), 1'200'000'000);
-}
-
-TEST(
-    LobbyServiceTest,
     ClosedUnknownHeartbeatKeepsQueuedClockAndStillCommitsOneRevision
 )
 {

@@ -1093,33 +1093,23 @@ struct LobbyAuthority::HeartbeatData
     std::vector<std::uint64_t> revoked;
     std::shared_ptr<const std::atomic<int>> externalCancellation;
 
-    using Key = std::pair<std::string_view, std::uint64_t>;
-    using Transports = detail::
-        MetadataFirstIndex<arena::lobby_meta::Transport, Key>;
-
-    static Transports
-    transportIndex(const arena::lobby_meta::Metadata& meta)
-    {
-        return Transports(
-            meta.transports(),
-            [](const auto& value) -> Key {
-                return {
-                    value.gateway_instance(),
-                    value.connection_id()};
-            }
-        );
-    }
-
     /** @brief Uses the same lease interpreter for closed and full
-     * preparation. Lease renewal preserves the borrowed index keys.
-     */
-    void apply(
-        arena::lobby_meta::Metadata& meta,
-        Clock::time_point now,
-        const Transports& transports
-    )
+     * preparation. */
+    void
+    apply(arena::lobby_meta::Metadata& meta, Clock::time_point now)
     {
         revoked.clear();
+        using Key = std::pair<std::string_view, std::uint64_t>;
+        const detail::
+            MetadataFirstIndex<arena::lobby_meta::Transport, Key>
+                transports(
+                    meta.transports(),
+                    [](const auto& value) -> Key {
+                        return {
+                            value.gateway_instance(),
+                            value.connection_id()};
+                    }
+                );
         for (const auto id : intent.connections)
         {
             const auto found = transports.find(
@@ -2086,17 +2076,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         const auto drainedAt = Clock::now();
         std::lock_guard lock(mutex);
         if (batch.timingHeartbeat)
-        {
             incrementTiming(
                 batch.timingHeartbeatLeaseOnly
                     ? counts.timing.heartbeatLeaseBatches
                     : counts.timing.heartbeatFallbackBatches
             );
-            counts.timing.heartbeatJobs += std::min(
-                UINT64_MAX - counts.timing.heartbeatJobs,
-                static_cast<std::uint64_t>(batch.jobs.size())
-            );
-        }
         auto& timing = counts.timing.batches[static_cast<std::size_t>(
             batch.timingClass
         )];
@@ -3723,20 +3707,13 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 );
             const bool heartbeatOnly =
                 !tick && !shareCutoffs && dueIngressRooms.empty() &&
-                !jobs.empty() && source->m_domain &&
+                jobs.size() == 1 && jobs.front()->heartbeat &&
+                source->m_domain &&
                 source->m_domain->core->heartbeatStable &&
-                std::all_of(
-                    jobs.begin(),
-                    jobs.end(),
-                    [&](const auto& job)
-                    {
-                        return job->heartbeat &&
-                               !job->heartbeat->externalCancellation
-                                    ->load(std::memory_order_acquire
-                                    ) &&
-                               frozen.now < job->deadline;
-                    }
+                !jobs.front()->heartbeat->externalCancellation->load(
+                    std::memory_order_acquire
                 ) &&
+                frozen.now < jobs.front()->deadline &&
                 canUseRoomOnly(
                     *source,
                     frozen.now,
@@ -3833,16 +3810,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     ingressDomain->core = source->m_domain->core;
                     ingressDomain->meta = source->meta;
                     if (heartbeatOnly)
-                    {
-                        const auto transports = HeartbeatData::
-                            transportIndex(ingressDomain->meta);
-                        for (const auto& job : jobs)
-                            job->heartbeat->apply(
-                                ingressDomain->meta,
-                                frozen.now,
-                                transports
-                            );
-                    }
+                        jobs.front()->heartbeat->apply(
+                            ingressDomain->meta,
+                            frozen.now
+                        );
                     if (ingressBatch)
                     {
                         ingressOutcomes.reserve(jobs.size());
@@ -4348,7 +4319,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 batch->timingCutoffs = timingCutoffs;
             }
             batch->timingHeartbeat = batch->timingActive &&
-                                     !jobs.empty() &&
+                                     jobs.size() == 1 &&
                                      bool(jobs.front()->heartbeat);
             batch->timingHeartbeatLeaseOnly = heartbeatOnly;
             batch->snapshot = next;
@@ -4527,28 +4498,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             }
             else if (!controlJobs.empty())
             {
-                const bool heartbeatBatch = bool(
-                    controlJobs.front()->heartbeat
-                );
-                if (heartbeatBatch ||
-                    controlJobs.front()->batchesMatchControl())
+                if (controlJobs.front()->batchesMatchControl())
                 {
-                    // Only contiguous controls of the same family
-                    // share a draft. Intervening controls remain FIFO
-                    // barriers.
-                    constexpr std::size_t controlBatchLimit = 4;
-                    jobs.reserve(std::min(
-                        controlBatchLimit,
-                        controlJobs.size()
-                    ));
-                    while (jobs.size() < controlBatchLimit &&
-                           !controlJobs.empty())
+                    // Revalidate each request against the same draft.
+                    // Other controls remain FIFO barriers.
+                    constexpr std::size_t matchBatchLimit = 4;
+                    jobs.reserve(
+                        std::min(matchBatchLimit, controlJobs.size())
+                    );
+                    while (jobs.size() < matchBatchLimit &&
+                           !controlJobs.empty() &&
+                           controlJobs.front()->batchesMatchControl())
                     {
-                        const auto& next = *controlJobs.front();
-                        if (heartbeatBatch
-                                ? !next.heartbeat
-                                : !next.batchesMatchControl())
-                            break;
                         jobs.push_back(std::move(controlJobs.front())
                         );
                         controlJobs.pop_front();
@@ -5493,11 +5454,7 @@ try
             capture(std::unexpected(arena::protocol::ERR_TIMEOUT));
             return;
         }
-        heartbeat->apply(
-            work.meta,
-            work.now,
-            HeartbeatData::transportIndex(work.meta)
-        );
+        heartbeat->apply(work.meta, work.now);
         arena::protocol::Envelope reply;
         reply.set_msg_id(arena::protocol::MSG_PONG);
         capture(std::move(reply));
