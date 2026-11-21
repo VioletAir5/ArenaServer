@@ -96,13 +96,14 @@ pb::Image wireImage(RoomIdentity id, const RoomWorkerImage& image)
     value.set_fingerprint(roomImageFingerprint(id, image));
     return value;
 }
-RoomWorkerImage directoryImage(const pb::Image& image)
+RoomWorkerImage
+directoryImage(const pb::Image& image, std::string checkpoint)
 {
     return {
         image.physical_tick(),
         image.checksum(),
         image.cursor(),
-        image.opaque(),
+        std::move(checkpoint),
         image.logical_tick()};
 }
 bool sameBase(
@@ -2474,9 +2475,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                             actual->members != cohort->members)
                             return false;
                     }
-                    work.roomChanges.push_back(
-                        RoomCreate{id, owner, directoryImage(image)}
-                    );
+                    work.roomChanges.push_back(RoomCreate{
+                        id,
+                        owner,
+                        directoryImage(image, image.opaque())});
                     if (reservation.match_id())
                     {
                         work.queue->release(
@@ -2634,9 +2636,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         [&](const auto& value)
                         { return value.roomId.value() == id.room; }
                     );
-                    work.roomChanges.push_back(
-                        RoomCreate{id, owner, directoryImage(encoded)}
-                    );
+                    work.roomChanges.push_back(RoomCreate{
+                        id,
+                        owner,
+                        directoryImage(encoded, encoded.opaque())});
                     return true;
                 };
                 action->complete = [self, id](bool applied, Status)
@@ -2743,7 +2746,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             [&](auto cb)
             {
                 return jobClient().activate(
-                    request,
+                    std::move(request),
                     context(),
                     std::move(cb),
                     wire
@@ -2856,8 +2859,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             std::move(admission),
             [&](auto cb)
             {
-                return jobClient()
-                    .execute(request, context(), std::move(cb), wire);
+                return jobClient().execute(
+                    std::move(request),
+                    context(),
+                    std::move(cb),
+                    wire
+                );
             },
             [self = shared_from_this(),
              record = std::move(record),
@@ -2894,11 +2901,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             done(id);
             return;
         }
+        auto& encoded = *reply.mutable_image();
         RoomApply apply{
             id,
             before.owner,
             before.ownerEpoch,
-            directoryImage(reply.image()),
+            directoryImage(
+                encoded,
+                std::move(*encoded.mutable_opaque())
+            ),
             {},
             std::nullopt};
         for (std::size_t index = 0; index < commands.size(); ++index)
@@ -2936,7 +2947,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         }
         const bool release = reply.release_membership(),
                    retire = reply.retire();
-        const auto proof = reply.image().fingerprint();
+        const auto proof = encoded.fingerprint();
         auto action = std::make_shared<Action>();
         action->cost = retire ? 2 : 1;
         action->room = id;

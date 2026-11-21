@@ -81,6 +81,19 @@ bool image(const proto::Image& x)
 {
     return static_cast<bool>(wire::unpackImage(x));
 }
+
+/** @brief Copies the reply fence without retaining checkpoint bytes.
+ */
+wire::ImageIdentity imageIdentity(const proto::Image& image) noexcept
+{
+    return {
+        image.room_id(),
+        image.incarnation(),
+        image.physical_tick(),
+        image.checksum(),
+        image.cursor(),
+        image.logical_tick()};
+}
 } // namespace
 RoomClient::RoomClient(
     boost::asio::any_io_executor executor, Config c
@@ -316,12 +329,13 @@ RoomClient::Admission RoomClient::stage(
     Completion<proto::StageReceipt> completion
 )
 {
-    const auto expected = request.image();
     const auto epoch = request.owner_epoch();
-    const auto transfer = request.transfer_id();
+    auto transfer = request.transfer_id();
     if (!epoch || transfer.empty() || !request.has_image() ||
-        !image(expected))
+        !image(request.image()))
         return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+    const auto expected = imageIdentity(request.image());
+    auto fingerprint = request.image().fingerprint();
     arena::rpc::Request rpc;
     rpc.set_method("room.stage");
     rpc.set_target_service("room");
@@ -329,17 +343,20 @@ RoomClient::Admission RoomClient::stage(
         std::move(rpc),
         std::move(request),
         std::move(context),
-        [expected, epoch, transfer](const auto& r)
+        [expected,
+         epoch,
+         transfer = std::move(transfer),
+         fingerprint = std::move(fingerprint)](const auto& r)
         {
             return r.owner_epoch() == epoch &&
                    r.transfer_id() == transfer &&
-                   r.room_id() == expected.room_id() &&
-                   r.incarnation() == expected.incarnation() &&
-                   r.physical_tick() == expected.physical_tick() &&
-                   r.checksum() == expected.checksum() &&
-                   r.cursor() == expected.cursor() &&
-                   r.logical_tick() == expected.logical_tick() &&
-                   r.fingerprint() == expected.fingerprint();
+                   r.room_id() == expected.roomId &&
+                   r.incarnation() == expected.incarnation &&
+                   r.physical_tick() == expected.physicalTick &&
+                   r.checksum() == expected.checksum &&
+                   r.cursor() == expected.cursor &&
+                   r.logical_tick() == expected.logicalTick &&
+                   r.fingerprint() == fingerprint;
         },
         std::move(completion)
     );
@@ -351,12 +368,13 @@ RoomClient::Admission RoomClient::activate(
     std::shared_ptr<const void> physicalLifetime
 )
 {
-    const auto expected = request.image();
     const auto epoch = request.owner_epoch(),
                revision = request.directory_revision();
     if (!epoch || !revision || !request.has_image() ||
-        !image(expected))
+        !image(request.image()))
         return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+    const auto expected = imageIdentity(request.image());
+    auto fingerprint = request.image().fingerprint();
     arena::rpc::Request rpc;
     rpc.set_method("room.activate");
     rpc.set_target_service("room");
@@ -364,15 +382,18 @@ RoomClient::Admission RoomClient::activate(
         std::move(rpc),
         std::move(request),
         std::move(context),
-        [expected, epoch, revision](const auto& r)
+        [expected,
+         epoch,
+         revision,
+         fingerprint = std::move(fingerprint)](const auto& r)
         {
             return r.owner_epoch() == epoch &&
                    r.directory_revision() == revision && r.active() &&
-                   r.room_id() == expected.room_id() &&
-                   r.incarnation() == expected.incarnation() &&
-                   r.cursor() == expected.cursor() &&
-                   r.logical_tick() == expected.logical_tick() &&
-                   r.fingerprint() == expected.fingerprint();
+                   r.room_id() == expected.roomId &&
+                   r.incarnation() == expected.incarnation &&
+                   r.cursor() == expected.cursor &&
+                   r.logical_tick() == expected.logicalTick &&
+                   r.fingerprint() == fingerprint;
         },
         std::move(completion),
         std::move(physicalLifetime)
@@ -392,9 +413,9 @@ RoomClient::Admission RoomClient::execute(
         request.base().logical_tick() ==
             std::numeric_limits<std::uint64_t>::max())
         return std::unexpected(arena::rpc::INVALID_ARGUMENT);
-    const auto base = request.base();
+    const auto base = imageIdentity(request.base());
     const auto epoch = request.owner_epoch();
-    auto cursor = base.cursor();
+    auto cursor = base.cursor;
     for (int i = 0; i < request.operations_size(); ++i)
     {
         const auto& op = request.operations(i);
@@ -402,7 +423,7 @@ RoomClient::Admission RoomClient::execute(
             op.cursor() != ++cursor ||
             (i + 1 == request.operations_size()
                  ? op.kind() != proto::OP_TICK ||
-                       op.logical_tick() != base.logical_tick() + 1
+                       op.logical_tick() != base.logicalTick + 1
                  : op.kind() != proto::OP_COMMAND ||
                        op.logical_tick() != 0))
             return std::unexpected(arena::rpc::INVALID_ARGUMENT);
@@ -419,16 +440,15 @@ RoomClient::Admission RoomClient::execute(
         {
             if (!r.has_image() || r.owner_epoch() != epoch ||
                 r.results_size() != count ||
-                r.image().room_id() != base.room_id() ||
-                r.image().incarnation() != base.incarnation() ||
+                r.image().room_id() != base.roomId ||
+                r.image().incarnation() != base.incarnation ||
                 r.image().cursor() != cursor ||
-                r.image().logical_tick() != base.logical_tick() + 1 ||
-                r.image().physical_tick() < base.physical_tick() ||
-                r.image().physical_tick() - base.physical_tick() >
-                    1 ||
+                r.image().logical_tick() != base.logicalTick + 1 ||
+                r.image().physical_tick() < base.physicalTick ||
+                r.image().physical_tick() - base.physicalTick > 1 ||
                 !image(r.image()))
                 return false;
-            if (r.image().physical_tick() == base.physical_tick())
+            if (r.image().physical_tick() == base.physicalTick)
                 return !r.has_replay();
             if (!r.has_replay())
                 return false;
