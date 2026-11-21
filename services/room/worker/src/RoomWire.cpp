@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <tuple>
+#include <vector>
 
 #include <google/protobuf/io/coded_stream.h>
 #include <openssl/evp.h>
@@ -20,6 +21,7 @@ namespace
 {
 namespace pb = arena::room;
 constexpr std::size_t maxCommands = 256;
+constexpr unsigned maxMessageDepth = 16;
 
 struct Failure
 {
@@ -51,28 +53,38 @@ auto guarded(F action)
         return std::unexpected(CodecError::Invalid);
     }
 }
-/** @brief Rejects unknown durable fields and undeclared enum numbers
- * recursively. */
+using Field = google::protobuf::FieldDescriptor;
+using FieldLists = std::
+    array<std::vector<const Field*>, maxMessageDepth + 1>;
+
+/** @brief Checks strict fields while reusing scratch across siblings.
+ */
 bool known(
-    const google::protobuf::Message& message, unsigned depth = 0
+    const google::protobuf::Message& message,
+    FieldLists& lists,
+    unsigned depth
 )
 {
-    if (depth > 16)
+    if (depth > maxMessageDepth)
         return false;
     const auto* reflection = message.GetReflection();
     if (reflection->GetUnknownFields(message).field_count())
         return false;
-    std::vector<const google::protobuf::FieldDescriptor*> fields;
+    auto& fields = lists[depth];
+    fields.clear();
     reflection->ListFields(message, &fields);
     for (const auto* field : fields)
     {
+        const auto type = field->cpp_type();
+        if (type != Field::CPPTYPE_MESSAGE &&
+            type != Field::CPPTYPE_ENUM)
+            continue;
         const auto count = field->is_repeated()
                                ? reflection->FieldSize(message, field)
                                : 1;
         for (int i = 0; i < count; ++i)
         {
-            if (field->cpp_type() ==
-                google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE)
+            if (type == Field::CPPTYPE_MESSAGE)
             {
                 const auto& child = field->is_repeated()
                                         ? reflection
@@ -85,11 +97,10 @@ bool known(
                                               message,
                                               field
                                           );
-                if (!known(child, depth + 1))
+                if (!known(child, lists, depth + 1))
                     return false;
             }
-            if (field->cpp_type() ==
-                google::protobuf::FieldDescriptor::CPPTYPE_ENUM)
+            else
             {
                 const auto value = field->is_repeated()
                                        ? reflection
@@ -108,6 +119,13 @@ bool known(
         }
     }
     return true;
+}
+/** @brief Rejects unknown durable fields and undeclared enum numbers.
+ */
+bool known(const google::protobuf::Message& message)
+{
+    FieldLists fields;
+    return known(message, fields, 0);
 }
 void put(const Member& v, pb::Member& p)
 {
@@ -520,7 +538,7 @@ std::expected<void, CodecError> parseMessage(
                 static_cast<int>(bytes.size())
             );
             input.SetTotalBytesLimit(static_cast<int>(maximum));
-            input.SetRecursionLimit(16);
+            input.SetRecursionLimit(maxMessageDepth);
             require(
                 temporary->ParseFromCodedStream(&input) &&
                 input.ConsumedEntireMessage() && known(*temporary)

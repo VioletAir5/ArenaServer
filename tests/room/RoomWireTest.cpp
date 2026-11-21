@@ -194,6 +194,30 @@ TEST(
     EXPECT_FALSE(wire::parseMessage("bad", unchanged));
     EXPECT_EQ(unchanged.version(), 77);
 }
+TEST(RoomWire, ChecksEachRepeatedChildAndPreservesOutputOnFailure)
+{
+    auto value = cutoff(image());
+    value.roster.push_back(auth(2));
+    const auto bytes = unwrap(wire::encodeCutoff(value));
+    pb::Cutoff input;
+    ASSERT_TRUE(wire::parseMessage(bytes, input));
+    ASSERT_EQ(input.roster_size(), 2);
+    auto* last = input.mutable_roster(1);
+    last->GetReflection()->MutableUnknownFields(last)->AddVarint(
+        100,
+        7
+    );
+
+    pb::Cutoff output;
+    ASSERT_TRUE(wire::parseMessage(bytes, output));
+    auto parsed = wire::parseMessage(
+        input.SerializeAsString(),
+        output
+    );
+    ASSERT_FALSE(parsed);
+    EXPECT_EQ(parsed.error(), wire::CodecError::Invalid);
+    EXPECT_EQ(output.SerializeAsString(), bytes);
+}
 TEST(
     RoomWire,
     FingerprintUsesExactDomainBigEndianMetadataAndOpaqueBytes
