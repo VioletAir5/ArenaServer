@@ -93,9 +93,6 @@ public:
         /// Records bounded diagnostic durations without changing
         /// admission or durability. Disabled takes no clock readings.
         bool observeTimings{false};
-        /// Compress large append records when built with LZ4.
-        /// Recovery decodes both formats regardless of this setting.
-        bool compressAppendRecords{false};
     };
 
     struct Mutation
