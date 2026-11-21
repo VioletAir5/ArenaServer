@@ -397,9 +397,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         DispatchAdvance advance{DispatchAdvance::None};
         /// Qualified worker order for Data demand; unused by Control.
         std::size_t workerIndex{0};
-        /// Memoized by the Coordinator owner after the first eligible
-        /// dispatch attempt against this immutable record.
-        mutable std::optional<std::size_t> dispatchCharge{};
 
         bool isData() const noexcept
         {
@@ -3284,15 +3281,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         if (!admission.allowed)
             return false;
         // A local byte refusal owns no job and installs no retry.
-        if (!item.dispatchCharge)
-            item.dispatchCharge = dataCharge(route).value_or(0);
-        const auto charge = *item.dispatchCharge;
-        if (charge == 0)
+        const auto charge = dataCharge(route);
+        if (!charge)
         {
             dataCredits->reject();
             return false;
         }
-        auto loan = dataCredits->acquire(charge);
+        auto loan = dataCredits->acquire(*charge);
         if (!loan || !eligible(
                          item.room,
                          Lane::Data,

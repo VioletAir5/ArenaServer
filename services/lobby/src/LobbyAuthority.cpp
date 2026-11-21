@@ -23,7 +23,6 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
-#include <fmt/format.h>
 #include <google/protobuf/message.h>
 #include <google/protobuf/unknown_field_set.h>
 #include <spdlog/spdlog.h>
@@ -882,64 +881,27 @@ void logRoomPublications(
     Clock::time_point acknowledged
 ) noexcept
 {
-    if (events.empty() || !spdlog::should_log(spdlog::level::info))
-        return;
-
-    // Emit adjacent ticks as bounded text blocks. Each line keeps
-    // the original tick identity and final WAL ACK timestamp.
-    constexpr unsigned ticksPerBlock = 16;
-    fmt::basic_memory_buffer<char, 4096> ticks;
-    unsigned tickCount = 0;
-    const auto acknowledgedNanos = nanos(acknowledged);
-    const auto flushTicks = [&]() noexcept
-    {
-        if (tickCount == 0)
-            return;
-        try
-        {
-            spdlog::info(
-                "{}",
-                std::string_view(ticks.data(), ticks.size())
-            );
-        }
-        catch (...)
-        {
-        }
-        ticks.clear();
-        tickCount = 0;
-    };
     for (const auto& event : events)
     {
         const auto& image = *event.image;
         if (event.tick)
-        {
-            const auto initialSize = ticks.size();
             try
             {
-                if (tickCount != 0)
-                    ticks.push_back('\n');
-                fmt::format_to(
-                    std::back_inserter(ticks),
+                spdlog::info(
                     "event=room_tick room_id={} incarnation={} "
                     "tick={} checksum={} durable_ack_mono_ns={}",
                     image.actor.roomId.value(),
                     image.actor.incarnation,
                     image.actor.tick,
                     image.actor.checksum,
-                    acknowledgedNanos
+                    nanos(acknowledged)
                 );
-                ++tickCount;
             }
             catch (...)
             {
-                ticks.resize(initialSize);
             }
-            if (tickCount == ticksPerBlock)
-                flushTicks();
-        }
-        if (!image.managed || (!event.phase && !event.result))
+        if (!image.managed)
             continue;
-        flushTicks();
         const auto& managed = *image.managed;
         if (event.phase)
             try
@@ -978,7 +940,6 @@ void logRoomPublications(
             {
             }
     }
-    flushTicks();
 }
 } // namespace
 
