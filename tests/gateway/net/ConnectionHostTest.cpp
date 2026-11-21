@@ -332,10 +332,14 @@ TEST_F(ConnectionHostTest, ForeignCompletionsAreBoundedAndRunOnOwner)
                  i < ConnectionHost::kMaxPostedActions + 1;
                  ++i)
                 accepted += post(
-                    [&](ConnectionChannel& channel)
+                    [&, i](ConnectionChannel& channel)
                     {
                         EXPECT_EQ(std::this_thread::get_id(), owner);
                         EXPECT_EQ(channel.id(), 7U);
+                        EXPECT_EQ(
+                            static_cast<std::size_t>(completed),
+                            i
+                        );
                         ++completed;
                     }
                 );
@@ -344,6 +348,7 @@ TEST_F(ConnectionHostTest, ForeignCompletionsAreBoundedAndRunOnOwner)
     producer.join();
     EXPECT_EQ(accepted, ConnectionHost::kMaxPostedActions);
     EXPECT_EQ(completed, 0);
+    ASSERT_EQ(posted.size(), 1u);
     drain();
     EXPECT_EQ(completed, static_cast<int>(accepted));
     std::thread next(
@@ -352,6 +357,44 @@ TEST_F(ConnectionHostTest, ForeignCompletionsAreBoundedAndRunOnOwner)
     next.join();
     drain();
     EXPECT_EQ(completed, static_cast<int>(accepted) + 1);
+}
+TEST_F(
+    ConnectionHostTest, ForeignArrivalsDuringDrainUseAnotherOwnerTurn
+)
+{
+    runtime->start();
+    auto post = runtime->poster();
+    std::vector<unsigned> delivered;
+    std::thread producer(
+        [&]
+        {
+            EXPECT_TRUE(post(
+                [&](auto&)
+                {
+                    delivered.push_back(1);
+                    std::thread followup(
+                        [&] {
+                            EXPECT_TRUE(post(
+                                [&](auto&) { delivered.push_back(3); }
+                            ));
+                        }
+                    );
+                    followup.join();
+                }
+            ));
+            EXPECT_TRUE(post([&](auto&) { delivered.push_back(2); }));
+        }
+    );
+    producer.join();
+
+    ASSERT_EQ(posted.size(), 1u);
+    auto first = std::move(posted.front());
+    posted.pop_front();
+    first();
+    EXPECT_EQ(delivered, (std::vector<unsigned>{1, 2}));
+    ASSERT_EQ(posted.size(), 1u);
+    drain();
+    EXPECT_EQ(delivered, (std::vector<unsigned>{1, 2, 3}));
 }
 TEST_F(ConnectionHostTest, ClosedMailboxDropsQueuedAndLateCompletion)
 {

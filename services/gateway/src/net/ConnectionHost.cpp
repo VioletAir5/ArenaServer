@@ -4,6 +4,7 @@
  */
 #include "net/ConnectionHost.h"
 
+#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -46,53 +47,84 @@ struct ConnectionHost::Mailbox : std::enable_shared_from_this<Mailbox>
             }
             return false;
         }
-        if (pending >= kMaxPostedActions)
+        if (actions && actions->size() == kMaxPostedActions)
             return false;
-        ++pending;
+        bool queued = false;
         try
         {
-            // Hold the admission lock until enqueue returns. close()
-            // then forms a barrier before the executor may be
-            // released.
-            defer(
-                [mailbox = shared_from_this(),
-                 action = std::move(action)]() mutable
-                {
-                    // A broken inline foreign scheduler must not
-                    // reenter the admission mutex or mutate owner
-                    // state.
-                    if (std::this_thread::get_id() != mailbox->owner)
-                        throw std::logic_error(
-                            "connection scheduler "
-                            "must enqueue on owner"
-                        );
-                    std::weak_ptr<ConnectionHost> target;
-                    {
-                        std::lock_guard guard(mailbox->mutex);
-                        --mailbox->pending;
-                        if (!mailbox->active)
-                            return;
-                        target = mailbox->host;
-                    }
-                    if (auto self = target.lock())
-                        self->runAction(std::move(action));
-                }
-            );
+            if (!actions)
+                actions = std::make_unique<
+                    std::deque<ConnectionAction>>();
+            actions->push_back(std::move(action));
+            queued = true;
+            if (!drainPosted)
+            {
+                // Keep the admission lock through the owner enqueue
+                // so close can retire the executor safely.
+                defer([mailbox = shared_from_this()]
+                      { mailbox->drain(); });
+                drainPosted = true;
+            }
             return true;
         }
         catch (...)
         {
-            --pending;
+            if (queued)
+            {
+                action = std::move(actions->back());
+                actions->pop_back();
+            }
             return false;
+        }
+    }
+
+    /// Runs one bounded FIFO snapshot on the connection owner.
+    void drain()
+    {
+        // Detect an invalid inline foreign scheduler before locking.
+        if (std::this_thread::get_id() != owner)
+            throw std::logic_error(
+                "connection scheduler must enqueue on owner"
+            );
+        std::size_t remaining;
+        std::weak_ptr<ConnectionHost> target;
+        {
+            std::lock_guard lock(mutex);
+            drainPosted = false;
+            if (!active)
+                return;
+            remaining = actions->size();
+            target = host;
+        }
+        // Later arrivals can post a new wake. They cannot extend
+        // this turn or reuse a queued action's credit before it
+        // starts.
+        for (; remaining; --remaining)
+        {
+            ConnectionAction action;
+            {
+                std::lock_guard lock(mutex);
+                if (!active || actions->empty())
+                    return;
+                action = std::move(actions->front());
+                actions->pop_front();
+            }
+            if (auto self = target.lock())
+                self->runAction(std::move(action));
         }
     }
 
     void close() noexcept
     {
-        std::lock_guard lock(mutex);
-        active = false;
-        host.reset();
-        defer = {};
+        std::unique_ptr<std::deque<ConnectionAction>> discarded;
+        {
+            std::lock_guard lock(mutex);
+            active = false;
+            host.reset();
+            defer = {};
+            discarded = std::move(actions);
+        }
+        // Captures may release resources or reenter the poster.
     }
     /// Serializes foreign enqueue with owner closure and executor
     /// retirement.
@@ -105,8 +137,10 @@ struct ConnectionHost::Mailbox : std::enable_shared_from_this<Mailbox>
     std::function<void(arena::runtime::OwnerScheduler::Action)> defer;
     /// Non-owning target, acquired only on the owner thread.
     std::weak_ptr<ConnectionHost> host;
-    /// Accepted foreign actions still waiting in the owner executor.
-    std::size_t pending{0};
+    /// Lazily allocated FIFO for at most kMaxPostedActions callbacks.
+    std::unique_ptr<std::deque<ConnectionAction>> actions;
+    /// Whether an owner drain is queued.
+    bool drainPosted{false};
     /// Whether new completion actions may be accepted.
     bool active{false};
 };
