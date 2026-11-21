@@ -492,6 +492,112 @@ walFrameHeaders(const std::filesystem::path& path)
     return result;
 }
 
+#ifdef ARENA_ENABLE_JOURNAL_LZ4
+TEST(
+    AtomicJournalTest,
+    CompressedAndLegacyAppendsRecoverWithoutWriterOptIn
+)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    const auto wal = directory.root / "authority.wal";
+    const auto markerAt = [&](std::uintmax_t offset)
+    {
+        std::ifstream file(wal, std::ios::binary);
+        file.seekg(static_cast<std::streamoff>(offset));
+        std::string magic(4, '\0');
+        file.read(magic.data(), magic.size());
+        return magic;
+    };
+    const auto prefix = std::string(4096, 'p');
+    const auto suffix = std::string(4096, 's');
+    const auto before = prefix + std::string(24000, 'a') + suffix;
+    const auto after = prefix + std::string(24000, 'b') + suffix;
+    const auto extra = std::string(24 * 1024, 'c');
+    {
+        Harness legacy(config);
+        ASSERT_TRUE(legacy.commit(0, {{"room", before}}));
+        EXPECT_EQ(markerAt(16), "KVTX");
+    }
+    const auto originalEnd = std::filesystem::file_size(wal);
+    config.compressAppendRecords = true;
+    config.splicePutKeys = {"room"};
+    {
+        Harness writer(config);
+        ASSERT_TRUE(writer.commit(1, {{"room", after}}));
+        const auto spliceEnd = std::filesystem::file_size(wal);
+        EXPECT_EQ(markerAt(originalEnd), "KVLC");
+        EXPECT_LT(spliceEnd - originalEnd, 1024U);
+        ASSERT_TRUE(writer.commit(2, {{"other", extra}}));
+        const auto plainEnd = std::filesystem::file_size(wal);
+        EXPECT_EQ(markerAt(spliceEnd), "KVLC");
+        EXPECT_LT(plainEnd - spliceEnd, 1024U);
+        ASSERT_TRUE(writer.commit(3, {{"tiny", "plain"}}));
+        EXPECT_EQ(markerAt(plainEnd), "KVTX");
+    }
+    config.compressAppendRecords = false;
+    {
+        Harness recovered(config);
+        ASSERT_EQ(recovered.store->snapshot()->revision, 4);
+        EXPECT_EQ(
+            recovered.store->snapshot()->values.at("room"),
+            after
+        );
+        EXPECT_EQ(
+            recovered.store->snapshot()->values.at("other"),
+            extra
+        );
+        EXPECT_EQ(
+            recovered.store->snapshot()->values.at("tiny"),
+            "plain"
+        );
+        const auto previousEnd = std::filesystem::file_size(wal);
+        ASSERT_TRUE(recovered.commit(4, {{"new", extra}}));
+        EXPECT_EQ(markerAt(previousEnd), "KVTX");
+    }
+    Harness reopened(config);
+    EXPECT_EQ(reopened.store->snapshot()->revision, 5);
+    EXPECT_EQ(reopened.store->snapshot()->values.at("new"), extra);
+}
+
+TEST(AtomicJournalTest, CompressedAppendFollowsCanonicalCheckpoint)
+{
+    Directory directory;
+    Store::Config config{directory.root};
+    config.maxBytes = 96 * 1024;
+    config.maxRecordBytes = 48 * 1024;
+    const auto value = std::string(32 * 1024, 'c');
+    {
+        Harness legacy(config);
+        ASSERT_TRUE(
+            legacy.commit(0, {{"room", std::string(32 * 1024, 'a')}})
+        );
+        ASSERT_TRUE(
+            legacy.commit(1, {{"room", std::string(32 * 1024, 'b')}})
+        );
+    }
+    config.compressAppendRecords = true;
+    {
+        Harness writer(config);
+        ASSERT_TRUE(writer.commit(2, {{"room", value}}));
+        EXPECT_EQ(writer.store->stats().compactions, 1);
+        EXPECT_LT(writer.store->stats().fileBytes, 34 * 1024U);
+    }
+    std::ifstream file(
+        directory.root / "authority.wal",
+        std::ios::binary
+    );
+    const std::string bytes(std::istreambuf_iterator<char>(file), {});
+    ASSERT_TRUE(bytes.starts_with("ARLOBBY2"));
+    ASSERT_EQ(bytes.substr(28, 4), "KVTX");
+    ASSERT_NE(bytes.find("KVLC", 52), std::string::npos);
+    config.compressAppendRecords = false;
+    Harness recovered(config);
+    EXPECT_EQ(recovered.store->snapshot()->revision, 3);
+    EXPECT_EQ(recovered.store->snapshot()->values.at("room"), value);
+}
+#endif
+
 TEST(
     AtomicJournalTest,
     SpliceUsesDurablePredecessorAndReadsWithoutWriterOptIn

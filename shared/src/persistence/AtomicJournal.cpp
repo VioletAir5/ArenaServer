@@ -32,6 +32,10 @@
 #include <boost/asio/strand.hpp>
 #include <boost/crc.hpp>
 
+#ifdef ARENA_ENABLE_JOURNAL_LZ4
+#include <lz4.h>
+#endif
+
 #include "os/FileDescriptor.h"
 
 namespace arena::persistence
@@ -50,6 +54,12 @@ constexpr std::string_view frameMagic = "KVTX";
 constexpr std::string_view spliceFrameMagic = "KVSP";
 constexpr std::string_view dualSpliceFrameMagic = "KVDS";
 constexpr std::string_view multiSpliceFrameMagic = "KVMS";
+constexpr std::string_view compressedFrameMagic = "KVLC";
+#ifdef ARENA_ENABLE_JOURNAL_LZ4
+constexpr std::size_t compressionHeaderBytes = 8;
+constexpr std::size_t minimumCompressionBytes = 16 * 1024;
+constexpr std::size_t minimumCompressionSavings = 256;
+#endif
 constexpr std::size_t spliceHeaderBytes = 12;
 constexpr std::size_t minimumSpliceSavings = 256;
 
@@ -428,26 +438,111 @@ EncodedMutations encode(
     return encoded;
 }
 
-std::string
-frame(std::uint64_t revision, const EncodedMutations& encoded)
+void store32(char* output, std::uint32_t value) noexcept
+{
+    for (int shift = 24; shift >= 0; shift -= 8)
+        *output++ = static_cast<char>((value >> shift) & 255);
+}
+
+/** @brief Wraps the same mutation payload in a checksummed record.
+ * Compression uses the existing output allocation and only wins
+ * when the physical payload is meaningfully smaller.
+ */
+std::string frame(
+    std::uint64_t revision,
+    const EncodedMutations& encoded,
+    [[maybe_unused]] bool compress = false
+)
 {
     constexpr std::array magic{
         frameMagic,
         spliceFrameMagic,
         dualSpliceFrameMagic,
         multiSpliceFrameMagic};
+    const auto kind = std::min(encoded.spliceCount, magic.size() - 1);
     const auto& payload = encoded.bytes;
-    std::string result(
-        magic[std::min(encoded.spliceCount, std::size_t{3})]
+    auto marker = magic[kind];
+    std::string result;
+    result.resize_and_overwrite(
+        frameHeaderBytes + payload.size(),
+        [&](char* output, std::size_t) noexcept
+        {
+            auto* body = output + frameHeaderBytes;
+#ifdef ARENA_ENABLE_JOURNAL_LZ4
+            if (compress && payload.size() >= minimumCompressionBytes)
+            {
+                const auto available = payload.size() -
+                                       compressionHeaderBytes -
+                                       minimumCompressionSavings;
+                const auto written = LZ4_compress_default(
+                    payload.data(),
+                    body + compressionHeaderBytes,
+                    static_cast<int>(payload.size()),
+                    static_cast<int>(available)
+                );
+                if (written > 0)
+                {
+                    store32(
+                        body,
+                        static_cast<std::uint32_t>(payload.size())
+                    );
+                    store32(
+                        body + 4,
+                        static_cast<std::uint32_t>(kind)
+                    );
+                    marker = compressedFrameMagic;
+                    return frameHeaderBytes + compressionHeaderBytes +
+                           static_cast<std::size_t>(written);
+                }
+            }
+#endif
+            std::memcpy(body, payload.data(), payload.size());
+            return frameHeaderBytes + payload.size();
+        }
     );
-    result.reserve(frameHeaderBytes + payload.size());
-    put32(result, static_cast<std::uint32_t>(payload.size()));
-    put64(result, revision);
-    put32(result, checksum(payload));
-    put32(result, checksum(result));
-    result += payload;
+    auto* header = result.data();
+    std::memcpy(header, marker.data(), marker.size());
+    const std::string_view bytes(result);
+    store32(
+        header + 4,
+        static_cast<std::uint32_t>(result.size() - frameHeaderBytes)
+    );
+    store32(header + 8, static_cast<std::uint32_t>(revision >> 32));
+    store32(header + 12, static_cast<std::uint32_t>(revision));
+    store32(header + 16, checksum(bytes.substr(frameHeaderBytes)));
+    store32(header + 20, checksum(bytes.substr(0, 20)));
     return result;
 }
+
+#ifdef ARENA_ENABLE_JOURNAL_LZ4
+/** @brief Validates both length bounds before allocating the decoded
+ * mutation payload. Kind identifies the original splice encoding.
+ */
+bool decompressPayload(
+    std::string& bytes,
+    std::size_t maxRecordBytes,
+    std::uint32_t& kind
+)
+{
+    if (bytes.size() <= compressionHeaderBytes)
+        return false;
+    const auto length = get32(bytes);
+    kind = get32(std::string_view(bytes).substr(4));
+    if (kind > 3 || length <= bytes.size() || length > maxRecordBytes)
+        return false;
+    std::string decoded(length, '\0');
+    const auto recovered = LZ4_decompress_safe(
+        bytes.data() + compressionHeaderBytes,
+        decoded.data(),
+        static_cast<int>(bytes.size() - compressionHeaderBytes),
+        static_cast<int>(length)
+    );
+    if (recovered != static_cast<int>(length))
+        return false;
+    bytes = std::move(decoded);
+    return true;
+}
+#endif
 
 /** @brief Bounds each checkpoint frame by the same admission limit as
  * normal mutations. The immutable image is prepared before touching
@@ -897,6 +992,12 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
             throw std::invalid_argument(
                 "invalid atomic journal limits"
             );
+#ifndef ARENA_ENABLE_JOURNAL_LZ4
+        if (config.compressAppendRecords)
+            throw std::invalid_argument(
+                "journal LZ4 codec was not built"
+            );
+#endif
         for (const auto& key : config.splicePutKeys)
             if (key.size() > 256 || key.capacity() > 256)
                 throw std::invalid_argument("invalid splice Put key");
@@ -1007,22 +1108,25 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 0,
                 frameMagic.size()
             );
-            const bool
-                canSplice = !checkpointFrames &&
-                            (spliceFrameMagic.starts_with(magic) ||
-                             dualSpliceFrameMagic.starts_with(magic
-                             ) ||
-                             multiSpliceFrameMagic.starts_with(magic)
-                            );
-            if (!frameMagic.starts_with(magic) && !canSplice)
+            const bool append = !checkpointFrames;
+            const bool appendFormat =
+                append && (spliceFrameMagic.starts_with(magic) ||
+                           dualSpliceFrameMagic.starts_with(magic) ||
+                           multiSpliceFrameMagic.starts_with(magic) ||
+                           compressedFrameMagic.starts_with(magic));
+            if (!frameMagic.starts_with(magic) && !appendFormat)
                 invalidJournal();
-            const bool multiSplice = magic == multiSpliceFrameMagic;
-            std::size_t expectedSplices = magic ==
-                                                  dualSpliceFrameMagic
-                                              ? 2
-                                          : magic == spliceFrameMagic
-                                              ? 1
-                                              : 0;
+            const bool compressed = magic == compressedFrameMagic;
+#ifndef ARENA_ENABLE_JOURNAL_LZ4
+            if (compressed)
+                throw std::runtime_error(
+                    "journal LZ4 codec was not built"
+                );
+#endif
+            auto kind = magic == multiSpliceFrameMagic  ? 3U
+                        : magic == dualSpliceFrameMagic ? 2U
+                        : magic == spliceFrameMagic     ? 1U
+                                                        : 0U;
             if (remaining < frameHeaderBytes)
             {
                 if (checkpointFrames)
@@ -1063,8 +1167,17 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 ) ||
                 checksum(bytes) != crc)
                 invalidJournal();
+#ifdef ARENA_ENABLE_JOURNAL_LZ4
+            if (compressed && !decompressPayload(
+                                  bytes,
+                                  config.maxRecordBytes,
+                                  kind
+                              ))
+                invalidJournal();
+#endif
             std::string_view payload(bytes);
-            if (multiSplice)
+            std::size_t expectedSplices = kind;
+            if (kind == 3)
             {
                 if (payload.size() < 8)
                     invalidJournal();
@@ -1331,7 +1444,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
                 next->m_writes,
                 encoded,
                 SpliceSource{*current, config}
-            )
+            ),
+            config.compressAppendRecords
         );
         const auto preparation = config.observeTimings
                                      ? TimingClock::now() - started -

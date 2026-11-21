@@ -651,6 +651,13 @@ try
     config.authority.journal.directory = required(
         "ARENA_LOBBY_STATE_DIR"
     );
+    config.authority.journal
+        .compressAppendRecords = startupSetting(
+                                     "ARENA_LOBBY_WAL_LZ4",
+                                     0,
+                                     1,
+                                     0
+                                 ) != 0;
     config.archive.emplace();
     config.archive->store
         .directory = config.authority.journal.directory / "archives";
