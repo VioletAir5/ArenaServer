@@ -95,8 +95,6 @@ public:
         /// Current and peak reserved Data capture-credit charge.
         std::size_t dataBytes{0}, dataBytesPeak{0};
         /// Explicit pre-copy Data byte-credit refusals.
-        /// Pre-copy budget refusals coalesced per pass, plus actual
-        /// loan failures.
         std::uint64_t dataByteRejected{0};
         /// Warm Ready cutoff jobs admitted ahead of the ordinary
         /// cursor.
