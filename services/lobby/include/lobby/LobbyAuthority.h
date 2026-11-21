@@ -393,6 +393,8 @@ public:
         /// batches.
         std::uint64_t heartbeatLeaseBatches{0},
             heartbeatFallbackBatches{0};
+        /// Heartbeat jobs committed across both WAL paths.
+        std::uint64_t heartbeatJobs{0};
         std::array<
             JobTiming,
             static_cast<std::size_t>(TimingJob::Count)>

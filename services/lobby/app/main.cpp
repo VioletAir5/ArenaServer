@@ -106,7 +106,8 @@ void writeFormationTiming(
     output << ",\"heartbeat_lease_batches\":"
            << authority.heartbeatLeaseBatches
            << ",\"heartbeat_fallback_batches\":"
-           << authority.heartbeatFallbackBatches;
+           << authority.heartbeatFallbackBatches
+           << ",\"heartbeat_jobs\":" << authority.heartbeatJobs;
     using Authority = service::lobby::LobbyAuthority;
     static constexpr std::array<
         std::string_view,
