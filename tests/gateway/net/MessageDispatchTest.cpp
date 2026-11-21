@@ -363,7 +363,7 @@ TEST_F(
     EXPECT_EQ(reply.request_id(), 7);
     EXPECT_EQ(reply.msg_id(), 0);
     EXPECT_TRUE(reply.login_response().accepted());
-    EXPECT_EQ(cancellations, 1);
+    EXPECT_EQ(cancellations, 0);
     const auto logs = output.str();
     EXPECT_NE(
         logs.find("event=request_start connection_id=1 request_id=7 "
@@ -518,7 +518,7 @@ TEST_F(MessageDispatchTest, PendingRequestsHaveAnExplicitBound)
         receive(request);
     }
     EXPECT_EQ(response().error().code(), 1005);
-    EXPECT_EQ(deadlines.size(), 64);
+    EXPECT_EQ(deadlines.size(), 1u);
     EXPECT_EQ(
         context->rejections->count(
             RejectionReason::RoomInputPendingLimit
@@ -533,7 +533,7 @@ TEST_F(MessageDispatchTest, PendingRequestsHaveAnExplicitBound)
     input.mutable_room_input_request();
     receive(input);
     EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
-    EXPECT_EQ(deadlines.size(), 64);
+    EXPECT_EQ(deadlines.size(), 1u);
     EXPECT_EQ(
         context->rejections->count(
             RejectionReason::RoomInputPendingLimit
@@ -683,7 +683,86 @@ TEST_F(
     ASSERT_EQ(posts.size(), 1);
     posts.front()();
     EXPECT_EQ(response().pong().nonce(), 42);
+    EXPECT_EQ(cancellations, 0);
+    const auto sent = transport->output;
+    deadlines.front()();
+    EXPECT_EQ(transport->output, sent);
     EXPECT_EQ(cancellations, 1);
+}
+
+TEST_F(MessageDispatchTest, ImmediateRejectionsShareOneOwnerTimer)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [](auto, auto complete)
+        { complete(std::unexpected(wire::ERR_TOO_MANY_REQUESTS)); },
+        {false, std::chrono::seconds(15)}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.mutable_ping();
+    for (unsigned i = 1; i <= 128; ++i)
+    {
+        request.set_request_id(i);
+        receive(request);
+        EXPECT_EQ(
+            response().error().code(),
+            wire::ERR_TOO_MANY_REQUESTS
+        );
+        transport->output.clear();
+    }
+    ASSERT_EQ(deadlines.size(), 1u);
+    EXPECT_EQ(cancellations, 0);
+    deadlines.front()();
+    EXPECT_TRUE(transport->output.empty());
+    EXPECT_EQ(cancellations, 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    EarlierDeadlineReplacesWakeAndRearmsLongerRequest
+)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [](auto, auto) {},
+        {false, std::chrono::seconds(15)}
+    );
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [](auto, auto) {},
+        {false, std::chrono::seconds(5)}
+    );
+    start(registry);
+    wire::Envelope slow, fast;
+    slow.set_msg_id(wire::MSG_PING);
+    slow.set_request_id(1);
+    slow.mutable_ping();
+    fast.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    fast.set_request_id(2);
+    fast.mutable_login_request();
+    receive(slow);
+    ASSERT_EQ(deadlines.size(), 1u);
+    auto oldWake = deadlines.front();
+    receive(fast);
+    ASSERT_EQ(deadlines.size(), 2u);
+    EXPECT_EQ(cancellations, 1);
+    oldWake();
+    EXPECT_TRUE(transport->output.empty());
+    auto earlyWake = deadlines.back();
+    earlyWake();
+    EXPECT_EQ(response().request_id(), 2u);
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+    transport->output.clear();
+    ASSERT_EQ(deadlines.size(), 3u);
+    oldWake();
+    EXPECT_TRUE(transport->output.empty());
+    deadlines.back()();
+    EXPECT_EQ(response().request_id(), 1u);
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
 }
 
 TEST_F(
@@ -879,7 +958,7 @@ TEST_F(
     request.set_request_id(805);
     receive(request);
     ASSERT_EQ(completions.size(), 2);
-    EXPECT_EQ(deadlines.size(), 2);
+    EXPECT_EQ(deadlines.size(), 1u);
     wire::Envelope reply;
     reply.mutable_pong();
     completions.front()(reply);
@@ -1419,13 +1498,13 @@ TEST_F(
         receive(request);
     }
     ASSERT_EQ(callbacks.size(), 3);
-    ASSERT_EQ(deadlines.size(), 3);
+    ASSERT_EQ(deadlines.size(), 1u);
     EXPECT_TRUE(transport->output.empty());
     request.set_request_id(4);
     receive(request);
     EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
     EXPECT_EQ(callbacks.size(), 3);
-    EXPECT_EQ(deadlines.size(), 3);
+    EXPECT_EQ(deadlines.size(), 1u);
     transport->output.clear();
     wire::Envelope reply;
     reply.mutable_login_response()->set_accepted(true);
@@ -1434,17 +1513,22 @@ TEST_F(
     transport->output.clear();
     receive(request);
     ASSERT_EQ(callbacks.size(), 4);
-    ASSERT_EQ(deadlines.size(), 4);
+    ASSERT_EQ(deadlines.size(), 1u);
+    auto firstWake = deadlines.front();
+    firstWake();
     EXPECT_TRUE(transport->output.empty());
-    deadlines[1]();
+    ASSERT_EQ(deadlines.size(), 2u);
+    auto expiredWake = deadlines.back();
+    expiredWake();
+    EXPECT_EQ(response().request_id(), 2u);
     EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
     transport->output.clear();
     request.set_request_id(5);
     receive(request);
     EXPECT_EQ(callbacks.size(), 5);
-    EXPECT_EQ(deadlines.size(), 5);
+    EXPECT_EQ(deadlines.size(), 3u);
     callbacks[1](std::move(reply));
-    deadlines[1]();
+    expiredWake();
     EXPECT_TRUE(transport->output.empty());
 }
 
@@ -1470,7 +1554,7 @@ TEST_F(
         receive(request);
     }
     EXPECT_EQ(calls, 1024);
-    EXPECT_EQ(deadlines.size(), 1024);
+    EXPECT_EQ(deadlines.size(), 1u);
     EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
 }
 
@@ -1539,7 +1623,7 @@ TEST_F(
         receive(request);
     }
     EXPECT_EQ(calls, 64);
-    EXPECT_EQ(deadlines.size(), 64);
+    EXPECT_EQ(deadlines.size(), 1u);
     EXPECT_EQ(response().error().code(), wire::ERR_TOO_MANY_REQUESTS);
 }
 

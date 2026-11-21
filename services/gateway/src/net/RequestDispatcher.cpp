@@ -4,7 +4,11 @@
  */
 #include "net/RequestDispatcher.h"
 
+#include <algorithm>
+#include <array>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -26,12 +30,12 @@ struct RequestDispatcher::State
     /// Immutable count budget for this connection, independent of
     /// packet and byte limits.
     const std::size_t maxPendingRequests;
+    using Deadline = arena::runtime::OwnerClock::time_point;
     struct Pending
     {
         ReplyMetadata metadata;
         std::uint64_t generation;
-        arena::runtime::OwnerClock::time_point deadline;
-        arena::runtime::OwnerTimer timer;
+        Deadline deadline;
     };
 
     ConnectionContext::Ptr context;
@@ -46,6 +50,10 @@ struct RequestDispatcher::State
     const std::thread::id owner{std::this_thread::get_id()};
     std::unordered_map<std::uint64_t, Pending> pending;
     std::uint64_t generation{0};
+    /// One owner timer covers the earliest outstanding deadline.
+    arena::runtime::OwnerTimer deadlineTimer;
+    std::optional<Deadline> wakeDeadline;
+    std::uint64_t deadlineGeneration{0};
     bool stopped{false};
     bool draining{false};
     unsigned replyDepth{0};
@@ -56,8 +64,11 @@ struct RequestDispatcher::State
     void notifyDrained()
     {
         if (!stopped && draining && pending.empty() && !replyDepth)
+        {
+            clearDeadline();
             if (auto callback = std::exchange(drained, {}))
                 callback();
+        }
     }
 
     struct CompletionScope
@@ -202,7 +213,6 @@ struct RequestDispatcher::State
         CompletionScope completion(*this);
         auto entry = std::move(found->second);
         pending.erase(found);
-        entry.timer.reset();
         const bool expired = arena::runtime::OwnerClock::now() >=
                              entry.deadline;
         const bool disconnected = !channel.connected() ||
@@ -244,11 +254,111 @@ struct RequestDispatcher::State
         notifyDrained();
     }
 
+    /// Cancels the timer and fences a callback already ready to run.
+    void clearDeadline() noexcept
+    {
+        wakeDeadline.reset();
+        deadlineTimer.reset();
+    }
+
+    /// Keeps an earlier wake even if its original request completed.
+    void armDeadline(
+        ConnectionChannel& channel,
+        const std::weak_ptr<State>& weak,
+        Deadline deadline
+    )
+    {
+        if (wakeDeadline && *wakeDeadline <= deadline)
+            return;
+        if (deadlineGeneration ==
+            std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error(
+                "request deadline generations exhausted"
+            );
+        const auto ticket = deadlineGeneration + 1;
+        auto next = channel.scheduleAt(
+            deadline,
+            [weak, ticket](ConnectionChannel& owner)
+            {
+                if (auto state = weak.lock();
+                    state && state->wakeDeadline &&
+                    state->deadlineGeneration == ticket)
+                    state->expireDeadlines(owner, weak);
+            }
+        );
+        deadlineGeneration = ticket;
+        wakeDeadline = deadline;
+        deadlineTimer = std::move(next);
+    }
+
+    /// Expires a bounded snapshot and schedules the next live
+    /// deadline.
+    void expireDeadlines(
+        ConnectionChannel& channel, std::weak_ptr<State> weak
+    )
+    {
+        const auto through = std::max(
+            *wakeDeadline,
+            arena::runtime::OwnerClock::now()
+        );
+        clearDeadline();
+        struct Expired
+        {
+            Deadline deadline;
+            std::uint64_t generation;
+            std::uint64_t id;
+        };
+        std::array<Expired, kMaxConfiguredPendingRequests> expired;
+        std::size_t count = 0;
+        for (const auto& [id, request] : pending)
+            if (request.deadline <= through)
+                expired[count++] = {
+                    request.deadline,
+                    request.generation,
+                    id};
+        // Cancel/reply hooks may reenter the dispatcher. Retain only
+        // immutable keys and let finish recheck the current
+        // generation.
+        std::sort(
+            expired.begin(),
+            expired.begin() + count,
+            [](const auto& a, const auto& b)
+            {
+                if (a.deadline != b.deadline)
+                    return a.deadline < b.deadline;
+                return a.generation < b.generation;
+            }
+        );
+        for (std::size_t i = 0; i < count; ++i)
+            finish(
+                channel,
+                expired[i].id,
+                expired[i].generation,
+                []() -> MessageReply {
+                    return std::unexpected(
+                        arena::protocol::ERR_TIMEOUT
+                    );
+                },
+                true
+            );
+
+        if (stopped || !channel.connected() || pending.empty())
+            return;
+        auto next = Deadline::max();
+        for (const auto& [id, request] : pending)
+        {
+            (void)id;
+            next = std::min(next, request.deadline);
+        }
+        armDeadline(channel, weak, next);
+    }
+
     void stop() noexcept
     {
         if (stopped)
             return;
         stopped = true;
+        clearDeadline();
         drained = {};
         // Cancellation hooks may reenter shutdown. Remove all entries
         // before invoking them and never hold an iterator across one.
@@ -257,7 +367,6 @@ struct RequestDispatcher::State
         for (auto& [id, entry] : cancelled)
         {
             (void)id;
-            entry.timer.reset();
             entry.metadata.request->execution->retire(true);
             logEnd(
                 entry.metadata,
@@ -452,36 +561,14 @@ void RequestDispatcher::dispatch(
     metadata.request = owned;
     m_state->pending.emplace(
         id,
-        State::Pending{
-            metadata,
-            ticket,
-            deadline,
-            arena::runtime::OwnerTimer{}}
+        State::Pending{metadata, ticket, deadline}
     );
     const RequestCompletion complete =
         [execution](MessageReply result)
     { execution->complete(std::move(result)); };
     try
     {
-        auto timer = channel.scheduleAt(
-            deadline,
-            [weak, id, ticket](ConnectionChannel& owner)
-            {
-                if (auto state = weak.lock())
-                    state->finish(
-                        owner,
-                        id,
-                        ticket,
-                        []() -> MessageReply {
-                            return std::unexpected(
-                                arena::protocol::ERR_TIMEOUT
-                            );
-                        },
-                        true
-                    );
-            }
-        );
-        m_state->pending.at(id).timer = std::move(timer);
+        m_state->armDeadline(channel, weak, deadline);
     }
     catch (...)
     {
