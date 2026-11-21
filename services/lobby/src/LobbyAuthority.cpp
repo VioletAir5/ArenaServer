@@ -568,9 +568,7 @@ Error mapError(AtomicJournal::Error error) noexcept
     }
     return Error::Unavailable;
 }
-using Images = std::map<
-    RoomIdentity,
-    std::shared_ptr<const service::room::RuntimeImage>>;
+using Images = LobbyAuthority::Snapshot::RoomImages;
 constexpr std::array<std::uint64_t RoomMetrics::*, 11> roomCounters{
     &RoomMetrics::ticks,
     &RoomMetrics::applied,
@@ -742,6 +740,7 @@ Images projectImages(
 )
 {
     Images images;
+    images.reserve(directory.size());
     for (const auto id : directory.ids())
     {
         const auto* route = directory.find(id);
@@ -755,7 +754,7 @@ Images projectImages(
             if (old && (old == route || old->image == route->image) &&
                 image != previous->roomImages.end())
             {
-                images.emplace(id, image->second);
+                images.emplace_hint(images.end(), id, image->second);
                 continue;
             }
         }
@@ -770,7 +769,8 @@ Images projectImages(
             throw std::invalid_argument(
                 "worker image metadata differs from directory"
             );
-        images.emplace(
+        images.emplace_hint(
+            images.end(),
             id,
             std::make_shared<const service::room::RuntimeImage>(
                 std::move(*image)
@@ -1413,9 +1413,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             );
             if (preserved)
             {
-                // Copy map nodes linearly. Closed commands preserve
-                // every identity and lifecycle; only Apply can
-                // replace an image.
+                // Copy the contiguous index once. Closed commands
+                // preserve identities and lifecycles; only Apply
+                // can replace an image.
                 auto images = previous->roomImages;
                 for (const auto id : applied)
                 {

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/container/flat_map.hpp>
 
 #include "authority_meta.pb.h"
 #include "envelope.pb.h"
@@ -188,12 +189,12 @@ public:
         /// reference.
         const arena::lobby_meta::Metadata& meta;
         std::shared_ptr<const RoomDirectory> directory;
+        using RoomImages = boost::container::flat_map<
+            RoomIdentity,
+            std::shared_ptr<const service::room::RuntimeImage>>;
         /// Immutable image-map view retained independently of earlier
         /// Snapshots, including after copying or moving this view.
-        const std::map<
-            RoomIdentity,
-            std::shared_ptr<const service::room::RuntimeImage>>&
-            roomImages;
+        const RoomImages& roomImages;
     };
     struct WorkingState
     {

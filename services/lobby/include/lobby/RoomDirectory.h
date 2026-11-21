@@ -244,8 +244,9 @@ public:
 
 private:
     friend class RoomMigration;
-    using Routes = std::
-        map<RoomIdentity, std::shared_ptr<const RoomRouteRecord>>;
+    using Routes = boost::container::flat_map<
+        RoomIdentity,
+        std::shared_ptr<const RoomRouteRecord>>;
     explicit RoomDirectory(std::shared_ptr<const Routes> rooms)
         : m_rooms(std::move(rooms))
     {
@@ -257,7 +258,7 @@ private:
     std::string m_boot;
     RoomDirectoryLimits m_limits;
     /// Domain-only commits share this immutable index. A room plan
-    /// detaches it before the first record replacement.
+    /// copies its contiguous entries before the first replacement.
     std::shared_ptr<const Routes> m_rooms;
     /// One fixed-size head per room lifetime; no growing file list is
     /// retained.

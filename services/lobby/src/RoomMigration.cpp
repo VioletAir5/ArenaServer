@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -989,6 +990,10 @@ RoomMigration::load(const AtomicJournal& store) const
     try
     {
         auto rooms = std::make_shared<RoomDirectory::Routes>();
+        // Durable keys are lexical. Stage in numeric identity order
+        // so recovery can populate the contiguous index in one pass.
+        std::map<RoomIdentity, std::shared_ptr<const RoomRouteRecord>>
+            recovered;
         auto out = std::shared_ptr<RoomDirectory>(
             new RoomDirectory(rooms)
         );
@@ -1024,13 +1029,13 @@ RoomMigration::load(const AtomicJournal& store) const
                     !validRoom(record, m_limits) ||
                     key != roomKey(record.identity))
                     return std::unexpected(Error::Invalid);
-                if (rooms->size() >= m_limits.maxRooms)
+                if (recovered.size() >= m_limits.maxRooms)
                     return std::unexpected(Error::Capacity);
                 if (record.lifecycle != RoomRouteLifecycle::Retired)
-                    for (auto existing = rooms->lower_bound(
+                    for (auto existing = recovered.lower_bound(
                              RoomIdentity{record.identity.room, 0}
                          );
-                         existing != rooms->end() &&
+                         existing != recovered.end() &&
                          existing->first.room == record.identity.room;
                          ++existing)
                         if (existing->second->lifecycle !=
@@ -1039,7 +1044,7 @@ RoomMigration::load(const AtomicJournal& store) const
                 auto saved = std::make_shared<const RoomRouteRecord>(
                     std::move(record)
                 );
-                if (!rooms->emplace(saved->identity, saved).second)
+                if (!recovered.emplace(saved->identity, saved).second)
                     return std::unexpected(Error::Invalid);
             }
             else if (key.starts_with(replayPrefix))
@@ -1087,6 +1092,12 @@ RoomMigration::load(const AtomicJournal& store) const
             if (m.boot_id() != m_boot)
                 return std::unexpected(Error::BootMismatch);
         }
+        rooms->insert(
+            boost::container::ordered_unique_range,
+            std::make_move_iterator(recovered.begin()),
+            std::make_move_iterator(recovered.end())
+        );
+        recovered.clear();
         for (const auto& [id, spans] : extents)
             if (!rooms->contains(id))
                 return std::unexpected(Error::Invalid);
