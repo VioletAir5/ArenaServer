@@ -20,6 +20,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <spdlog/spdlog.h>
 
 #include "HotOfferAudit.h"
 #include "HotReceiptSweep.h"
@@ -272,6 +273,14 @@ LobbyService::Config validated(LobbyService::Config config)
     return config;
 }
 
+std::int64_t hotNanos(Clock::time_point value) noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               value.time_since_epoch()
+    )
+        .count();
+}
+
 using HotAudit = detail::HotOfferAudit;
 /** @brief Owns one audit without retaining Service, Jobs or
  * snapshots. */
@@ -283,6 +292,14 @@ struct HotOfferControl
     std::uint64_t otherPlayer{0};
     std::array<HotOfferBracket, 128> bracketSamples{};
     std::array<std::uint64_t, 2> bracketSeen{};
+    /// Sampled timings for rejected and accepted offers, owned by the
+    /// Lobby strand.
+    struct AdmissionTiming
+    {
+        std::array<arena::persistence::DurationStats, 4> stages{};
+        std::array<std::uint64_t, 4> totalNanos{};
+    };
+    std::array<AdmissionTiming, 2> admissionTimings{};
     std::uint64_t bracketCount{0}, peakSlots{0}, peakAwaiting{0};
     std::atomic<bool> pending{false}, reportReady{false};
     std::atomic<std::uint64_t> cancelledCommand{0},
@@ -429,6 +446,75 @@ struct HotOfferControl
             audit.liveSlots()
         );
         return token;
+    }
+    void recordAdmissionTiming(
+        bool accepted,
+        std::int64_t admitted,
+        std::int64_t owner,
+        std::int64_t before,
+        std::int64_t after,
+        std::int64_t handedOff
+    ) noexcept
+    {
+        if (admitted < hotNanos(start) || handedOff >= hotNanos(end) ||
+            admitted > owner || owner > before || before > after ||
+            after > handedOff)
+            return;
+        auto& timing = admissionTimings[accepted];
+        const std::array elapsed{
+            owner - admitted,
+            before - owner,
+            after - before,
+            handedOff - after};
+        for (std::size_t stage = 0; stage < elapsed.size(); ++stage)
+        {
+            timing.stages[stage].record(
+                std::chrono::nanoseconds(elapsed[stage])
+            );
+            auto& total = timing.totalNanos[stage];
+            const auto amount = static_cast<std::uint64_t>(
+                elapsed[stage]
+            );
+            total += std::min(amount, UINT64_MAX - total);
+        }
+    }
+    void logAdmissionTimings() const noexcept
+    {
+        constexpr std::array names{
+            "owner_queue",
+            "prepare",
+            "authority_call",
+            "decision_handoff"};
+        try
+        {
+            for (std::size_t outcome = 0;
+                 outcome < admissionTimings.size();
+                 ++outcome)
+            {
+                const auto& timing = admissionTimings[outcome];
+                for (std::size_t stage = 0; stage < names.size();
+                     ++stage)
+                {
+                    const auto& value = timing.stages[stage];
+                    spdlog::info(
+                        "event=hot_offer_timing outcome={} stage={} "
+                        "samples={} "
+                        "total_ns={} max_ns={} within_1ms={} "
+                        "within_5ms={}",
+                        outcome ? "accepted" : "rejected",
+                        names[stage],
+                        value.count,
+                        timing.totalNanos[stage],
+                        value.maxNanos,
+                        value.buckets[0],
+                        value.buckets[0] + value.buckets[1]
+                    );
+                }
+            }
+        }
+        catch (...)
+        {
+        }
     }
     void recordBracket(
         std::uint64_t sequence,
@@ -651,6 +737,7 @@ struct HotOfferControl
         audit.stop();
         audit.finalize(true);
         finalized = true;
+        logAdmissionTimings();
         const auto view = audit.exportFinal();
         if (!view)
             return;
@@ -759,13 +846,6 @@ struct HotPrepared
     HotAudit::Identity identity;
     std::uint64_t otherPlayer;
 };
-std::int64_t hotNanos(Clock::time_point value) noexcept
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               value.time_since_epoch()
-    )
-        .count();
-}
 /** @brief Copies member0 from current Playing registry/transport
  * proof. */
 std::optional<HotPrepared> prepareHotIdentity(
@@ -1315,6 +1395,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         Completion<arena::lobby::DetachReply> detachComplete;
         Completion<arena::lobby::HeartbeatReply> heartbeatComplete;
         std::atomic<int> cancelled{0};
+        /// Optional hot-offer sample across the Lobby owner handoff.
+        std::int64_t offerAdmittedNanos{0}, offerOwnerNanos{0};
         bool notified{false};
         arena::internal_rpc::Call child;
         LobbyAuthority::Cancellation transaction;
@@ -1584,8 +1666,14 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     }
     Admission admit(std::shared_ptr<Job> job)
     {
-        if (job->context.deadline <= Clock::now())
+        const auto now = Clock::now();
+        if (job->context.deadline <= now)
             return std::unexpected(rpc::DEADLINE_EXCEEDED);
+        if (hotOffers && job->context.resultAdmission &&
+            job->execute.message().has_room_input_request() &&
+            job->execute.message().room_input_request().seq() % 257 ==
+                1)
+            job->offerAdmittedNanos = hotNanos(now);
         {
             std::lock_guard lock(mutex);
             if (stopping.load())
@@ -1639,6 +1727,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                 strand,
                 [self = shared_from_this(), job]
                 {
+                    if (job->offerAdmittedNanos)
+                        job->offerOwnerNanos = hotNanos(Clock::now());
                     try
                     {
                         const auto status = self->abandoned(job);
@@ -3133,13 +3223,22 @@ void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
         );
     }
     if (!accepted)
-    {
         retire(job, authorityError(accepted.error()));
-        return;
+    else
+    {
+        job->transaction = std::move(*accepted);
+        if (const auto& admission = job->context.resultAdmission)
+            admission->accepted();
     }
-    job->transaction = std::move(*accepted);
-    if (const auto& admission = job->context.resultAdmission)
-        admission->accepted();
+    if (selected && job->offerAdmittedNanos)
+        hotOffers->recordAdmissionTiming(
+            accepted.has_value(),
+            job->offerAdmittedNanos,
+            job->offerOwnerNanos,
+            before,
+            after,
+            hotNanos(Clock::now())
+        );
 }
 
 void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
