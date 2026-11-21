@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Real production supervisor, strict-role services, Auth recovery, and owned PG."""
 import argparse
+import asyncio
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -17,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 for folder in (ROOT, ROOT / "tests/lobby", ROOT / "tests/auth", ROOT / "tests/storage"):
     sys.path.insert(0, str(folder))
 from ServiceStackFixture import ServiceStack
+from LobbyProcessIntegrationTest import Acceptance as MatchAcceptance
+from shared.runtime.rpc import Client, RpcError
 from AuthProcessIntegrationTest import health_http
 from StorageMigrationTest import require, run
 
@@ -274,7 +278,7 @@ class Acceptance(ServiceStack):
             same_session=True, same_room=True, same_actor=True, input_ack_and_duplicate=True,
             room_incarnation=str(before["incarnation"]), final_checksum=str(final["checksum"])))
 
-    def stop_supervisor(self):
+    def stop_supervisor(self, planned_roles=()):
         for peer in self.peers:
             peer.close()
         require(self.supervisor is not None and self.supervisor.poll() is None,
@@ -284,12 +288,16 @@ class Acceptance(ServiceStack):
         require(not any(row.get("event") in ("forced_kill", "join_timeout", "degraded", "failure")
                         for row in self.rows()), "supervisor exhausted or forced cleanup")
         owned = self.lifecycle_starts()
-        require(len({row["pid"] for row in owned}) == len(ROLES)+1, "unexpected owned process history")
+        restarted = tuple(planned_roles) or ("auth",)
+        require([row["role"] for row in owned] == [*ROLES, *restarted],
+                "unexpected owned process history")
+        require(len({row["pid"] for row in owned}) == len(owned),
+                "supervisor reused an owned process PID")
         require(all(not Path("/proc", str(row["pid"])).exists() for row in owned),
                 "supervisor retained an owned historical or current PID")
         self.report["supervisor_owned_history"] = owned
         self.report["supervisor_exit_code"] = self.supervisor.returncode
-        self.validate_logs()
+        self.validate_logs(planned_roles)
         require(self.query("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
                            "AND state LIKE 'idle in transaction%'")[0][0] == 0,
                 "private PostgreSQL retained an idle transaction")
@@ -298,9 +306,10 @@ class Acceptance(ServiceStack):
                 "Storage retained a physical PostgreSQL connection")
         self.report.update(passed=True, idle_transactions=0, checked_out=0, active_workers=0)
 
-    def validate_logs(self):
+    def validate_logs(self, planned_roles):
         total = 0
         stops = {}
+        gateway_stops = 0
         for path in self.run_log_paths():
             require(path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o600,
                     "supervised process log is not private")
@@ -308,36 +317,58 @@ class Acceptance(ServiceStack):
             text = bounded_text(path)
             self.assert_no_secrets(text)
             require(not SANITIZER.search(text), "sanitizer reported a production stack failure")
-            for row in json_rows(path):
-                if row.get("state") == "stopped":
-                    role = next((name for name in ROLES if path.name.startswith(name+"-")), None)
-                    if role is not None and role != "gateway":
-                        require(row.get("service") == ("room" if role in self.room_roles else role),
-                                "physical stop report has a wrong logical service")
-                        require(role not in stops, "duplicate final physical service stop report")
-                        stops[role] = row
-            if path.name.startswith("gateway-"):
+            role = next((name for name in ROLES if path.name.startswith(name + "-")), None)
+            if role == "gateway":
                 require("LOBBY_COUNTS tracked=0 business_inflight=0 heartbeat_inflight=0 probe_inflight=0 owner_posts=0 stopped=1" in text,
                         "Gateway retained remote physical work")
                 require(re.search(r"connection_admission active=0 ", text), "Gateway retained connections")
+                gateway_stops += 1
+            if role is None or role == "gateway":
+                continue
+            for row in json_rows(path):
+                if row.get("state") != "stopped":
+                    continue
+                require(row.get("service") == ("room" if role in self.room_roles else role),
+                        "physical stop report has a wrong logical service")
+                generation = int(path.stem.rsplit("-", 1)[1])
+                by_generation = stops.setdefault(role, {})
+                require(generation not in by_generation, "duplicate physical service stop report")
+                by_generation[generation] = row
+                self.verify_stop_counters(role, row)
         require(total <= 16 * 1024 * 1024, "aggregate acceptance logs exceeded sixteen MiB")
         require(set(stops) == {"storage", "auth", "lobby", *self.room_roles}, "missing real service stop counters")
-        require(all(stops["auth"][name] == 0 for name in ("active", "queued", "busy", "workers")),
-                "Auth retained workers or operations")
-        require(all(stops["lobby"][name] == 0 for name in (
-            "active", "auth_inflight", "storage_inflight", "room_inflight", "journal_pending", "owner_pending", "coordinator_pending")) and
-                stops["lobby"]["journal_closed"] and stops["lobby"].get("local_room_actors") == 0, "Lobby retained operations or journal resources")
-        require(stops["lobby"]["room_indexes"] == 0, "Lobby retained a dangling room binding")
-        require(stops["storage"]["worker"]["active"] == stops["storage"]["pool"]["checked_out"] == 0 and
-                stops["storage"]["pool"]["closed"], "Storage retained worker jobs or pool loans")
-        for role in self.room_roles:
-            require(all(stops[role].get(name) == 0 for name in
-                        ("active", "journal_pending", "rpc_active", "rpc_peers")) and
-                    stops[role].get("journal_closed") is True,
-                    role+" retained physical operations, peers or journal resources")
-        self.report["stop_counters"] = stops
+        for role, by_generation in stops.items():
+            expected = {0, 1} if role in planned_roles else {1} if role == "auth" else {0}
+            require(set(by_generation) == expected, "unexpected stopped generations for " + role)
+        require(gateway_stops == (2 if "gateway" in planned_roles else 1), "missing Gateway stop counters")
+        final = {role: generations[max(generations)] for role, generations in stops.items()}
+        require(final["lobby"]["room_indexes"] == 0, "Lobby retained a dangling room binding")
+        self.report["stop_counters"] = final
+        if planned_roles:
+            self.report["graceful_stop_generations"] = {
+                role: sorted(rows) for role, rows in stops.items()}
+            self.report["graceful_gateway_stops"] = gateway_stops
         self.report["supervisor_lifecycle"] = self.rows()
         self.report["owned_run_logs"] = [str(path) for path in self.run_log_paths()]
+
+    def verify_stop_counters(self, role, row):
+        if role == "auth":
+            require(all(row[name] == 0 for name in ("active", "queued", "busy", "workers")),
+                    "Auth retained workers or operations")
+        elif role == "lobby":
+            require(all(row[name] == 0 for name in (
+                "active", "auth_inflight", "storage_inflight", "room_inflight",
+                "journal_pending", "owner_pending", "coordinator_pending")) and
+                row["journal_closed"] and row.get("local_room_actors") == 0,
+                "Lobby retained operations or journal resources")
+        elif role == "storage":
+            require(row["worker"]["active"] == row["pool"]["checked_out"] == 0 and
+                    row["pool"]["closed"], "Storage retained worker jobs or pool loans")
+        else:
+            require(all(row.get(name) == 0 for name in
+                        ("active", "journal_pending", "rpc_active", "rpc_peers")) and
+                    row.get("journal_closed") is True,
+                    role + " retained physical operations, peers or journal resources")
 
     def run(self):
         self.validate_artifacts()
@@ -409,12 +440,196 @@ class Acceptance(ServiceStack):
                 self.report.update(passed=False, sanitizer_failure=True)
 
 
+class PlannedRestartAcceptance(Acceptance, MatchAcceptance):
+    def __init__(self, args):
+        super().__init__(args)
+        self.operations_token = secrets.token_hex(32)
+        self.secrets += (self.operations_token,)
+        self.report.update(scope="planned stops of five non-storage roles under production supervisor",
+                           planned_restarts=[], planned_signal="SIGTERM", fault_injections=0)
+
+    def environment(self):
+        return dict(super().environment(), ARENA_OPERATIONS_TOKEN=self.operations_token,
+                    ARENA_BATTLE_TICKS="480", ARENA_DISCONNECT_GRACE_MS="15000")
+
+    def rpc(self, method, request_name, reply_name, fields, worker=None):
+        async def call():
+            caller, target, port, token = (
+                ("operations", "lobby", self.ports["lobby"], self.operations_token)
+                if worker is None else
+                ("lobby", "room", self.ports[worker], self.room_token))
+            client = Client(self.protocol, "127.0.0.1", port, max_inflight=1,
+                            caller_service=caller, target_service=target, service_token=token)
+            request = (self.protocol.message(request_name)(**fields).SerializeToString()
+                       if request_name else b"")
+            try:
+                reply = await client.call(method, request, timeout=.5)
+                return self.protocol.message(reply_name).FromString(reply)
+            finally:
+                require(client.inflight == 0, "restart probe retained an RPC slot")
+        return asyncio.run(call())
+
+    def route(self):
+        value = self.rpc("room.migration.status", "arena.lobby.MigrationStatusRequest",
+                         "arena.lobby.MigrationReply",
+                         dict(version=1, room_id=self.room, incarnation=self.incarnation))
+        require(value.room_id == self.room and value.incarnation == self.incarnation and
+                value.owner_epoch > 0 and value.committed_revision > 0, "invalid canonical Room route")
+        return value
+
+    def worker_id(self, role):
+        reply = self.rpc("health.ready", None, "arena.room.HealthReply", {}, worker=role)
+        require(reply.ready and reply.node_id == role and reply.worker_id.startswith(role + ":"),
+                "physical Room readiness identity mismatch")
+        return reply.worker_id
+
+    def owned_stop(self, pid, birth):
+        # The pidfd pins the process identity across validation and the signal.
+        fd = os.pidfd_open(pid)
+        try:
+            contents = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+            require(int(contents[1]) == self.supervisor.pid and int(contents[19]) == birth,
+                    "scheduled stop target is not the verified supervisor child")
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
+
+    def reject_stale_epoch(self, before, current, started):
+        target = next(role for role in self.room_roles if role != current.owner.split(":")[0])
+        try:
+            self.rpc("room.migration.start", "arena.lobby.MigrationRequest", "arena.lobby.MigrationReply",
+                     dict(version=1, room_id=self.room, incarnation=self.incarnation,
+                          owner_epoch=before.owner_epoch, migration_id=999, target_node=target))
+        except RpcError as error:
+            require(error.status == 7, "stale Room route returned the wrong rejection")
+            elapsed = (time.monotonic() - started) * 1000
+            require(elapsed <= 30000, "old Room route was not rejected within 30 seconds")
+            return elapsed
+        raise AssertionError("previous Room epoch was accepted")
+
+    def resume_bots(self, previous):
+        for name, websocket in (("alice", False), ("bob", True)):
+            getattr(self, name).close()
+            old = getattr(self, name + "_grant")
+            peer = self.connect(websocket)
+            new = self.grant(peer, token=old["token"])
+            require(new["resumed"] and new["session"] == old["session"] and
+                    new["room"] == self.room and new["epoch"] > old["epoch"],
+                    "planned restart lost a session or Room binding")
+            setattr(self, name, peer)
+            setattr(self, name + "_grant", new)
+        state = self.alice.status()
+        current = state["snapshot"]
+        require(state["phase"] == 3 and state["match"] == self.match and
+                current["incarnation"] == self.incarnation and current["tick"] >= previous["tick"],
+                "planned restart changed the active match or regressed tick")
+        for peer, player in ((self.alice, 42), (self.bob, 43)):
+            fields = ("seq", "x", "y")
+            require(tuple(current["players"][player][field] for field in fields) ==
+                    tuple(previous["players"][player][field] for field in fields),
+                    "planned restart lost acknowledged input")
+            sequence = current["players"][player]["seq"] + 1
+            require(peer.control(current, player, sequence, 1, 0)[1] == 1 and
+                    peer.control(current, player, sequence, 1, 0)[1] == 2,
+                    "planned restart lost new input or its duplicate receipt")
+
+    def restart(self, role, owner=False):
+        self.report["current_case"] = "planned_restart_" + role
+        before = self.sample("before-" + role)
+        physical = self.report["physical_process_samples"][-1]["roles"][role]
+        previous = self.alice.status()["snapshot"]
+        prior_route = self.route()
+        old_worker = self.worker_id(role) if role in self.room_roles else None
+        started = time.monotonic()
+        row = dict(role=role, old_pid=before[role], signal="SIGTERM", started=started,
+                   active_room_owner=owner, passed=False)
+        self.report["planned_restarts"].append(row)
+        self.owned_stop(before[role], physical["start_ticks"])
+        self.until(lambda: any(event.get("event") == "recovered" and event.get("role") == role and
+                               event.get("pid") != before[role] for event in self.rows()),
+                   "replacement process readiness", 10)
+        after = self.sample("after-" + role)
+        require(after[role] != before[role] and
+                all(after[other] == before[other] for other in ROLES if other != role),
+                "scheduled stop failed to replace exactly one process")
+        exits = [event for event in self.rows() if event.get("event") == "unexpected_exit" and
+                 event.get("role") == role and event.get("pid") == before[role]]
+        require(len(exits) == 1 and exits[0]["exit_code"] == 0, "previous process did not stop gracefully")
+        row.update(new_pid=after[role], exit_code=0, bystanders_preserved=True,
+                   ready_ms=(time.monotonic() - started) * 1000)
+        if old_worker is not None:
+            require(self.worker_id(role) != old_worker, "Room restart did not refresh physical worker identity")
+
+        if owner:
+            def recovered_route():
+                value = self.route()
+                return value.owner != prior_route.owner and value.owner_epoch > prior_route.owner_epoch
+            self.until(recovered_route, "canonical Room owner epoch refresh",
+                       max(0, started + 10 - time.monotonic()))
+        self.until(lambda: health_http(self.ports["gateway-health"], "/health/ready")[0] == 200,
+                   "Gateway dependency readiness", max(0, started + 10 - time.monotonic()))
+        self.resume_bots(previous)
+        row["business_recovery_ms"] = (time.monotonic() - started) * 1000
+        require(row["business_recovery_ms"] <= 10000, "planned restart exceeded the business recovery budget")
+        if owner:
+            current = self.route()
+            require(current.owner_epoch > prior_route.owner_epoch and current.owner != prior_route.owner and
+                    current.physical_tick >= previous["tick"] and
+                    current.owner == self.worker_id(current.owner.split(":")[0]),
+                    "new route does not name the actual worker with preserved tick")
+            row.update(old_owner=prior_route.owner, new_owner=current.owner,
+                       old_owner_epoch=prior_route.owner_epoch, new_owner_epoch=current.owner_epoch,
+                       stale_epoch_rejected_ms=self.reject_stale_epoch(prior_route, current, started))
+        row["passed"] = True
+
+    def balances(self):
+        return {int(player): int(amount) for player, amount in self.query(
+            "SELECT player_id,quantity FROM arena.inventory WHERE player_id IN (42,43) AND item_id=1")}
+
+    def run(self):
+        self.validate_artifacts()
+        self.report["current_case"] = "private_database_preparation"
+        self.prepare_database()
+        initial_balances = self.balances()
+        self.report["current_case"] = "production_launcher_startup_and_match"
+        self.start_supervisor()
+        self.report["journey"] = self.unchanged_journey()
+        self.secrets += (self.alice_grant["token"].decode(), self.bob_grant["token"].decode())
+        order = ["auth", "lobby", "gateway"]
+        for role in order:
+            self.restart(role)
+        owner_node = self.route().owner.split(":")[0]
+        require(owner_node in self.room_roles, "active Room has no real worker")
+        other_node = next(role for role in self.room_roles if role != owner_node)
+        self.restart(other_node)
+        require(self.route().owner.split(":")[0] == owner_node, "bystander Room restart moved the route")
+        self.restart(owner_node, owner=True)
+        order += [other_node, owner_node]
+        require(self.balances() == initial_balances, "assets changed before PostgreSQL settlement")
+        self.report["current_case"] = "natural_settlement_and_graceful_cleanup"
+        self.report["settlement"] = self.actual_settlement()
+        require(self.query("SELECT count(*) FROM arena.settlement WHERE match_id=%s AND state='committed'",
+                           (self.match,))[0][0] == 1 and
+                self.query("SELECT count(*) FROM arena.outbox WHERE settlement_id=%s",
+                           (self.match,))[0][0] == 1,
+                "planned restarts duplicated the durable settlement or outbox")
+        expected = {player: initial_balances.get(player, 0) + 10 for player in (42, 43)}
+        require(self.balances() == expected, "planned restarts changed the exactly-once rewards")
+        admissions = [row for row in self.rows() if row.get("event") == "restart_budget_admitted"]
+        require([row["role"] for row in admissions] == order and
+                all(row["window_used"] <= 5 for row in admissions), "supervisor restarted a bystander")
+        self.report.update(assets_consistent=True, settlement_outbox_unique=True,
+                           restart_budget_peak=max(row["window_used"] for row in admissions))
+        self.stop_supervisor(order)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository-root", type=Path, default=ROOT)
     for name in ("pg-bin", "descriptor", "auth", "lobby", "gateway", "report"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--room", type=Path)
+    parser.add_argument("--planned-restarts", action="store_true")
     parser.add_argument("--pg-share", type=Path)
     parser.add_argument("--pg-lib", type=Path)
     args = parser.parse_args()
@@ -425,7 +640,7 @@ def main():
     test = None
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
-        test = Acceptance(args)
+        test = (PlannedRestartAcceptance if args.planned_restarts else Acceptance)(args)
         test.run()
     except (Exception, KeyboardInterrupt) as error:
         # Raw RPC assertion payloads may contain bearer tokens; preserve only safe location metadata.
@@ -452,7 +667,8 @@ def main():
                  "services/lobby/app/main.cpp", "services/gateway/app/main.cpp",
                  "services/storage/server.py", "services/room/worker/app/main.cpp",
                  "services/room/worker/src/RoomWorker.cpp", "services/room/src/RoomRuntime.cpp",
-                 "tests/lobby/ServiceStackFixture.py", "tests/lobby/SupervisedProcessIntegrationTest.py"):
+                 "tests/lobby/ServiceStackFixture.py", "tests/lobby/LobbyProcessIntegrationTest.py",
+                 "tests/lobby/SupervisedProcessIntegrationTest.py"):
         try:
             report["source_hashes"][name] = hashlib.sha256((args.repository_root / name).read_bytes()).hexdigest()
         except OSError:

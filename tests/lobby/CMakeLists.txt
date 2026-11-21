@@ -150,8 +150,7 @@ if(ARENA_ENABLE_POSTGRES_TESTS)
     set(supervised_process_arguments --repository-root "${PROJECT_SOURCE_DIR}"
         --descriptor "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
         --auth "$<TARGET_FILE:ArenaAuth>" --lobby "$<TARGET_FILE:ArenaLobby>" --room "$<TARGET_FILE:ArenaRoom>"
-        --gateway "$<TARGET_FILE:ArenaServer>" --pg-bin "${lobby_process_pg_bin}"
-        --report "${CMAKE_CURRENT_BINARY_DIR}/supervised-process-report.json")
+        --gateway "$<TARGET_FILE:ArenaServer>" --pg-bin "${lobby_process_pg_bin}")
     if(ARENA_POSTGRES_SHARE)
         list(APPEND lobby_restart_arguments --pg-share "${ARENA_POSTGRES_SHARE}")
         list(APPEND supervised_process_arguments --pg-share "${ARENA_POSTGRES_SHARE}")
@@ -164,9 +163,17 @@ if(ARENA_ENABLE_POSTGRES_TESTS)
     # Exercise the production supervisor's explicit environment isolation under
     # the same host clock as its actual service children.
     add_test(NAME SupervisedProcessAcceptance COMMAND "${lobby_process_python}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/SupervisedProcessIntegrationTest.py" ${supervised_process_arguments})
+        "${CMAKE_CURRENT_SOURCE_DIR}/SupervisedProcessIntegrationTest.py" ${supervised_process_arguments}
+        --report "${CMAKE_CURRENT_BINARY_DIR}/supervised-process-report.json")
     set_tests_properties(SupervisedProcessAcceptance PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
         LABELS "integration;process;supervisor;postgresql;recovery")
+
+    add_test(NAME SupervisedPlannedRestartAcceptance COMMAND "${lobby_process_python}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/SupervisedProcessIntegrationTest.py" ${supervised_process_arguments}
+        --planned-restarts
+        --report "${CMAKE_CURRENT_BINARY_DIR}/supervised-planned-restart-report.json")
+    set_tests_properties(SupervisedPlannedRestartAcceptance PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+        LABELS "integration;process;supervisor;postgresql;recovery;normal")
 endif()
 
 if(ARENA_ENABLE_POSTGRES_TESTS)
