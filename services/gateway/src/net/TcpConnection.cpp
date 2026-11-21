@@ -30,6 +30,9 @@ namespace
 // Limit how much one socket dispatches before queued owner work can
 // run.
 constexpr std::size_t kReadDispatchBytes = 16 * 1024;
+// Coalesce immediate replies while one inbound chunk is being
+// delivered.
+constexpr std::size_t kReadReplyBatchBytes = 16 * 1024;
 
 EventLoop* requireConnectionLoop(EventLoop* loop)
 {
@@ -103,6 +106,7 @@ void TcpConnection::send(std::span<const std::byte> data)
                            : std::shared_ptr<TcpConnection>{};
     bool overflow = false;
     bool scheduleDrain = false;
+    bool drainNow = owner;
     {
         std::lock_guard lock(m_sendMutex);
         if (!m_acceptingSends)
@@ -129,7 +133,14 @@ void TcpConnection::send(std::span<const std::byte> data)
                 m_sendQueue.emplace_back(data.begin(), data.end());
             }
             m_pendingBytes += data.size();
-            if (!owner && !m_sendDrainPosted)
+            if (owner && m_reading &&
+                !m_outputBuffer.readableBytes() &&
+                m_pendingBytes < kReadReplyBatchBytes)
+            {
+                m_readRepliesPending = true;
+                drainNow = false;
+            }
+            else if (!owner && !m_sendDrainPosted)
             {
                 m_sendDrainPosted = true;
                 scheduleDrain = true;
@@ -156,7 +167,7 @@ void TcpConnection::send(std::span<const std::byte> data)
         }
         return;
     }
-    if (owner)
+    if (drainNow)
     {
         drainSendQueue();
     }
@@ -202,6 +213,7 @@ void TcpConnection::drainSendQueue()
             std::lock_guard lock(m_sendMutex);
             incoming.swap(m_sendQueue);
             m_sendDrainPosted = false;
+            m_readRepliesPending = false;
         }
         if (incoming.empty() ||
             m_state == TcpConnectionState::Disconnected)
@@ -351,15 +363,26 @@ void TcpConnection::handleRead()
             const size_t readable = m_inputBuffer.readableBytes();
             if (m_messageCallback)
             {
-                m_messageCallback(
-                    *this,
-                    std::string_view(
-                        m_inputBuffer.readPtr(),
-                        readable
-                    )
-                );
+                try
+                {
+                    m_messageCallback(
+                        *this,
+                        std::string_view(
+                            m_inputBuffer.readPtr(),
+                            readable
+                        )
+                    );
+                }
+                catch (...)
+                {
+                    if (m_readRepliesPending)
+                        drainSendQueue();
+                    throw;
+                }
             }
             m_inputBuffer.skip(readable);
+            if (m_readRepliesPending)
+                drainSendQueue();
 
             if (m_state == TcpConnectionState::Disconnected)
             {
@@ -523,6 +546,7 @@ void TcpConnection::close()
         m_acceptingSends = false;
         m_sendQueue.clear();
         m_sendDrainPosted = false;
+        m_readRepliesPending = false;
         m_pendingBytes = 0;
     }
 

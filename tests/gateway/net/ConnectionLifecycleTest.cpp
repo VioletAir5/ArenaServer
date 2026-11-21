@@ -310,6 +310,54 @@ TEST(TcpConnectionTest, ReadsAndEchoesIncomingBytes)
 }
 
 TEST(
+    TcpConnectionTest, ReadCallbackFlushesRepliesInOrderBeforePeerFin
+)
+{
+    SocketPair pair;
+    EventLoop loop;
+    TcpConnection connection(
+        &loop,
+        Socket(std::move(pair.connection))
+    );
+    constexpr std::array<std::string_view, 3> replies{
+        "first/",
+        "second/",
+        "third"};
+    constexpr std::string_view expected = "first/second/third";
+    unsigned flushes = 0;
+    connection.setOutputCallback(
+        [&](std::size_t pending)
+        {
+            EXPECT_EQ(pending, 0);
+            ++flushes;
+        }
+    );
+    connection.setMessageCallback(
+        [&](TcpConnection& conn, auto)
+        {
+            for (const auto reply : replies)
+                conn.send(std::as_bytes(std::span(reply)));
+            EXPECT_EQ(flushes, 0);
+            EXPECT_EQ(conn.pendingBytes(), expected.size());
+        }
+    );
+
+    ASSERT_EQ(::write(pair.peer.get(), "?", 1), 1);
+    ASSERT_EQ(::shutdown(pair.peer.get(), SHUT_WR), 0);
+    connection.handleRead();
+
+    EXPECT_EQ(flushes, 1);
+    EXPECT_EQ(connection.pendingBytes(), 0);
+    EXPECT_FALSE(connection.connected());
+    char received[64]{};
+    ASSERT_EQ(
+        ::read(pair.peer.get(), received, sizeof(received)),
+        static_cast<ssize_t>(expected.size())
+    );
+    EXPECT_EQ(std::string_view(received, expected.size()), expected);
+}
+
+TEST(
     TcpConnectionTest, ReadBudgetYieldsToOwnerAndResumesWithoutNewData
 )
 {

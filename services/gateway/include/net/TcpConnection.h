@@ -152,6 +152,9 @@ private:
     bool m_sendDrainPosted{false};
     /// Whether the owner is draining queued sends.
     bool m_drainingSends{false};
+    /// Owner replies deferred until the current read callback
+    /// returns.
+    bool m_readRepliesPending{false};
 
     /// Time of the most recent connection activity.
     std::chrono::steady_clock::time_point m_lastActivity{
