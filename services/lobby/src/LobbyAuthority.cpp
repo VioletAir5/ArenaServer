@@ -3595,8 +3595,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             batch->jobs[i],
                             std::move(batch->replies[i])
                         );
-                    // The next pump can synchronously prepare another
-                    // batch.
                     self->completedTiming(
                         *batch,
                         callbackAt,
@@ -3618,7 +3616,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         error == Error::InvalidState)
                         self->fail();
                 }
-                self->pump();
+                // Yield the shared Lobby strand after this durable
+                // turn. The existing wake flag coalesces the next
+                // transaction.
+                self->resume();
             }
         );
         if (!accepted)
