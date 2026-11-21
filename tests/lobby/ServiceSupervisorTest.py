@@ -680,6 +680,22 @@ class ServiceSupervisorTest(unittest.TestCase):
                         module.configuration(args, dict(self.environment, **overrides))
             spawn.assert_not_called()
 
+    def test_structured_log_configuration_is_optional_and_role_scoped(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        base = module.configuration(args, self.environment)
+        socket_path = str(self.root / "logger.sock")
+        key = "0123456789abcdef" * 4
+        configured = module.configuration(args, dict(self.environment,
+            ARENA_STRUCTURED_LOG_SOCKET=socket_path, ARENA_STRUCTURED_LOG_PLAYER_KEY=key))
+        for original, child in zip(base.specs, configured.specs, strict=True):
+            expected = dict(original.environment, ARENA_STRUCTURED_LOG_SOCKET=socket_path)
+            if child.role in ("auth", "lobby"):
+                expected["ARENA_STRUCTURED_LOG_PLAYER_KEY"] = key
+            self.assertEqual(child.environment, expected)
+            self.assertNotIn(key, repr(child))
+        self.assertNotIn(key, repr(configured))
+
     def test_public_flow_limits_are_optional_and_have_literal_role_owners(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])

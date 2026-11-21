@@ -38,6 +38,8 @@ INPUT_MUX_RESULT_WINDOW = "ARENA_LOBBY_INPUT_MUX_RESULT_WINDOW"
 INPUT_MUX_MAX_WINDOW = 1024
 INPUT_MUX_MAX_RESULT_WINDOW = INPUT_MUX_MAX_WINDOW - 1
 GATEWAY_ROOM_INPUT_LOG_AGGREGATE = "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"
+STRUCTURED_LOG_SOCKET = "ARENA_STRUCTURED_LOG_SOCKET"
+STRUCTURED_LOG_PLAYER_KEY = "ARENA_STRUCTURED_LOG_PLAYER_KEY"
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
                 "ARENA_MAX_PENDING_REQUESTS": 1024,
@@ -420,6 +422,16 @@ def configuration(args, environment):
     if len(set(credentials.values())) != len(credentials):
         raise ConfigurationError("role credentials and signer key must differ")
     observation = observation_environment(environment, all_ports, credentials)
+    log_socket = log_player_key = None
+    if STRUCTURED_LOG_SOCKET in environment:
+        log_socket = str(absolute_path(environment[STRUCTURED_LOG_SOCKET], STRUCTURED_LOG_SOCKET))
+        if len(os.fsencode(log_socket)) > 107:
+            raise ConfigurationError("invalid " + STRUCTURED_LOG_SOCKET)
+        if STRUCTURED_LOG_PLAYER_KEY in environment:
+            log_player_key = environment[STRUCTURED_LOG_PLAYER_KEY]
+            if (not 64 <= len(log_player_key) <= 128 or len(log_player_key) % 2 or
+                    any(c not in "0123456789abcdefABCDEF" for c in log_player_key)):
+                raise ConfigurationError("invalid " + STRUCTURED_LOG_PLAYER_KEY)
     if bounded_int(observation.get("ARENA_NORMAL_ACK_CAPTURE", "0"), 1,
                    "ARENA_NORMAL_ACK_CAPTURE", minimum=0):
         all_ports = (*all_ports, int(observation["ARENA_NORMAL_ACK_OPERATIONS_PORT"]))
@@ -480,6 +492,10 @@ def configuration(args, environment):
         service = "room" if role in nodes else role
         runtime = runtime_file(getattr(args, service + "_runtime_config"), role)
         child = dict(base, ARENA_NODE_ID=role, ARENA_HEALTH_PORT=str(health[role]))
+        if log_socket is not None:
+            child[STRUCTURED_LOG_SOCKET] = log_socket
+            if log_player_key is not None and service in ("auth", "lobby"):
+                child[STRUCTURED_LOG_PLAYER_KEY] = log_player_key
         if runtime is not None:
             child["ARENA_RUNTIME_CONFIG"] = str(runtime)
         for name, maximum in NUMERIC_ENV[service].items():
