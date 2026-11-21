@@ -164,6 +164,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         std::unique_ptr<char[]> large;
         std::size_t used{0};
         bool fallback{false};
+        /// Verified local diagnostic metadata guarded with the reply.
+        std::optional<logging::PlayerHash> playerHash;
 
         Gate(
             std::shared_ptr<PhysicalLoan> loan,
@@ -212,8 +214,9 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             used = 0;
             large.reset();
         }
-        void submit(arena::rpc::Response response) noexcept
+        void submit(Server::Reply result) noexcept
         {
+            auto& response = result.response;
             ResponseCleanup cleanup{response};
             bool expected = false;
             if (!claimed.compare_exchange_strong(expected, true))
@@ -248,6 +251,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                 {
                     fallback = true;
                 }
+                if (!fallback && response.status() == arena::rpc::OK)
+                    playerHash = std::move(result.playerHash);
                 ready.store(true, std::memory_order_release);
             }
             if (const auto state = owner.lock())
@@ -460,7 +465,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         std::string_view correlationId,
         arena::rpc::Response response,
         std::shared_ptr<const void> physical = {},
-        detail::RpcTrace* trace = nullptr
+        detail::RpcTrace* trace = nullptr,
+        std::optional<logging::PlayerHash> playerHash = {}
     ) noexcept
     {
         ResponseCleanup cleanup{response};
@@ -495,7 +501,10 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             if (trace)
                 trace->finish(
                     response.status(),
-                    response.retryable()
+                    response.retryable(),
+                    0,
+                    response.status() == arena::rpc::OK ? playerHash
+                                                        : std::nullopt
                 );
             std::string bytes;
             struct Cleanup
@@ -684,7 +693,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             job->cancel = handler->second(
                 std::move(request),
                 std::move(*context),
-                [gate = job->gate](arena::rpc::Response response)
+                [gate = job->gate](Server::Reply response)
                 { gate->submit(std::move(response)); }
             );
         }
@@ -771,6 +780,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             return false;
         arena::rpc::Response response;
         ResponseCleanup cleanup{response};
+        std::optional<logging::PlayerHash> playerHash;
         {
             std::lock_guard lock(job->gate->mutex);
             if (job->gate->fallback ||
@@ -783,6 +793,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                 response.Clear();
                 response.set_status(arena::rpc::INTERNAL);
             }
+            playerHash = std::exchange(job->gate->playerHash, {});
             job->gate->release();
         }
         boost::system::error_code ignored;
@@ -803,7 +814,8 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
                 job->correlationId,
                 std::move(response),
                 job->physical,
-                &job->trace
+                &job->trace,
+                std::move(playerHash)
             );
         }
         return true;

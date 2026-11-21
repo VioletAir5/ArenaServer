@@ -1,3 +1,4 @@
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <gtest/gtest.h>
 
+#include "logging/StructuredLog.h"
 #include "rpc/MultiplexedClient.h"
 #include "rpc/MultiplexedServer.h"
 
@@ -53,7 +55,8 @@ struct NativePair
     explicit NativePair(
         std::size_t maxServerActive = 4,
         std::size_t resultWindow = 0,
-        std::size_t offerWindow = 0
+        std::size_t offerWindow = 0,
+        std::shared_ptr<logging::StructuredLog> diagnostics = {}
     )
     {
         Tcp::acceptor listener(
@@ -71,6 +74,7 @@ struct NativePair
         config.maxActive = maxServerActive;
         config.maxFrame = 4096;
         config.maxBudget = 1000ms;
+        config.diagnostics = std::move(diagnostics);
         Server::Handlers handlers{
             {"auth.echo",
              [this](auto request, Context context, auto complete)
@@ -207,6 +211,62 @@ struct NativePair
     }
 };
 } // namespace
+
+TEST(MultiplexedRpc, PlayerPseudonymStaysInTheServerResultLog)
+{
+    std::string records;
+    auto logger = std::make_shared<logging::StructuredLog>(
+        logging::StructuredLog::Config{logging::Service::Auth},
+        [&](std::string_view bytes)
+        {
+            records.append(bytes);
+            return logging::WriteResult{
+                bytes.size(),
+                logging::WriteState::Progress};
+        }
+    );
+    std::array<unsigned char, 32> key{};
+    key.fill(0x47);
+    const auto player = logging::PlayerHasher(key).hash(42);
+    ASSERT_TRUE(player);
+    NativePair pair(4, 0, 0, logger);
+    const auto trace = logging::makeTraceId(46, 56, 1201);
+    ASSERT_TRUE(trace);
+    ASSERT_TRUE(pair.call(
+        "held/player",
+        std::string(trace->view()),
+        Clock::now() + 800ms
+    ));
+    ASSERT_TRUE(pair.until([&] { return pair.held.size() == 1; }));
+    auto complete = std::move(pair.held.front());
+    complete(Server::Reply{success("original reply"), *player});
+    ASSERT_TRUE(pair.until([&] { return pair.replies.size() == 1; }));
+    ASSERT_EQ(pair.replies.front().status(), arena::rpc::OK);
+    EXPECT_EQ(pair.replies.front().payload(), "original reply");
+    EXPECT_EQ(
+        pair.replies.front().SerializeAsString().find(player->view()),
+        std::string::npos
+    );
+    ASSERT_TRUE(
+        pair.call("anonymous", "anonymous", Clock::now() + 800ms)
+    );
+    ASSERT_TRUE(pair.until([&] { return pair.replies.size() == 2; }));
+    logger->drain();
+    const auto firstEnd = records.find('\n');
+    ASSERT_NE(firstEnd, std::string::npos);
+    EXPECT_NE(
+        records.substr(0, firstEnd).find(player->view()),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        records.substr(firstEnd + 1).find(player->view()),
+        std::string::npos
+    );
+    EXPECT_NE(
+        records.substr(firstEnd + 1).find("\"player_hash\":null"),
+        std::string::npos
+    );
+}
 
 TEST(
     MultiplexedRpc,
