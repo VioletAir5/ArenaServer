@@ -5829,6 +5829,11 @@ LobbyAuthority::selectArchives(
     return state->migration
         .selectArchives(*source->directory, budget, after);
 }
+bool LobbyAuthority::ready() const noexcept
+{
+    std::lock_guard lock(m_state->mutex);
+    return m_state->counts.ready;
+}
 LobbyAuthority::Stats LobbyAuthority::stats() const noexcept
 {
     std::lock_guard lock(m_state->mutex);

@@ -536,6 +536,8 @@ public:
     /** @brief Closes admission and drains physical I/O without
      * blocking its caller. */
     void stop() noexcept;
+    /** @brief Reads admission readiness from any thread. */
+    bool ready() const noexcept;
     Stats stats() const noexcept;
 
 private:

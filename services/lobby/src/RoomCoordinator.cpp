@@ -1086,7 +1086,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         counts.stopping = stopping.load();
         counts.ready = !counts.stopping && healthy && snapshot &&
                        snapshot->core.rooms.actors.empty() &&
-                       authority->stats().ready;
+                       authority->ready();
         counts.stopped = counts.stopping && stopEntered &&
                          !timerPending && !submissionCount &&
                          dataActions.empty() &&
@@ -3849,7 +3849,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             JobScope scope(*this, 0);
             probeNodes();
             const auto snapshot = authority->snapshot();
-            if (authority->stats().ready)
+            if (authority->ready())
                 schedule(snapshot);
             if (snapshot && snapshot->directory)
             {

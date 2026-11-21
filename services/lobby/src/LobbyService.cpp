@@ -1653,7 +1653,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                             self->retire(job, status);
                             return;
                         }
-                        if (!self->authority->stats().ready)
+                        if (!self->authority->ready())
                         {
                             if (self->hotOffers &&
                                 self->hotOffers->selected(job->execute
@@ -1949,7 +1949,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                                 progress.stopRequested)
                                 result = std::unexpected(rpc::CONFLICT
                                 );
-                            else if (!self->authority->stats().ready || !snapshot)
+                            else if (!self->authority->ready() || !snapshot)
                                 result = std::unexpected(
                                     rpc::UNAVAILABLE
                                 );
@@ -3610,7 +3610,7 @@ void LobbyService::State::readRoom(
         retire(job, status);
         return;
     }
-    if (!authority->stats().ready)
+    if (!authority->ready())
     {
         job->roomWait = Job::RoomWait::None;
         retire(job, rpc::UNAVAILABLE);
@@ -3861,7 +3861,7 @@ bool LobbyService::State::completeReleasedMatchStatus(
         *entry.reclaimFrom > now ||
         *entry.reclaimFrom < Clock::time_point{} ||
         now - *entry.reclaimFrom >= queue.policy.retention ||
-        !authority->stats().ready)
+        !authority->ready())
         return false;
     const auto wall = config.authority.wallNow();
     const auto*
@@ -4136,7 +4136,7 @@ void LobbyService::State::poll()
         if (!stopping.load())
         {
             probes();
-            if (authority->stats().ready)
+            if (authority->ready())
             {
                 reserveIds();
                 settlements();
