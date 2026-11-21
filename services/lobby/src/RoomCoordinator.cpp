@@ -396,6 +396,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         DispatchAdvance advance{DispatchAdvance::None};
         /// Qualified worker order for Data demand; unused by Control.
         std::size_t workerIndex{0};
+        /// Pre-copy charge for this immutable record. Max marks
+        /// overflow.
+        std::size_t dataBytes{0};
 
         bool isData() const noexcept
         {
@@ -449,8 +452,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// capacity.
         std::array<std::uint8_t, detail::CapacityPlan::maxWorkers>
             dataMethods{};
-        /// Control candidates remain runnable when all Data RPCs are
-        /// full.
+        /// Smallest charge among Data choices, including overflow.
+        std::optional<std::size_t> minimumDataBytes;
+        /// Control candidates remain runnable while Data is blocked.
         bool hasControlWork{false};
         /// An existing Data candidate can unblock projection or
         /// Ready.
@@ -918,6 +922,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                      advance,
                      static_cast<std::size_t>(
                          observed - next->qualified.nodes.data()
+                     ),
+                     dataCharge(*route).value_or(
+                         std::numeric_limits<std::size_t>::max()
                      )}
                 );
             }
@@ -1020,10 +1027,16 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             next->hasControlWork |= !item.isData();
             next->hasPriorityWork |= item.advance !=
                                      DispatchAdvance::None;
-            if (item.isData() &&
-                item.workerIndex < next->dataMethods.size())
-                next->dataMethods[item.workerIndex] |=
-                    item.kind == WorkKind::Execute ? 1 : 2;
+            if (item.isData())
+            {
+                next->minimumDataBytes = std::min(
+                    next->minimumDataBytes.value_or(item.dataBytes),
+                    item.dataBytes
+                );
+                if (item.workerIndex < next->dataMethods.size())
+                    next->dataMethods[item.workerIndex] |=
+                        item.kind == WorkKind::Execute ? 1 : 2;
+            }
         }
         // Publish only a complete plan. A pass retains its own
         // immutable view across the existing synchronous
@@ -3269,14 +3282,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto admission = reserveRpc(route.owner, method);
         if (!admission.allowed)
             return false;
-        // A local byte refusal owns no job and installs no retry.
-        const auto charge = dataCharge(route);
-        if (!charge)
-        {
-            dataCredits->reject();
-            return false;
-        }
-        auto loan = dataCredits->acquire(*charge);
+        auto loan = dataCredits->acquire(item.dataBytes);
         if (!loan || !eligible(
                          item.room,
                          Lane::Data,
@@ -3412,7 +3418,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             requestPass();
         };
         const auto& items = view->items;
-        const bool dataAvailable = dataRpcAvailable(*view);
+        bool pressureReported = false;
+        const auto fitsData = [&](std::size_t bytes)
+        {
+            if (bytes <= dataCredits->limit() - dataCredits->used())
+                return true;
+            // Count this scheduling pass once before taking RPC or
+            // Data loans. Smaller choices can still use the
+            // remainder.
+            if (!pressureReported)
+            {
+                dataCredits->reject();
+                pressureReported = true;
+            }
+            return false;
+        };
+        const bool dataAvailable = view->minimumDataBytes &&
+                                   dataRpcAvailable(*view) &&
+                                   fitsData(*view->minimumDataBytes);
         if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
             const auto walk = [&](std::optional<RoomIdentity> after,
@@ -3439,7 +3462,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         item.advance == DispatchAdvance::None)
                         continue;
                     const bool data = item.isData();
-                    if (data && !dataAvailable)
+                    if (data &&
+                        (!dataAvailable || !fitsData(item.dataBytes)))
                         continue;
                     const auto lane = data ? Lane::Data
                                            : Lane::Control;
