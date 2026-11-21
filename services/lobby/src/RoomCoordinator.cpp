@@ -449,8 +449,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// capacity.
         std::array<std::uint8_t, detail::CapacityPlan::maxWorkers>
             dataMethods{};
-        /// Data and Control have independent admission limits.
-        bool hasDataWork{false};
+        /// Control candidates remain runnable when all Data RPCs are
+        /// full.
         bool hasControlWork{false};
         /// An existing Data candidate can unblock projection or
         /// Ready.
@@ -1017,7 +1017,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 next->nextReceipt = receipt.nextFuture;
         for (const auto& item : next->items)
         {
-            next->hasDataWork |= item.isData();
             next->hasControlWork |= !item.isData();
             next->hasPriorityWork |= item.advance !=
                                      DispatchAdvance::None;
@@ -1602,11 +1601,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         actions.push_back(std::move(action));
         refreshQueuedActions();
     }
-    static constexpr std::size_t
-        retainedDataBase = sizeof(RoomRouteRecord) + 4096;
-    static constexpr std::size_t
-        dataWireAllowance = 4 * arena::internal_rpc::Client::maxFrame;
-
     /** @brief Charges the owned source record and, when present,
      * the retained Apply. The Apply budget includes a bounded
      * builder copy while the action still owns its source. */
@@ -1615,7 +1609,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     ) noexcept
     {
         using Plan = detail::CapacityPlan;
-        std::optional<std::size_t> total = retainedDataBase;
+        auto total = Plan::add(sizeof(RoomRouteRecord), 4096);
         const auto add = [&](std::size_t amount)
         { total = total ? Plan::add(*total, amount) : std::nullopt; };
         const auto text = [&](const std::string& value)
@@ -1690,7 +1684,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto total = retainedDataCharge(route);
         if (!total)
             return {};
-        total = Plan::add(*total, dataWireAllowance);
+        total = Plan::add(
+            *total,
+            4 * arena::internal_rpc::Client::maxFrame
+        );
         const auto add = [&](std::size_t amount)
         { total = total ? Plan::add(*total, amount) : std::nullopt; };
         std::size_t replies = 0;
@@ -3415,17 +3412,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             requestPass();
         };
         const auto& items = view->items;
-        bool dataAvailable = view->hasDataWork &&
-                             dataRpcAvailable(*view);
-        if (dataAvailable &&
-            dataCredits->limit() - dataCredits->used() <
-                retainedDataBase + dataWireAllowance)
-        {
-            // Every Data capture includes these fixed costs. Keep
-            // Control runnable and retry Data on the next wake.
-            dataCredits->reject();
-            dataAvailable = false;
-        }
+        const bool dataAvailable = dataRpcAvailable(*view);
         if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
             const auto walk = [&](std::optional<RoomIdentity> after,
