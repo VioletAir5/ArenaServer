@@ -5170,7 +5170,7 @@ void LobbyService::stop() noexcept
 LobbyService::QueueMetrics LobbyService::queueMetrics() const
 {
     const auto state = m_state;
-    const auto authority = state->authority.stats();
+    const auto authority = state->authority->stats();
     const auto rooms = state->coordinator.stats();
     return {
         state->active.load(),

@@ -106,6 +106,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         std::uint32_t version;
         Clock::time_point deadline;
         Completion complete;
+        Clock::time_point admitted;
         bool cancelled{false}, selected{false}, peerTerminal{false};
         std::optional<Clock::time_point> offerAcquiredAt{};
     };
@@ -171,25 +172,30 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
     )
     {
         const auto admitted = Clock::now();
+        const auto fail = [this, admitted](Status status)
+        {
+            recordTerminal(status, admitted);
+            return std::unexpected(status);
+        };
         RequestCleanup cleanup{request};
         if (!completion)
-            return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+            return fail(arena::rpc::INVALID_ARGUMENT);
         std::lock_guard lock(mutex);
         if (!started || stopping)
-            return std::unexpected(arena::rpc::UNAVAILABLE);
+            return fail(arena::rpc::UNAVAILABLE);
         if (entries.size() >= config.maxActive)
         {
             addSaturated(offerCredits.activeFull);
-            return std::unexpected(arena::rpc::OVERLOADED);
+            return fail(arena::rpc::OVERLOADED);
         }
         if (config.maxPendingOffers &&
             pendingOffers >= config.maxPendingOffers)
         {
             addSaturated(offerCredits.offerFull);
-            return std::unexpected(arena::rpc::OVERLOADED);
+            return fail(arena::rpc::OVERLOADED);
         }
         if (sequence == std::numeric_limits<std::uint64_t>::max())
-            return std::unexpected(arena::rpc::INTERNAL);
+            return fail(arena::rpc::INTERNAL);
         const auto id = sequence + 1;
         bool inserted = false;
         try
@@ -204,15 +210,15 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                     config.channel.maxPayloadBytes
                 );
             if (!deadline)
-                return std::unexpected(deadline.error());
+                return fail(deadline.error());
             std::string bytes;
             StringCleanup encodedCleanup{bytes};
             if (!request.SerializeToString(&bytes) || bytes.empty() ||
                 bytes.size() > config.channel.maxPayloadBytes)
-                return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+                return fail(arena::rpc::INVALID_ARGUMENT);
             const auto queued = channel->stats();
             if (!queued.accepting)
-                return std::unexpected(arena::rpc::UNAVAILABLE);
+                return fail(arena::rpc::UNAVAILABLE);
             const auto prefix = MultiplexedChannel::framePrefixBytes;
             const auto dataFrames = config.channel.maxQueuedFrames -
                                     config.maxActive;
@@ -228,14 +234,15 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                     dataBytes - queued.pendingBytes)
             {
                 addSaturated(offerCredits.outboxFull);
-                return std::unexpected(arena::rpc::OVERLOADED);
+                return fail(arena::rpc::OVERLOADED);
             }
             auto entry = std::make_shared<Entry>(Entry{
                 id,
                 request.correlation_id(),
                 request.protocol_version(),
                 *deadline,
-                Completion{}});
+                Completion{},
+                admitted});
             entries.emplace(id, entry);
             inserted = true;
             // An earlier armed deadline already covers this call.
@@ -245,7 +252,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             if (Clock::now() >= *deadline)
             {
                 entries.erase(id);
-                return std::unexpected(arena::rpc::DEADLINE_EXCEEDED);
+                return fail(arena::rpc::DEADLINE_EXCEEDED);
             }
             const auto sent = channel->trySend(
                 MultiplexFrameKind::Request,
@@ -257,7 +264,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
                 entries.erase(id);
                 if (sent.error() == MultiplexSendError::Capacity)
                     addSaturated(offerCredits.outboxFull);
-                return std::unexpected(sendError(sent.error()));
+                return fail(sendError(sent.error()));
             }
             // This same lock orders ID assignment and frame enqueue.
             sequence = id;
@@ -278,7 +285,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         {
             if (inserted)
                 entries.erase(id);
-            return std::unexpected(arena::rpc::OVERLOADED);
+            return fail(arena::rpc::OVERLOADED);
         }
     }
 
@@ -362,6 +369,22 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         return response;
     }
 
+    void recordTerminal(Status status, Clock::time_point admitted)
+        const noexcept
+    {
+        if (config.metrics)
+            config.metrics->recordRpcClient(
+                status,
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<
+                        std::chrono::nanoseconds>(
+                        Clock::now() - admitted
+                    )
+                        .count()
+                )
+            );
+    }
+
     void deliver(
         const std::shared_ptr<Entry>& entry,
         arena::rpc::Response response
@@ -375,7 +398,10 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         try
         {
             if (completion)
+            {
+                recordTerminal(response.status(), entry->admitted);
                 completion(std::move(response));
+            }
         }
         catch (...)
         {

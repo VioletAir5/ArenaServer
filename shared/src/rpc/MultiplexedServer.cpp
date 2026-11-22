@@ -606,7 +606,9 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             config.diagnostics,
             traceSource,
             correlationId,
-            true
+            true,
+            config.metrics,
+            detail::RpcTrace::Side::Server
         );
         trace.start(frame.callId);
         const auto fail = [&](Status status)

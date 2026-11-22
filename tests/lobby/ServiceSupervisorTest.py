@@ -680,6 +680,19 @@ class ServiceSupervisorTest(unittest.TestCase):
                         module.configuration(args, dict(self.environment, **overrides))
             spawn.assert_not_called()
 
+    def test_metrics_opt_in_reaches_all_services(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        base = module.configuration(args, self.environment)
+        enabled = module.configuration(args, dict(self.environment, ARENA_METRICS="1"))
+        disabled = module.configuration(args, dict(self.environment, ARENA_METRICS="0"))
+        for original, active, inactive in zip(base.specs, enabled.specs, disabled.specs, strict=True):
+            self.assertEqual(active.environment, dict(original.environment, ARENA_METRICS="1"))
+            self.assertEqual(inactive.environment, original.environment)
+        for invalid in ("", "01", "true", "2"):
+            with self.assertRaises(module.ConfigurationError):
+                module.configuration(args, dict(self.environment, ARENA_METRICS=invalid))
+
     def test_structured_log_configuration_is_optional_and_role_scoped(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])

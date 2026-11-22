@@ -376,6 +376,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
             {
                 MuxClient::Config configured;
                 configured.maxActive = config.inputMuxWindow;
+                configured.metrics = config.metrics;
                 if (config.inputMuxResultWindow)
                     configured
                         .maxPendingOffers = config.inputMuxWindow -

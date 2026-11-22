@@ -33,6 +33,9 @@ public:
         /// Zero uses the single-stage window. Otherwise caps offers
         /// still awaiting peer admission or a terminal response.
         std::size_t maxPendingOffers{0};
+        /// Optional fixed service metrics for selected terminal
+        /// calls.
+        std::shared_ptr<arena::metrics::Registry> metrics{};
     };
     using Completion = Client::Completion;
     /** @brief Copyable cancellation identity without retaining the

@@ -56,7 +56,9 @@ struct NativePair
         std::size_t maxServerActive = 4,
         std::size_t resultWindow = 0,
         std::size_t offerWindow = 0,
-        std::shared_ptr<logging::StructuredLog> diagnostics = {}
+        std::shared_ptr<logging::StructuredLog> diagnostics = {},
+        std::shared_ptr<arena::metrics::Registry> clientMetrics = {},
+        std::shared_ptr<arena::metrics::Registry> serverMetrics = {}
     )
     {
         Tcp::acceptor listener(
@@ -75,6 +77,7 @@ struct NativePair
         config.maxFrame = 4096;
         config.maxBudget = 1000ms;
         config.diagnostics = std::move(diagnostics);
+        config.metrics = std::move(serverMetrics);
         Server::Handlers handlers{
             {"auth.echo",
              [this](auto request, Context context, auto complete)
@@ -112,7 +115,8 @@ struct NativePair
             MultiplexedClient::Config{
                 offerWindow ? maxServerActive : 8,
                 limits,
-                offerWindow}
+                offerWindow,
+                std::move(clientMetrics)}
         );
         server = std::make_unique<MultiplexedServer>(
             std::move(back),
@@ -211,6 +215,49 @@ struct NativePair
     }
 };
 } // namespace
+
+TEST(
+    MultiplexedRpc,
+    BothSidesCountTerminalResultsAndOnlyClientCountsLocalRefusal
+)
+{
+    using arena::metrics::Registry;
+    using arena::metrics::Service;
+    auto clientMetrics = std::make_shared<Registry>(Service::Lobby);
+    auto serverMetrics = std::make_shared<Registry>(Service::Auth);
+    NativePair pair(4, 2, 1, {}, clientMetrics, serverMetrics);
+    const auto deadline = Clock::now() + 800ms;
+    ASSERT_TRUE(pair.call("first", "first", deadline));
+    const auto refused = pair.call("second", "second", deadline);
+    ASSERT_FALSE(refused);
+    ASSERT_EQ(refused.error(), arena::rpc::OVERLOADED);
+    ASSERT_TRUE(pair.until([&] { return pair.replies.size() == 1; }));
+    ASSERT_EQ(pair.replies.front().status(), arena::rpc::OK);
+    pair.stopAndDrain();
+
+    const auto client = clientMetrics->expose();
+    const auto server = serverMetrics->expose();
+    EXPECT_NE(
+        client.find("arena_rpc_client_duration_seconds_count{service="
+                    "\"lobby\"} 2\n"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        client.find("arena_rpc_client_results_total{service="
+                    "\"lobby\",status=\"4\"} 1\n"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        server.find("arena_rpc_server_duration_seconds_count{service="
+                    "\"auth\"} 1\n"),
+        std::string::npos
+    );
+    EXPECT_NE(
+        server.find("arena_rpc_server_results_total{service=\"auth\","
+                    "status=\"0\"} 1\n"),
+        std::string::npos
+    );
+}
 
 TEST(MultiplexedRpc, PlayerPseudonymStaysInTheServerResultLog)
 {
