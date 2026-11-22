@@ -19,3 +19,8 @@ add_test(NAME BusinessCapacityRunNormal COMMAND "${Python3_EXECUTABLE}"
     -I -B "${CMAKE_CURRENT_SOURCE_DIR}/BusinessCapacityRunTest.py")
 set_tests_properties(BusinessCapacityRunNormal PROPERTIES TIMEOUT 10
     LABELS "unit;load;normal")
+
+add_test(NAME BusinessCapacityRecoveryNormal COMMAND "${Python3_EXECUTABLE}"
+    -I -B "${CMAKE_CURRENT_SOURCE_DIR}/BusinessCapacityRecoveryTest.py")
+set_tests_properties(BusinessCapacityRecoveryNormal PROPERTIES TIMEOUT 10
+    LABELS "unit;load;normal")

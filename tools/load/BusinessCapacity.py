@@ -14,7 +14,7 @@ import sys
 import time
 
 from BusinessBaseline import artifact, check_hdr, fingerprint, read, terminal_rows, write_json
-from BusinessCohortLoad import MAX_COHORTS, inspect_requests, make_plan
+from BusinessCohortLoad import MAX_COHORTS, MAX_COHORT_PERIOD_MS, inspect_requests, make_plan
 from BusinessLoad import LoadError, SCENARIOS, SECOND, Spec, percentiles, require
 
 MIN_RUNG_NS = 600 * SECOND
@@ -36,7 +36,7 @@ class Plateau:
     def __post_init__(self):
         require(isinstance(self.name, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", self.name),
                 "plateau_name")
-        require(type(self.period_ms) is int and 10 <= self.period_ms <= 60000
+        require(type(self.period_ms) is int and self.period_ms >= 10
                 and type(self.cohorts) is int and 1 <= self.cohorts <= MAX_COHORTS, "plateau_range")
         require(self.duration_ns >= MIN_RUNG_NS, "plateau_under_ten_minutes")
 
@@ -303,6 +303,7 @@ def validate_plan(plan):
     limits = Limits(**plan["limits"])
     spec = Spec(**plan["workload"])
     plateaus = [Plateau(**entry) for entry in plan["rungs"]]
+    require(all(p.period_ms <= MAX_COHORT_PERIOD_MS for p in plateaus), "staircase_period_range")
     require(len(plateaus) >= 2 and len({p.name for p in plateaus}) == len(plateaus)
             and all(left.period_ms > right.period_ms for left, right in zip(plateaus, plateaus[1:])),
             "staircase_order")
