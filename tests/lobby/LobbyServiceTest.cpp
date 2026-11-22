@@ -24,7 +24,10 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/write.hpp>
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/unknown_field_set.h>
 #include <gtest/gtest.h>
 
 #include "lobby/LobbyRpcHandlers.h"
@@ -763,16 +766,40 @@ public:
 
 struct Harness
 {
+    enum class RoomOwners
+    {
+        Shared,
+        Dedicated
+    };
+    struct RoomExecutors
+    {
+        boost::asio::thread_pool coordinator{1};
+        std::array<boost::asio::thread_pool, 2> workers{
+            boost::asio::thread_pool{1}, boost::asio::thread_pool{1}};
+    };
+
     boost::asio::io_context io;
     Dependencies dependencies{io};
+    std::optional<RoomExecutors> roomExecutors;
     std::filesystem::path directory;
     LobbyService::Config config;
     std::unique_ptr<LobbyService> service;
     std::array<std::unique_ptr<::service::room::RoomWorker>, 2>
         workers;
     std::uint64_t requestId{0};
-    explicit Harness(bool startNow = true)
+    explicit Harness(
+        bool startNow = true, RoomOwners owners = RoomOwners::Shared
+    )
     {
+        if (owners == RoomOwners::Dedicated)
+        {
+            // Initialize shared reflection state before the room
+            // owners begin handling RPC and WAL publications.
+            (void)google::protobuf::DescriptorPool::generated_pool();
+            (void
+            )google::protobuf::UnknownFieldSet::default_instance();
+            roomExecutors.emplace();
+        }
         std::string pattern = (std::filesystem::temp_directory_path(
                                ) /
                                "arena-lobby-service-XXXXXX")
@@ -820,8 +847,16 @@ struct Harness
             worker.nodeId = index ? "room-b" : "room-a";
             worker.token = config.rooms.token;
             worker.directory = directory / worker.nodeId;
-            workers[index] = std::make_unique<
-                service::room::RoomWorker>(io.get_executor(), worker);
+            const boost::asio::any_io_executor workerExecutor =
+                roomExecutors
+                    ? boost::asio::any_io_executor(
+                          roomExecutors->workers[index].get_executor()
+                      )
+                    : boost::asio::any_io_executor(io.get_executor());
+            workers[index] = std::make_unique<service::room::RoomWorker>(
+                workerExecutor,
+                worker
+            );
             config.rooms.nodes.push_back(
                 {worker.nodeId,
                  {boost::asio::ip::address_v4::loopback(),
@@ -861,6 +896,7 @@ struct Harness
             EXPECT_EQ(worker->stats().rpcPeers, 0u);
             worker.reset();
         }
+        roomExecutors.reset();
         dependencies.release();
         dependencies.auth->stop();
         dependencies.storage->stop();
@@ -902,9 +938,16 @@ struct Harness
     }
     void start()
     {
+        const boost::asio::any_io_executor coordinatorExecutor =
+            roomExecutors
+                ? boost::asio::any_io_executor(
+                      roomExecutors->coordinator.get_executor()
+                  )
+                : boost::asio::any_io_executor{};
         service = std::make_unique<LobbyService>(
             io.get_executor(),
-            config
+            config,
+            coordinatorExecutor
         );
         if (!until(
                 [&] {
@@ -2275,7 +2318,7 @@ TEST(
         std::optional<LobbyAuthority::AutoAckObservation>,
         NormalAckManifest::roomCount>
         observed;
-    Harness h(false);
+    Harness h(false, Harness::RoomOwners::Dedicated);
     h.config.normalAckObservation = true;
     h.config.authority.onAutoAck = [&](const auto& event)
     {
@@ -2453,7 +2496,7 @@ TEST(
 )
 {
     std::uint64_t callbacks = 0;
-    Harness h(false);
+    Harness h(false, Harness::RoomOwners::Dedicated);
     h.config.normalAckObservation = true;
     h.config.authority.onAutoAck = [&](const auto&) { ++callbacks; };
     const auto manifest = seedNormalAckRooms(h);

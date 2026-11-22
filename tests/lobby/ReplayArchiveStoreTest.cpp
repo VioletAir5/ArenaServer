@@ -17,6 +17,7 @@
 #include <fstream>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <thread>
 
 #include <boost/asio/io_context.hpp>
@@ -851,8 +852,21 @@ extern "C" void* __wrap__Znwm(std::size_t bytes)
                                   std::string_view::npos);
             }
         }
+        // Release can inline deque growth into admit. A timer
+        // heap allocation of the same size has a different caller.
+        Dl_info caller{};
+        const void* returnAddress = __builtin_extract_return_addr(
+            __builtin_return_address(0)
+        );
+        constexpr std::string_view admitSymbol =
+            "_ZN7service5lobby18ReplayArchiveStore5State5admit";
+        const bool inlinedQueue = ::dladdr(returnAddress, &caller) &&
+                                  caller.dli_sname &&
+                                  std::string_view(caller.dli_sname)
+                                      .starts_with(admitSymbol);
         int expected = 5;
-        if (exactQueue && fault.compare_exchange_strong(expected, 0))
+        if ((exactQueue || inlinedQueue) &&
+            fault.compare_exchange_strong(expected, 0))
         {
             ++consumed;
             constexpr char
@@ -878,11 +892,16 @@ extern "C" void* __wrap__Znwm(std::size_t bytes)
             if (::dladdr(frames[index], &info) && info.dli_sname)
             {
                 const std::string_view name(info.dli_sname);
-                exactHeap = exactHeap ||
-                            (name.find("heap_entry") !=
-                                 std::string_view::npos &&
-                             name.find("_M_realloc_append") !=
-                                 std::string_view::npos);
+                const bool heapGrowth = name.contains("heap_entry") &&
+                                        name.contains(
+                                            "_M_realloc_append"
+                                        );
+                // The reactor can inline the heap growth into its
+                // steady timer registration.
+                const bool inlinedHeapGrowth =
+                    name.contains("epoll_reactor14schedule_timer") &&
+                    name.contains("steady_clock");
+                exactHeap |= heapGrowth || inlinedHeapGrowth;
             }
         }
         int expected = 6;
