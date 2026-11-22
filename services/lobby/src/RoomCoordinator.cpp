@@ -3316,8 +3316,6 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     )
     {
         const auto& route = *record;
-        if (!dataClientAvailable())
-            return false;
         const bool active = item.kind == WorkKind::Execute;
         const auto method = active ? RpcClass::Execute
                                    : RpcClass::Control;
@@ -3473,7 +3471,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             requestPass();
         };
         const auto& items = view->items;
-        const bool dataAvailable = dataRpcAvailable(*view);
+        bool dataAvailable = dataRpcAvailable(*view);
         if (!items.empty() && (dataAvailable || view->hasControlWork))
         {
             const auto walk = [&](std::optional<RoomIdentity> after,
@@ -3500,14 +3498,23 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                         item.advance == DispatchAdvance::None)
                         continue;
                     const bool data = item.isData();
-                    if (data && !dataAvailable)
-                        continue;
                     const auto lane = data ? Lane::Data
                                            : Lane::Control;
                     const auto limit = data ? 2 * config.maxInflight
                                             : config.maxInflight;
                     if (running.size(lane) >= limit)
                         continue;
+                    // Once the native client fills, its owner wake or
+                    // the next poll can recheck capacity. Continue
+                    // this pass only for remaining Control work.
+                    if (data && dataAvailable)
+                        dataAvailable = dataClientAvailable();
+                    if (data && !dataAvailable)
+                    {
+                        if (priorityOnly || !view->hasControlWork)
+                            return true;
+                        continue;
+                    }
                     // Admission still uses this pass's coherent view.
                     // An expiry or runtime change can invalidate it.
                     if (!currentWorkView(
