@@ -732,6 +732,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     ) const
     {
         return snapshot && workView.get() == &view &&
+               reclassifyGrants.empty() &&
                view.revision == snapshot->revision &&
                !view.source.owner_before(snapshot) &&
                !snapshot.owner_before(view.source) &&
@@ -943,6 +944,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 changed->begin(),
                 changed->end()
             );
+            reclassify.insert(
+                reclassify.end(),
+                reclassifyGrants.begin(),
+                reclassifyGrants.end()
+            );
             if (previous->nextReceipt &&
                 *previous->nextReceipt <= nowNanos)
                 for (const auto& receipt : previous->receipts)
@@ -1030,6 +1036,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         // Publish only a complete plan. A pass retains its own
         // immutable view across the existing synchronous
         // post-allocation fallback.
+        reclassifyGrants.clear();
         workView = std::move(next);
         return workView;
     }
@@ -2813,9 +2820,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     self->done(route.identity, true);
                     return;
                 }
-                // Invalidate before allocation or partial grant
-                // assignment.
-                self->workView.reset();
+                // Record the refresh before mutating the grant.
+                // Other rooms keep their existing classifications.
+                self->reclassifyGrants.push_back(route.identity);
                 self->installed[route.identity] = {
                     route.owner,
                     route.ownerEpoch};
@@ -3459,8 +3466,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         const auto invalidate = [&]
         {
             // A nested fallback may already have published a fresher
-            // view.
-            if (workView == view)
+            // view. Keep a grant-invalidated view for incremental
+            // refresh.
+            if (workView == view && reclassifyGrants.empty())
                 workView.reset();
             requestPass();
         };
@@ -3965,6 +3973,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     /// Derived semantic work; weak identities retain no route payload
     /// or physical loan.
     std::shared_ptr<const WorkView> workView;
+    /// Activation acknowledgements that this view has yet to
+    /// classify.
+    std::vector<RoomIdentity> reclassifyGrants;
     std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
     detail::RoomJobIndex running;
     Token currentJob{0}, nextToken{0};
