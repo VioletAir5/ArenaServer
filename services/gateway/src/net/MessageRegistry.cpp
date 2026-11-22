@@ -43,6 +43,25 @@ std::string_view errorMessage(ErrorCode code) noexcept
     }
 }
 
+std::string_view publicTraceSpanName(std::uint32_t message) noexcept
+{
+    switch (message)
+    {
+    case arena::protocol::MSG_LOGIN_REQUEST:
+        return "gateway.login";
+    case arena::protocol::MSG_MATCH_JOIN_REQUEST:
+        return "gateway.match.join";
+    case arena::protocol::MSG_MATCH_CANCEL_REQUEST:
+        return "gateway.match.cancel";
+    case arena::protocol::MSG_MATCH_STATUS_REQUEST:
+        return "gateway.match.status";
+    case arena::protocol::MSG_SETTLEMENT_REQUEST:
+        return "gateway.settlement";
+    default:
+        return {};
+    }
+}
+
 BusinessError::BusinessError(ErrorCode code)
     : std::runtime_error(
           std::string(errorMessage(normalizeErrorCode(code)))

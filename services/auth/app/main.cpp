@@ -27,6 +27,7 @@
 #include "metrics/ProcessMetrics.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
+#include "tracing/Tracer.h"
 
 namespace
 {
@@ -231,6 +232,9 @@ try
     Server::Config rpcConfig;
     rpcConfig.diagnostics = structuredLog.logger();
     rpcConfig.metrics = metrics;
+    rpcConfig.tracer = arena::tracing::configuredTracer(
+        arena::tracing::Service::Auth
+    );
     rpcConfig.service = "auth";
     rpcConfig.endpoint = {
         boost::asio::ip::address_v4::loopback(),

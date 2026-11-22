@@ -970,6 +970,11 @@ void ServerState::admit(
     if (!prepared)
         return reject(prepared.error());
     auto& context = *prepared;
+    peer->trace->startServerSpan(
+        config.tracer.get(),
+        request.method(),
+        context.traceParent
+    );
     auto gate = std::make_shared<CompletionGate>(config.maxFrame);
     gate->owner = shared_from_this();
     gate->id = ++jobSequence;

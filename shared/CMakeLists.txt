@@ -103,4 +103,7 @@ target_compile_options(arena_logging PRIVATE
 target_link_libraries(arena_shared PUBLIC arena_logging OpenSSL::Crypto)
 
 # The concrete transport reuses arena_shared's RAII descriptor owner.
-target_sources(arena_shared PRIVATE src/logging/UnixDatagramSink.cpp)
+target_sources(arena_shared PRIVATE
+    src/logging/UnixDatagramSink.cpp
+    src/tracing/Tracer.cpp
+)

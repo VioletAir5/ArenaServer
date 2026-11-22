@@ -23,6 +23,7 @@
 #include "metrics/ProcessMetrics.h"
 #include "room/RoomWorker.h"
 #include "runtime/RuntimeControl.h"
+#include "tracing/Tracer.h"
 
 namespace
 {
@@ -167,6 +168,9 @@ try
     RoomWorker::Config config;
     config.diagnostics = structuredLog.logger();
     config.metrics = metrics;
+    config.tracer = arena::tracing::configuredTracer(
+        arena::tracing::Service::Room
+    );
     config.allowRpcConnectionReuse = allowRpcConnectionReuse;
     config.nodeId = nodeId;
     config.token = std::move(token);

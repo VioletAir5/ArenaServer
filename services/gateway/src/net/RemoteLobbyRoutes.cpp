@@ -113,21 +113,6 @@ struct PreparedReply
     }
 };
 
-bool carriesTraceContext(std::uint32_t message) noexcept
-{
-    switch (message)
-    {
-    case arena::protocol::MSG_LOGIN_REQUEST:
-    case arena::protocol::MSG_MATCH_JOIN_REQUEST:
-    case arena::protocol::MSG_MATCH_CANCEL_REQUEST:
-    case arena::protocol::MSG_MATCH_STATUS_REQUEST:
-    case arena::protocol::MSG_SETTLEMENT_REQUEST:
-        return true;
-    default:
-        return false;
-    }
-}
-
 MessageHandler remoteHandler(
     std::shared_ptr<LobbyClient> client,
     bool login,
@@ -169,6 +154,9 @@ MessageHandler remoteHandler(
         const auto weakSession = std::weak_ptr<ConnectionSession>(
             session
         );
+        auto traceParent = execution->traceParent();
+        if (!traceParent && emitTraceContext)
+            traceParent = arena::tracing::makeTraceParent(false);
         auto accepted = client->execute(
             std::move(command),
             LobbyClient::Context{
@@ -176,9 +164,7 @@ MessageHandler remoteHandler(
                 execution->correlationId(),
                 {"gateway"},
                 {},
-                emitTraceContext
-                    ? arena::tracing::makeTraceParent(false)
-                    : std::nullopt},
+                traceParent},
             [client,
              execution,
              weakSession,
@@ -339,7 +325,8 @@ std::shared_ptr<const MessageRegistry> makeRemoteLobbyMessageRegistry(
             remoteHandler(
                 client,
                 message == arena::protocol::MSG_LOGIN_REQUEST,
-                emitTraceContext && carriesTraceContext(message)
+                emitTraceContext &&
+                    !publicTraceSpanName(message).empty()
             ),
             MessageRouteOptions{
                 message != arena::protocol::MSG_LOGIN_REQUEST,

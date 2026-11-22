@@ -24,7 +24,8 @@ public:
             RequestDispatcher::kMaxPendingRequests,
         std::shared_ptr<RoomInputLog> inputLog = {},
         std::shared_ptr<arena::logging::StructuredLog> diagnostics =
-            {}
+            {},
+        std::shared_ptr<arena::tracing::Tracer> tracer = {}
     );
     /** @brief Installs the durable owner endpoint used by session
      * replacement. */
@@ -60,6 +61,7 @@ ConnectionHandler makeArenaProtocolHandler(
     std::size_t maxPendingRequests =
         RequestDispatcher::kMaxPendingRequests,
     std::shared_ptr<RoomInputLog> inputLog = {},
-    std::shared_ptr<arena::logging::StructuredLog> diagnostics = {}
+    std::shared_ptr<arena::logging::StructuredLog> diagnostics = {},
+    std::shared_ptr<arena::tracing::Tracer> tracer = {}
 );
 } // namespace service::gateway

@@ -1,0 +1,50 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  tail_sampling:
+    # Cover the default room ready, play and settlement retry budgets.
+    decision_wait: ${env:ARENA_TRACE_DECISION_WAIT:-120s}
+    num_traces: 8192
+    expected_new_traces_per_sec: 64
+    maximum_trace_size_bytes: 32768
+    decision_cache:
+      sampled_cache_size: 8192
+      non_sampled_cache_size: 32768
+    policies:
+      - name: errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: ordinary
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: ${env:ARENA_TRACE_SAMPLE_PERCENTAGE:-5}
+  batch:
+    send_batch_size: 256
+    send_batch_max_size: 256
+    timeout: 500ms
+
+exporters:
+  otlp_http:
+    endpoint: ${env:ARENA_TRACE_BACKEND:-http://127.0.0.1:14318}
+    sending_queue:
+      queue_size: 32
+    retry_on_failure:
+      initial_interval: 100ms
+      max_interval: 2s
+      max_elapsed_time: 10s
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlp_http]

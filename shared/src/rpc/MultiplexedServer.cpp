@@ -641,6 +641,11 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
         auto context = detail::serverRequestContext(request, config);
         if (!context)
             return fail(context.error());
+        trace.startServerSpan(
+            config.tracer.get(),
+            request.method(),
+            context->traceParent
+        );
         if (stopping.load())
             return fail(arena::rpc::UNAVAILABLE);
         std::shared_ptr<Job> job;

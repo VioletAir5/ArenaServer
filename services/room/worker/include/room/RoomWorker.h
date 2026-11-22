@@ -81,6 +81,8 @@ public:
         std::shared_ptr<arena::logging::StructuredLog> diagnostics;
         /// Optional metrics independent of the logging sink.
         std::shared_ptr<arena::metrics::Registry> metrics;
+        /// Optional W3C RPC server span recorder.
+        std::shared_ptr<arena::tracing::Tracer> tracer{};
     };
     /** @brief Measures physical Execute loans for one exact room
      * lifetime. */

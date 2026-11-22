@@ -31,11 +31,13 @@ void invokeCancellation(
 RequestExecution::RequestExecution(
     std::chrono::steady_clock::time_point deadline,
     std::string correlationId,
-    Submit submit
+    Submit submit,
+    std::optional<arena::tracing::TraceParent> traceParent
 )
     : m_deadline(deadline)
     , m_correlationId(std::move(correlationId))
     , m_submit(std::move(submit))
+    , m_traceParent(std::move(traceParent))
 {
     if (!m_submit || m_correlationId.empty())
         throw std::invalid_argument(
@@ -52,6 +54,12 @@ RequestExecution::deadline() const noexcept
 const std::string& RequestExecution::correlationId() const noexcept
 {
     return m_correlationId;
+}
+
+const std::optional<arena::tracing::TraceParent>&
+RequestExecution::traceParent() const noexcept
+{
+    return m_traceParent;
 }
 
 void RequestExecution::complete(MessageReply reply)

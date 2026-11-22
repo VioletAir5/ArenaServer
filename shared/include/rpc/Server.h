@@ -17,6 +17,10 @@
 #include "logging/StructuredLog.h"
 #include "rpc/Client.h"
 
+namespace arena::tracing
+{
+class Tracer;
+}
 namespace arena::internal_rpc
 {
 namespace detail
@@ -105,6 +109,8 @@ public:
         /// Optional decoded-request terminal metrics, independent of
         /// logging and retained through peer completion.
         std::shared_ptr<arena::metrics::Registry> metrics;
+        /// Opt-in spans for requests with authenticated W3C context.
+        std::shared_ptr<arena::tracing::Tracer> tracer{};
     };
 
     struct Stats

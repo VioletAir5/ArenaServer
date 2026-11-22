@@ -41,6 +41,7 @@ GATEWAY_ROOM_INPUT_LOG_AGGREGATE = "ARENA_GATEWAY_ROOM_INPUT_LOG_AGGREGATE"
 STRUCTURED_LOG_SOCKET = "ARENA_STRUCTURED_LOG_SOCKET"
 METRICS = "ARENA_METRICS"
 TRACE_CONTEXT = "ARENA_TRACE_CONTEXT"
+TRACE_SPAN_SOCKET = "ARENA_TRACE_SPAN_SOCKET"
 STRUCTURED_LOG_PLAYER_KEY = "ARENA_STRUCTURED_LOG_PLAYER_KEY"
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
@@ -430,10 +431,15 @@ def configuration(args, environment):
     trace_context = environment.get(TRACE_CONTEXT, "0")
     if trace_context not in ("0", "1"):
         raise ConfigurationError("invalid " + TRACE_CONTEXT)
+    span_socket = None
+    if TRACE_SPAN_SOCKET in environment:
+        span_socket = str(absolute_path(environment[TRACE_SPAN_SOCKET], TRACE_SPAN_SOCKET))
+        if len(os.fsencode(span_socket)) > 107:
+            raise ConfigurationError("invalid " + TRACE_SPAN_SOCKET)
     log_socket = log_player_key = None
     if STRUCTURED_LOG_SOCKET in environment:
         log_socket = str(absolute_path(environment[STRUCTURED_LOG_SOCKET], STRUCTURED_LOG_SOCKET))
-        if len(os.fsencode(log_socket)) > 107:
+        if len(os.fsencode(log_socket)) > 107 or log_socket == span_socket:
             raise ConfigurationError("invalid " + STRUCTURED_LOG_SOCKET)
         if STRUCTURED_LOG_PLAYER_KEY in environment:
             log_player_key = environment[STRUCTURED_LOG_PLAYER_KEY]
@@ -504,6 +510,8 @@ def configuration(args, environment):
             child[METRICS] = metrics
         if trace_context == "1" and service == "gateway":
             child[TRACE_CONTEXT] = trace_context
+        if span_socket is not None:
+            child[TRACE_SPAN_SOCKET] = span_socket
         if log_socket is not None:
             child[STRUCTURED_LOG_SOCKET] = log_socket
             if log_player_key is not None and service in ("auth", "lobby"):

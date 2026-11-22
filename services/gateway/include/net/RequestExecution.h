@@ -8,9 +8,12 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "net/MessageRegistry.h"
+
+#include "tracing/TraceParent.h"
 
 namespace service::gateway
 {
@@ -37,13 +40,18 @@ public:
     RequestExecution(
         std::chrono::steady_clock::time_point deadline,
         std::string correlationId,
-        Submit submit
+        Submit submit,
+        std::optional<arena::tracing::TraceParent> traceParent = {}
     );
     RequestExecution(const RequestExecution&) = delete;
     RequestExecution& operator=(const RequestExecution&) = delete;
 
     std::chrono::steady_clock::time_point deadline() const noexcept;
     const std::string& correlationId() const noexcept;
+    /// W3C context of the owner span, immutable across business
+    /// handoff.
+    const std::optional<arena::tracing::TraceParent>&
+    traceParent() const noexcept;
 
     /** @brief Claims a reply once and submits it for owner
      * validation. */
@@ -75,6 +83,7 @@ private:
     const std::chrono::steady_clock::time_point m_deadline;
     const std::string m_correlationId;
     const Submit m_submit;
+    const std::optional<arena::tracing::TraceParent> m_traceParent;
     /// Completion admission is independent of cancellation
     /// registration.
     std::atomic<bool> m_claimed{false};

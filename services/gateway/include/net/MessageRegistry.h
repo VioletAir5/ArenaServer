@@ -64,6 +64,9 @@ struct MessageRouteOptions
 
 ErrorCode normalizeErrorCode(ErrorCode) noexcept;
 std::string_view errorMessage(ErrorCode) noexcept;
+/// Returns the bounded span name for public login, match or
+/// settlement.
+std::string_view publicTraceSpanName(std::uint32_t message) noexcept;
 
 class BusinessError final : public std::runtime_error
 {

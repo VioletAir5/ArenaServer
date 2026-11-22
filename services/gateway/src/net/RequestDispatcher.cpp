@@ -19,6 +19,7 @@
 #include "logging/StructuredLog.h"
 #include "rpc.pb.h"
 #include "runtime/OwnerScheduler.h"
+#include "tracing/Tracer.h"
 
 namespace service::gateway
 {
@@ -69,6 +70,8 @@ struct RequestDispatcher::State
         ReplyMetadata metadata;
         std::uint64_t generation;
         Deadline deadline;
+        /// Only the connection owner may finish the public span.
+        arena::tracing::Span span;
     };
 
     ConnectionContext::Ptr context;
@@ -79,6 +82,7 @@ struct RequestDispatcher::State
     /// Shared bounded opt-in sink. The process closes it after owners
     /// drain.
     std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+    std::shared_ptr<arena::tracing::Tracer> tracer;
     RequestAdmission admission;
     /// Process nonce qualified before this dispatcher admits
     /// requests.
@@ -274,11 +278,13 @@ struct RequestDispatcher::State
     void respond(
         ConnectionChannel& channel,
         const ReplyMetadata& metadata,
-        MessageReply result
+        MessageReply result,
+        arena::tracing::Span& span
     )
     {
         if (!channel.connected() || context->session->superseded())
         {
+            span.finish(true);
             logEnd(
                 metadata,
                 arena::protocol::ERR_OK,
@@ -295,6 +301,7 @@ struct RequestDispatcher::State
         catch (...)
         {
             --replyDepth;
+            span.finish(true);
             logPublicResult(
                 metadata,
                 arena::protocol::ERR_INTERNAL,
@@ -303,6 +310,7 @@ struct RequestDispatcher::State
             throw;
         }
         --replyDepth;
+        span.finish(code != arena::protocol::ERR_OK);
         logEnd(metadata, code);
     }
 
@@ -334,6 +342,7 @@ struct RequestDispatcher::State
         if (stopped || !channel.connected() ||
             context->session->superseded())
         {
+            entry.span.finish(true);
             logEnd(
                 entry.metadata,
                 arena::protocol::ERR_OK,
@@ -360,7 +369,12 @@ struct RequestDispatcher::State
                 );
             }
         }
-        respond(channel, entry.metadata, std::move(result));
+        respond(
+            channel,
+            entry.metadata,
+            std::move(result),
+            entry.span
+        );
         notifyDrained();
     }
 
@@ -478,6 +492,7 @@ struct RequestDispatcher::State
         {
             (void)id;
             entry.metadata.request->execution->retire(true);
+            entry.span.finish(true);
             logEnd(
                 entry.metadata,
                 arena::protocol::ERR_OK,
@@ -495,7 +510,8 @@ RequestDispatcher::RequestDispatcher(
     RequestAdmission admission,
     std::size_t maxPendingRequests,
     std::shared_ptr<RoomInputLog> inputLog,
-    std::shared_ptr<arena::logging::StructuredLog> diagnostics
+    std::shared_ptr<arena::logging::StructuredLog> diagnostics,
+    std::shared_ptr<arena::tracing::Tracer> tracer
 )
 {
     if (!maxPendingRequests ||
@@ -517,6 +533,7 @@ RequestDispatcher::RequestDispatcher(
                              : spdlog::default_logger();
     m_state->inputLog = std::move(inputLog);
     m_state->diagnostics = std::move(diagnostics);
+    m_state->tracer = std::move(tracer);
 }
 
 RequestDispatcher::~RequestDispatcher()
@@ -588,6 +605,16 @@ void RequestDispatcher::dispatch(
         );
         return;
     }
+    arena::tracing::Span span;
+    if (m_state->tracer)
+    {
+        const auto name = publicTraceSpanName(request->msgId);
+        if (!name.empty())
+            span = m_state->tracer->start(
+                name,
+                arena::tracing::SpanKind::Server
+            );
+    }
     if (m_state->diagnostics)
         metadata.diagnosticStart = arena::runtime::OwnerClock::now();
     if (m_state->inputLog && validRequest &&
@@ -602,7 +629,8 @@ void RequestDispatcher::dispatch(
         );
     const auto reject = [&](ErrorCode code)
     {
-        m_state->respond(channel, metadata, std::unexpected(code));
+        m_state
+            ->respond(channel, metadata, std::unexpected(code), span);
         m_state->notifyDrained();
     };
     if (!validRequest || !request->requestId)
@@ -671,14 +699,15 @@ void RequestDispatcher::dispatch(
                         );
                 }
             );
-        }
+        },
+        span.context()
     );
     auto owned = std::make_shared<RequestMessage>(*request);
     owned->execution = execution;
     metadata.request = owned;
     m_state->pending.emplace(
         id,
-        State::Pending{metadata, ticket, deadline}
+        State::Pending{metadata, ticket, deadline, std::move(span)}
     );
     const RequestCompletion complete =
         [execution](MessageReply result)

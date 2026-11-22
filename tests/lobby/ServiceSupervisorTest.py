@@ -708,6 +708,20 @@ class ServiceSupervisorTest(unittest.TestCase):
         with self.assertRaises(module.ConfigurationError):
             module.configuration(args, dict(self.environment, ARENA_TRACE_CONTEXT="true"))
 
+    def test_span_socket_is_optional_and_reaches_all_roles(self):
+        module = self.operations_module()
+        args = module.arguments(self.command()[2:])
+        base = module.configuration(args, self.environment)
+        socket_path = str(self.root / "spans.sock")
+        enabled = module.configuration(args, dict(self.environment, ARENA_TRACE_SPAN_SOCKET=socket_path))
+        for original, child in zip(base.specs, enabled.specs, strict=True):
+            self.assertEqual(child.environment, dict(original.environment, ARENA_TRACE_SPAN_SOCKET=socket_path))
+        for overrides in ({"ARENA_TRACE_SPAN_SOCKET": "relative"},
+                          {"ARENA_TRACE_SPAN_SOCKET": "/" + "x" * 108},
+                          {"ARENA_TRACE_SPAN_SOCKET": socket_path, "ARENA_STRUCTURED_LOG_SOCKET": socket_path}):
+            with self.subTest(overrides=overrides), self.assertRaises(module.ConfigurationError):
+                module.configuration(args, dict(self.environment, **overrides))
+
     def test_structured_log_configuration_is_optional_and_role_scoped(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])

@@ -16,6 +16,7 @@
 #include "logging/StructuredLog.h"
 #include "rpc/MultiplexedClient.h"
 #include "rpc/MultiplexedServer.h"
+#include "tracing/Tracer.h"
 
 namespace arena::internal_rpc
 {
@@ -58,7 +59,8 @@ struct NativePair
         std::size_t offerWindow = 0,
         std::shared_ptr<logging::StructuredLog> diagnostics = {},
         std::shared_ptr<arena::metrics::Registry> clientMetrics = {},
-        std::shared_ptr<arena::metrics::Registry> serverMetrics = {}
+        std::shared_ptr<arena::metrics::Registry> serverMetrics = {},
+        std::shared_ptr<arena::tracing::Tracer> tracer = {}
     )
     {
         Tcp::acceptor listener(
@@ -78,6 +80,7 @@ struct NativePair
         config.maxBudget = 1000ms;
         config.diagnostics = std::move(diagnostics);
         config.metrics = std::move(serverMetrics);
+        config.tracer = std::move(tracer);
         Server::Handlers handlers{
             {"auth.echo",
              [this](auto request, Context context, auto complete)
@@ -408,6 +411,50 @@ TEST(
     EXPECT_EQ(pair.server->stats().cancelled, 0u);
     pair.stopAndDrain();
     EXPECT_EQ(pair.replies.size(), 2u);
+}
+
+TEST(MultiplexedRpc, AuthenticatedSpanFinishesWhenHeldCallIsCancelled)
+{
+    auto tracer = std::make_shared<arena::tracing::Tracer>(
+        arena::tracing::Service::Auth,
+        [](std::string_view record)
+        {
+            return arena::logging::WriteResult{
+                record.size(),
+                arena::logging::WriteState::Progress};
+        }
+    );
+    NativePair pair(4, 0, 0, {}, {}, {}, tracer);
+    const auto parent = arena::tracing::parseTraceParent(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    );
+    ASSERT_TRUE(parent);
+    const auto entered = pair.call(
+        "held/traced",
+        "span-cancel",
+        Clock::now() + 1s,
+        1s,
+        parent
+    );
+    ASSERT_TRUE(entered);
+    ASSERT_TRUE(pair.until([&] { return pair.received.size() == 1; })
+    );
+    ASSERT_TRUE(pair.received.front().context.traceParent);
+    const auto& child = *pair.received.front().context.traceParent;
+    EXPECT_EQ(child.traceId(), parent->traceId());
+    EXPECT_NE(child.parentId(), parent->parentId());
+    EXPECT_EQ(tracer->stats().started, 1u);
+    EXPECT_EQ(tracer->stats().exported, 0u);
+    (*entered)();
+    ASSERT_TRUE(
+        pair.until([&] { return tracer->stats().exported == 1; })
+    );
+    pair.release(0, "late");
+    ASSERT_TRUE(
+        pair.until([&] { return pair.server->stats().active == 0; })
+    );
+    EXPECT_EQ(tracer->stats().exported, 1u);
+    EXPECT_EQ(tracer->stats().dropped, 0u);
 }
 
 TEST(

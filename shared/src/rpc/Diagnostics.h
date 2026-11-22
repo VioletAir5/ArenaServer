@@ -13,6 +13,7 @@
 #include "logging/StructuredLog.h"
 #include "metrics/Registry.h"
 #include "rpc.pb.h"
+#include "tracing/Tracer.h"
 
 namespace arena::internal_rpc::detail
 {
@@ -75,6 +76,7 @@ public:
     RpcTrace(RpcTrace&& other) noexcept
         : m_logger(std::move(other.m_logger))
         , m_metrics(std::move(other.m_metrics))
+        , m_span(std::move(other.m_span))
         , m_side(other.m_side)
         , m_metricsBegan(other.m_metricsBegan)
         , m_trace(other.m_trace)
@@ -111,6 +113,27 @@ public:
         m_hop = hop;
         m_began = Clock::now();
     }
+    /** @brief Starts a server span for an authenticated context.
+     * Downstream work inherits the span that owns the handler
+     * context.
+     */
+    void startServerSpan(
+        const tracing::Tracer* tracer,
+        std::string_view method,
+        std::optional<tracing::TraceParent>& parent
+    ) noexcept
+    {
+        if (!tracer || !parent)
+            return;
+        m_span = tracer->start(
+            method,
+            tracing::SpanKind::Server,
+            &*parent
+        );
+        if (m_span.context())
+            parent = m_span.context();
+    }
+
     /** @brief Records selected status, never network or durable ACK.
      * @param[in] status Original final RPC status.
      * @param[in] retryable Original response hint, without retrying.
@@ -125,10 +148,12 @@ public:
         const std::optional<logging::PlayerHash>& player = {}
     ) noexcept
     {
-        if ((!m_logger && !m_metrics) || m_finished)
+        if ((!m_logger && !m_metrics && !m_span.context()) ||
+            m_finished)
             return;
         start(hop);
         m_finished = true;
+        m_span.finish(status != arena::rpc::OK);
         if (m_metrics)
         {
             const auto elapsed = Clock::now() - m_metricsBegan;
@@ -194,6 +219,8 @@ private:
     /// Strong independent metrics owner; no trace generation is
     /// needed.
     std::shared_ptr<arena::metrics::Registry> m_metrics;
+    /// Moves with the terminal gate on the transport strand.
+    tracing::Span m_span;
     Side m_side{Side::Client};
     Clock::time_point m_metricsBegan{};
     /// Validated opaque identity, never arbitrary input text.

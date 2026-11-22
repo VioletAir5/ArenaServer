@@ -16,6 +16,10 @@ namespace arena::logging
 {
 class StructuredLog;
 }
+namespace arena::tracing
+{
+class Tracer;
+}
 
 namespace service::gateway
 {
@@ -76,7 +80,8 @@ public:
         std::size_t maxPendingRequests = kMaxPendingRequests,
         std::shared_ptr<RoomInputLog> inputLog = {},
         std::shared_ptr<arena::logging::StructuredLog> diagnostics =
-            {}
+            {},
+        std::shared_ptr<arena::tracing::Tracer> tracer = {}
     );
     ~RequestDispatcher();
     RequestDispatcher(const RequestDispatcher&) = delete;

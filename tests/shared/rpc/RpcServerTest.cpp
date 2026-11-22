@@ -20,9 +20,12 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
 #include "rpc/Server.h"
+#include "tracing/Tracer.h"
 
 namespace arena::internal_rpc
 {
@@ -2405,6 +2408,119 @@ TEST(
         EXPECT_EQ(storage.server->stats().physicalJobs, 0U);
     }
     EXPECT_EQ(descriptors(), baseline);
+}
+
+TEST(
+    RpcServerTest,
+    AuthenticatedServerSpanOwnsDownstreamContextAndResult
+)
+{
+    using arena::logging::WriteResult;
+    using arena::logging::WriteState;
+    constexpr std::string_view incoming =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const auto parent = tracing::parseTraceParent(incoming);
+    ASSERT_TRUE(parent);
+    std::mutex witnessMutex;
+    std::vector<tracing::TraceParent> handedOff;
+    std::vector<std::string> records;
+    auto configured = config();
+    configured.tracer = std::make_shared<tracing::Tracer>(
+        tracing::Service::Auth,
+        [&](std::string_view record)
+        {
+            std::lock_guard lock(witnessMutex);
+            records.emplace_back(record);
+            return WriteResult{record.size(), WriteState::Progress};
+        }
+    );
+    RunningServer server(
+        std::move(configured),
+        {{"auth.echo",
+          [&](auto input, auto context, auto complete)
+          {
+              if (context.traceParent)
+              {
+                  std::lock_guard lock(witnessMutex);
+                  handedOff.push_back(*context.traceParent);
+              }
+              complete(response(
+                  input.payload() == "refused"
+                      ? arena::rpc::UNAVAILABLE
+                      : arena::rpc::OK
+              ));
+              return Server::Cancellation{};
+          }}}
+    );
+    for (const auto status :
+         {arena::rpc::OK, arena::rpc::UNAVAILABLE})
+    {
+        RawPeer peer(server.port());
+        auto input = request();
+        input.set_traceparent(incoming.data(), incoming.size());
+        if (status != arena::rpc::OK)
+            input.set_payload("refused");
+        peer.send(input);
+        const auto output = peer.receive();
+        ASSERT_TRUE(output);
+        EXPECT_EQ(output->status(), status);
+    }
+    {
+        RawPeer peer(server.port());
+        peer.send(request());
+        ASSERT_TRUE(peer.receive());
+    }
+    std::lock_guard lock(witnessMutex);
+    ASSERT_EQ(records.size(), 2u);
+    ASSERT_EQ(handedOff.size(), 2u);
+    EXPECT_NE(handedOff[0].parentId(), handedOff[1].parentId());
+    for (std::size_t i = 0; i < records.size(); ++i)
+    {
+        google::protobuf::Struct doc;
+        ASSERT_TRUE(google::protobuf::util::JsonStringToMessage(
+                        records[i],
+                        &doc
+        )
+                        .ok());
+        const auto& resource = doc.fields()
+                                   .at("resourceSpans")
+                                   .list_value()
+                                   .values(0);
+        const auto& scope = resource.struct_value()
+                                .fields()
+                                .at("scopeSpans")
+                                .list_value()
+                                .values(0);
+        const auto& span = scope.struct_value()
+                               .fields()
+                               .at("spans")
+                               .list_value()
+                               .values(0)
+                               .struct_value()
+                               .fields();
+        EXPECT_EQ(span.at("name").string_value(), "auth.echo");
+        EXPECT_EQ(
+            span.at("traceId").string_value(),
+            parent->traceId()
+        );
+        EXPECT_EQ(
+            span.at("parentSpanId").string_value(),
+            parent->parentId()
+        );
+        EXPECT_EQ(
+            span.at("spanId").string_value(),
+            handedOff[i].parentId()
+        );
+        EXPECT_NE(handedOff[i].parentId(), parent->parentId());
+        EXPECT_EQ(
+            span.at("status")
+                .struct_value()
+                .fields()
+                .at("code")
+                .number_value(),
+            i ? 2.0 : 1.0
+        );
+    }
 }
 
 TEST(RpcServerTest, InvalidTraceParentNeverReachesBusinessOrResponse)

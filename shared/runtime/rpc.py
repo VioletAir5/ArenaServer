@@ -10,6 +10,7 @@ import time
 from google.protobuf.message import DecodeError
 from shared.runtime import structured_log as _logging
 from shared.runtime.metrics import Registry as MetricsRegistry
+from shared.runtime.span import Tracer
 from shared.runtime.trace_context import TraceParent
 
 OK, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE, OVERLOADED = range(5)
@@ -260,7 +261,7 @@ class Server:
     """
     def __init__(self, protocol, handlers, *, max_connections=128,
                  read_timeout=1, max_timeout=5, service_token=None, admission=None,
-                 service="", caller_tokens=None, diagnostics=None, metrics=None):
+                 service="", caller_tokens=None, diagnostics=None, metrics=None, tracer=None):
         if type(max_connections) is not int or not 1 <= max_connections <= 4096:
             raise ValueError("invalid connection limit")
         if service_token is not None and (not isinstance(service_token, str) or not 32 <= len(service_token) <= 256):
@@ -273,6 +274,10 @@ class Server:
         self._diagnostics = diagnostics
         self._service = service
         self._metrics = _metrics_registry(metrics, service)
+        if tracer is not None and (type(tracer) is not Tracer or service and tracer.service != service
+                                   or service_token is None and not service):
+            raise ValueError("tracing requires an authenticated local service")
+        self._tracer = tracer
         self._caller_tokens = validate_service_credentials(service, caller_tokens) if service else None
         self._admission = admission
         self.admission_rejected = 0
@@ -330,7 +335,8 @@ class Server:
                 continue
         return joined.result()
 
-    async def _respond(self, writer, request, status, *, retryable=False, payload=b"", deadline=None, trace=None, metric=None):
+    async def _respond(self, writer, request, status, *, retryable=False, payload=b"", deadline=None,
+                       trace=None, metric=None, span=None):
         limit = time.monotonic() + self.read_timeout
         if deadline is not None:
             limit = min(limit, deadline)
@@ -343,12 +349,14 @@ class Server:
                 protocol_version=PROTOCOL_VERSION if self._service else 0)
             _trace_finish(trace, status, retryable)
             _metric_finish(metric, status)
+            if span is not None:
+                span.finish(status != OK)
             await _write(writer, response)
 
     async def _serve(self, reader, writer):
         operation = peer = request = context = None
         replied = False
-        trace = None
+        trace = span = None
         diagnostic_status = INTERNAL
         metric = None
         try:
@@ -369,11 +377,16 @@ class Server:
             remaining = (request.deadline_unix_ms - time.time() * 1000) / 1000
             if remaining <= 0:
                 raise RpcError(DEADLINE_EXCEEDED)
-            context = Context(request.request_id, request.correlation_id,
-                time.monotonic() + min(remaining, self.max_timeout), request.idempotency_key, path, trace_parent)
+            deadline = time.monotonic() + min(remaining, self.max_timeout)
             handler = self.handlers.get(request.method)
             if handler is None:
                 raise RpcError(NOT_FOUND)
+            if self._tracer is not None and trace_parent is not None:
+                span = self._tracer.start_server(request.method, trace_parent)
+                if span is not None:
+                    trace_parent = span.context
+            context = Context(request.request_id, request.correlation_id,
+                deadline, request.idempotency_key, path, trace_parent)
             context.check()
             if self._admission is not None and not self._admission(request.method):
                 self.admission_rejected += 1
@@ -395,7 +408,8 @@ class Server:
             context.check()
             if not isinstance(payload, bytes) or len(payload) > MAX_FRAME - 256:
                 raise RpcError(INTERNAL)
-            await self._respond(writer, request, OK, payload=payload, deadline=context.deadline, trace=trace, metric=metric)
+            await self._respond(writer, request, OK, payload=payload, deadline=context.deadline,
+                                trace=trace, metric=metric, span=span)
             replied = True
             self.completed += 1
             self.method_completed[request.method] = self.method_completed.get(request.method,0)+1
@@ -404,7 +418,7 @@ class Server:
             if request is not None:
                 try:
                     await self._respond(writer, request, error.status, retryable=error.retryable,
-                        deadline=context.deadline if context is not None else None, trace=trace, metric=metric)
+                        deadline=context.deadline if context is not None else None, trace=trace, metric=metric, span=span)
                     replied = True
                 except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
@@ -418,11 +432,13 @@ class Server:
             if request is not None:
                 try:
                     await self._respond(writer, request, INTERNAL,
-                        deadline=context.deadline if context is not None else None, trace=trace, metric=metric)
+                        deadline=context.deadline if context is not None else None, trace=trace, metric=metric, span=span)
                     replied = True
                 except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
                     pass
         finally:
+            if span is not None:
+                span.finish(True)
             _trace_finish(trace, diagnostic_status)
             _metric_finish(metric, diagnostic_status)
             for task in (operation, peer):

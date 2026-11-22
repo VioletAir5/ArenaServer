@@ -40,6 +40,7 @@
 #include "rpc/Server.h"
 #include "runtime/RuntimeControl.h"
 #include "security/SecureErase.h"
+#include "tracing/Tracer.h"
 
 namespace
 {
@@ -852,6 +853,9 @@ try
     Server::Config rpcConfig;
     rpcConfig.diagnostics = structuredLog.logger();
     rpcConfig.metrics = metrics;
+    rpcConfig.tracer = arena::tracing::configuredTracer(
+        arena::tracing::Service::Lobby
+    );
     rpcConfig.service = "lobby";
     rpcConfig.allowConnectionReuse = rpcReuse;
     rpcConfig.maxPeers = rpcMaxPeers;

@@ -20,6 +20,7 @@ from shared.runtime.health import HealthServer
 from shared.runtime.metrics import Registry as MetricsRegistry
 from shared.runtime.process_structured_log import ProcessStructuredLog
 from shared.runtime.structured_log import Service as LogService
+from shared.runtime.span import configured_tracer
 from shared.runtime.rpc import (Server, Context, RpcError, INVALID_ARGUMENT, NOT_FOUND, UNAVAILABLE,
     OVERLOADED, DEADLINE_EXCEEDED, CONFLICT, INTERNAL, OUTCOME_UNKNOWN, validate_service_credentials)
 from .database import Database
@@ -491,7 +492,7 @@ class _RuntimeState:
             self._probe_task.cancel()
             await asyncio.gather(self._probe_task,return_exceptions=True)
 
-async def _run_server(args, diagnostics=None):
+async def _run_server(args, diagnostics=None, tracer=None):
     if not 0 <= args.port <= 65535:
         raise ValueError("invalid loopback port")
     caller_tokens = None
@@ -536,7 +537,7 @@ async def _run_server(args, diagnostics=None):
                     service='storage' if caller_tokens is not None else '', caller_tokens=caller_tokens,
                     max_timeout=1 if caller_tokens is not None else 5,
                     admission=runtime.admit if runtime is not None else None,
-                    diagnostics=diagnostics, metrics=metrics)
+                    diagnostics=diagnostics, metrics=metrics, tracer=tracer)
     def metrics_payload():
         # These physical owner values remain valid while dependencies drain.
         metrics.set_gauge('arena_rpc_active', server.inflight)
@@ -595,10 +596,15 @@ async def _run_server(args, diagnostics=None):
 
 async def run_server(args):
     diagnostics = ProcessStructuredLog(LogService.Storage)
+    tracer = configured_tracer("storage")
     try:
         diagnostics.start()
-        await _run_server(args, diagnostics.logger)
+        await _run_server(args, diagnostics.logger, tracer)
     finally:
+        if tracer is not None:
+            tracer.close()
+            print(f"span_close service=storage sent={tracer.sent} dropped={tracer.dropped}",
+                  file=sys.stderr, flush=True)
         stats = await diagnostics.close()
         if stats is not None:
             print("structured_log_close service=storage"

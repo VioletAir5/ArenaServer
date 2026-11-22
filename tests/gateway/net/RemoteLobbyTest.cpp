@@ -23,6 +23,7 @@
 #include "rpc/MultiplexedServer.h"
 #include "rpc/Server.h"
 #include "runtime/RuntimeConfig.h"
+#include "tracing/Tracer.h"
 
 namespace
 {
@@ -434,7 +435,11 @@ protected:
     {
         startRemote(false);
     }
-    void startRemote(bool emitTraceContext)
+    void startRemote(
+        bool emitTraceContext,
+        std::shared_ptr<arena::tracing::Tracer> tracer = {},
+        RequestAdmission admission = {}
+    )
     {
         network = std::make_unique<Network>();
         start(makeArenaProtocolHandler(
@@ -442,7 +447,14 @@ protected:
             makeRemoteLobbyMessageRegistry(
                 network->client,
                 emitTraceContext
-            )
+            ),
+            {},
+            {},
+            std::move(admission),
+            RequestDispatcher::kMaxPendingRequests,
+            {},
+            {},
+            std::move(tracer)
         ));
     }
     void flush()
@@ -519,6 +531,116 @@ class TracedRemoteLobbyTest : public RemoteLobbyTest
         startRemote(true);
     }
 };
+
+class RecordedRemoteLobbyTest : public RemoteLobbyTest
+{
+public:
+    void SetUp() override
+    {
+        auto tracer = std::make_shared<arena::tracing::Tracer>(
+            arena::tracing::Service::Gateway,
+            [this](std::string_view record)
+            {
+                records.emplace_back(record);
+                return arena::logging::WriteResult{
+                    record.size(),
+                    arena::logging::WriteState::Progress};
+            }
+        );
+        startRemote(
+            false,
+            std::move(tracer),
+            [this](auto) { return admitted; }
+        );
+    }
+
+    std::vector<std::string> records;
+    bool admitted{true};
+};
+
+TEST_F(
+    RecordedRemoteLobbyTest, ForwardedParentsMatchRecordedPublicRoots
+)
+{
+    const std::array routes{
+        std::pair{wire::MSG_LOGIN_REQUEST, "gateway.login"},
+        std::pair{wire::MSG_MATCH_JOIN_REQUEST, "gateway.match.join"},
+        std::pair{
+            wire::MSG_SETTLEMENT_REQUEST,
+            "gateway.settlement"}};
+    std::uint64_t id = 0;
+    for (const auto& [message, name] : routes)
+    {
+        send(command(message, ++id).message());
+        ASSERT_TRUE(until([&] { return replies().size() == id; }));
+        ASSERT_EQ(records.size(), id);
+        ASSERT_EQ(network->parents.size(), id);
+        const auto& forwarded = network->parents.back().traceParent;
+        ASSERT_TRUE(forwarded);
+        EXPECT_TRUE(forwarded->view().ends_with("-01"));
+        EXPECT_NE(records.back().find(name), std::string::npos);
+        EXPECT_NE(
+            records.back().find(forwarded->traceId()),
+            std::string::npos
+        );
+        EXPECT_NE(
+            records.back().find(forwarded->parentId()),
+            std::string::npos
+        );
+        EXPECT_EQ(
+            records.back().find("parentSpanId"),
+            std::string::npos
+        );
+    }
+    send(command(wire::MSG_SESSION_STATE_REQUEST, ++id).message());
+    ASSERT_TRUE(until([&] { return replies().size() == id; }));
+    ASSERT_EQ(network->parents.size(), id);
+    EXPECT_FALSE(network->parents.back().traceParent);
+    EXPECT_EQ(records.size(), routes.size());
+}
+
+TEST_F(
+    RecordedRemoteLobbyTest, RejectionAndCancellationFinishOnlyOnce
+)
+{
+    admitted = false;
+    send(command(wire::MSG_LOGIN_REQUEST, 1).message());
+    ASSERT_EQ(replies().size(), 1u);
+    EXPECT_EQ(replies().back().error().code(), wire::ERR_UNAVAILABLE);
+    EXPECT_TRUE(network->received.empty());
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_NE(records.back().find("\"code\":2"), std::string::npos);
+
+    admitted = true;
+    network->publicFailure = true;
+    network->publicFailureCode = wire::ERR_UNAUTHENTICATED;
+    send(command(wire::MSG_LOGIN_REQUEST, 2).message());
+    ASSERT_TRUE(until([&] { return replies().size() == 2; }));
+    EXPECT_EQ(
+        replies().back().error().code(),
+        wire::ERR_UNAUTHENTICATED
+    );
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_NE(records.back().find("\"code\":2"), std::string::npos);
+
+    network->publicFailure = false;
+    network->hold = true;
+    send(command(wire::MSG_LOGIN_REQUEST, 3).message());
+    ASSERT_TRUE(until([&] { return network->held.size() == 1; }));
+    EXPECT_EQ(records.size(), 2u);
+    host->close();
+    flush();
+    host->transportClosed();
+    ASSERT_EQ(records.size(), 3u);
+    EXPECT_NE(records.back().find("\"code\":2"), std::string::npos);
+
+    network->release();
+    ASSERT_TRUE(until(
+        [&] { return network->client->stats().businessInflight == 0; }
+    ));
+    EXPECT_EQ(records.size(), 3u);
+    EXPECT_EQ(replies().size(), 2u);
+}
 
 TEST_F(
     TracedRemoteLobbyTest,

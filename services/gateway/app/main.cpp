@@ -48,6 +48,7 @@
 #include "metrics/ProcessMetrics.h"
 #include "runtime/RuntimeConfig.h"
 #include "runtime/RuntimeControl.h"
+#include "tracing/Tracer.h"
 
 using namespace service::gateway;
 
@@ -437,6 +438,7 @@ try
     std::unique_ptr<GatewayLobbyRuntime> remoteRuntime;
     std::shared_ptr<arena::runtime::RuntimeControl> control;
     std::shared_ptr<const MessageRegistry> handshakeRegistry;
+    std::shared_ptr<arena::tracing::Tracer> tracer;
     AdmissionController::Limits admissionLimits{};
     auto listenersReady = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<AdmissionController> admission;
@@ -487,6 +489,9 @@ try
     if (protocol == "handshake")
     {
         structuredLog.emplace(arena::logging::Service::Gateway);
+        tracer = arena::tracing::configuredTracer(
+            arena::tracing::Service::Gateway
+        );
         LobbyClient::Config config;
         config.diagnostics = structuredLog->logger();
         config.metrics = metrics;
@@ -541,7 +546,8 @@ try
         const auto* traceContext = std::getenv("ARENA_TRACE_CONTEXT");
         handshakeRegistry = makeRemoteLobbyMessageRegistry(
             lobby,
-            traceContext && std::string_view(traceContext) == "1"
+            !tracer && traceContext &&
+                std::string_view(traceContext) == "1"
         );
     }
     RequestAdmission requestAdmission;
@@ -691,6 +697,7 @@ try
                           requestAdmission,
                           maxPendingRequests,
                           inputLog,
+                          tracer,
                           diagnostics = structuredLog->logger(
                           )](ConnectionContext::Ptr connection)
         {
@@ -701,7 +708,8 @@ try
                 requestAdmission,
                 maxPendingRequests,
                 inputLog,
-                diagnostics
+                diagnostics,
+                tracer
             );
         };
     const auto drainGrace = [&]
