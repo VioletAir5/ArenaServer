@@ -764,6 +764,38 @@ class Acceptance:
             redelivery_attempts=attempts, consumer_receipts=1, reward_projection_rows=2,
             shutdown_during_consume=True, publisher=stopped["publisher"])
 
+    async def reserve_around_legacy_settlements(self):
+        """Normal result persistence shares IDs with pre-existing settlement rows."""
+        self.query("UPDATE arena.runtime_ids SET next_id=1998 WHERE namespace='match'")
+        legacy = "SELECT settlement_id,match_id,state FROM arena.settlement " \
+                 "WHERE settlement_id BETWEEN 2001 AND 2006 ORDER BY settlement_id"
+        before = self.query(legacy)
+        require([(int(key), int(match)) for key, match, _ in before]
+                == [(2001, 1001), (2002, 1002), (2005, 1005), (2006, 1006)],
+                "legacy settlement setup changed")
+
+        async def allocate(count):
+            return await self.call("match.allocate_ids", "AllocateIdsRequest",
+                                   "AllocateIdsReply", count=count)
+
+        low = await allocate(3)
+        require((low.first, low.last) == (1998, 2000), "unoccupied block moved")
+        short = await allocate(2)
+        result = self.result(short.first)
+        saved = await self.call("match.save_result", "SaveResultRequest", "SaveResultReply", match=result)
+        require((short.first, short.last) == (2003, 2004) and saved.settlement.settlement_id == short.first,
+                "allocation did not retain the first available gap")
+        concurrent = await asyncio.gather(allocate(3), allocate(3))
+        ranges = sorted((block.first, block.last) for block in concurrent)
+        require(ranges == [(2007, 2009), (2010, 2012)], "concurrent blocks crossed a legacy settlement")
+        replay = await self.call("match.save_result", "SaveResultRequest", "SaveResultReply", match=result)
+        require(replay.replayed and replay.settlement.event_id == saved.settlement.event_id,
+                "normal settlement lost idempotency")
+        require([row for row in self.query(legacy) if int(row[0]) != short.first] == before,
+                "legacy settlement rows were modified")
+        return dict(low=[low.first, low.last], gap=[short.first, short.last], concurrent_ranges=ranges,
+                    saved_match=short.first, legacy_rows_preserved=len(before), replayed=True)
+
     async def run(self):
         for name, action in (
             ("authenticated_canonical_account_and_validation", self.auth_and_lookup),
@@ -776,7 +808,8 @@ class Acceptance:
             ("busy_probe_preserves_original_observation_until_hard_expiry", self.busy_probe_preserves_bounded_observation),
             ("bounded_worker_actual_pg_cancellation_and_reuse", self.worker_cancellation),
             ("opt_in_runtime_outbox_drain_dedup_and_inflight_shutdown", self.runtime_outbox),
-            ("cancelled_publisher_close_joins_actual_sql_and_pool", self.cancelled_close_lifetimes)):
+            ("cancelled_publisher_close_joins_actual_sql_and_pool", self.cancelled_close_lifetimes),
+            ("reserve_match_ids_around_legacy_settlements", self.reserve_around_legacy_settlements)):
             await self.case(name, action)
         self.stop()
         self.report["service_shutdowns"] = self.log
