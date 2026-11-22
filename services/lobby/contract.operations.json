@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "service": "lobby",
+  "implementation": "services/lobby/app/NormalAckOperationsServer.cpp",
+  "registration_kind": "native_server",
+  "transport": {
+    "request": "arena.rpc.Request",
+    "response": "arena.rpc.Response",
+    "max_timeout_ms": 1000,
+    "max_frame_bytes": 17404,
+    "compatibility": "loopback-only-strict-v1-fixed-operations-payload-single-command",
+    "automatic_transport_retries": 0
+  },
+  "common_errors": [
+    "CANCELLED",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
+    "INVALID_ARGUMENT",
+    "OUTCOME_UNKNOWN",
+    "OVERLOADED",
+    "UNAUTHENTICATED",
+    "UNAVAILABLE",
+    "INCOMPATIBLE_VERSION",
+    "CALL_CYCLE",
+    "CONFLICT"
+  ],
+  "methods": [
+    {
+      "name": "lobby.normal_ack.arm",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "operations"
+      ],
+      "handler": "lobby.normal_ack.arm",
+      "request": null,
+      "response": null,
+      "deadline_ms": 1000,
+      "errors": [],
+      "idempotency": {
+        "kind": "non_idempotent",
+        "key": null,
+        "automatic_retries": 0
+      },
+      "cancellation": "Cancel the admitted command while retaining its completion loan until the owner callback retires.",
+      "payload_encoding": {
+        "request": "normal_ack_manifest_v1",
+        "response": "normal_ack_status_v1"
+      },
+      "result_semantics": "Start one fixed observation cohort after manifest, process and request-binding qualification."
+    },
+    {
+      "name": "lobby.normal_ack.status",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "operations"
+      ],
+      "handler": "lobby.normal_ack.status",
+      "request": null,
+      "response": null,
+      "deadline_ms": 1000,
+      "errors": [],
+      "idempotency": {
+        "kind": "read_only",
+        "key": null,
+        "automatic_retries": 0
+      },
+      "cancellation": "Cancel the admitted command while retaining its completion loan until the owner callback retires.",
+      "payload_encoding": {
+        "request": "normal_ack_header_v1",
+        "response": "normal_ack_status_v1"
+      },
+      "result_semantics": "Return the observation state and physical completion counters."
+    },
+    {
+      "name": "lobby.normal_ack.stop",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "operations"
+      ],
+      "handler": "lobby.normal_ack.stop",
+      "request": null,
+      "response": null,
+      "deadline_ms": 1000,
+      "errors": [],
+      "idempotency": {
+        "kind": "non_idempotent",
+        "key": null,
+        "automatic_retries": 0
+      },
+      "cancellation": "Cancel the admitted command while retaining its completion loan until the owner callback retires.",
+      "payload_encoding": {
+        "request": "normal_ack_header_v1",
+        "response": "normal_ack_status_v1"
+      },
+      "result_semantics": "Request observation finalization while retaining admitted physical work."
+    },
+    {
+      "name": "lobby.hot_offer.status",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "operations"
+      ],
+      "handler": "lobby.hot_offer.status",
+      "request": null,
+      "response": null,
+      "deadline_ms": 1000,
+      "errors": [],
+      "idempotency": {
+        "kind": "read_only",
+        "key": null,
+        "automatic_retries": 0
+      },
+      "cancellation": "Cancel the admitted command while retaining its completion loan until the owner callback retires.",
+      "payload_encoding": {
+        "request": "hot_offer_status_request_v1",
+        "response": "hot_offer_status_reply_v1"
+      },
+      "result_semantics": "Return the fixed Hot Offer observation status without copying result reports."
+    }
+  ]
+}

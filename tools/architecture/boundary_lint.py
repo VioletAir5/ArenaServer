@@ -261,8 +261,8 @@ def _cpp_arguments(text):
 
 
 @lru_cache(maxsize=128)
-def _cpp_function(text, name):
-    """Find one actual definition, not a declaration, call or string decoy."""
+def _cpp_function(text, name, *, overloads=False):
+    """Find actual definitions, excluding declarations, calls and string decoys."""
     code = _cpp_code(text)
     found = []
     for candidate in re.finditer(r'\b' + re.escape(name) + r'\s*\(', code):
@@ -274,6 +274,8 @@ def _cpp_function(text, name):
             finish = _balanced_end(text, brace, '{', '}')
             prefix = text[max(0, text.rfind('}', 0, candidate.start()) + 1):candidate.start()]
             found.append((text[brace + 1:finish], prefix, candidate.start()))
+    if overloads:
+        return tuple(found)
     return found[0] if len(found) == 1 else None
 
 
@@ -312,23 +314,77 @@ def _strict_room_wire(sources):
     C++ functions with similar names are secure parsers.
     """
     text = _cpp(sources.get('services/room/worker/src/RoomWire.cpp', ''))
-    if not re.search(r'namespace\s+service::room::wire\s*\{', _cpp_code(text)):
+    code = _cpp_code(text)
+    wire = re.search(r'namespace\s+service::room::wire\s*\{', code)
+    if not wire:
         return False
+    outer = (*_cpp_scope(code, wire.start()), wire.end() - 1)
+    inner = re.match(r'\s*namespace\s*\{', code[wire.end():])
+    if not inner:
+        return False
+    helpers = (*outer, wire.end() + inner.end() - 1)
     parse = _cpp_function(text, 'parseMessage')
     serializer = _cpp_function(text, 'serializeMessage')
-    known = _cpp_function(text, 'known')
-    if not parse or not serializer or not known:
+    if not parse or not serializer or any(_cpp_scope(code, row[2]) != outer for row in (parse, serializer)):
         return False
-    body = _compact(parse[0])
-    required = (
-        'require(!bytes.empty());', 'maximum<=kMaxPayloadBytes&&bytes.size()<=maximum',
-        'google::protobuf::Message>(output.New())',
-        'input.SetTotalBytesLimit(static_cast<int>(maximum));', 'input.SetRecursionLimit(16);',
-        'temporary->ParseFromCodedStream(&input)&&input.ConsumedEntireMessage()&&known(*temporary)',
-        'temporary->SerializeAsString()==bytes',
-        'output.GetReflection()->Swap(&output,temporary.get());')
-    known_body = _compact(known[0])
-    serialized = _compact(serializer[0])
+
+    def helper_declaration(name, spelling):
+        declarations = list(re.finditer(r'\b' + name + r'\s*=', code))
+        if len(declarations) != 1:
+            return False
+        binding = declarations[0]
+        start = re.search(r'\b(?:constexpr\s+unsigned|using)\s+$', code[:binding.start()])
+        end = code.find(';', binding.end())
+        return (start is not None and end >= 0 and _cpp_scope(code, binding.start()) == helpers
+                and _compact(text[start.start():end + 1]) == _compact(spelling))
+
+    if not all(helper_declaration(name, spelling) for name, spelling in (
+            ('maxMessageDepth', 'constexpr unsigned maxMessageDepth = 16;'),
+            ('Field', 'using Field = google::protobuf::FieldDescriptor;'),
+            ('FieldLists', 'using FieldLists = std::array<std::vector<const Field*>, maxMessageDepth + 1>;'))):
+        return False
+
+    known = {}
+    for body, _, start in _cpp_function(text, 'known', overloads=True):
+        if _cpp_scope(code, start) != helpers:
+            return False
+        signature = _compact(text[start:code.find('{', start)])
+        if signature in known:
+            return False
+        known[signature] = _compact(body)
+    expected_known = {
+        _compact('known(const google::protobuf::Message& message)'): _compact("""
+            FieldLists fields;
+            return known(message, fields, 0);
+        """),
+        _compact('known(const google::protobuf::Message& message, FieldLists& lists, unsigned depth)'): _compact("""
+            if (depth > maxMessageDepth) return false;
+            const auto* reflection = message.GetReflection();
+            if (reflection->GetUnknownFields(message).field_count()) return false;
+            auto& fields = lists[depth];
+            fields.clear();
+            reflection->ListFields(message, &fields);
+            for (const auto* field : fields) {
+                const auto type = field->cpp_type();
+                if (type != Field::CPPTYPE_MESSAGE && type != Field::CPPTYPE_ENUM) continue;
+                const auto count = field->is_repeated() ? reflection->FieldSize(message, field) : 1;
+                for (int i = 0; i < count; ++i) {
+                    if (type == Field::CPPTYPE_MESSAGE) {
+                        const auto& child = field->is_repeated()
+                            ? reflection->GetRepeatedMessage(message, field, i)
+                            : reflection->GetMessage(message, field);
+                        if (!known(child, lists, depth + 1)) return false;
+                    } else {
+                        const auto value = field->is_repeated()
+                            ? reflection->GetRepeatedEnumValue(message, field, i)
+                            : reflection->GetEnumValue(message, field);
+                        if (!field->enum_type()->FindValueByNumber(value)) return false;
+                    }
+                }
+            }
+            return true;
+        """),
+    }
     expected_parse = _compact('''
         const auto parsed = guarded([&] {
             require(!bytes.empty());
@@ -336,7 +392,7 @@ def _strict_room_wire(sources):
             auto temporary = std::unique_ptr<google::protobuf::Message>(output.New());
             google::protobuf::io::CodedInputStream input(reinterpret_cast<const std::uint8_t*>(bytes.data()), static_cast<int>(bytes.size()));
             input.SetTotalBytesLimit(static_cast<int>(maximum));
-            input.SetRecursionLimit(16);
+            input.SetRecursionLimit(maxMessageDepth);
             require(temporary->ParseFromCodedStream(&input) && input.ConsumedEntireMessage() && known(*temporary));
             require(temporary->SerializeAsString() == bytes, CodecError::NonCanonical);
             output.GetReflection()->Swap(&output, temporary.get());
@@ -354,18 +410,8 @@ def _strict_room_wire(sources):
             return result;
         });
     ''')
-    return (body == expected_parse and serialized == expected_serializer
-            and all(value in body for value in required)
-            and body.count('output.') == 2
-            and 'if(!parsed)returnstd::unexpected(parsed.error());return{};' in body
-            and 'if(depth>16)returnfalse;' in known_body
-            and 'if(reflection->GetUnknownFields(message).field_count())returnfalse;' in known_body
-            and 'if(!known(child,depth+1))returnfalse;' in known_body
-            and 'if(!field->enum_type()->FindValueByNumber(value))returnfalse;' in known_body
-            and known_body.count('returntrue;') == 1
-            and 'require(known(message));' in serialized
-            and 'message.ByteSizeLong()<=maximum' in serialized
-            and 'require(message.SerializeToString(&result));returnresult;' in serialized)
+    return (known == expected_known and _compact(parse[0]) == expected_parse
+            and _compact(serializer[0]) == expected_serializer)
 
 
 def _native_worker_mailbox(clean, bodies):
@@ -458,7 +504,9 @@ def _native_worker_mailbox(clean, bodies):
                     if (ready) self->readyRooms.push_back(job->room);
                     try { mailbox.push_back(job); }
                     catch (...) { if (ready) self->readyRooms.pop_back(); throw; }
-                } else self->queue.push_back(job);
+                } else if (job->cancelled->load())
+                    self->finish(job, arena::rpc::CANCELLED, false);
+                else self->queue.push_back(job);
             } catch (...) {
                 if (job->operations) {
                     const auto found = self->mailboxes.find(job->room);
@@ -540,8 +588,22 @@ def _native_worker_mailbox(clean, bodies):
             'finish(job, std::move(job->computation->response), false)',
             'finish(job, error.status, false)', 'finish(job, arena::rpc::INTERNAL, false)')]:
         return False
-    # Neither the control consumer nor the CPU consumer may substitute a Job.
-    if len(re.findall(r'\bjob\s*=(?!=)', code)) != 4:
+    # Cancellation may recover only the original weak Job and
+    # complete it only while it still occupies the control queue.
+    cancelled = _cpp_function(clean, 'cancelQueuedControl')
+    if not cancelled or _compact(cancelled[0]) != _compact('''
+        auto job = pending.lock();
+        if (!job) return;
+        const auto found = std::find(queue.begin(), queue.end(), job);
+        if (found == queue.end()) return;
+        queue.erase(found);
+        finish(job, arena::rpc::CANCELLED, false);
+        job.reset();
+        pump();
+    '''):
+        return False
+    # Neither consumer nor the cancellation path may substitute a Job.
+    if len(re.findall(r'\bjob\s*=(?!=)', code)) != 5:
         return False
     return True
 
@@ -661,12 +723,142 @@ def _native_worker_dispatch(text, sources):
     return result, None
 
 
+def _returned_native_lambda(body, prelude=''):
+    """Extract the sole returned lambda, with no alternate factory return."""
+    if not body:
+        return None
+    source = _cpp(body[0]).strip()
+    code = _cpp_code(source)
+    match = re.search(r'\breturn\s+(\[)', code)
+    if not match or _compact(source[:match.start()]) != _compact(prelude):
+        return None
+    capture_end = _balanced_end(source, match.start(1), '[', ']')
+    brace = code.find('{', capture_end + 1)
+    if brace < 0:
+        return None
+    end = _balanced_end(source, brace, '{', '}')
+    return source[match.start(1):end + 1] if _compact(source[end + 1:]) == ';' else None
+
+
+def _lobby_execute_delegate(handler, sources):
+    if _compact(handler) != 'service::lobby::makeLobbyExecuteHandler(weakService,structuredLog.playerHasher())':
+        return None
+    source = _cpp(sources.get('services/lobby/src/LobbyRpcHandlers.cpp', ''))
+    entry = _cpp_function(source, 'makeLobbyExecuteHandler')
+    if not entry or _compact(entry[0]) != 'returnmakeExecuteHandler(std::move(service),false,std::move(playerHasher));':
+        return None
+    body = _returned_native_lambda(_cpp_function(source, 'makeExecuteHandler'),
+                                   'using Server = arena::internal_rpc::Server;')
+    if body is None:
+        return None
+    compact = _compact(_cpp_code(body))
+    if ('arena::lobby::ExecuteRequesttyped;constbooldecoded=typed.ParseFromString(request.payload());' not in compact
+            or compact.count('typed.ParseFromString(') != 1
+            or compact.count('owner->execute(') != 1
+            or 'owner->execute(std::move(typed),std::move(context),' not in compact
+            or 'arena::lobby::ExecuteReplyreply;reply=std::move(*result);' not in compact
+            or '!reply.SerializeToArray(payload->data(),static_cast<int>(payload->size()))' not in compact
+            or 'auto*payload=response.mutable_payload();' not in compact):
+        return None
+    return body
+
+
+_OPERATIONS_IMPLEMENTATION = 'services/lobby/app/NormalAckOperationsServer.cpp'
+_OPERATIONS_BINDINGS = {
+    'lobby.normal_ack.arm': ('Arm', 'normal_ack_manifest_v1', 'normal_ack_status_v1'),
+    'lobby.normal_ack.status': ('Status', 'normal_ack_header_v1', 'normal_ack_status_v1'),
+    'lobby.normal_ack.stop': ('Stop', 'normal_ack_header_v1', 'normal_ack_status_v1'),
+    'lobby.hot_offer.status': ('Status,true', 'hot_offer_status_request_v1', 'hot_offer_status_reply_v1'),
+}
+
+
+def _operations_transport_matches(sources, transport):
+    source = _cpp(sources[_OPERATIONS_IMPLEMENTATION])
+    code = _cpp_code(source)
+    header = _cpp(sources.get('services/lobby/app/NormalAckOperationsServer.h', ''))
+    capacity = re.search(r'\bwireFrameBytes\s*=\s*(\d+)\s*\*\s*(\d+)\s*;', _cpp_code(header))
+    if not capacity or not isinstance(transport, dict):
+        return False
+    expected_frame = int(capacity[1]) * int(capacity[2]) - 4
+    if transport.get('max_frame_bytes') != expected_frame:
+        return False
+    checks = (
+        'server.service = "lobby";',
+        'server.endpoint = {boost::asio::ip::address_v4::loopback(), m_config.port};',
+        'server.callerTokens.emplace("operations", token);',
+        'server.maxPeers = server.maxActive = 1;',
+        'server.maxFrame = NormalAckOperationsConfig::wireFrameBytes - 4;',
+        'server.allowConnectionReuse = false;',
+        'server.strictRequestWire = true;',
+    )
+    # Inspect source spellings, then verify the matches start at live
+    # code in the same direct scope as the native handler map.
+    declaration = re.search(r'\bServer::Handlers\s+handlers\s*;', code)
+    if not declaration:
+        return False
+    scope = _cpp_scope(code, declaration.start())
+    for snippet in checks:
+        tokens = re.findall(r'"[^"]*"|\w+|[^\s]', snippet)
+        pattern = r'(?<!\w)' + r'\s*'.join(map(re.escape, tokens))
+        matches = list(re.finditer(pattern, source))
+        if (len(matches) != 1 or not code[matches[0].start():].startswith('server')
+                or _cpp_scope(code, matches[0].start()) != scope):
+            return False
+    return True
+
+
+def _operations_delegate(name, handler, clean):
+    command, _, _ = _OPERATIONS_BINDINGS[name]
+    if _compact(handler) != 'Gate::handler(m_gate,service,m_config.binding,NormalAckCommand::' + command + ')':
+        return None
+    raw = _returned_native_lambda(_cpp_function(clean, 'handler'))
+    if raw is None:
+        return None
+    compact = _compact(raw)
+    start = re.match(r'\[gate=std::move\(gate\),weak=std::move\(weak\),binding,kind,hot\]'
+                     r'\(rpc::Requestrequest,arena::internal_rpc::Contextcontext,Server::Completioncomplete\)'
+                     r'->Server::Cancellation\{', compact)
+    if not start:
+        return None
+    hot = re.search(r'\bif\s*\(\s*hot\s*\)\s*\{', _cpp_code(raw))
+    if not hot:
+        return None
+    hot_end = _balanced_end(raw, hot.end() - 1, '{', '}')
+    head = _compact(raw[:hot.start()])
+    hot_body = _compact(raw[hot.end():hot_end])
+    normal = _compact(raw[hot_end + 1:])
+    if ('if(request.caller_service()!="operations"){failReply(complete,rpc::UNAUTHENTICATED);return{};}' not in head
+            or 'constautobytes=std::as_bytes(std::span(request.payload().data(),request.payload().size()));' not in head
+            or not hot_body.startswith('if(!decodeHotOfferStatusRequest(bytes,binding)){failReply(complete,rpc::INVALID_ARGUMENT);returncancellation;}')
+            or not normal.startswith('autodecoded=decodeNormalAckHeader(bytes,binding);if(!decoded||*decoded!=kind){failReply(complete,rpc::INVALID_ARGUMENT);returncancellation;}')
+            or 'encodeHotOfferStatus(*status,binding)' not in hot_body
+            or 'encodeNormalAckStatus(*status,binding,kind)' not in normal
+            or any('reply.set_payload(encoded->data(),encoded->size());' not in body for body in (hot_body, normal))
+            or re.findall(r'\bservice->(\w+)\(', _cpp_code(hot_body)) != ['hotOfferStatus']
+            or re.findall(r'\bservice->(\w+)\(', _cpp_code(normal)) != ['armNormalAck', 'normalAckStatus', 'stopNormalAck']
+            or _compact("""
+                if (kind == NormalAckCommand::Arm) {
+                    auto manifest = decodeNormalAckManifest(bytes, binding);
+                    if (!manifest) {
+                        callback(std::unexpected(rpc::INVALID_ARGUMENT));
+                        return cancellation;
+                    }
+                    admission = service->armNormalAck(std::move(*manifest), std::move(callback));
+                } else if (kind == NormalAckCommand::Status)
+                    admission = service->normalAckStatus(std::move(callback));
+                else admission = service->stopNormalAck(std::move(callback));
+            """) not in normal):
+        return None
+    return raw
+
+
 def _native_registrations(text, sources=None):
     """Inspect literal native listener maps and narrowly proven shared dispatch."""
     sources = sources or {}
     clean, code = _cpp(text), _cpp_code(text)
     registered, handlers, problems = {}, {}, []
     aliases = _cpp_aliases(text)
+    operations_listener = clean == _cpp(sources.get(_OPERATIONS_IMPLEMENTATION, '')) and bool(clean)
     maps = list(re.finditer(r'\b(?:arena::internal_rpc::)?Server::Handlers\s+(\w+)\s*;', code))
     constructors = []
     pattern = r'\b(?:arena::internal_rpc::)?Server\s+\w+\s*\(|\bstd::make_unique\s*<\s*(?:arena::internal_rpc::)?Server\s*>\s*\('
@@ -732,10 +924,18 @@ def _native_registrations(text, sources=None):
                 allowed_alias_uses[handler].extend([(binding.start(), finish + 1), (mutation.start(), end + 1)])
                 request, emitted, body = shared[name]
             else:
-                if not handler.lstrip().startswith('['):
+                if operations_listener and name in _OPERATIONS_BINDINGS:
+                    body = _operations_delegate(name, handler, clean)
+                elif handler.lstrip().startswith('['):
+                    body = handler
+                elif name == 'lobby.execute':
+                    body = _lobby_execute_delegate(handler, sources)
+                else:
+                    body = None
+                if body is None:
                     problems.append((line, 'native handler requires an inline lambda or proven finite shared dispatch'))
                     continue
-                body, request = handler, None
+                request = None
                 parsed = []
                 body_code = _cpp_code(body)
                 for candidate in re.finditer(r'\b((?:\w+::)+\w+)\s+(\w+)\s*;', body_code):
@@ -882,14 +1082,28 @@ def analyze(root, contract_path=None, policy_path=None):
     contract_path=Path(contract_path) if contract_path else root/'services/storage/contract.json'
     policy_path=Path(policy_path) if policy_path else root/'tools/architecture/boundary_policy.json'
     contract=json.loads(contract_path.read_text(encoding='utf-8-sig'))
-    contract_files=[(contract_path,contract)]
-    for candidate in sorted((root/'services').glob('*/contract.json')):
-        if candidate.resolve()!=contract_path.resolve() and candidate.parent.name!=(contract.get('service') if isinstance(contract,dict) else None):
-            contract_files.append((candidate,json.loads(candidate.read_text(encoding='utf-8-sig'))))
     policy=json.loads(policy_path.read_text(encoding='utf-8-sig'))
     issues=[]
     def issue(code,path,line,message):
         issues.append(dict(code=code,path=str(path),line=line,message=message))
+    contract_files=[(contract_path,contract)]
+    service_root = root / 'services'
+    primary_service = contract.get('service') if isinstance(contract, dict) else None
+    candidates = (*service_root.glob('*/contract.json'), *service_root.glob('*/contract.*.json'))
+    for candidate in sorted(candidates):
+        if candidate.resolve() == contract_path.resolve():
+            continue
+        supplemental = candidate.name != 'contract.json'
+        if not supplemental and candidate.parent.name == primary_service:
+            continue
+        value = json.loads(candidate.read_text(encoding='utf-8-sig'))
+        if supplemental and (not isinstance(value, dict)
+                or value.get('service') != candidate.parent.name
+                or value.get('registration_kind') != 'native_server'):
+            issue('contract_fields', candidate.relative_to(root), 1,
+                  'supplemental listener must declare its owning service and native registration')
+            continue
+        contract_files.append((candidate, value))
     sources={}
     for source_root in policy['source_roots']:
         for path in sorted((root/source_root).rglob('*')):
@@ -1074,6 +1288,7 @@ def analyze(root, contract_path=None, policy_path=None):
                 issue('rpc_envelope','shared/proto/rpc.proto',1,f'{name}.{field} must be {spec}')
     declared={}
     all_registered={}
+    implementations = set()
     for current_path,current in contract_files:
         if not isinstance(current,dict):
             issue('contract_fields',str(current_path),1,'service contract must be an object')
@@ -1083,6 +1298,9 @@ def analyze(root, contract_path=None, policy_path=None):
         if not isinstance(service,str) or not isinstance(implementation,str):
             issue('contract_fields',str(current_path),1,'service/implementation must be nonempty strings')
             continue
+        if implementation in implementations:
+            issue('contract_duplicate', str(current_path), 1, 'listener implementation is already declared')
+        implementations.add(implementation)
         if service not in allowed or _owner(implementation)!=service:
             issue('contract_owner',str(current_path),1,'contract service and actual implementation owner must agree')
         if service=='storage' and current.get('physical_sql_owner')!='storage':
@@ -1102,6 +1320,10 @@ def analyze(root, contract_path=None, policy_path=None):
                 actual_maximum = int(literal.group(1) or literal.group(2))
             if current.get('transport', {}).get('max_timeout_ms') != actual_maximum:
                 issue('contract_transport', implementation, 1, 'native Server budget differs from its service contract')
+            if implementation == _OPERATIONS_IMPLEMENTATION and (implementation not in sources
+                    or not _operations_transport_matches(sources, current.get('transport'))):
+                issue('contract_transport', implementation, 1,
+                      'Operations listener must use its declared frame budget and one closed loopback command')
         else:
             registered,handlers,registration_problems=_registrations(trees.get(implementation,ast.Module(body=[],type_ignores=[])),current.get('service_class','StorageService'))
         for line,message in registration_problems:
@@ -1130,6 +1352,13 @@ def analyze(root, contract_path=None, policy_path=None):
                 issue('contract_owner',str(current_path),1,f'{name} owner is invalid')
             if (not isinstance(method['callers'],list) or not method['callers'] or any(not isinstance(caller,str) or not caller for caller in method['callers']) or not isinstance(method['cancellation'],str) or not method['cancellation'].strip()):
                 issue('contract_fields',str(current_path),1,f'{name} caller/cancellation contract is empty or invalid')
+            if implementation == _OPERATIONS_IMPLEMENTATION:
+                payload = _OPERATIONS_BINDINGS.get(name)
+                encoding = dict(request=payload[1], response=payload[2]) if payload else None
+                if (not encoding or method.get('payload_encoding') != encoding or method['callers'] != ['operations']
+                        or method['request'] is not None or method['response'] is not None):
+                    issue('contract_fields', str(current_path), 1,
+                          f'{name} must declare the fixed Operations payloads and caller')
             deadline=method['deadline_ms']
             transport=current.get('transport',{})
             maximum=transport.get('max_timeout_ms',0) if isinstance(transport,dict) else 0

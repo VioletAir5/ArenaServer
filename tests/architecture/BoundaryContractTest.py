@@ -59,8 +59,9 @@ def main():
         'account.find','player.get','auth.authenticate','health.ready','match.allocate_ids',
         'match.save_result','match.get','settlement.get','lobby.execute','lobby.detach','lobby.heartbeat',
         'room.migration.start','room.migration.status','room.create','room.stage','room.activate',
-        'room.execute','room.freeze','room.retire'},
-        'actual Gateway/Auth/Lobby/Storage method contract set changed')
+        'room.execute','room.freeze','room.retire',
+        'lobby.normal_ack.arm','lobby.normal_ack.status','lobby.normal_ack.stop','lobby.hot_offer.status'},
+        'actual service method contract set changed')
     check(baseline['contracts']['declared'] == baseline['contracts']['registered'],
           'a declared method is missing an actual dispatch registration')
     check(all(not cycles for cycles in baseline['cycles'].values()), 'baseline dependency cycle')
@@ -76,6 +77,8 @@ def main():
               'auth/health.ready','auth/auth.authenticate',
               'lobby/health.ready','lobby/lobby.execute','lobby/lobby.detach','lobby/lobby.heartbeat',
               'lobby/room.migration.start','lobby/room.migration.status',
+              'lobby/lobby.normal_ack.arm','lobby/lobby.normal_ack.status',
+              'lobby/lobby.normal_ack.stop','lobby/lobby.hot_offer.status',
               'room/health.ready','room/room.create','room/room.stage','room/room.activate',
               'room/room.execute','room/room.freeze','room/room.retire'},
           'service-qualified registrations must include every real service health and business handler')
@@ -85,7 +88,7 @@ def main():
     check(messages['AuthenticateRequest']['proposed_epoch'] == ('uint64', 1)
           and messages['AuthenticateRequest']['credential_kind'] == ('CredentialKind', 2),
           'nested enum must not hide its enclosing message fields')
-    cases.append(dict(name='current_production_sources_and_twenty_two_qualified_rpc_contracts', passed=True))
+    cases.append(dict(name='current_production_sources_and_qualified_rpc_contracts', passed=True))
     worker_source = (root/'services/room/worker/src/RoomWorker.cpp').read_text()
     cache_before = module._cpp_function.cache_info()
     original_compute = module._cpp_function(worker_source, 'compute')
@@ -620,6 +623,34 @@ def main():
     mutation('native_make_unique_in_another_scope_is_not_a_real_map_consumer',
         lambda tree: native_room_change(tree, 'std::move(handlers)',
             '([&] { return std::move(handlers); })()'), 'contract_registration_dynamic')
+
+    room_wire = 'services/room/worker/src/RoomWire.cpp'
+    operations = 'services/lobby/app/NormalAckOperationsServer.cpp'
+    mutation('native_strict_parser_keeps_the_verified_depth_limit',
+        lambda tree: native_room_change(tree, 'maxMessageDepth = 16', 'maxMessageDepth = 17', room_wire),
+        'contract_registration_dynamic')
+    mutation('native_strict_parser_cannot_skip_the_recursive_validator',
+        lambda tree: native_room_change(tree, 'return known(message, fields, 0);', 'return true;', room_wire),
+        'contract_registration_dynamic')
+    mutation('native_cancel_cannot_finish_another_queued_job',
+        lambda tree: room_function_change(tree, 'cancelQueuedControl',
+            r'queue.erase\(found\);', 'queue.erase(queue.begin());'),
+        'contract_registration_dynamic')
+    mutation('native_lobby_execute_cannot_forward_to_the_input_only_delegate',
+        lambda tree: native_room_change(tree, '        false,\n        std::move(playerHasher)',
+            '        true,\n        std::move(playerHasher)', 'services/lobby/src/LobbyRpcHandlers.cpp'),
+        'contract_registration_dynamic')
+    mutation('native_operations_arm_cannot_route_to_stop',
+        lambda tree: native_room_change(tree, 'NormalAckCommand::Arm\n        )',
+            'NormalAckCommand::Stop\n        )', operations),
+        'contract_registration_dynamic')
+    mutation('native_operations_listener_must_bind_on_loopback',
+        lambda tree: native_room_change(tree, 'boost::asio::ip::address_v4::loopback()',
+            'boost::asio::ip::address_v4::any()', operations),
+        'contract_transport')
+    mutation('native_operations_listener_needs_its_own_contract',
+        lambda tree: (tree/'services/lobby/contract.operations.json').unlink(),
+        'contract_native_undeclared')
 
     assigned = [name for ordinal, name in enumerate(full_case_order)
                 if ordinal % args.shard_count == args.shard_index]
