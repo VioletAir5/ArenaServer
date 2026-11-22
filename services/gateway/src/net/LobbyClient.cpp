@@ -1391,10 +1391,18 @@ LobbyClient::Stats LobbyClient::stats() const noexcept
             result.roomInputOfferCredits.merge(native.offerCredits);
             result.roomInputMuxActive = native.active;
             muxStopped = native.stopped;
-            result.roomInputMuxConnected = !native.stopped &&
+            result.roomInputMuxConnected = native.accepting &&
+                                           state->inputMuxRoute &&
+                                           state->inputMuxRoute
+                                                   ->version ==
+                                               version &&
                                            !state->stopping.load();
         }
     }
+    // The unary health probe can recover before the RoomInput socket.
+    result.dependencyReady = result.dependencyReady &&
+                             (!result.roomInputMuxEnabled ||
+                              result.roomInputMuxConnected);
     result
         .roomInputMuxStopped = !result.roomInputMuxEnabled ||
                                (state->stopping.load() &&

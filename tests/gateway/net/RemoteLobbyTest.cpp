@@ -1723,6 +1723,42 @@ TEST(
     EXPECT_EQ(n.client->stats().roomInputMuxCompletions, 1u);
 }
 
+TEST(RemoteLobbyClient, DependencyReadinessRequiresConfiguredInputMux)
+{
+    Network n(4, 600, false, {}, false, {}, 2);
+    ASSERT_TRUE(
+        n.until([&] { return n.client->stats().dependencyReady; })
+    );
+    ASSERT_TRUE(n.muxServer);
+    ASSERT_TRUE(n.client->stats().roomInputMuxConnected);
+
+    n.muxListener->close();
+    n.muxServer->stop();
+    const auto previousHealthCalls = n.healthCalls;
+    ASSERT_TRUE(n.until(
+        [&]
+        {
+            const auto stats = n.client->stats();
+            return n.healthCalls > previousHealthCalls &&
+                   !stats.probeInflight &&
+                   !stats.roomInputMuxConnected;
+        }
+    ));
+    EXPECT_FALSE(n.client->stats().dependencyReady);
+
+    bool completed = false;
+    const auto before = n.client->execute(
+        command(wire::MSG_ROOM_INPUT_REQUEST, 1000),
+        context(),
+        [&](auto) { completed = true; }
+    );
+    ASSERT_FALSE(before);
+    EXPECT_EQ(before.error(), arena::rpc::UNAVAILABLE);
+    EXPECT_FALSE(completed);
+    EXPECT_EQ(n.muxCalls, 0u);
+    EXPECT_TRUE(n.received.empty());
+}
+
 TEST(RemoteLobbyClient, InputMuxUnreadyNeverFallsBackOrReplays)
 {
     Network n(4, 600, false, {}, false, {}, 2);

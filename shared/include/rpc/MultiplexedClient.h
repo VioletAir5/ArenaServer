@@ -77,6 +77,8 @@ public:
         std::size_t active{0};
         /// Channel, owner pump, timer and callbacks have drained.
         bool stopped{false};
+        /// Started and still eligible for new calls.
+        bool accepting{false};
         /// Offers for which the peer still owes a decision.
         std::size_t pendingOffers{0};
         /// Peer notices observed on the configured private stream.

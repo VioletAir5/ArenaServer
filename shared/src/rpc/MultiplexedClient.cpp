@@ -329,6 +329,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
         return {
             entries.size(),
             stopped,
+            started && !stopping,
             pendingOffers,
             admissionNotices,
             offerCredits};
