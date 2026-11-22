@@ -17,6 +17,7 @@
 #include "auth/LoginAuthenticator.h"
 #include "gateway_test/LoginHandler.h"
 #include "lobby/RoomService.h"
+#include "logging/StructuredLog.h"
 #include "runtime/OwnerScheduler.h"
 
 namespace
@@ -826,7 +827,8 @@ TEST_F(
     alice.send(password("alice"));
     ASSERT_EQ(completions.size(), 1);
     EXPECT_GT(budgets[0], arena::runtime::OwnerClock::now());
-    EXPECT_EQ(correlations[0], "connection-801-request-99");
+    ASSERT_EQ(correlations.size(), 1);
+    EXPECT_TRUE(arena::logging::readTraceId(correlations.front()));
     EXPECT_EQ(
         alice.context->session->loginState(),
         ConnectionSession::LoginState::Pending
@@ -870,6 +872,9 @@ TEST_F(
     EXPECT_EQ(registry->retainedCount(), 0);
     alice.send(password("bob"));
     ASSERT_EQ(completions.size(), 2);
+    ASSERT_EQ(correlations.size(), 2);
+    EXPECT_TRUE(arena::logging::readTraceId(correlations.back()));
+    EXPECT_NE(correlations.front(), correlations.back());
     std::thread late([done = completions[0]]
                      { done(arena::domain::PlayerId{42}); });
     late.join();

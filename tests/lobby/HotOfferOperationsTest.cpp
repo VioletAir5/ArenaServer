@@ -984,6 +984,9 @@ protected:
             context->restart();
             context->poll();
         }
+        // Let the sanitizer start its background thread before taking
+        // the baseline for service-owned threads and descriptors.
+        std::thread([] {}).join();
         fdBaseline = entries("/proc/self/fd");
         threadBaseline = entries("/proc/self/task");
         root = privateRoot();

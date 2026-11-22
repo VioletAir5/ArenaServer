@@ -11,6 +11,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # separately because UBSan vptr probes race inside the installed runtime.
 option(ARENA_ENABLE_UBSAN "Enable undefined-behavior sanitizer" ON)
 
+option(ARENA_USE_HEADER_ONLY_SPDLOG
+    "Build spdlog with the same instrumentation as ArenaServer" OFF)
+
 include(FetchContent)
 
 FetchContent_Declare(

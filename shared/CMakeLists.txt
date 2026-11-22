@@ -95,6 +95,15 @@ add_library(arena_logging src/logging/StructuredLog.cpp)
 target_include_directories(arena_logging PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(arena_logging PUBLIC OpenSSL::Crypto Threads::Threads)
+
+find_package(spdlog REQUIRED CONFIG)
+add_library(arena_spdlog INTERFACE)
+if(ARENA_USE_HEADER_ONLY_SPDLOG)
+    # TSan needs to observe the default logger's first initialization.
+    target_link_libraries(arena_spdlog INTERFACE spdlog::spdlog_header_only)
+else()
+    target_link_libraries(arena_spdlog INTERFACE spdlog::spdlog)
+endif()
 target_compile_options(arena_logging PRIVATE
     -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)

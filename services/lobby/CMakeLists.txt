@@ -9,14 +9,13 @@ target_link_libraries(arena_lobby_auth PUBLIC arena_shared)
 target_compile_options(arena_lobby_auth PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 
-find_package(spdlog REQUIRED CONFIG)
 add_library(arena_lobby_core
     src/OnlineRegistry.cpp
     src/RoomService.cpp
     src/MatchmakingService.cpp)
 target_include_directories(arena_lobby_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(arena_lobby_core PUBLIC
-    arena_lobby_contract arena_shared arena_auth arena_match arena_room arena_room_wire spdlog::spdlog)
+    arena_lobby_contract arena_shared arena_auth arena_match arena_room arena_room_wire arena_spdlog)
 target_compile_options(arena_lobby_core PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 

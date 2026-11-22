@@ -1,7 +1,6 @@
 # Defines the implemented gateway service library and its dependencies.
 find_package(Boost 1.74 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
-find_package(spdlog REQUIRED CONFIG)
 
 add_library(arena_gateway)
 
@@ -14,7 +13,7 @@ target_link_libraries(arena_gateway PUBLIC
     arena_lobby_contract
     Boost::boost
     Threads::Threads
-    spdlog::spdlog
+    arena_spdlog
 )
 
 target_compile_options(arena_gateway PRIVATE
