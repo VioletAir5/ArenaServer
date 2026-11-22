@@ -893,6 +893,18 @@ struct Stack
     }
 };
 
+void qualifyMethodFixtureClock(Stack& stack)
+{
+    stack.elapsed = std::max<std::int64_t>(
+        stack.elapsed.load(),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Authority::Clock::now() - stack.origin
+        )
+                .count() +
+            200
+    );
+}
+
 TEST(
     RoomJobIndex, ExactTokensKeepLaneAndGenerationOwnershipIndependent
 )
@@ -1153,6 +1165,7 @@ void exerciseRetainedReceiptReservation(
     const auto oldLargeTick = route->image.logicalTick;
     const auto oldOrdinaryTick = retained->directory->find(ordinary)
                                      ->image.logicalTick;
+    qualifyMethodFixtureClock(s);
     s.openCoordinator();
     ASSERT_TRUE(s.until(
         [&]
@@ -1161,13 +1174,17 @@ void exerciseRetainedReceiptReservation(
                    s.coordinator->stats().healthyWorkers == 2;
         }
     ));
+    qualifyMethodFixtureClock(s);
     const auto input = s.input(large, 1);
+    qualifyMethodFixtureClock(s);
     s.elapsed += 50;
+    ASSERT_GT(s.now() + 1s, Authority::Clock::now());
     s.authority->requestTick();
     s.coordinator->wake();
     ASSERT_TRUE(s.until(
         [&]
         {
+            qualifyMethodFixtureClock(s);
             const auto current = s.authority->snapshot();
             const auto* applied = current->directory->find(large);
             return applied->receipts.at(input).applied &&
@@ -6029,17 +6046,6 @@ void configureExactWorkerProfiles(Stack& stack)
         stack.coordinatorProfiles.push_back(profile);
     }
     stack.reload(true);
-}
-void qualifyMethodFixtureClock(Stack& stack)
-{
-    stack.elapsed = std::max<std::int64_t>(
-        stack.elapsed.load(),
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            Authority::Clock::now() - stack.origin
-        )
-                .count() +
-            200
-    );
 }
 bool hasDurableTick(const Stack& stack, RoomIdentity id)
 {
