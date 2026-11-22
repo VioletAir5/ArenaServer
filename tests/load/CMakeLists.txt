@@ -9,3 +9,8 @@ add_test(NAME BusinessBaselineNormal COMMAND "${Python3_EXECUTABLE}"
     -I -B "${CMAKE_CURRENT_SOURCE_DIR}/BusinessBaselineTest.py")
 set_tests_properties(BusinessBaselineNormal PROPERTIES TIMEOUT 10
     LABELS "unit;load;normal")
+
+add_test(NAME BusinessCapacityNormal COMMAND "${Python3_EXECUTABLE}"
+    -I -B "${CMAKE_CURRENT_SOURCE_DIR}/BusinessCapacityTest.py")
+set_tests_properties(BusinessCapacityNormal PROPERTIES TIMEOUT 10
+    LABELS "unit;load;normal")
