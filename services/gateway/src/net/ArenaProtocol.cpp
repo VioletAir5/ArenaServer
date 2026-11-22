@@ -307,20 +307,16 @@ FrameResult ArenaProtocol::onFrame(FrameContext& frame)
     const auto requestId = envelope.request_id()
                                ? envelope.request_id()
                                : frame.header.m_requestId;
-    auto request = std::make_shared<const RequestMessage>(
+    m_dispatcher.dispatch(
+        frame.connection,
         RequestMessage{
             frame.connection.id(),
             requestId,
             id,
             std::move(envelope),
-            m_context}
-    );
-    m_dispatcher.dispatch(
-        frame.connection,
-        ReplyMetadata{
-            std::move(request),
-            frame.header.m_requestId,
-            explicitId},
+            m_context},
+        frame.header.m_requestId,
+        explicitId,
         frame.header.m_type == protocol::PacketHeader::kEchoRequest &&
             validPayload
     );

@@ -87,9 +87,24 @@ public:
     RequestDispatcher(const RequestDispatcher&) = delete;
     RequestDispatcher& operator=(const RequestDispatcher&) = delete;
 
-    /** @brief Admits a decoded request on the connection owner. */
-    void
-    dispatch(ConnectionChannel&, ReplyMetadata, bool validRequest);
+    /**
+     * @brief Takes ownership of a decoded request on the connection
+     * owner.
+     * @param[in] channel Channel that delivered the request.
+     * @param[in] decoded Request data independent of the read buffer.
+     * @param[in] wireRequestId Correlation ID from the packet header.
+     * @param[in] explicitMsgId Whether the envelope specified its
+     * message ID.
+     * @param[in] validRequest Whether the frame type and payload
+     * match.
+     */
+    void dispatch(
+        ConnectionChannel& channel,
+        RequestMessage decoded,
+        std::uint32_t wireRequestId,
+        bool explicitMsgId,
+        bool validRequest
+    );
     /** @brief Refuses new requests and notifies after pending replies
      * enqueue.
      * @param[in] drained Owner-thread callback; repeated drain calls

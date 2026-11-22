@@ -1,5 +1,6 @@
 #include <atomic>
 #include <barrier>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1143,20 +1144,17 @@ TEST_F(
     {
         wire::Envelope envelope;
         envelope.mutable_ping();
-        return ReplyMetadata{
-            std::make_shared<const RequestMessage>(RequestMessage{
-                1,
-                id,
-                wire::MSG_PING,
-                std::move(envelope),
-                context}),
-            7,
-            true};
+        return RequestMessage{
+            1,
+            id,
+            wire::MSG_PING,
+            std::move(envelope),
+            context};
     };
-    dispatcher.dispatch(*runtime, request(901), true);
+    dispatcher.dispatch(*runtime, request(901), 7, true, true);
     dispatcher.drain([&] { ++drained; });
     dispatcher.drain([&] { drained += 100; });
-    dispatcher.dispatch(*runtime, request(902), true);
+    dispatcher.dispatch(*runtime, request(902), 7, true, true);
     EXPECT_EQ(deadlines.size(), 1);
     EXPECT_EQ(drained, 0);
     wire::Envelope reply;
@@ -1165,7 +1163,7 @@ TEST_F(
     complete(std::move(reply));
     EXPECT_EQ(replies, 1);
     EXPECT_EQ(drained, 1);
-    dispatcher.dispatch(*runtime, request(903), true);
+    dispatcher.dispatch(*runtime, request(903), 7, true, true);
     EXPECT_EQ(deadlines.size(), 1);
 }
 
@@ -1199,21 +1197,88 @@ TEST_F(
     request.mutable_ping();
     dispatcher.dispatch(
         *runtime,
-        ReplyMetadata{
-            std::make_shared<const RequestMessage>(RequestMessage{
-                1,
-                904,
-                wire::MSG_PING,
-                std::move(request),
-                context}),
-            7,
-            true},
+        RequestMessage{
+            1,
+            904,
+            wire::MSG_PING,
+            std::move(request),
+            context},
+        7,
+        true,
         true
     );
     wire::Envelope reply;
     reply.mutable_pong();
     complete(std::move(reply));
     EXPECT_EQ(order, (std::vector<std::string>{"reply", "drained"}));
+}
+
+TEST_F(MessageDispatchTest, DispatchKeepsDecodedPayloadThroughReply)
+{
+    std::shared_ptr<const RequestMessage> handled;
+    std::shared_ptr<const RequestMessage> replied;
+    RequestCompletion complete;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto request, auto callback)
+        {
+            handled = std::move(request);
+            complete = std::move(callback);
+        },
+        {false}
+    );
+    start(registry);
+    RequestDispatcher dispatcher(
+        context,
+        registry,
+        [&](ConnectionChannel&,
+            const ReplyMetadata& metadata,
+            MessageReply)
+        {
+            replied = metadata.request;
+            EXPECT_EQ(metadata.wireRequestId, 7);
+            EXPECT_TRUE(metadata.explicitMsgId);
+            return wire::ERR_OK;
+        }
+    );
+    const auto originalPing = [&]
+    {
+        wire::Envelope decoded;
+        auto* ping = decoded.mutable_ping();
+        ping->set_nonce(42);
+        const auto address = reinterpret_cast<std::uintptr_t>(ping);
+        dispatcher.dispatch(
+            *runtime,
+            RequestMessage{
+                1,
+                905,
+                wire::MSG_PING,
+                std::move(decoded),
+                context},
+            7,
+            true,
+            true
+        );
+        return address;
+    }();
+    ASSERT_TRUE(handled);
+    ASSERT_TRUE(handled->execution);
+    EXPECT_EQ(
+        reinterpret_cast<std::uintptr_t>(&handled->envelope.ping()),
+        originalPing
+    );
+    EXPECT_EQ(handled->envelope.ping().nonce(), 42);
+
+    wire::Envelope reply;
+    reply.mutable_pong()->set_nonce(42);
+    complete(std::move(reply));
+    EXPECT_EQ(replied, handled);
+
+    const std::weak_ptr<const RequestMessage> retained = handled;
+    replied.reset();
+    handled.reset();
+    EXPECT_TRUE(retained.expired());
 }
 
 TEST_F(

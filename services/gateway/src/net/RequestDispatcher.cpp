@@ -565,7 +565,9 @@ void RequestDispatcher::drain(std::function<void()> drained)
 
 void RequestDispatcher::dispatch(
     ConnectionChannel& channel,
-    ReplyMetadata metadata,
+    RequestMessage decoded,
+    std::uint32_t wireRequestId,
+    bool explicitMsgId,
     bool validRequest
 )
 {
@@ -575,9 +577,8 @@ void RequestDispatcher::dispatch(
         );
     if (m_state->stopped || m_state->draining || !channel.connected())
         return;
-    const auto& request = metadata.request;
-    if (!request || channel.id() != m_state->context->connectionId ||
-        request->connectionId != channel.id())
+    if (channel.id() != m_state->context->connectionId ||
+        decoded.connectionId != channel.id())
         throw std::invalid_argument(
             "request belongs to another connection"
         );
@@ -589,12 +590,12 @@ void RequestDispatcher::dispatch(
         channel.close();
         return;
     }
-    if (const auto found = m_state->pending.find(request->requestId);
+    if (const auto found = m_state->pending.find(decoded.requestId);
         found != m_state->pending.end())
     {
         m_state->finish(
             channel,
-            request->requestId,
+            decoded.requestId,
             found->second.generation,
             []() -> MessageReply {
                 return std::unexpected(
@@ -605,6 +606,9 @@ void RequestDispatcher::dispatch(
         );
         return;
     }
+    auto owned = std::make_shared<RequestMessage>(std::move(decoded));
+    ReplyMetadata metadata{owned, wireRequestId, explicitMsgId};
+    const auto& request = metadata.request;
     arena::tracing::Span span;
     if (m_state->tracer)
     {
@@ -702,9 +706,8 @@ void RequestDispatcher::dispatch(
         },
         span.context()
     );
-    auto owned = std::make_shared<RequestMessage>(*request);
+    // Attach execution before publishing the request to the handler.
     owned->execution = execution;
-    metadata.request = owned;
     m_state->pending.emplace(
         id,
         State::Pending{metadata, ticket, deadline, std::move(span)}
