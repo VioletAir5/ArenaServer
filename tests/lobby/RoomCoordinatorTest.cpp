@@ -7647,8 +7647,14 @@ void exerciseProfiledSubmissionWindow(ProfiledWindowScenario scenario)
             .applied;
     };
     const auto rejectedBefore = s.coordinator->stats().rejected;
-    const auto retainedBytes = s.coordinator->stats().dataBytes;
-    ASSERT_GT(retainedBytes, 0u);
+    constexpr auto
+        wireBytesPerRoom = 4 * arena::internal_rpc::Client::maxFrame;
+    constexpr std::size_t minRetainedBytesPerRoom = 4096;
+    auto dataBytes = s.coordinator->stats().dataBytes;
+    ASSERT_GE(
+        dataBytes,
+        roomCount * (wireBytesPerRoom + minRetainedBytesPerRoom)
+    );
     LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
     const std::size_t submitted = rejecting ? 3 : 8;
     for (std::size_t index = 0; index < submitted; ++index)
@@ -7658,22 +7664,31 @@ void exerciseProfiledSubmissionWindow(ProfiledWindowScenario scenario)
         ASSERT_TRUE(s.until(
             [&]
             {
+                const auto stats = s.coordinator->stats();
                 return lobbySyncEntered.load() &&
-                       s.coordinator->stats().walInflight ==
-                           index + 1 &&
+                       stats.walInflight == index + 1 &&
                        s.authority->stats().pending ==
-                           (rejecting ? 1 : index + 1);
+                           (rejecting ? 1 : index + 1) &&
+                       stats.dataBytes < dataBytes;
             }
         )) << "submitted index="
            << index;
-        ASSERT_TRUE(lobbySyncEntered.load());
-        EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
+        const auto stats = s.coordinator->stats();
+        // Still-held RPCs own their wire budget. Completed RPCs
+        // retain their Apply budget until the FIFO can retire them.
+        const auto held = roomCount - index - 1;
+        EXPECT_GE(
+            stats.dataBytes,
+            held * wireBytesPerRoom +
+                roomCount * minRetainedBytesPerRoom
+        );
+        dataBytes = stats.dataBytes;
+        EXPECT_EQ(stats.rejected, rejectedBefore);
     }
     ::testing::Test::RecordProperty(
         "submissions_before_first_wal_ack",
         submitted
     );
-    EXPECT_EQ(s.coordinator->stats().dataBytes, retainedBytes);
     for (std::size_t index = 0; index < roomCount; ++index)
     {
         EXPECT_FALSE(applied(index));
@@ -7693,36 +7708,51 @@ void exerciseProfiledSubmissionWindow(ProfiledWindowScenario scenario)
                 const auto stats = s.coordinator->stats();
                 return stats.walInflight == 8 &&
                        stats.queuedDataActions == 1 &&
-                       stats.rpcInflight == 0;
+                       stats.rpcPhysicalCalls == 0 &&
+                       stats.dataBytes < wireBytesPerRoom;
             }
         ));
+        const auto stats = s.coordinator->stats();
         EXPECT_EQ(s.authority->stats().pending, 8u);
-        EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
+        EXPECT_EQ(stats.rejected, rejectedBefore);
+        dataBytes = stats.dataBytes;
     }
+    // Once every RPC retires, only queued or submitted Apply owners
+    // retain byte credits, even if Authority refused later
+    // submissions.
+    EXPECT_GE(dataBytes, roomCount * minRetainedBytesPerRoom);
+    EXPECT_LT(dataBytes, wireBytesPerRoom);
     if (scenario != ProfiledWindowScenario::Drain)
     {
         s.coordinator->stop();
         ASSERT_TRUE(s.until(
             [&]
             {
-                return s.coordinator->stats().stopping &&
-                       s.coordinator->stats().queuedDataActions == 0;
+                const auto stats = s.coordinator->stats();
+                return stats.stopping &&
+                       stats.queuedDataActions == 0 &&
+                       (rejecting || stats.dataBytes < dataBytes);
             }
         ));
-        EXPECT_FALSE(s.coordinator->stats().stopped);
-        EXPECT_EQ(s.coordinator->stats().walInflight, submitted);
-        EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+        const auto stats = s.coordinator->stats();
+        EXPECT_FALSE(stats.stopped);
+        EXPECT_EQ(stats.walInflight, submitted);
+        EXPECT_GE(
+            stats.dataBytes,
+            submitted * minRetainedBytesPerRoom
+        );
         EXPECT_EQ(
-            s.coordinator->stats().rejected,
+            stats.rejected,
             rejectedBefore + (rejecting ? 0 : 1)
         );
+        if (rejecting)
+            EXPECT_EQ(stats.dataBytes, dataBytes);
+        dataBytes = stats.dataBytes;
     }
     if (rejecting)
     {
-        // Two later admission failures cannot return their original
-        // Data bodies while the oldest real WAL remains
-        // unacknowledged.
-        EXPECT_EQ(s.coordinator->stats().dataBytes, retainedBytes);
+        // The two refused Applies still own their compact payloads
+        // until the oldest real WAL is acknowledged.
         pause.release();
         ASSERT_TRUE(
             s.until([&] { return s.coordinator->stats().stopped; })
@@ -7739,22 +7769,27 @@ void exerciseProfiledSubmissionWindow(ProfiledWindowScenario scenario)
     {
         ASSERT_TRUE(pause.releaseAndRearm());
         ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+        const std::size_t
+            stillPending = scenario == ProfiledWindowScenario::Drain
+                               ? 8
+                               : 7;
         ASSERT_TRUE(s.until(
             [&]
             {
                 const auto stats = s.coordinator->stats();
                 return applied(0) && stats.queuedDataActions == 0 &&
-                       stats.walInflight ==
-                           (scenario == ProfiledWindowScenario::Drain
-                                ? 8
-                                : 7);
+                       stats.walInflight == stillPending &&
+                       stats.dataBytes < dataBytes;
             }
         ));
         for (std::size_t index = 1; index < roomCount; ++index)
         {
             EXPECT_FALSE(applied(index));
         }
-        EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+        EXPECT_GE(
+            s.coordinator->stats().dataBytes,
+            stillPending * minRetainedBytesPerRoom
+        );
         if (scenario == ProfiledWindowScenario::Stop)
         {
             EXPECT_FALSE(s.coordinator->stats().stopped);
