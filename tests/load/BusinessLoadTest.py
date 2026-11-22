@@ -1,5 +1,6 @@
 """Tiny ordinary unit checks: no sockets, services, subprocesses or faults."""
 import argparse
+from collections import Counter
 from concurrent.futures import Future
 import io
 import json
@@ -11,7 +12,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "load"))
-from BusinessLoad import (Choices, HDR_MAX_LATENCY_NS, Recorder, Spec, canonical, percentiles,
+from BusinessCohortLoad import inspect_requests, make_plan, schedule
+from BusinessLoad import (Choices, HDR_MAX_LATENCY_NS, LoadError, Recorder, Spec, canonical, percentiles,
                           plan, sample_window, write_latency_histograms)
 from BusinessProtocol import MAGIC, Peer, WireResult, fields, scalar
 
@@ -43,6 +45,59 @@ class BusinessLoadNormalTest(unittest.TestCase):
                          list(range(1, 7)))
         self.assertEqual([row["offset_ns"] for row in first["inputs"][:4]],
                          [0, 142857142, 285714285, 428571428])
+
+    def test_cohorts_use_stable_slots_and_account_for_busy_and_late_arrivals(self):
+        period = 150_000_000
+        spec = Spec(seed=331)
+        plan = make_plan(spec, 5, period)
+        self.assertEqual(plan, make_plan(spec, 5, period))
+        self.assertEqual(len({row["seed"] for row in plan["arrivals"]}), 5)
+        clock, submitted = Clock(), []
+        origin = clock.now() + period
+
+        def submit(entry, due):
+            submitted.append((entry["cohort"], due))
+            task = Future()
+            task.set_result(dict(state="passed"))
+            if entry["cohort"] == 0:
+                class Held:
+                    def done(self):
+                        return clock.now() >= origin + 2 * period
+
+                    def result(self):
+                        return task.result()
+
+                return Held()
+            return task
+
+        def sleep(delay):
+            clock.sleep(delay)
+            if clock.now() == origin + 3 * period:
+                clock.sleep(period / 1_000_000_000)
+
+        rows = list(schedule(plan["arrivals"], origin, period, 1, submit, clock.now, sleep))
+        by_id = {row["cohort"]: row for row in rows}
+        self.assertEqual(len(rows), 5)
+        self.assertEqual([by_id[index]["state"] for index in range(5)],
+                         ["passed", "not_launched_busy", "passed", "not_launched_late", "passed"])
+        self.assertEqual(submitted, [(index, origin + index * period) for index in (0, 2, 4)])
+
+    def test_scaled_sample_reconciliation_detects_missing_or_duplicate_events(self):
+        first, second = (dict(phase="inputs", event=index) for index in range(2))
+        terminal = [dict(cohort=0, result=dict(samples=dict(rows=2), armed_input_events=2)),
+                    dict(cohort=1, state="not_launched_busy")]
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "0").mkdir()
+            trace = base / "0" / "requests.jsonl"
+            trace.write_text(canonical(first) + "\n" + canonical(second) + "\n")
+            counts = Counter()
+            self.assertEqual(list(inspect_requests(base, terminal, 2, counts)), [first, second])
+            self.assertEqual(counts, dict(physical_rows=2, inputs_sampled=2, inputs_not_armed=2))
+            for lines in ((first,), (first, first)):
+                trace.write_text("".join(canonical(row) + "\n" for row in lines))
+                with self.assertRaises(LoadError):
+                    list(inspect_requests(base, terminal, 2, Counter()))
 
     def sample(self, response_status=1, slow=False):
         spec = Spec(seed=14, input_events=8, rate=7)

@@ -27,6 +27,7 @@ SECOND = 1_000_000_000
 MAX_RECORDS = 10000
 HDR_MAX_LATENCY_NS = 300 * SECOND
 HDR_SIGNIFICANT_DIGITS = 3
+SCENARIOS = ("login", "match", "battle", "reconnect")
 PHASES = (
     "login", "resume", "match_join", "match_status", "room_status",
     "ready", "inputs", "settlement", "session_state",
@@ -130,6 +131,7 @@ class Recorder:
     def __init__(self, stream=None):
         self.stream, self.lock = stream, threading.Lock()
         self.count, self.outcomes = 0, Counter()
+        self.first_login_frame_write_ns = None
         self.rpc_elapsed, self.reply_elapsed, self.due_elapsed = array("Q"), array("Q"), array("Q")
         self.phases = {key: array("Q") for key in PHASES}
 
@@ -144,6 +146,8 @@ class Recorder:
             self.count += 1
             require(row["phase"] in self.phases, "sample_schema")
             self.outcomes[row["outcome"]] += 1
+            if row["phase"] == "login" and self.first_login_frame_write_ns is None:
+                self.first_login_frame_write_ns = row.get("write_completed_ns")
             if row.get("send_started_ns") is not None:
                 elapsed = row["terminal_ns"] - row["send_started_ns"]
                 self.rpc_elapsed.append(elapsed)
@@ -157,6 +161,7 @@ class Recorder:
     def summary(self):
         with self.lock:
             return dict(rows=self.count, outcomes=dict(self.outcomes),
+                        first_login_frame_write_ns=self.first_login_frame_write_ns,
                         all_sent_terminal_ns=percentiles(self.rpc_elapsed),
                         all_received_reply_ns=percentiles(self.reply_elapsed),
                         intended_due_to_reply_ns=percentiles(self.due_elapsed),
@@ -235,29 +240,31 @@ def sample_window(actions, origin, rate, deadline, submit, available, observe,
                            for row in normalized))
 
 
-def load_accounts(path):
+def load_accounts(path, expected_count=2):
+    byte_limit = expected_count * 4096
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
                          | getattr(os, "O_NOFOLLOW", 0))
     try:
         metadata = os.fstat(descriptor)
-        require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= 8192,
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_size <= byte_limit,
                 "private_account_file")
         require(not metadata.st_mode & 0o077, "private_account_permissions")
         if hasattr(os, "getuid"):
             require(metadata.st_uid == os.getuid(), "private_account_owner")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            raw = stream.read(8193)
-        require(len(raw) <= 8192, "private_account_file")
+            raw = stream.read(byte_limit + 1)
+        require(len(raw) <= byte_limit, "private_account_file")
         value = json.loads(raw)
-        require(set(value) == {"accounts"} and len(value["accounts"]) == 2,
-                "private_accounts")
+        require(isinstance(value, dict) and set(value) == {"accounts"}
+                and isinstance(value["accounts"], list)
+                and len(value["accounts"]) == expected_count, "private_accounts")
         accounts = value["accounts"]
         for row in accounts:
-            require(set(row) == {"account", "password"} and
+            require(isinstance(row, dict) and set(row) == {"account", "password"} and
                     isinstance(row["account"], str) and isinstance(row["password"], str)
                     and 1 <= len(row["account"].encode()) <= 128
                     and 1 <= len(row["password"].encode()) <= 256, "private_accounts")
-        require(accounts[0]["account"] != accounts[1]["account"], "private_accounts")
+        require(len({row["account"] for row in accounts}) == expected_count, "private_accounts")
         return accounts
     finally:
         os.close(descriptor)
@@ -266,7 +273,7 @@ def load_accounts(path):
 class Driver:
     """Perform actual ordinary business calls; write only whitelisted outcomes."""
     def __init__(self, port, accounts, spec, recorder, now_ns=time.monotonic_ns,
-                 sleep=time.sleep, peer_factory=Peer):
+                 sleep=time.sleep, peer_factory=Peer, launch_due_ns=None):
         self.port, self.accounts, self.spec, self.recorder = port, accounts, spec, recorder
         self.now_ns, self.sleep, self.peer_factory = now_ns, sleep, peer_factory
         self.peers, self.generations, self.identities = [None, None], [0, 0], [None, None]
@@ -274,6 +281,9 @@ class Driver:
         self.deadline = self.started + spec.max_run_seconds * SECOND
         self.choice, self.plan_hash = plan(spec)
         self.windows, self.lifecycle = [], []
+        self.launch_due_ns = launch_due_ns
+        self.milestones = {name: [] for name in SCENARIOS}
+        self.scenario_attempts = Counter()
         self.poll_index = 0
 
     def connect(self, bot):
@@ -318,11 +328,12 @@ class Driver:
         require(outcome["outcome"] == "ok", "business_call_failed")
         return value
 
-    def login(self, bot, token=None):
+    def login(self, bot, token=None, due=None):
         credential = (blob(1, self.accounts[bot]["account"].encode()) +
                       blob(2, self.accounts[bot]["password"].encode())) if token is None else (
                       blob(2, token) + number(4, 1))
-        row = self.checked(bot, 10, credential, 11, "login" if token is None else "resume")
+        row = self.checked(bot, 10, credential, 11, "login" if token is None else "resume",
+                           due=due)
         require(scalar(row, 1) == 1 and isinstance(scalar(row, 2), bytes), "login_reply")
         value = dict(token=scalar(row, 2), player=scalar(row, 4), epoch=scalar(row, 5),
                      session=scalar(row, 6), room=scalar(row, 7), resumed=bool(scalar(row, 8)))
@@ -381,12 +392,19 @@ class Driver:
         require(acknowledged, "orderly_detach")
 
     def journey(self):
-        for bot in self.choice["login_order"]:
+        for index, bot in enumerate(self.choice["login_order"]):
+            self.scenario_attempts["login"] += 1
+            started = self.now_ns()
+            if index == 0 and self.launch_due_ns is not None:
+                started = self.launch_due_ns
             self.connect(bot)
-            self.identities[bot] = self.login(bot)
+            self.identities[bot] = self.login(bot, due=started)
             require(not self.identities[bot]["room"] and not self.identities[bot]["resumed"],
                     "fresh_accounts_required")
+            self.milestones["login"].append(self.now_ns() - started)
         require(self.identities[0]["player"] != self.identities[1]["player"], "distinct_players")
+        self.scenario_attempts["match"] += 1
+        match_started = self.now_ns()
         tickets = []
         for bot in (0, 1):
             row = self.checked(bot, 40, number(1, self.choice["join_keys"][bot]), 41, "match_join")
@@ -401,6 +419,9 @@ class Driver:
         state = self.until(lambda: self.status(0), lambda row: len(row["snapshot"]["players"]) == 2)
         require(set(state["snapshot"]["players"]) == {row["player"] for row in self.identities},
                 "match_roster")
+        self.milestones["match"].append(self.now_ns() - match_started)
+        self.scenario_attempts["battle"] += 1
+        battle_started = self.now_ns()
         for bot in self.choice["login_order"]:
             player = self.identities[bot]["player"]
             payload = number(1, 1) + number(2, state["snapshot"]["incarnation"]) + number(
@@ -412,6 +433,8 @@ class Driver:
             bot = self.choice["reconnect_bot"]
             old = self.identities[bot]
             previous = self.status(1 - bot)
+            self.scenario_attempts["reconnect"] += 1
+            reconnect_started = self.now_ns()
             self.orderly_detach(bot, "reconnect")
             self.until(lambda: self.status(1 - bot),
                        lambda row: row["members"][old["player"]]["presence"] == 2)
@@ -425,6 +448,7 @@ class Driver:
             require(state["snapshot"]["incarnation"] == previous["snapshot"]["incarnation"]
                     and state["snapshot"]["players"] == previous["snapshot"]["players"],
                     "resume_canonical_state")
+            self.milestones["reconnect"].append(self.now_ns() - reconnect_started)
             self.sample(1, state, executor)
         final_pair = self.until(lambda: [self.status(bot) for bot in (0, 1)],
                                 lambda rows: all(row["phase"] == 5 for row in rows))
@@ -441,6 +465,7 @@ class Driver:
             require(scalar(released, 3) == 0 and
                     scalar(released, 1) == self.identities[bot]["session"] and
                     scalar(released, 2) == self.identities[bot]["player"], "room_release")
+        self.milestones["battle"].append(self.now_ns() - battle_started)
         return dict(public_settlement_observed=True, final_tick=results[0]["tick"],
                     checksum=results[0]["checksum"], normal_reconnections=1)
 
@@ -469,6 +494,7 @@ class Driver:
         elapsed = max(1, self.now_ns() - self.started)
         result.update(elapsed_ns=elapsed, process_cpu_ns=time.process_time_ns() - cpu_start,
             windows=self.windows, lifecycle=self.lifecycle, samples=self.recorder.summary(),
+            milestone_latency_ns=self.milestones, scenario_attempts=dict(self.scenario_attempts),
             reproducibility_scope="seeded plan only; actual outcomes are independent",
             actual_outcomes_reproducible=None,
             planned_total_inputs=self.spec.input_events,
@@ -487,13 +513,15 @@ def exclusive_text(path):
     return os.fdopen(descriptor, "w", encoding="utf-8")
 
 
-def write_latency_histograms(rows, directory, elapsed_ns, histogram_type, log_writer_type):
+def write_latency_histograms(rows, directory, elapsed_ns, histogram_type, log_writer_type,
+                             scenario_latencies=None):
     """Export recorded durations as HDR V2 logs without inventing unsent samples."""
     sent_terminal = "sent-terminal"
     sent_reply = "sent-reply"
     due_reply = "due-reply"
     phase_metrics = {phase: f"{phase}-due-reply" for phase in PHASES}
-    series = (sent_terminal, sent_reply, due_reply, *phase_metrics.values())
+    scenario_metrics = {name: f"scenario-{name}" for name in scenario_latencies or ()}
+    series = (sent_terminal, sent_reply, due_reply, *phase_metrics.values(), *scenario_metrics.values())
     histograms = {}
 
     def record(name, latency):
@@ -513,6 +541,10 @@ def write_latency_histograms(rows, directory, elapsed_ns, histogram_type, log_wr
             record(sent_reply, reply - sent)
             record(due_reply, latency)
             record(phase_metrics[row["phase"]], latency)
+
+    for name, metric in scenario_metrics.items():
+        for latency in scenario_latencies[name]:
+            record(metric, latency)
 
     directory.mkdir(mode=0o700)
     manifest = {}
