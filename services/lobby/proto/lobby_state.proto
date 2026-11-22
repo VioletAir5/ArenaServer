@@ -421,6 +421,8 @@ message DirectoryRoom
     uint64 migration_watermark = 12;
     DirectoryHandoff handoff = 13;
     uint32 lifecycle = 14;
+    string first_join_trace_id = 15;
+    string second_join_trace_id = 16;
 }
 message DirectoryReplay
 {

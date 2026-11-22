@@ -395,6 +395,15 @@ bool validMetadata(
     for (const auto& delivery : meta.settlements())
     {
         arena::storage::SaveResultRequest request;
+        const auto& first = delivery.first_join_trace_id();
+        const auto& second = delivery.second_join_trace_id();
+        const auto& primary = first.empty() ? second : first;
+        if ((!first.empty() && !arena::logging::readTraceId(first)) ||
+            (!second.empty() && !arena::logging::readTraceId(second)
+            ) ||
+            (delivery.attempts() && !primary.empty() &&
+             delivery.trace_id() != primary))
+            return false;
         if (!known(delivery) || !delivery.match_id() ||
             !settlements.insert(delivery.match_id()).second ||
             delivery.stable_idempotency_key().empty() ||
@@ -502,7 +511,11 @@ bool validMetadata(
             }
             else
             {
-                if (!managed->result ||
+                const auto* route = directory->find(managedId);
+                if (!route ||
+                    route->matchJoinTraces[0].view() != first ||
+                    route->matchJoinTraces[1].view() != second ||
+                    !managed->result ||
                     managed->result->finalTick !=
                         record.final_tick() ||
                     managed->result->finalChecksum !=
@@ -3261,6 +3274,16 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                             previous->meta.pending_rooms().end() ||
                         reservation->deadline_nanos() <=
                             nanos(candidate.now) ||
+                        planned->planned()
+                                .find(id)
+                                ->matchJoinTraces[0]
+                                .view() !=
+                            reservation->first_join_trace_id() ||
+                        planned->planned()
+                                .find(id)
+                                ->matchJoinTraces[1]
+                                .view() !=
+                            reservation->second_join_trace_id() ||
                         (image->managed
                              ? image->managed->allocation.matchId !=
                                        reservation->match_id() ||
@@ -3416,6 +3439,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     found->stable_idempotency_key() !=
                         delivery.stable_idempotency_key() ||
                     found->request() != delivery.request() ||
+                    found->first_join_trace_id() != delivery.first_join_trace_id() ||
+                    found->second_join_trace_id() != delivery.second_join_trace_id() ||
                     (!delivery.trace_id().empty() &&
                      found->trace_id() != delivery.trace_id()) ||
                     (delivery.trace_id().empty() &&

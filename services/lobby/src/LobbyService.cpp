@@ -4525,10 +4525,14 @@ void LobbyService::State::settlements()
                         capture(internalReply());
                         return;
                     }
+                    const auto* route = work.base->directory->find(
+                        identity
+                    );
                     const auto found = work.base->roomImages.find(
                         identity
                     );
-                    if (found == work.base->roomImages.end() ||
+                    if (!route ||
+                        found == work.base->roomImages.end() ||
                         !found->second->managed ||
                         found->second->managed->allocation.matchId !=
                             id ||
@@ -4543,6 +4547,20 @@ void LobbyService::State::settlements()
                     }
                     auto* intent = work.meta.add_settlements();
                     intent->set_match_id(id);
+                    const auto first = route->matchJoinTraces[0].view(
+                    );
+                    const auto second = route->matchJoinTraces[1]
+                                            .view();
+                    if (!first.empty())
+                        intent->set_first_join_trace_id(
+                            first.data(),
+                            first.size()
+                        );
+                    if (!second.empty())
+                        intent->set_second_join_trace_id(
+                            second.data(),
+                            second.size()
+                        );
                     intent->set_stable_idempotency_key(
                         "lobby-settlement/" + std::to_string(id)
                     );
@@ -4616,9 +4634,12 @@ void LobbyService::State::settlements()
                             meta::SettlementDelivery::IN_FLIGHT ||
                         intent.phase() ==
                             meta::SettlementDelivery::OUTCOME_UNKNOWN;
-        const auto trace = intent.trace_id().empty()
-                               ? newSettlementTrace()
-                               : std::nullopt;
+        const auto
+            trace = intent.trace_id().empty() &&
+                            intent.first_join_trace_id().empty() &&
+                            intent.second_join_trace_id().empty()
+                        ? newSettlementTrace()
+                        : std::nullopt;
         auto accepted = authority->submit(
             [id, trace](Work& work, Capture capture)
             {
@@ -4642,11 +4663,20 @@ void LobbyService::State::settlements()
                 }
                 // Store the root before any RPC can leave this
                 // process.
-                if (trace && current->trace_id().empty())
-                    current->set_trace_id(
-                        trace->view().data(),
-                        trace->view().size()
-                    );
+                if (current->trace_id().empty())
+                {
+                    const auto& primary =
+                        current->first_join_trace_id().empty()
+                            ? current->second_join_trace_id()
+                            : current->first_join_trace_id();
+                    if (!primary.empty())
+                        current->set_trace_id(primary);
+                    else if (trace)
+                        current->set_trace_id(
+                            trace->view().data(),
+                            trace->view().size()
+                        );
+                }
                 current->set_attempts(current->attempts() + 1);
                 current->set_phase(meta::SettlementDelivery::IN_FLIGHT
                 );

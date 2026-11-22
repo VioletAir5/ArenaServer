@@ -557,6 +557,14 @@ void roomFields(Sink& sink, const RoomRouteRecord& room)
         Room::kLifecycleFieldNumber,
         static_cast<std::uint32_t>(room.lifecycle)
     );
+    sink.bytesField(
+        Room::kFirstJoinTraceIdFieldNumber,
+        room.matchJoinTraces[0].view()
+    );
+    sink.bytesField(
+        Room::kSecondJoinTraceIdFieldNumber,
+        room.matchJoinTraces[1].view()
+    );
 }
 
 /** @brief Counts the canonical room encoding, saturated at wireLimit
@@ -661,6 +669,18 @@ bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
             static_cast<RoomMigrationPhase>(h.phase()),
             h.frozen_fingerprint()};
     }
+    const std::array sources{
+        std::string_view(in.first_join_trace_id()),
+        std::string_view(in.second_join_trace_id())};
+    for (std::size_t i = 0; i < sources.size(); ++i)
+        if (!sources[i].empty())
+        {
+            const auto trace = arena::logging::readTraceId(sources[i]
+            );
+            if (!trace)
+                return false;
+            room.matchJoinTraces[i] = *trace;
+        }
     return encodeRoom(room, roomWireSize(room)) == bytes;
 }
 bool validImage(
@@ -1555,6 +1575,8 @@ RoomMigration::planImpl(
                                            room->owner == c.owner &&
                                            room->ownerEpoch == 1 &&
                                            room->image == c.image &&
+                                           room->matchJoinTraces ==
+                                               c.matchJoinTraces &&
                                            room->inbox.empty() &&
                                            !room->handoff
                                        ? std::expected<void, Error>{}
@@ -1575,6 +1597,7 @@ RoomMigration::planImpl(
                         room->identity = id;
                         room->owner = c.owner;
                         room->image = c.image;
+                        room->matchJoinTraces = c.matchJoinTraces;
                         room->initialTick = c.image.tick;
                         room->admittedTick = c.image.logicalTick;
                         return {};

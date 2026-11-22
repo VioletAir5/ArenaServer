@@ -2497,7 +2497,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     work.roomChanges.push_back(RoomCreate{
                         id,
                         owner,
-                        directoryImage(image, image.opaque())});
+                        directoryImage(image, image.opaque()),
+                        {arena::logging::readTraceId(
+                             reservation.first_join_trace_id()
+                         )
+                             .value_or(arena::logging::TraceId{}),
+                         arena::logging::readTraceId(
+                             reservation.second_join_trace_id()
+                         )
+                             .value_or(arena::logging::TraceId{})}});
                     if (reservation.match_id())
                     {
                         work.queue->release(

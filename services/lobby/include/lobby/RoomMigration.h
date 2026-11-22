@@ -33,6 +33,8 @@ struct RoomCreate
     RoomIdentity room;
     std::string owner;
     RoomWorkerImage image;
+    /// Original managed cohort in the same order as its reservation.
+    std::array<arena::logging::TraceId, 2> matchJoinTraces{};
 };
 struct RoomAccept
 {

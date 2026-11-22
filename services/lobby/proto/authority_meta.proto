@@ -45,6 +45,9 @@ message SettlementDelivery {
   sint64 retention_deadline_nanos = 13;
   // Canonical opaque root reserved before the first traced RPC.
   string trace_id = 14;
+  // Original managed-room join sources, in pair order.
+  string first_join_trace_id = 15;
+  string second_join_trace_id = 16;
 }
 // A durable reservation; remote worker creation occurs outside the owner CAS.
 message PendingRoom {

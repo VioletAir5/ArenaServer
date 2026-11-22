@@ -19,6 +19,7 @@
 #include <boost/container/flat_map.hpp>
 
 #include "lobby/ReplayArchiveStore.h"
+#include "logging/StructuredLog.h"
 #include "persistence/AtomicJournal.h"
 
 namespace service::lobby
@@ -153,6 +154,8 @@ struct RoomRouteRecord
     std::optional<RoomHandoff> handoff;
     /// Retired routes remain bounded fencing and archive anchors.
     RoomRouteLifecycle lifecycle{RoomRouteLifecycle::Active};
+    /// Original admission correlations for the managed cohort.
+    std::array<arena::logging::TraceId, 2> matchJoinTraces{};
     bool operator==(const RoomRouteRecord&) const = default;
 };
 /** @brief Anchors an immutable file chain while keeping only its live

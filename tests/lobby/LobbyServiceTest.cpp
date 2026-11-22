@@ -957,12 +957,15 @@ struct Harness
         }
         return value;
     }
-    Execute execute(arena::lobby::ExecuteRequest request)
+    Execute execute(
+        arena::lobby::ExecuteRequest request,
+        Context parent = context()
+    )
     {
         std::optional<Execute> result;
         auto accepted = service->execute(
             std::move(request),
-            context(),
+            std::move(parent),
             [&](auto reply) { result.emplace(std::move(reply)); }
         );
         if (!accepted)
@@ -1090,7 +1093,7 @@ struct Harness
         std::uint64_t id, room, incarnation, aliceEpoch, bobEpoch;
         arena::lobby::ExecuteReply alice, bob;
     };
-    Match match()
+    Match match(std::array<std::string_view, 2> joinTraces = {})
     {
         auto alice = login("alice", 1, "match-alice-00000001");
         auto bob = login("bob", 2, "match-bob-0000000001");
@@ -1100,7 +1103,14 @@ struct Harness
             value.mutable_message()
                 ->mutable_match_join_request()
                 ->set_join_key(9);
-            auto joined = execute(std::move(value));
+            auto parent = context();
+            const auto trace = joinTraces[session == &alice ? 0 : 1];
+            if (!trace.empty())
+                parent.correlationId = trace;
+            auto joined = execute(
+                std::move(value),
+                std::move(parent)
+            );
             if (!joined ||
                 !joined->message().has_match_join_response())
                 throw std::runtime_error("match join failed");
@@ -4969,6 +4979,50 @@ TEST(
         {"match.get", reserved.trace_id()},
         {"settlement.get", reserved.trace_id()}};
     EXPECT_EQ(h.dependencies.settlementTraces, expected);
+}
+TEST(
+    LobbyServiceTest,
+    SettlementKeepsBothJoinSourcesAfterTicketReclamationAndRestart
+)
+{
+    using arena::logging::makeTraceId;
+    const auto first = makeTraceId(1, 2, 3).value();
+    const auto second = makeTraceId(4, 5, 6).value();
+    Harness h(false);
+    h.config.authority.queue.retention = 25ms;
+    h.config.settlementMaxElapsed = 5s;
+    h.start();
+    const auto match = h.match({first.view(), second.view()});
+    h.pump(150ms);
+
+    DurableRooms rooms;
+    const auto before = durableMetadata(h, &rooms);
+    ASSERT_TRUE(rooms.core.queue.entries.empty());
+    ASSERT_EQ(rooms.images.size(), 1u);
+    ASSERT_EQ(before.pending_rooms_size(), 0);
+    ASSERT_EQ(before.settlements_size(), 0);
+
+    h.start();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&] { return h.service->stats().settlementsCommitted == 1; }
+    ));
+    const auto after = durableMetadata(h);
+    ASSERT_EQ(after.settlements_size(), 1);
+    const auto& settled = after.settlements(0);
+    EXPECT_EQ(settled.first_join_trace_id(), first.view());
+    EXPECT_EQ(settled.second_join_trace_id(), second.view());
+    EXPECT_EQ(settled.trace_id(), first.view());
+    EXPECT_EQ(settled.attempts(), 1u);
+    ASSERT_EQ(h.dependencies.settlementTraces.size(), 1u);
+    EXPECT_EQ(
+        h.dependencies.settlementTraces.front().first,
+        "match.save_result"
+    );
+    EXPECT_EQ(
+        h.dependencies.settlementTraces.front().second,
+        first.view()
+    );
 }
 TEST(
     LobbyServiceTest,
