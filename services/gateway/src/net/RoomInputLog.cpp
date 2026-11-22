@@ -112,7 +112,8 @@ bool RoomInputLog::finish(
     Ticket& ticket,
     arena::protocol::ErrorCode code,
     Outcome outcome,
-    Clock::time_point now
+    Clock::time_point now,
+    PairOutput output
 ) noexcept
 {
     std::lock_guard lock(m_mutex);
@@ -143,8 +144,8 @@ bool RoomInputLog::finish(
                                       : m_counts.cancelled[index]
         );
     }
-    bool retain = true;
-    if (code == arena::protocol::ERR_TOO_MANY_REQUESTS &&
+    bool retain = output == PairOutput::Enabled;
+    if (retain && code == arena::protocol::ERR_TOO_MANY_REQUESTS &&
         outcome == Outcome::Reply)
     {
         if (!m_hasWindow ||

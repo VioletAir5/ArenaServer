@@ -345,6 +345,12 @@ TEST_F(
             return WriteResult{bytes.size(), WriteState::Progress};
         }
     );
+    std::ostringstream legacyOutput;
+    auto legacyLogger = std::make_shared<spdlog::logger>(
+        "public-result",
+        std::make_shared<spdlog::sinks::ostream_sink_mt>(legacyOutput)
+    );
+    auto inputLog = std::make_shared<RoomInputLog>();
     std::string forwardedTrace;
     auto registry = std::make_shared<MessageRegistry>();
     registry->registerHandler(
@@ -363,11 +369,11 @@ TEST_F(
     bool admitted = true;
     start(
         registry,
-        {},
+        legacyLogger,
         [&](auto) { return admitted; },
         {},
         false,
-        {},
+        inputLog,
         diagnostics
     );
     wire::Envelope request;
@@ -378,9 +384,20 @@ TEST_F(
     ASSERT_EQ(response().pong().nonce(), 17u);
     transport->output.clear();
     admitted = false;
+    request.Clear();
+    request.set_msg_id(wire::MSG_ROOM_INPUT_REQUEST);
     request.set_request_id(102);
+    request.mutable_room_input_request()->set_seq(1);
     receive(request);
     ASSERT_EQ(response().error().code(), wire::ERR_UNAVAILABLE);
+
+    const auto counts = inputLog->stats();
+    EXPECT_EQ(counts.started, 1u);
+    EXPECT_EQ(counts.ended, 1u);
+    EXPECT_EQ(counts.retainedPairs, 0u);
+    EXPECT_EQ(counts.suppressedPairs, 1u);
+    EXPECT_TRUE(legacyOutput.str().empty());
+
     diagnostics->drain();
     ASSERT_TRUE(readTraceId(forwardedTrace));
     ASSERT_EQ(diagnostics->stats().recordsWritten, 2u);

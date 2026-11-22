@@ -27,6 +27,11 @@ public:
         Reply,
         Cancelled
     };
+    enum class PairOutput
+    {
+        Enabled,
+        Disabled
+    };
     class Ticket
     {
     public:
@@ -56,14 +61,15 @@ public:
      * through the existing dispatcher completion fence. */
     Ticket begin(Clock::time_point now = Clock::now()) noexcept;
     /** @brief Returns whether the original start and actual end
-     * should both be formatted. This decision never changes a
-     * business result.
+     * should both be formatted after counting the terminal result.
+     * @param[in] output Whether legacy request lines are enabled.
      */
     bool finish(
         Ticket&,
         arena::protocol::ErrorCode,
         Outcome,
-        Clock::time_point now = Clock::now()
+        Clock::time_point now = Clock::now(),
+        PairOutput output = PairOutput::Enabled
     ) noexcept;
     /// Counts the original handler-entry hook without per-event I/O.
     void recordHandler() noexcept;

@@ -128,12 +128,15 @@ struct RequestDispatcher::State
         }
     };
 
-    void
-    log(std::string_view event,
+    void logLegacyRequest(
+        std::string_view event,
         const RequestMessage& request,
         ErrorCode code,
-        std::string_view outcome = "reply") noexcept
+        std::string_view outcome = "reply"
+    ) noexcept
     {
+        if (diagnostics)
+            return;
         try
         {
             logger->info(
@@ -222,10 +225,18 @@ struct RequestDispatcher::State
                                   : "cancelled";
         if (!inputLog || !metadata.inputLogTicket.tracked())
         {
-            log("request_end", request, code, spelling);
+            logLegacyRequest("request_end", request, code, spelling);
             return;
         }
-        if (!inputLog->finish(metadata.inputLogTicket, code, outcome))
+        // Keep RoomInput totals when the structured sink owns detail.
+        if (!inputLog->finish(
+                metadata.inputLogTicket,
+                code,
+                outcome,
+                RoomInputLog::Clock::now(),
+                diagnostics ? RoomInputLog::PairOutput::Disabled
+                            : RoomInputLog::PairOutput::Enabled
+            ))
             return;
         try
         {
@@ -584,8 +595,11 @@ void RequestDispatcher::dispatch(
         request->envelope.has_room_input_request())
         metadata.inputLogTicket = m_state->inputLog->begin();
     if (!metadata.inputLogTicket.tracked())
-        m_state
-            ->log("request_start", *request, arena::protocol::ERR_OK);
+        m_state->logLegacyRequest(
+            "request_start",
+            *request,
+            arena::protocol::ERR_OK
+        );
     const auto reject = [&](ErrorCode code)
     {
         m_state->respond(channel, metadata, std::unexpected(code));
@@ -693,7 +707,7 @@ void RequestDispatcher::dispatch(
         if (m_state->inputLog && metadata.inputLogTicket.tracked())
             m_state->inputLog->recordHandler();
         else
-            m_state->log(
+            m_state->logLegacyRequest(
                 "request_handler",
                 *owned,
                 arena::protocol::ERR_OK
