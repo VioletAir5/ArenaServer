@@ -1,6 +1,7 @@
 #include "match/MatchQueue.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <numeric>
 #include <random>
@@ -45,6 +46,15 @@ TEST(MatchQueueTest, RejectsInvalidConfigurationAndRequests)
     EXPECT_THROW((MatchQueue{c}), std::invalid_argument);
     c = config();
     c.maxQueued = 0;
+    EXPECT_THROW((MatchQueue{c}), std::invalid_argument);
+    c = config();
+    c.maxTickets = c.maxQueued - 1;
+    EXPECT_THROW((MatchQueue{c}), std::invalid_argument);
+    c = config();
+    c.comparisonsPerTick = 0;
+    EXPECT_THROW((MatchQueue{c}), std::invalid_argument);
+    c = config();
+    c.retention = 0ms;
     EXPECT_THROW((MatchQueue{c}), std::invalid_argument);
     c = config();
     c.maximumWindow = 49;
@@ -439,6 +449,13 @@ TEST(
     auto fresh = queue.join(player(1), session(2), 1, 1000, origin);
     ASSERT_TRUE(fresh);
     EXPECT_NE(fresh->ticketId, old->ticketId);
+    EXPECT_FALSE(queue.replay(player(1), session(1), 0, origin));
+    EXPECT_FALSE(queue.replay(player(1), session(1), 2, origin));
+    const auto
+        retained = queue.replay(player(1), session(1), 1, origin);
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->ticketId, old->ticketId);
+    EXPECT_EQ(retained->state, TicketState::Cancelled);
 }
 
 TEST(MatchQueueTest, PausedDeadlineStillExpiresWithoutRecovery)
@@ -1124,6 +1141,78 @@ TEST(
         result = queue.join(player(1), session(1), 1, 1500, origin);
     ASSERT_TRUE(result);
     EXPECT_EQ(result->ticketId.value(), (UINT64_C(1) << 63) - 1);
+}
+
+TEST(
+    MatchQueueTest, PairRechecksBothSessionsBeforePublishingAssignment
+)
+{
+    struct Case
+    {
+        std::uint64_t changedPlayer;
+        Availability availability;
+    };
+    for (const auto condition :
+         {Case{1, Availability::Gone}, Case{2, Availability::Paused}})
+    {
+        SCOPED_TRACE(condition.changedPlayer);
+        std::size_t changedPlayerQueries = 0;
+        MatchQueue queue(
+            config(),
+            [&](PlayerId id, SessionId)
+            {
+                if (id == player(condition.changedPlayer) &&
+                    changedPlayerQueries++ == 1)
+                    return condition.availability;
+                return Availability::Ready;
+            }
+        );
+        const auto
+            left = queue.join(player(1), session(1), 1, 1000, origin);
+        const auto right = queue.join(
+            player(2),
+            session(2),
+            1,
+            1000,
+            origin
+        );
+        ASSERT_TRUE(left);
+        ASSERT_TRUE(right);
+        EXPECT_TRUE(queue.advance(origin + 1ms).empty());
+        EXPECT_EQ(queue.metrics().assignedPlayers, 0U);
+        EXPECT_EQ(queue.metrics().matchedPairs, 0U);
+        const auto snapshot = queue.status(
+            player(condition.changedPlayer),
+            session(condition.changedPlayer),
+            condition.changedPlayer == 1 ? left->ticketId
+                                         : right->ticketId,
+            origin + 1ms
+        );
+        ASSERT_TRUE(snapshot);
+        if (condition.availability == Availability::Gone)
+        {
+            EXPECT_EQ(snapshot->state, TicketState::Cancelled);
+            EXPECT_EQ(queue.metrics().cancelled, 1U);
+            EXPECT_TRUE(queue.advance(origin + 2ms).empty());
+        }
+        else
+        {
+            EXPECT_EQ(snapshot->state, TicketState::Queued);
+            const auto retry = queue.advance(origin + 2ms);
+            ASSERT_EQ(retry.size(), 1U);
+            const std::array expected{
+                left->ticketId,
+                right->ticketId};
+            const std::array actual{
+                retry[0].first.ticketId,
+                retry[0].second.ticketId};
+            EXPECT_TRUE(std::is_permutation(
+                expected.begin(),
+                expected.end(),
+                actual.begin()
+            ));
+        }
+    }
 }
 
 } // namespace

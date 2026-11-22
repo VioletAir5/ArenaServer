@@ -216,14 +216,21 @@ protected:
             validateCheckpoint(saved, configuration());
         ASSERT_FALSE(valid);
         EXPECT_EQ(valid.error(), expected);
+        unsigned factoryCalls = 0;
+        const auto factory = effectsFactory(effects);
         auto result = service::lobby::OnlineRegistry::restore(
             saved,
             configuration(),
             wallClock(),
-            effectsFactory(effects)
+            [&](auto binding)
+            {
+                ++factoryCalls;
+                return factory(binding);
+            }
         );
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), expected);
+        EXPECT_EQ(factoryCalls, 0U);
         EXPECT_TRUE(effects->empty());
         EXPECT_EQ(liveEffects->size(), liveBefore);
         EXPECT_EQ(describe(online->checkpoint()), before);
@@ -721,6 +728,10 @@ TEST_F(
         Error::Entry
     );
     check(
+        [](auto& s) { ++s.entries[0].binding.epoch; },
+        Error::Entry
+    );
+    check(
         [](auto& s)
         { s.entries[0].binding.playerId = PlayerId{999}; },
         Error::Entry
@@ -803,6 +814,8 @@ TEST_F(OnlineRegistryRecoveryTest, RejectsCorruptManagedCohorts)
         );
     };
     check([](auto& s) { s.matchId = 0; });
+    check([](auto& s) { s.matchId = UINT64_C(1) << 63; });
+    check([](auto& s) { ++s.matchId; });
     check([](auto& s) { s.roomId = RoomId{99}; });
     check([](auto& s) { std::swap(s.members[0], s.members[1]); });
     check([](auto& s)
@@ -817,6 +830,183 @@ TEST_F(OnlineRegistryRecoveryTest, RejectsCorruptManagedCohorts)
         }
     );
     check([](auto& s) { ++s.members[0].roomEpoch; });
+}
+
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    HistoricalManagedCohortsKeepTheirOriginalSessionOwners
+)
+{
+    using Error = service::lobby::RegistryRecoveryError;
+    auto first = login(1), second = login(2);
+    const auto past = online->allocateMatch(
+        50,
+        {{{PlayerId{1}, first.snapshot.sessionId},
+          {PlayerId{2}, second.snapshot.sessionId}}}
+    );
+    ASSERT_TRUE(past);
+    first = login(1, 201);
+    second = login(2, 202);
+    const auto present = online->allocateMatch(
+        51,
+        {{{PlayerId{1}, first.snapshot.sessionId},
+          {PlayerId{2}, second.snapshot.sessionId}}}
+    );
+    ASSERT_TRUE(present);
+
+    const auto valid = online->checkpoint();
+    ASSERT_EQ(valid.rooms.size(), 2U);
+    EXPECT_TRUE(valid.rooms[0].players.empty());
+    auto restored = clone(
+        valid,
+        std::make_shared<std::vector<service::lobby::SessionBinding>>(
+        )
+    );
+    same(online, restored);
+
+    auto broken = valid;
+    broken.rooms[0].managed->members[0].sessionId = second.snapshot
+                                                        .sessionId;
+    rejected(broken, Error::Cohort);
+
+    broken = valid;
+    broken.rooms[0].managed->members[0].sessionId = first.snapshot
+                                                        .sessionId;
+    rejected(broken, Error::Cohort);
+
+    broken = valid;
+    broken.rooms[0]
+        .managed->members[0]
+        .sessionId = arena::domain::SessionId{
+        valid.sessionWatermark + 1};
+    rejected(broken, Error::Cohort);
+
+    broken = valid;
+    broken.rooms[1].players.pop_back();
+    rejected(broken, Error::Cohort);
+
+    broken = valid;
+    broken.rooms[1].managed->members[0].sessionId = past->members[0]
+                                                        .sessionId;
+    rejected(broken, Error::Cohort);
+
+    broken = valid;
+    broken.rooms[1]
+        .managed->members[0]
+        .sessionId = arena::domain::SessionId{
+        ++broken.sessionWatermark};
+    rejected(broken, Error::Cohort);
+
+    broken = valid;
+    broken.rooms[1].managed.reset();
+    rejected(broken, Error::Room);
+
+    ASSERT_TRUE(restored->finishMatch(past->roomId, past->matchId));
+    EXPECT_EQ(
+        restored->snapshot(PlayerId{1})->roomId,
+        present->roomId
+    );
+    EXPECT_EQ(
+        restored->snapshot(PlayerId{2})->roomId,
+        present->roomId
+    );
+}
+
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    ExhaustedSessionSequenceStillAllowsResume
+)
+{
+    auto alice = login(1);
+    auto saved = online->checkpoint();
+    saved.sessionWatermark = UINT64_MAX;
+    auto effects = std::make_shared<
+        std::vector<service::lobby::SessionBinding>>();
+    auto restored = clone(saved, effects);
+
+    const auto fresh = restored->install(
+        PlayerId{2},
+        202,
+        {},
+        *tokens,
+        [] {}
+    );
+    ASSERT_FALSE(fresh);
+    EXPECT_EQ(fresh.error(), AuthError::Unavailable);
+    EXPECT_EQ(describe(restored->checkpoint()), describe(saved));
+    EXPECT_TRUE(effects->empty());
+
+    const auto resume = restored->install(
+        PlayerId{1},
+        201,
+        claims(alice),
+        *tokens,
+        [] {}
+    );
+    ASSERT_TRUE(resume);
+    EXPECT_EQ(resume->snapshot.sessionId, alice.snapshot.sessionId);
+    EXPECT_NE(resume->snapshot.epoch, alice.snapshot.epoch);
+    EXPECT_EQ(restored->checkpoint().sessionWatermark, UINT64_MAX);
+    ASSERT_EQ(effects->size(), 1U);
+    EXPECT_EQ(
+        effects->front().playerId,
+        alice.lease->binding.playerId
+    );
+    EXPECT_EQ(
+        effects->front().connectionId,
+        alice.lease->binding.connectionId
+    );
+    EXPECT_EQ(effects->front().epoch, alice.lease->binding.epoch);
+}
+
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    RoomGenerationExhaustionPreservesMembership
+)
+{
+    using service::lobby::OnlineError;
+    auto alice = login(1), bob = login(2);
+    auto saved = online->checkpoint();
+    auto effects = std::make_shared<
+        std::vector<service::lobby::SessionBinding>>();
+    const std::array<service::lobby::MatchParticipant, 2> members{
+        {{PlayerId{1}, alice.snapshot.sessionId},
+         {PlayerId{2}, bob.snapshot.sessionId}}};
+    saved.entries[0].snapshot.roomEpoch = UINT64_MAX - 1;
+    auto restored = clone(saved, effects);
+    const auto rejected = restored->allocateMatch(7, members);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), OnlineError::Capacity);
+    EXPECT_EQ(describe(restored->checkpoint()), describe(saved));
+
+    saved.entries[0].snapshot.roomEpoch = UINT64_MAX - 2;
+    restored = clone(saved, effects);
+    const auto allocated = restored->allocateMatch(7, members);
+    ASSERT_TRUE(allocated);
+    EXPECT_EQ(allocated->members[0].roomEpoch, UINT64_MAX - 1);
+    ASSERT_TRUE(
+        restored->finishMatch(allocated->roomId, allocated->matchId)
+    );
+    const auto finished = restored->state(alice.lease->binding);
+    ASSERT_TRUE(finished);
+    EXPECT_FALSE(finished->session.roomId);
+    EXPECT_EQ(finished->session.roomEpoch, UINT64_MAX);
+    const auto newRoom = restored->joinRoom(
+        alice.lease->binding,
+        RoomId{8}
+    );
+    ASSERT_FALSE(newRoom);
+    EXPECT_EQ(newRoom.error(), OnlineError::Capacity);
+    EXPECT_EQ(restored->roomCount(), 0U);
+
+    ASSERT_TRUE(online->joinRoom(alice.lease->binding, RoomId{9}));
+    saved = online->checkpoint();
+    saved.entries[0].snapshot.roomEpoch = UINT64_MAX;
+    restored = clone(saved, effects);
+    const auto leave = restored->leaveRoom(alice.lease->binding);
+    ASSERT_FALSE(leave);
+    EXPECT_EQ(leave.error(), OnlineError::Capacity);
+    EXPECT_EQ(describe(restored->checkpoint()), describe(saved));
 }
 
 TEST_F(
@@ -994,6 +1184,13 @@ TEST_F(
     auto alice = login(1, 101);
     alice.lease->release();
     auto bob = login(2, 101);
+    auto invalid = online->checkpoint();
+    invalid.entries[0].snapshot.connectionId = 101;
+    invalid.entries[0]
+        .snapshot.presence = service::lobby::Presence::Online;
+    invalid.entries[0].snapshot.graceDeadline.reset();
+    invalid.entries[0].leaseValid = true;
+    rejected(invalid, service::lobby::RegistryRecoveryError::Entry);
     auto effects = std::make_shared<
         std::vector<service::lobby::SessionBinding>>();
     auto candidate = clone(online->checkpoint(), effects);

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -873,6 +874,231 @@ TEST_F(
     registry = std::make_shared<service::lobby::OnlineRegistry>(
         configuration()
     );
+}
+
+TEST_F(OnlineRegistryPresenceTest, TransportTupleMustMatchBothFences)
+{
+    using service::lobby::OnlineError;
+    auto alice = login();
+    ASSERT_TRUE(alice);
+    const auto binding = alice->lease->binding;
+    auto wrongConnection = binding;
+    ++wrongConnection.connectionId;
+    auto wrongEpoch = binding;
+    ++wrongEpoch.epoch;
+    for (const auto stale : {wrongConnection, wrongEpoch})
+    {
+        registry->detach(stale);
+        const auto state = registry->state(stale);
+        ASSERT_FALSE(state);
+        EXPECT_EQ(state.error(), OnlineError::NotCurrent);
+        const auto join = registry->joinRoom(stale, RoomId{7});
+        ASSERT_FALSE(join);
+        EXPECT_EQ(join.error(), OnlineError::NotCurrent);
+    }
+    EXPECT_EQ(
+        registry->currentEpoch(binding.playerId),
+        binding.epoch
+    );
+    EXPECT_FALSE(registry->currentEpoch(PlayerId{99}));
+    EXPECT_TRUE(alice->lease->current());
+    EXPECT_TRUE(registry->state(binding));
+}
+
+TEST_F(OnlineRegistryPresenceTest, ExpiredTransportReleaseSkipsGrace)
+{
+    const auto kicks = std::make_shared<unsigned>(0);
+    auto alice = login(1, 1, [kicks] { ++*kicks; });
+    ASSERT_TRUE(alice);
+    ASSERT_TRUE(registry->joinRoom(alice->lease->binding, RoomId{7}));
+    const auto original = claims(*alice);
+
+    wallSeconds = original.expiresAt;
+    EXPECT_EQ(registry->activeCount(), 0U);
+    EXPECT_EQ(registry->retainedCount(), 1U);
+    alice->lease->release();
+    EXPECT_FALSE(alice->lease->current());
+    EXPECT_EQ(registry->retainedCount(), 0U);
+    EXPECT_EQ(registry->roomCount(), 0U);
+    EXPECT_EQ(*kicks, 0U);
+    const auto resume = registry->install(
+        PlayerId{1},
+        2,
+        original,
+        *tokens,
+        [] {}
+    );
+    ASSERT_FALSE(resume);
+    EXPECT_EQ(resume.error(), AuthError::Superseded);
+}
+
+TEST_F(OnlineRegistryPresenceTest, GraceSaturatesAtSteadyClockMaximum)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto now = std::make_shared<Clock::time_point>(
+        Clock::time_point::max() - 50ms
+    );
+    auto config = configuration();
+    config.now = [now] { return *now; };
+    registry = std::make_shared<service::lobby::OnlineRegistry>(config
+    );
+    auto alice = login();
+    ASSERT_TRUE(alice);
+    alice->lease->release();
+    const auto detached = registry->snapshot(PlayerId{1});
+    ASSERT_TRUE(detached);
+    EXPECT_EQ(detached->graceDeadline, Clock::time_point::max());
+    *now = Clock::time_point::max() - Clock::duration{1};
+    EXPECT_EQ(registry->sweep(), 0U);
+    *now = Clock::time_point::max();
+    EXPECT_EQ(registry->sweep(), 1U);
+    EXPECT_FALSE(registry->snapshot(PlayerId{1}));
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest, ExpiryCallbackCannotUndoRoomCleanup
+)
+{
+    const auto closes = std::make_shared<unsigned>(0);
+    auto alice = login(
+        1,
+        1,
+        [this, closes]
+        {
+            ++*closes;
+            EXPECT_EQ(registry->roomCount(), 0U);
+            throw std::runtime_error(
+                "transport owner can no longer post"
+            );
+        }
+    );
+    ASSERT_TRUE(alice);
+    ASSERT_TRUE(registry->joinRoom(alice->lease->binding, RoomId{7}));
+    wallSeconds = claims(*alice).expiresAt;
+
+    EXPECT_TRUE(registry->roomMembers(RoomId{7}).empty());
+    EXPECT_FALSE(alice->lease->current());
+    EXPECT_EQ(registry->retainedCount(), 0U);
+    EXPECT_EQ(*closes, 1U);
+    EXPECT_EQ(registry->sweep(), 0U);
+    EXPECT_EQ(*closes, 1U);
+}
+
+TEST_F(OnlineRegistryPresenceTest, MovingSoleMemberReusesFullRoomSlot)
+{
+    auto config = configuration();
+    config.maxRooms = 1;
+    registry = std::make_shared<service::lobby::OnlineRegistry>(config
+    );
+    auto alice = login();
+    ASSERT_TRUE(alice);
+    const auto binding = alice->lease->binding;
+    const auto joined = registry->joinRoom(binding, RoomId{7});
+    ASSERT_TRUE(joined);
+    const auto previousEpoch = joined->session.roomEpoch;
+
+    EXPECT_FALSE(registry->finishMatch(RoomId{7}, 7));
+    EXPECT_EQ(registry->roomMembers(RoomId{7}).size(), 1U);
+    const auto moved = registry->joinRoom(binding, RoomId{8});
+    ASSERT_TRUE(moved);
+    EXPECT_EQ(moved->session.roomEpoch, previousEpoch + 1);
+    EXPECT_EQ(moved->session.roomId, RoomId{8});
+    EXPECT_EQ(registry->roomCount(), 1U);
+    EXPECT_TRUE(registry->roomMembers(RoomId{7}).empty());
+    EXPECT_EQ(registry->roomMembers(RoomId{8}).size(), 1U);
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    InvalidVerifiedGrantPreservesLiveBinding
+)
+{
+    auto alice = login();
+    ASSERT_TRUE(alice);
+    const auto original = tokens->issue(
+        PlayerId{1},
+        alice->snapshot.epoch + 1
+    );
+    ASSERT_TRUE(original);
+    const auto rejected = [&](service::auth::IssuedToken grant,
+                              std::function<std::int64_t()> clock)
+    {
+        const auto result = registry->installVerified(
+            std::move(grant),
+            2,
+            {},
+            std::move(clock),
+            [] {}
+        );
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), AuthError::InvalidCredentials);
+        EXPECT_EQ(
+            registry->currentEpoch(PlayerId{1}),
+            alice->snapshot.epoch
+        );
+        EXPECT_TRUE(alice->lease->current());
+    };
+    const auto wall = [this] { return wallSeconds.load(); };
+    auto invalid = *original;
+    invalid.claims.epoch = 0;
+    rejected(invalid, wall);
+    invalid = *original;
+    invalid.encoded.clear();
+    rejected(invalid, wall);
+    invalid = *original;
+    invalid.encoded.resize(4097, 'x');
+    rejected(invalid, wall);
+    rejected(*original, {});
+
+    const auto expires = original->claims.expiresAt;
+    unsigned clockReads = 0;
+    rejected(
+        *original,
+        [&] { return ++clockReads == 1 ? expires - 1 : expires; }
+    );
+    EXPECT_EQ(clockReads, 2U);
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    SaturatedDirectoryAllowsExistingMatchRetry
+)
+{
+    using service::lobby::OnlineError;
+    auto config = configuration();
+    config.maxRooms = 1;
+    registry = std::make_shared<service::lobby::OnlineRegistry>(config
+    );
+    auto alice = login(1, 1), bob = login(2, 2);
+    ASSERT_TRUE(alice && bob);
+    const std::array<service::lobby::MatchParticipant, 2>
+        participants{
+            {{PlayerId{1}, alice->snapshot.sessionId},
+             {PlayerId{2}, bob->snapshot.sessionId}}};
+    const auto rejected =
+        [&](std::uint64_t id, auto members, OnlineError error)
+    {
+        const auto result = registry->allocateMatch(id, members);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), error);
+    };
+    rejected(0, participants, OnlineError::InvalidRoom);
+    rejected(
+        UINT64_C(1) << 63,
+        participants,
+        OnlineError::InvalidRoom
+    );
+    const auto room = registry->allocateMatch(1, participants);
+    ASSERT_TRUE(room);
+    const auto retry = registry->allocateMatch(1, participants);
+    ASSERT_TRUE(retry);
+    EXPECT_EQ(retry->members, room->members);
+
+    auto invalidRating = participants;
+    invalidRating[1].initialMmr = 10001;
+    rejected(1, invalidRating, OnlineError::InvalidRoom);
+    registry->shutdown();
+    rejected(1, participants, OnlineError::NotCurrent);
 }
 
 TEST_F(

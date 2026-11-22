@@ -1,8 +1,10 @@
 #include "room/RoomRuntime.h"
 
+#include <array>
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -506,4 +508,728 @@ TEST(RoomRuntimeTest, RehydratedOwnersReplayTheSameOrderedCutoffs)
         EXPECT_EQ(replay->snapshot, image.actor);
     }
 }
+
+template <class Value> struct InvalidChange
+{
+    const char* field;
+    void (*alter)(Value&);
+};
+
+template <class Value, std::size_t N, class Check>
+void rejectsChanges(
+    const Value& valid,
+    const InvalidChange<Value> (&changes)[N],
+    Check check
+)
+{
+    for (const auto& [field, alter] : changes)
+    {
+        SCOPED_TRACE(field);
+        auto candidate = valid;
+        alter(candidate);
+        check(candidate);
+    }
+}
+
+TEST(
+    RoomRuntimeTest,
+    RejectsPolicyAndAllocationOutsideTheirDurableBounds
+)
+{
+    const InvalidChange<RuntimePolicy> policies[] = {
+        {"member capacity", [](auto& p) { p.actor.maxMembers = 0; }},
+        {"member ceiling",
+         [](auto& p) { p.actor.maxMembers = 65537; }},
+        {"input capacity",
+         [](auto& p) { p.actor.maxInputsPerTick = 0; }},
+        {"input ceiling",
+         [](auto& p) { p.actor.maxInputsPerTick = 65537; }},
+        {"history capacity",
+         [](auto& p) { p.actor.historyTicks = 0; }},
+        {"history ceiling",
+         [](auto& p) { p.actor.historyTicks = 65537; }},
+        {"position limit",
+         [](auto& p) { p.actor.positionLimit = 0; }},
+        {"command capacity", [](auto& p) { p.maxCommands = 0; }},
+        {"command limit exceeds input limit",
+         [](auto& p)
+         { p.maxCommands = p.actor.maxInputsPerTick + 1; }},
+        {"playing duration",
+         [](auto& p) { p.battleDurationTicks = 0; }},
+        {"ready timeout", [](auto& p) { p.readyTimeoutTicks = 0; }},
+        {"bounded sum of tick limits",
+         [](auto& p)
+         {
+             p.battleDurationTicks = std::numeric_limits<
+                 std::uint64_t>::max();
+         }},
+        {"retention duration",
+         [](auto& p) { p.resultRetentionNanos = 0; }},
+        {"retention ceiling",
+         [](auto& p)
+         { p.resultRetentionNanos = 3'600'000'000'001LL; }},
+    };
+    rejectsChanges(
+        RuntimePolicy{},
+        policies,
+        [](const auto& policy)
+        {
+            auto image = RoomRuntime::create(RoomId{7}, 9, policy);
+            EXPECT_EQ(image, std::unexpected(RuntimeError::Invalid));
+            auto restored = make();
+            restored.policy = policy;
+            EXPECT_EQ(
+                RoomRuntime::validate(restored),
+                std::unexpected(RuntimeError::InvalidImage)
+            );
+        }
+    );
+
+    const InvalidChange<RuntimeAllocation> allocations[] = {
+        {"zero match", [](auto& a) { a.matchId = 0; }},
+        {"match id enters room namespace",
+         [](auto& a) { a.matchId = std::uint64_t{1} << 63; }},
+        {"wrong match-to-room binding", [](auto& a) { ++a.matchId; }},
+        {"out of order cohort",
+         [](auto& a) { std::swap(a.members[0], a.members[1]); }},
+        {"duplicate session",
+         [](auto& a)
+         { a.members[1].sessionId = a.members[0].sessionId; }},
+        {"zero first member epoch",
+         [](auto& a) { a.members[0].epoch = 0; }},
+        {"zero second member epoch",
+         [](auto& a) { a.members[1].epoch = 0; }},
+        {"exhausted first member epoch",
+         [](auto& a) {
+             a.members[0]
+                 .epoch = std::numeric_limits<std::uint64_t>::max();
+         }},
+        {"exhausted second member epoch",
+         [](auto& a) {
+             a.members[1]
+                 .epoch = std::numeric_limits<std::uint64_t>::max();
+         }},
+        {"first rating ceiling",
+         [](auto& a) { a.initialMmr[0] = 10001; }},
+        {"second rating ceiling",
+         [](auto& a) { a.initialMmr[1] = 10001; }},
+    };
+    rejectsChanges(
+        allocation(),
+        allocations,
+        [](const auto& cohort)
+        {
+            EXPECT_EQ(
+                RoomRuntime::create(
+                    RoomId{managedRoom},
+                    9,
+                    {},
+                    cohort
+                ),
+                std::unexpected(RuntimeError::Invalid)
+            );
+            auto restored = make(true);
+            restored.managed->allocation = cohort;
+            EXPECT_EQ(
+                RoomRuntime::validate(restored),
+                std::unexpected(RuntimeError::InvalidImage)
+            );
+        }
+    );
+    RuntimePolicy tooSmall;
+    tooSmall.actor.maxMembers = 1;
+    EXPECT_EQ(
+        RoomRuntime::create(
+            RoomId{managedRoom},
+            9,
+            tooSmall,
+            allocation()
+        ),
+        std::unexpected(RuntimeError::Invalid)
+    );
+    EXPECT_EQ(
+        RoomRuntime::create(RoomId{7}, 0, {}),
+        std::unexpected(RuntimeError::Invalid)
+    );
+    const auto valid = RoomRuntime::create(
+        RoomId{managedRoom},
+        9,
+        {},
+        allocation(),
+        0
+    );
+    ASSERT_TRUE(valid);
+    EXPECT_EQ(valid->managed->createdUnixMs, 1u);
+}
+
+TEST(
+    RoomRuntimeTest,
+    RejectsInvalidAuthorizationAndCapacityBeforeAnyCutoff
+)
+{
+    const auto base = make(true);
+    const auto valid = cutoff(base);
+    const InvalidChange<RuntimeCutoff> malformed[] = {
+        {"zero transport generation",
+         [](auto& c) { c.roster[0].sessionEpoch = 0; }},
+        {"online without handle",
+         [](auto& c) { c.roster[0].connectionHandle = 0; }},
+        {"offline with live handle",
+         [](auto& c) { c.roster[0].online = false; }},
+        {"duplicate roster player",
+         [](auto& c) {
+             c.roster[1].member.playerId = c.roster[0]
+                                               .member.playerId;
+         }},
+        {"duplicate roster session",
+         [](auto& c) {
+             c.roster[1].member.sessionId = c.roster[0]
+                                                .member.sessionId;
+         }},
+        {"conflicting current tuple",
+         [](auto& c) {
+             c.currentAuthorizations.push_back(
+                 c.currentAuthorizations[0]
+             );
+         }},
+        {"zero member generation",
+         [](auto& c) { c.roster[0].member.epoch = 0; }},
+        {"exhausted member generation",
+         [](auto& c)
+         {
+             c.roster[0]
+                 .member
+                 .epoch = std::numeric_limits<std::uint64_t>::max();
+         }},
+        {"player outside fixed cohort",
+         [](auto& c) { c.roster[0] = auth(3); }},
+    };
+    rejectsChanges(
+        valid,
+        malformed,
+        [&](const auto& rejected)
+        {
+            EXPECT_EQ(
+                RoomRuntime::step(base, rejected),
+                std::unexpected(RuntimeError::Invalid)
+            );
+        }
+    );
+    auto negativeTime = valid;
+    negativeTime.nowNanos = -1;
+    EXPECT_EQ(
+        RoomRuntime::step(base, negativeTime),
+        std::unexpected(RuntimeError::Capacity)
+    );
+    auto excessRoster = valid;
+    excessRoster.roster.resize(65537, auth(1));
+    EXPECT_EQ(
+        RoomRuntime::step(base, excessRoster),
+        std::unexpected(RuntimeError::Capacity)
+    );
+    auto excessCallers = valid;
+    excessCallers.currentAuthorizations.resize(
+        base.policy.maxCommands + base.policy.actor.maxMembers + 1,
+        auth(1)
+    );
+    EXPECT_EQ(
+        RoomRuntime::step(base, excessCallers),
+        std::unexpected(RuntimeError::Capacity)
+    );
+    auto rejectedImage = base;
+    rejectedImage.managed->createdUnixMs = 0;
+    EXPECT_EQ(
+        RoomRuntime::step(rejectedImage, valid),
+        std::unexpected(RuntimeError::InvalidImage)
+    );
+    EXPECT_EQ(base.logicalCutoff, 0u);
+    EXPECT_TRUE(base.actor.players.empty());
+}
+
+TEST(RoomRuntimeTest, ReadyCanBeRevokedBeforeStartButNotDuringBattle)
+{
+    const auto base = make(true, 20);
+    auto left = command(RuntimeCommandKind::Ready);
+    auto right = command(RuntimeCommandKind::Ready, 2);
+    left.ready = right.ready = true;
+    const auto proposal = step(base, {input(1), left, right});
+    EXPECT_EQ(
+        proposal.results[0].error,
+        RuntimeError::BusinessFailure
+    );
+    EXPECT_FALSE(proposal.results[0].input);
+    ASSERT_EQ(proposal.image.managed->phase, RuntimePhase::Ready);
+    auto revoke = right;
+    revoke.ready = false;
+    const auto lost = step(proposal.image, {revoke});
+    ASSERT_EQ(lost.image.managed->phase, RuntimePhase::Forming);
+    EXPECT_FALSE(lost.image.managed->ready[1]);
+    EXPECT_EQ(lost.image.counters.battlesStarted, 0u);
+    const auto readyAgain = step(lost.image, {right});
+    const auto running = step(readyAgain.image);
+    ASSERT_EQ(running.image.managed->phase, RuntimePhase::Playing);
+    const auto late = step(running.image, {revoke, left});
+    EXPECT_EQ(late.results[0].error, RuntimeError::BusinessFailure);
+    EXPECT_FALSE(late.results[1].error);
+    EXPECT_EQ(late.image.managed->ready, (std::array{true, true}));
+    EXPECT_EQ(late.image.counters.battlesStarted, 1u);
+}
+
+TEST(
+    RoomRuntimeTest,
+    CommandsRequireExactTransportAndAnAuthorizedRoster
+)
+{
+    const auto manual = make();
+    auto cut = cutoff(manual);
+    auto noCaller = input(1);
+    noCaller.caller.reset();
+    auto staleHandle = input(1);
+    ++staleHandle.caller->connectionHandle;
+    auto staleSession = input(1);
+    staleSession.caller->member.sessionId = SessionId{91};
+    auto unknown = command(static_cast<RuntimeCommandKind>(0xff));
+    auto ready = command(RuntimeCommandKind::Ready);
+    cut.currentAuthorizations.push_back(auth(3));
+    cut.commands = {
+        noCaller,
+        input(1),
+        staleHandle,
+        staleSession,
+        command(RuntimeCommandKind::Input, 4),
+        command(RuntimeCommandKind::Input, 3),
+        unknown,
+        ready};
+    auto result = RoomRuntime::step(manual, cut);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(
+        result->results[0].error,
+        RuntimeError::Unauthenticated
+    );
+    EXPECT_EQ(result->results[1].input, InputStatus::Applied);
+    for (const auto index : {2, 3, 4})
+        EXPECT_EQ(
+            result->results[index].error,
+            RuntimeError::Unauthenticated
+        );
+    EXPECT_EQ(
+        result->results[5].error,
+        RuntimeError::BusinessFailure
+    );
+    EXPECT_EQ(result->results[6].error, RuntimeError::Invalid);
+    EXPECT_EQ(
+        result->results[7].error,
+        RuntimeError::BusinessFailure
+    );
+
+    cut = cutoff(manual);
+    cut.roster.clear();
+    cut.commands = {input(1)};
+    result = RoomRuntime::step(manual, cut);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->retire);
+    EXPECT_FALSE(result->replay);
+    EXPECT_EQ(
+        result->results[0].error,
+        RuntimeError::BusinessFailure
+    );
+}
+
+TEST(
+    RoomRuntimeTest,
+    SettlementAckAndPlayerCommandsRespectTheTerminalFence
+)
+{
+    auto untrusted = ack(true);
+    untrusted.caller = auth(1);
+    auto otherMatch = ack(true);
+    ++otherMatch.matchId;
+    const auto early = step(
+        make(true),
+        {untrusted, otherMatch, ack(true)}
+    );
+    for (const auto& reply : early.results)
+        EXPECT_EQ(reply.error, RuntimeError::BusinessFailure);
+    EXPECT_EQ(
+        step(make(), {ack(true)}).results[0].error,
+        RuntimeError::BusinessFailure
+    );
+
+    const auto frozen = settling();
+    auto cut = cutoff(frozen);
+    cut.currentAuthorizations.push_back(auth(3));
+    cut.commands = {
+        input(2),
+        command(RuntimeCommandKind::Ready, 2),
+        command(RuntimeCommandKind::Input, 3)};
+    auto waiting = RoomRuntime::step(frozen, cut);
+    ASSERT_TRUE(waiting);
+    EXPECT_EQ(waiting->results[0].error, RuntimeError::Unavailable);
+    EXPECT_EQ(waiting->results[1].error, RuntimeError::Unavailable);
+    EXPECT_EQ(
+        waiting->results[2].error,
+        RuntimeError::BusinessFailure
+    );
+    EXPECT_FALSE(waiting->replay);
+    EXPECT_EQ(*waiting->image.managed, *frozen.managed);
+
+    auto committed = step(frozen, {ack(true)}).image;
+    const auto withinRetention = step(
+        committed,
+        {ack(false), input(2)}
+    );
+    for (const auto& reply : withinRetention.results)
+        EXPECT_EQ(reply.error, RuntimeError::BusinessFailure);
+    EXPECT_FALSE(withinRetention.releaseMembership);
+    cut = cutoff(committed);
+    cut.nowNanos = *committed.managed->expiresAtNanos;
+    cut.commands = {input(2), ack(true)};
+    auto expired = RoomRuntime::step(committed, cut);
+    ASSERT_TRUE(expired);
+    EXPECT_TRUE(expired->retire);
+    for (const auto& reply : expired->results)
+        EXPECT_EQ(reply.error, RuntimeError::BusinessFailure);
+    EXPECT_EQ(expired->image.counters, committed.counters);
+}
+
+TEST(
+    RoomRuntimeTest,
+    AbortAcknowledgementsCompleteWithoutInventingPlayedTicks
+)
+{
+    auto form = make(true);
+    form.policy.readyTimeoutTicks = 1;
+    const auto timeout = step(form);
+    auto absent = cutoff(form);
+    absent.roster.clear();
+    const auto missingBeforeStart = RoomRuntime::step(form, absent);
+    ASSERT_TRUE(missingBeforeStart);
+    const auto play = playing(20);
+    auto leave = cutoff(play);
+    leave.roster.pop_back();
+    leave.commands = {input(1)};
+    const auto missingDuringPlay = RoomRuntime::step(play, leave);
+    ASSERT_TRUE(missingDuringPlay);
+    EXPECT_EQ(
+        missingDuringPlay->results[0].error,
+        RuntimeError::BusinessFailure
+    );
+    EXPECT_EQ(missingDuringPlay->image.actor, play.actor);
+    EXPECT_FALSE(missingDuringPlay->replay);
+    for (const auto* candidate :
+         {&timeout, &*missingBeforeStart, &*missingDuringPlay})
+    {
+        const auto& settling = candidate->image;
+        ASSERT_EQ(settling.managed->phase, RuntimePhase::Settling);
+        const auto finished = step(settling, {ack(true)});
+        ASSERT_EQ(
+            finished.image.managed->phase,
+            RuntimePhase::Finished
+        );
+        EXPECT_TRUE(finished.releaseMembership);
+        EXPECT_EQ(finished.image.actor, settling.actor);
+        EXPECT_EQ(
+            finished.image.managed->result,
+            settling.managed->result
+        );
+        EXPECT_EQ(
+            finished.image.managed->battle.state,
+            arena::domain::Battle::State::Aborted
+        );
+        EXPECT_EQ(
+            finished.image.managed->battle.revision,
+            settling.managed->playedTicks ? 2u : 1u
+        );
+        EXPECT_EQ(finished.image.counters.battlesAborted, 1u);
+        EXPECT_EQ(finished.image.counters.battlesCompleted, 0u);
+    }
+}
+
+TEST(RoomRuntimeTest, RejectsInconsistentCheckpointCounters)
+{
+    auto started = step(make(), {input(1)}).image;
+    ASSERT_TRUE(RoomRuntime::validate(started));
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max(
+    );
+    const InvalidChange<RuntimeImage> common[] = {
+        {"history starts beyond actor tick",
+         [](auto& x) { x.knownSinceTick = x.actor.tick + 1; }},
+        {"complete history starts after tick zero",
+         [](auto& x) { x.knownSinceTick = x.actor.tick; }},
+        {"completed multiple times",
+         [](auto& x) { x.counters.battlesCompleted = 2; }},
+        {"aborted multiple times",
+         [](auto& x) { x.counters.battlesAborted = 2; }},
+        {"completed and aborted",
+         [](auto& x) {
+             x.counters.battlesCompleted = x.counters
+                                               .battlesAborted = 1;
+         }},
+        {"started multiple times",
+         [](auto& x) { x.counters.battlesStarted = 2; }},
+        {"created multiple intents",
+         [](auto& x) { x.counters.settlementIntents = 2; }},
+        {"committed multiple times",
+         [](auto& x) { x.counters.settlementsCommitted = 2; }},
+        {"failed multiple times",
+         [](auto& x) { x.counters.settlementsFailed = 2; }},
+        {"applied plus duplicate overflows",
+         [](auto& x) { x.counters.duplicates = maximum; }},
+        {"input outcomes overflow",
+         [](auto& x) { x.counters.rejected = maximum; }},
+        {"more outcomes than actor capacity",
+         [](auto& x)
+         { x.counters.rejected = x.policy.actor.maxInputsPerTick; }},
+    };
+    const auto invalid = [](const auto& x)
+    {
+        EXPECT_EQ(
+            RoomRuntime::validate(x),
+            std::unexpected(RuntimeError::InvalidImage)
+        );
+    };
+    rejectsChanges(started, common, invalid);
+    const InvalidChange<RuntimeImage> manual[] = {
+        {"manual battle start",
+         [](auto& x) { x.counters.battlesStarted = 1; }},
+        {"manual battle complete",
+         [](auto& x) { x.counters.battlesCompleted = 1; }},
+        {"manual battle abort",
+         [](auto& x) { x.counters.battlesAborted = 1; }},
+        {"manual settlement intent",
+         [](auto& x) { x.counters.settlementIntents = 1; }},
+        {"manual settlement complete",
+         [](auto& x) { x.counters.settlementsCommitted = 1; }},
+        {"manual settlement failure",
+         [](auto& x) { x.counters.settlementsFailed = 1; }},
+    };
+    rejectsChanges(started, manual, invalid);
+    const InvalidChange<RuntimeImage> managed[] = {
+        {"missing start observation",
+         [](auto& x) { x.counters.battlesStarted = 0; }},
+        {"missing intent observation",
+         [](auto& x) { x.counters.settlementIntents = 0; }},
+        {"early commit observation",
+         [](auto& x) { x.counters.settlementsCommitted = 1; }},
+        {"unexpected failure observation",
+         [](auto& x) { x.counters.settlementsFailed = 1; }},
+        {"early completed observation",
+         [](auto& x) { x.counters.battlesCompleted = 1; }},
+        {"early aborted observation",
+         [](auto& x) { x.counters.battlesAborted = 1; }},
+    };
+    rejectsChanges(settling(), managed, invalid);
+}
+
+TEST(RoomRuntimeTest, RejectsUnreachableManagedCheckpoints)
+{
+    using Battle = arena::domain::Battle;
+    using Room = arena::domain::Room;
+    const auto invalid = [](const auto& x)
+    {
+        EXPECT_EQ(
+            RoomRuntime::validate(x),
+            std::unexpected(RuntimeError::InvalidImage)
+        );
+    };
+    const InvalidChange<RuntimeImage> forming[] = {
+        {"insufficient cohort capacity",
+         [](auto& x) { x.policy.actor.maxMembers = 1; }},
+        {"uncaptured creation timestamp",
+         [](auto& x) { x.managed->createdUnixMs = 0; }},
+        {"waiting budget exceeded",
+         [](auto& x) {
+             x.managed->waitedTicks = x.policy.readyTimeoutTicks + 1;
+         }},
+        {"playing budget exceeded",
+         [](auto& x) {
+             x.managed->playedTicks = x.policy.battleDurationTicks +
+                                      1;
+         }},
+        {"result required in settling",
+         [](auto& x) { x.managed->phase = RuntimePhase::Settling; }},
+        {"premature retention",
+         [](auto& x) { x.managed->expiresAtNanos = 0; }},
+        {"empty actor marked ready",
+         [](auto& x) { x.managed->phase = RuntimePhase::Ready; }},
+        {"empty actor claims waiting ticks",
+         [](auto& x) { ++x.managed->waitedTicks; }},
+        {"empty actor claims played ticks",
+         [](auto& x) { ++x.managed->playedTicks; }},
+        {"empty actor claims first readiness",
+         [](auto& x) { x.managed->ready[0] = true; }},
+        {"empty actor claims second readiness",
+         [](auto& x) { x.managed->ready[1] = true; }},
+        {"start tick without playback",
+         [](auto& x) { x.managed->startedTick = 1; }},
+        {"start time without playback",
+         [](auto& x)
+         { x.managed->startedUnixMs = x.managed->createdUnixMs; }},
+        {"finish marker before any battle",
+         [](auto& x) { x.managed->finishedTick = 1; }},
+        {"persistence failure before settlement",
+         [](auto& x) { x.managed->persistenceBlocked = true; }},
+        {"room claims too many transitions",
+         [](auto& x) { x.managed->room.revision = 4; }},
+        {"forming room already closed",
+         [](auto& x)
+         { x.managed->room.state = Room::State::Closed; }},
+        {"forming battle already aborted",
+         [](auto& x)
+         { x.managed->battle.state = Battle::State::Aborted; }},
+    };
+    rejectsChanges(make(true), forming, invalid);
+
+    const auto waiting = step(make(true)).image;
+    const InvalidChange<RuntimeImage> checkpointed[] = {
+        {"unaccounted actor tick",
+         [](auto& x) { x.managed->waitedTicks = 0; }},
+        {"pending after ready deadline",
+         [](auto& x)
+         { x.policy.readyTimeoutTicks = x.managed->waitedTicks; }},
+        {"both ready while still forming",
+         [](auto& x) {
+             x.managed->ready = {true, true};
+         }},
+        {"invalid serialized phase",
+         [](auto& x)
+         { x.managed->phase = static_cast<RuntimePhase>(0xff); }},
+        {"prepared battle has a transition",
+         [](auto& x) { x.managed->battle.revision = 1; }},
+    };
+    rejectsChanges(waiting, checkpointed, invalid);
+
+    auto missingRoster = waiting;
+    RoomActor detachedActor(
+        RoomId{managedRoom},
+        9,
+        waiting.policy.actor
+    );
+    missingRoster.actor = detachedActor.step({auth(1).member}, {})
+                              .snapshot;
+    invalid(missingRoster);
+    auto differentRoster = waiting;
+    RoomActor reassignedActor(
+        RoomId{managedRoom},
+        9,
+        waiting.policy.actor
+    );
+    differentRoster.actor = reassignedActor
+                                .step(
+                                    {auth(1).member, auth(3).member},
+                                    {}
+                                )
+                                .snapshot;
+    invalid(differentRoster);
+
+    const InvalidChange<RuntimeImage> inBattle[] = {
+        {"start precedes creation",
+         [](auto& x) {
+             x.managed->startedUnixMs = x.managed->createdUnixMs - 1;
+         }},
+        {"missing playing start timestamp",
+         [](auto& x) { x.managed->startedUnixMs = 0; }},
+        {"incorrect starting cutoff",
+         [](auto& x) { ++x.managed->startedTick; }},
+        {"playing room is not running",
+         [](auto& x) { x.managed->room.state = Room::State::Ready; }},
+        {"playing battle is not running",
+         [](auto& x)
+         { x.managed->battle.state = Battle::State::Prepared; }},
+        {"missing first readiness",
+         [](auto& x) { x.managed->ready[0] = false; }},
+        {"missing second readiness",
+         [](auto& x) { x.managed->ready[1] = false; }},
+        {"playing at completion budget",
+         [](auto& x)
+         { x.policy.battleDurationTicks = x.managed->playedTicks; }},
+        {"playing after ready budget",
+         [](auto& x)
+         { x.policy.readyTimeoutTicks = x.managed->waitedTicks; }},
+    };
+    rejectsChanges(playing(20), inBattle, invalid);
+}
+
+TEST(
+    RoomRuntimeTest, ValidatesFrozenSettlementAgainstTheActorAndMatch
+)
+{
+    using Battle = arena::domain::Battle;
+    using Room = arena::domain::Room;
+    const auto invalid = [](const auto& x)
+    {
+        EXPECT_EQ(
+            RoomRuntime::validate(x),
+            std::unexpected(RuntimeError::InvalidImage)
+        );
+    };
+    const InvalidChange<RuntimeImage> settlingFields[] = {
+        {"settling room not closing",
+         [](auto& x)
+         { x.managed->room.state = Room::State::Running; }},
+        {"result identity",
+         [](auto& x) { ++x.managed->result->resultId; }},
+        {"result match",
+         [](auto& x) { ++x.managed->result->matchId; }},
+        {"result room",
+         [](auto& x) { x.managed->result->roomId = RoomId{7}; }},
+        {"result tick",
+         [](auto& x) { ++x.managed->result->finalTick; }},
+        {"result checksum",
+         [](auto& x) { ++x.managed->result->finalChecksum; }},
+        {"frozen cohort",
+         [](auto& x) { x.managed->result->players.pop_back(); }},
+        {"unexpected winner",
+         [](auto& x) { x.managed->result->winnerPlayerId = 1; }},
+        {"result creation time",
+         [](auto& x) { ++x.managed->result->createdUnixMs; }},
+        {"result start time",
+         [](auto& x) { ++x.managed->result->startedUnixMs; }},
+        {"earlier result finish time",
+         [](auto& x) { x.managed->result->finishedUnixMs = 0; }},
+        {"result start tick",
+         [](auto& x) { ++x.managed->result->startedTick; }},
+        {"result playing duration",
+         [](auto& x) { ++x.managed->result->playedTicks; }},
+        {"terminal tick marker",
+         [](auto& x) { ++x.managed->finishedTick; }},
+        {"early completion",
+         [](auto& x) { ++x.policy.battleDurationTicks; }},
+        {"started battle cannot time out in readiness",
+         [](auto& x) {
+             x.managed->result->reason = RuntimeReason::ReadyTimeout;
+         }},
+        {"unknown result reason",
+         [](auto& x) {
+             x.managed->result->reason = static_cast<RuntimeReason>(
+                 0xff
+             );
+         }},
+        {"running battle was not started",
+         [](auto& x)
+         { x.managed->battle.state = Battle::State::Prepared; }},
+    };
+    const auto result = settling();
+    rejectsChanges(result, settlingFields, invalid);
+    auto beforeReady = make(true);
+    beforeReady.policy.readyTimeoutTicks = 1;
+    auto timedOut = step(beforeReady).image;
+    ++timedOut.policy.readyTimeoutTicks;
+    invalid(timedOut);
+
+    const InvalidChange<RuntimeImage> finishedFields[] = {
+        {"finished without retention",
+         [](auto& x) { x.managed->expiresAtNanos.reset(); }},
+        {"negative retention",
+         [](auto& x) { x.managed->expiresAtNanos = -1; }},
+        {"finished with failed persistence",
+         [](auto& x) { x.managed->persistenceBlocked = true; }},
+    };
+    rejectsChanges(
+        step(result, {ack(true)}).image,
+        finishedFields,
+        invalid
+    );
+}
+
 } // namespace

@@ -1,9 +1,12 @@
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -864,4 +867,314 @@ TEST(
     saturated.metrics.totalMmrGap = UINT64_MAX;
     EXPECT_FALSE(MatchQueue::restore(saturated, QueueConfig{}));
 }
+
+using CheckpointEdit = std::function<void(QueueCheckpoint&)>;
+
+void expectInvalidRestore(
+    const QueueCheckpoint& valid,
+    const QueueConfig& config,
+    std::initializer_list<std::pair<const char*, CheckpointEdit>>
+        edits
+)
+{
+    ASSERT_TRUE(MatchQueue::restore(valid, config));
+    for (const auto& [label, edit] : edits)
+    {
+        SCOPED_TRACE(label);
+        auto altered = valid;
+        edit(altered);
+        const auto restored = MatchQueue::restore(altered, config);
+        ASSERT_FALSE(restored);
+        EXPECT_EQ(
+            restored.error(),
+            QueueRecoveryError::InvalidCheckpoint
+        );
+    }
+}
+
+TEST(
+    MatchQueueRecoveryTest,
+    CannotRestoreQueueWithInvalidOwnershipOrClocks
+)
+{
+    IdSource ids;
+    auto config = policy(ids);
+    MatchQueue queue(config);
+    const auto empty = queue.checkpoint();
+    expectInvalidRestore(
+        empty,
+        config,
+        {
+            {"ID before any command",
+             [](auto& image)
+             { image.lastTicketId = image.lastDurableId = 1; }},
+            {"admission metric without a clock",
+             [](auto& image) { image.metrics.joined = 1; }},
+            {"cursor without a clock",
+             [](auto& image) { image.search.anchorAfter = 1; }},
+            {"search ceiling without a clock",
+             [](auto& image) { image.search.ceiling = 1; }},
+        }
+    );
+    ASSERT_TRUE(
+        queue.join(PlayerId{1}, SessionId{11}, 1, 1000, origin)
+    );
+    ASSERT_TRUE(
+        queue.join(PlayerId{2}, SessionId{12}, 2, 2000, origin)
+    );
+    expectInvalidRestore(
+        queue.checkpoint(),
+        config,
+        {
+            {"missing retained-count entry",
+             [](auto& image) { --image.metrics.retained; }},
+            {"signed durable ID exhausted",
+             [](auto& image) {
+                 image.lastTicketId = image.lastDurableId = UINT64_C(1
+                                                            )
+                                                            << 63;
+             }},
+            {"out-of-range MMR",
+             [](auto& image) { image.entries[0].mmr = 10001; }},
+            {"admission after snapshot time",
+             [](auto& image)
+             { image.entries[0].admitted = origin + 1ms; }},
+            {"finish after snapshot time",
+             [](auto& image)
+             { image.entries[0].finished = origin + 1ms; }},
+            {"reclamation without a finish",
+             [](auto& image)
+             { image.entries[0].reclaimFrom = origin; }},
+            {"inactive queue entry",
+             [](auto& image) { image.entries[0].active = false; }},
+            {"already finished queue entry",
+             [](auto& image) { image.entries[0].finished = origin; }},
+            {"queued ticket carries match",
+             [](auto& image) {
+                 image.entries[0].matchId = image.entries[0]
+                                                .ticketId.value();
+             }},
+            {"queued ticket carries peer",
+             [](auto& image) {
+                 image.entries[0].opponent = image.entries[1]
+                                                 .playerId;
+             }},
+            {"queued ticket carries peer ticket",
+             [](auto& image) {
+                 image.entries[0].opponentTicket = image.entries[1]
+                                                       .ticketId;
+             }},
+            {"duplicate active owner",
+             [](auto& image) {
+                 image.entries[1].playerId = image.entries[0]
+                                                 .playerId;
+             }},
+            {"duplicate idempotency key",
+             [](auto& image)
+             {
+                 const auto& first = image.entries[0];
+                 auto& second = image.entries[1];
+                 second.playerId = first.playerId;
+                 second.sessionId = first.sessionId;
+                 second.joinKey = first.joinKey;
+             }},
+            {"missing queued count",
+             [](auto& image) { --image.metrics.queued; }},
+        }
+    );
+    MatchQueue inMemory;
+    ASSERT_TRUE(
+        inMemory.join(PlayerId{1}, SessionId{11}, 1, 1000, origin)
+    );
+    expectInvalidRestore(
+        inMemory.checkpoint(),
+        QueueConfig{},
+        {
+            {"durable watermark for in-memory allocation",
+             [](auto& image)
+             { image.lastDurableId = image.lastTicketId; }},
+        }
+    );
+}
+
+TEST(
+    MatchQueueRecoveryTest,
+    CannotRestoreContradictoryAssignedAndReleasedPeers
+)
+{
+    IdSource ids;
+    auto config = policy(ids);
+    MatchQueue queue(config);
+    ASSERT_TRUE(
+        queue.join(PlayerId{1}, SessionId{11}, 1, 1000, origin)
+    );
+    ASSERT_TRUE(
+        queue.join(PlayerId{2}, SessionId{12}, 2, 1000, origin)
+    );
+    const auto assigned = queue.advance(origin + 1ms);
+    ASSERT_EQ(assigned.size(), 1U);
+    const auto pair = queue.checkpoint();
+    expectInvalidRestore(
+        pair,
+        config,
+        {
+            {"assignment never finished",
+             [](auto& image) { image.entries[0].finished.reset(); }},
+            {"assignment without peer player",
+             [](auto& image) { image.entries[0].opponent.reset(); }},
+            {"peer ticket is itself",
+             [](auto& image) {
+                 image.entries[0].opponentTicket = image.entries[0]
+                                                       .ticketId;
+             }},
+            {"assignment drifted to a different match",
+             [](auto& image) { ++image.entries[0].matchId; }},
+            {"active assignment marked for reaping",
+             [](auto& image) {
+                 image.entries[0].reclaimFrom = image.entries[0]
+                                                    .finished;
+             }},
+            {"reciprocal identity changed",
+             [](auto& image)
+             { image.entries[1].playerId = PlayerId{3}; }},
+            {"reciprocal opponent changed",
+             [](auto& image)
+             { image.entries[1].opponent = PlayerId{3}; }},
+            {"different finish times",
+             [](auto& image) { image.entries[1].finished = origin; }},
+            {"only one active assignment released",
+             [](auto& image)
+             {
+                 image.entries[1].active = false;
+                 image.entries[1].reclaimFrom = image.entries[1]
+                                                    .finished;
+             }},
+            {"releases exceeded actual matches",
+             [](auto& image) { image.metrics.releasedPairs = 2; }},
+            {"one player missing from join total",
+             [](auto& image)
+             {
+                 image.entries.clear();
+                 image.metrics.retained = image.metrics
+                                              .assignedPlayers = 0;
+                 image.metrics.joined = 1;
+             }},
+            {"matched pair claimed to be released",
+             [](auto& image) { image.metrics.releasedPairs = 1; }},
+        }
+    );
+    ASSERT_TRUE(queue.release(
+        assigned[0].first.matchId,
+        origin + 2ms,
+        arena::domain::RoomId{200}
+    ));
+    expectInvalidRestore(
+        queue.checkpoint(),
+        config,
+        {
+            {"reclamation before assignment",
+             [](auto& image)
+             { image.entries[0].reclaimFrom = origin; }},
+            {"different peer reclamation times",
+             [](auto& image) {
+                 image.entries[0].reclaimFrom = image.entries[0]
+                                                    .finished;
+             }},
+            {"different allocated rooms",
+             [](auto& image) {
+                 image.entries[0].roomId = arena::domain::RoomId{201};
+             }},
+        }
+    );
+    expectInvalidRestore(
+        pair,
+        config,
+        {
+            {"assignment finished at the ticket deadline",
+             [&](auto& image)
+             {
+                 image.lastNow = origin + config.timeout;
+                 image.entries[0].finished = image.lastNow;
+             }},
+        }
+    );
+}
+
+TEST(
+    MatchQueueRecoveryTest,
+    CannotRestoreInconsistentTerminalTicketHistory
+)
+{
+    IdSource ids;
+    auto config = policy(ids);
+    MatchQueue queue(config);
+    const auto first = queue.join(
+        PlayerId{1},
+        SessionId{11},
+        1,
+        1000,
+        origin
+    );
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(
+        queue.join(PlayerId{2}, SessionId{12}, 2, 1000, origin)
+    );
+    ASSERT_TRUE(queue.cancel(
+        PlayerId{1},
+        SessionId{11},
+        first->ticketId,
+        origin + 900ms
+    ));
+    EXPECT_TRUE(queue.advance(origin + config.timeout).empty());
+    const auto saved = queue.checkpoint();
+    ASSERT_EQ(saved.entries.size(), 2U);
+    ASSERT_EQ(saved.entries[1].lifecycle.state, TicketState::Expired);
+    expectInvalidRestore(
+        saved,
+        config,
+        {
+            {"terminal ticket still active",
+             [](auto& image) { image.entries[0].active = true; }},
+            {"terminal ticket not timed",
+             [](auto& image)
+             {
+                 image.entries[0].finished.reset();
+                 image.entries[0].reclaimFrom.reset();
+             }},
+            {"terminal ticket retention unset",
+             [](auto& image)
+             { image.entries[0].reclaimFrom.reset(); }},
+            {"terminal ticket assigned to a match",
+             [](auto& image) {
+                 image.entries[0].matchId = image.entries[0]
+                                                .ticketId.value();
+             }},
+            {"terminal ticket retains an opponent",
+             [](auto& image) {
+                 image.entries[0].opponent = image.entries[1]
+                                                 .playerId;
+             }},
+            {"terminal ticket retains an opponent ticket",
+             [](auto& image) {
+                 image.entries[0].opponentTicket = image.entries[1]
+                                                       .ticketId;
+             }},
+            {"terminal ticket retains a room",
+             [](auto& image) {
+                 image.entries[0].roomId = arena::domain::RoomId{42};
+             }},
+            {"ticket declared expired early",
+             [](auto& image)
+             { image.entries[1].finished = origin + 999ms; }},
+            {"cancelled count below retained entries",
+             [](auto& image) { --image.metrics.cancelled; }},
+            {"expired count below retained entries",
+             [](auto& image) { --image.metrics.expired; }},
+            {"abandoned histogram missing observations",
+             [](auto& image)
+             { image.metrics.abandonedWait.fill(0); }},
+        }
+    );
+}
+
 } // namespace
