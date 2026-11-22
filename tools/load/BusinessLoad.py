@@ -110,10 +110,12 @@ def plan(spec):
 
 def wait_until(due, deadline, now_ns, sleep):
     require(due < deadline, "whole_deadline")
-    while now_ns() < due:
-        require(now_ns() < deadline, "whole_deadline")
-        sleep(min((due - now_ns()) / SECOND, 0.01))
-    require(now_ns() < deadline, "whole_deadline")
+    while True:
+        now = now_ns()
+        require(now < deadline, "whole_deadline")
+        if now >= due:
+            return
+        sleep(min((due - now) / SECOND, 0.01))
 
 
 def percentiles(values):

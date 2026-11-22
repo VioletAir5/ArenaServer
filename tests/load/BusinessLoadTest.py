@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "load"))
 from BusinessCohortLoad import inspect_requests, make_plan, schedule
 from BusinessLoad import (Choices, HDR_MAX_LATENCY_NS, LoadError, Recorder, Spec, canonical, percentiles,
-                          plan, sample_window, write_latency_histograms)
+                          plan, sample_window, wait_until, write_latency_histograms)
 from BusinessProtocol import MAGIC, Peer, WireResult, fields, scalar
 
 
@@ -132,6 +132,13 @@ class BusinessLoadNormalTest(unittest.TestCase):
                               submit, lambda _: True, observed.append,
                               clock.now, clock.sleep)
         return value, observed, submissions
+
+    def test_wait_never_sleeps_with_a_negative_delay_when_clock_crosses_due(self):
+        now = iter((100, 101, 102, 103)).__next__
+        def sleep(delay):
+            self.assertGreater(delay, 0)
+
+        wait_until(101, 200, now, sleep)
 
     def test_fixed_due_times_do_not_move_when_dispatch_completes(self):
         value, refused, submissions = self.sample()
