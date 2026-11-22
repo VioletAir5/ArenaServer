@@ -298,11 +298,8 @@ def boundary(rungs):
     return dict(status="no_breach_observed", last_passing=last_passing["name"] if last_passing else None)
 
 
-def summarize(root):
-    manifest_path = root / "capacity-plan.json"
-    saved = read(manifest_path)
-    plan = saved["plan"]
-    require(plan["version"] == 1 and fingerprint(plan) == saved["sha256"], "capacity_plan_identity")
+def validate_plan(plan):
+    require(plan["version"] == 1, "capacity_plan_version")
     limits = Limits(**plan["limits"])
     spec = Spec(**plan["workload"])
     plateaus = [Plateau(**entry) for entry in plan["rungs"]]
@@ -310,19 +307,33 @@ def summarize(root):
             and all(left.period_ms > right.period_ms for left, right in zip(plateaus, plateaus[1:])),
             "staircase_order")
 
+    return limits, spec, plateaus
+
+
+def analyze_plateau(directory, plateau, limits, spec):
+    rung = reconcile_workload(directory, plateau, limits, spec)
+    path = directory / "observations.jsonl"
+    resources = observations(path, rung["origin_ns"], rung["end_ns"], limits.max_observation_gap_ns)
+    return dict(rung, services=resources, observations=artifact(path))
+
+
+def summarize(root):
+    manifest_path = root / "capacity-plan.json"
+    saved = read(manifest_path)
+    plan = saved["plan"]
+    require(fingerprint(plan) == saved["sha256"], "capacity_plan_identity")
+    limits, spec, plateaus = validate_plan(plan)
+
     results = []
     identity = None
     for plateau in plateaus:
         directory = root / plateau.name
         if not directory.exists():
             break
-        rung = reconcile_workload(directory, plateau, limits, spec)
-        path = directory / "observations.jsonl"
-        r = observations(path, rung["origin_ns"], rung["end_ns"], limits.max_observation_gap_ns)
-        current = {role: (stats["pid"], stats["start_ticks"]) for role, stats in r.items()}
+        rung = analyze_plateau(directory, plateau, limits, spec)
+        current = {role: (stats["pid"], stats["start_ticks"]) for role, stats in rung["services"].items()}
         require(identity is None or identity == current, "staircase_service_changed")
         identity = current
-        rung.update(services=r, observations=artifact(path))
         if results:
             require(results[-1]["end_ns"] <= rung["origin_ns"], "overlapping_plateaus")
         results.append(rung)
