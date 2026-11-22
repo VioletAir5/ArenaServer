@@ -235,6 +235,60 @@ TEST(
 
 TEST(
     MatchQueueRecoveryTest,
+    OriginalJoinTraceSurvivesRetryAndPairingAfterRestore
+)
+{
+    IdSource ids;
+    auto config = policy(ids);
+    MatchQueue queue(config);
+    const auto first = arena::logging::makeTraceId(11, 12, 13)
+                           .value();
+    const auto retry = arena::logging::makeTraceId(11, 12, 14)
+                           .value();
+    const auto second = arena::logging::makeTraceId(21, 22, 23)
+                            .value();
+    const auto admitted = queue.join(
+        PlayerId{1},
+        SessionId{11},
+        41,
+        1000,
+        origin,
+        first
+    );
+    ASSERT_TRUE(admitted);
+    EXPECT_EQ(admitted->joinTrace, first);
+    auto restored = MatchQueue::restore(queue.checkpoint(), config);
+    ASSERT_TRUE(restored);
+    for (auto key : {41u, 42u})
+    {
+        const auto replay = (*restored)->join(
+            PlayerId{1},
+            SessionId{11},
+            key,
+            1000,
+            origin,
+            retry
+        );
+        ASSERT_TRUE(replay);
+        EXPECT_EQ(replay->ticketId, admitted->ticketId);
+        EXPECT_EQ(replay->joinTrace, first);
+    }
+    ASSERT_TRUE((*restored)->join(
+        PlayerId{2},
+        SessionId{12},
+        43,
+        1000,
+        origin,
+        second
+    ));
+    const auto pairs = (*restored)->advance(origin);
+    ASSERT_EQ(pairs.size(), 1u);
+    EXPECT_EQ(pairs[0].first.joinTrace, first);
+    EXPECT_EQ(pairs[0].second.joinTrace, second);
+}
+
+TEST(
+    MatchQueueRecoveryTest,
     RetainsReleasedHistoryAfterOnlyOnePeerWasReclaimed
 )
 {

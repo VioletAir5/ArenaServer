@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "arena/domain/Ticket.h"
+#include "logging/StructuredLog.h"
 
 namespace service::match
 {
@@ -110,6 +111,8 @@ struct TicketSnapshot
     /// Trusted room allocation retained with both assignment
     /// histories.
     std::optional<arena::domain::RoomId> roomId;
+    /// Original public admission trace, empty for legacy callers.
+    arena::logging::TraceId joinTrace{};
     bool operator==(const TicketSnapshot&) const = default;
 };
 using QueueResult = std::expected<TicketSnapshot, QueueError>;
@@ -214,6 +217,8 @@ struct QueueEntryCheckpoint
     bool active{true};
     /// Trusted allocation retained after assignment release.
     std::optional<arena::domain::RoomId> roomId;
+    /// Opaque admission trace retained along with the original key.
+    arena::logging::TraceId joinTrace{};
     bool operator==(const QueueEntryCheckpoint&) const = default;
 };
 
@@ -299,13 +304,16 @@ public:
      * @param[in] mmr Trusted server rating in [0, 10000].
      * @param[in] now Nondecreasing monotonic time used by every queue
      * operation.
+     * @param[in] joinTrace Canonical correlation retained on new
+     * admission.
      */
     QueueResult join(
         PlayerId,
         SessionId,
         std::uint64_t joinKey,
         std::uint32_t mmr,
-        Clock::time_point now
+        Clock::time_point now,
+        arena::logging::TraceId joinTrace = {}
     );
     /** @brief Recovers an existing operation or active ticket before
      * rating lookup. Returns empty only when a new admission is

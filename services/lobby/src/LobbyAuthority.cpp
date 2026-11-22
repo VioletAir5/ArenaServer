@@ -277,6 +277,15 @@ bool validMetadata(
              !incarnations.insert(pending.incarnation()).second))
             return false;
         pendingWithoutImage += !stagedManual;
+        const auto& firstTrace = pending.first_join_trace_id();
+        const auto& secondTrace = pending.second_join_trace_id();
+        if ((!firstTrace.empty() &&
+             !arena::logging::readTraceId(firstTrace)) ||
+            (!secondTrace.empty() &&
+             !arena::logging::readTraceId(secondTrace)) ||
+            (!pending.match_id() &&
+             (!firstTrace.empty() || !secondTrace.empty())))
+            return false;
         if (pending.match_id())
         {
             if (pending.match_id() >= idCeiling ||
@@ -291,17 +300,22 @@ bool validMetadata(
             if (allocation == nullptr || !allocation->managed ||
                 allocation->managed->matchId != pending.match_id())
                 return false;
-            const auto pins = std::count_if(
-                saved.core.queue.entries.begin(),
-                saved.core.queue.entries.end(),
-                [&](const auto& ticket)
+            std::array<std::string_view, 2> traces{};
+            std::size_t pins = 0;
+            for (const auto& ticket : saved.core.queue.entries)
+                if (ticket.matchId == pending.match_id() &&
+                    ticket.active && !ticket.reclaimFrom &&
+                    !ticket.roomId)
                 {
-                    return ticket.matchId == pending.match_id() &&
-                           ticket.active && !ticket.reclaimFrom &&
-                           !ticket.roomId;
+                    if (pins == traces.size())
+                        return false;
+                    traces[pins++] = ticket.joinTrace.view();
                 }
-            );
-            if (pins != 2)
+            if (pins != traces.size() ||
+                !((firstTrace == traces[0] && secondTrace == traces[1]
+                  ) ||
+                  (firstTrace == traces[1] && secondTrace == traces[0]
+                  )))
                 return false;
         }
         else if (pending.room_id() >= idCeiling)
@@ -3048,6 +3062,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 pending->incarnation()
             );
             pending->set_match_id(room->matchId);
+            if (const auto trace = pair.first.joinTrace.view();
+                !trace.empty())
+                pending->set_first_join_trace_id(
+                    trace.data(),
+                    trace.size()
+                );
+            if (const auto trace = pair.second.joinTrace.view();
+                !trace.empty())
+                pending->set_second_join_trace_id(
+                    trace.data(),
+                    trace.size()
+                );
             pending->set_created_unix_ms(std::max<std::uint64_t>(
                 1,
                 static_cast<std::uint64_t>(candidate.wallNow) * 1000

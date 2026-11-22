@@ -509,6 +509,29 @@ TEST_F(
     EXPECT_EQ(encodeCoreCheckpoint(*decoded), bytes);
 }
 
+TEST_F(AuthorityCodecTest, AcceptsOnlyCanonicalJoinTraceOnQueueEntry)
+{
+    auto original = image();
+    ASSERT_FALSE(original.queue.entries.empty());
+    const auto trace = arena::logging::makeTraceId(8, 9, 10).value();
+    original.queue.entries.front().joinTrace = trace;
+    const auto encoded = encodeCoreCheckpoint(original);
+    ASSERT_TRUE(encoded);
+    const auto decoded = decodeCoreCheckpoint(*encoded);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->queue, original.queue);
+
+    wire::CoreCheckpoint wire;
+    ASSERT_TRUE(wire.ParseFromString(*encoded));
+    auto* entry = wire.mutable_queue()->mutable_entries(0);
+    entry->set_join_trace_id(std::string(57, 'x'));
+    EXPECT_FALSE(decodeCoreCheckpoint(wire.SerializeAsString()));
+    entry->set_join_trace_id(
+        "trace-0000000000000000-0000000000000000-0000000000000001"
+    );
+    EXPECT_FALSE(decodeCoreCheckpoint(wire.SerializeAsString()));
+}
+
 TEST_F(
     AuthorityCodecTest,
     RejectsUnknownNestedFieldsVersionsAndMalformedOptionals

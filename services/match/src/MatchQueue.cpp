@@ -230,13 +230,15 @@ struct MatchQueue::State
             SessionId session,
             std::uint64_t operation,
             std::uint32_t rating,
-            Clock::time_point now
+            Clock::time_point now,
+            arena::logging::TraceId trace
         )
             : ticket(id, player)
             , sessionId(session)
             , joinKey(operation)
             , mmr(rating)
             , admitted(now)
+            , joinTrace(trace)
         {
         }
 
@@ -259,6 +261,7 @@ struct MatchQueue::State
             , opponentTicket(restored.opponentTicket)
             , active(restored.active)
             , roomId(restored.roomId)
+            , joinTrace(restored.joinTrace)
         {
         }
         /** @brief Reconstructs the immutable retry index key. */
@@ -318,6 +321,8 @@ struct MatchQueue::State
         /// Trusted downstream allocation, retained with released
         /// history.
         std::optional<arena::domain::RoomId> roomId;
+        /// Immutable trace of the original admission.
+        arena::logging::TraceId joinTrace;
     };
 
     struct Candidate
@@ -447,8 +452,8 @@ struct MatchQueue::State
             entry.opponent,
             entry.opponentTicket,
             entry.active,
-            entry.roomId
-        };
+            entry.roomId,
+            entry.joinTrace};
     }
 
     /** @brief Accounts for a rejected public command without mutating
@@ -968,7 +973,8 @@ QueueResult MatchQueue::join(
     SessionId session,
     std::uint64_t joinKey,
     std::uint32_t mmr,
-    Clock::time_point now
+    Clock::time_point now,
+    arena::logging::TraceId joinTrace
 )
 {
     auto& state = *m_state;
@@ -1018,7 +1024,8 @@ QueueResult MatchQueue::join(
         session,
         joinKey,
         mmr,
-        now
+        now,
+        joinTrace
     );
     const auto inserted = state.tickets.emplace(
         *id,
@@ -1149,7 +1156,8 @@ QueueCheckpoint MatchQueue::checkpoint() const
              entry->opponent,
              entry->opponentTicket,
              entry->active,
-             entry->roomId}
+             entry->roomId,
+             entry->joinTrace}
         );
     }
     result.lastNow = state.lastNow;

@@ -53,6 +53,9 @@ message PendingRoom {
   uint64 match_id = 3;
   uint64 created_unix_ms = 4;
   sint64 deadline_nanos = 5;
+  // Managed-room source requests in deterministic pair order.
+  string first_join_trace_id = 6;
+  string second_join_trace_id = 7;
 }
 message Metadata {
   uint32 version = 1;

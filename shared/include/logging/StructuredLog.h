@@ -88,6 +88,7 @@ public:
     std::string_view view() const noexcept;
     /** @brief Returns the root request identity. */
     std::uint64_t requestId() const noexcept;
+    bool operator==(const TraceId&) const = default;
 
 private:
     friend std::expected<TraceId, EncodeError> makeTraceId(

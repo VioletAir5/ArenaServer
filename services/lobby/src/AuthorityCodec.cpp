@@ -209,6 +209,18 @@ void scalar(
         require(wireType == 1);
         reader.fixed(8);
         return;
+    case Field::TYPE_STRING:
+        require(
+            wireType == 2 &&
+            field.containing_type() ==
+                wire::QueueEntry::descriptor() &&
+            field.number() ==
+                wire::QueueEntry::kJoinTraceIdFieldNumber
+        );
+        require(
+            arena::logging::readTraceId(reader.length()).has_value()
+        );
+        return;
     default:
         throw Rejected{CodecError::Invalid};
     }
@@ -504,10 +516,21 @@ void encode(
     w->set_active(v.active);
     if (v.roomId)
         w->mutable_room_id()->set_value(v.roomId->value());
+    if (const auto trace = v.joinTrace.view(); !trace.empty())
+        w->set_join_trace_id(trace.data(), trace.size());
 }
 match::QueueEntryCheckpoint decode(const wire::QueueEntry& w, Budget&)
 {
     require(w.has_lifecycle() && w.has_admitted());
+    arena::logging::TraceId joinTrace;
+    if (!w.join_trace_id().empty())
+    {
+        const auto trace = arena::logging::readTraceId(
+            w.join_trace_id()
+        );
+        require(trace.has_value());
+        joinTrace = *trace;
+    }
     return {
         match::TicketId{identity(w.ticket_id())},
         match::PlayerId{identity(w.player_id())},
@@ -532,8 +555,8 @@ match::QueueEntryCheckpoint decode(const wire::QueueEntry& w, Budget&)
         strongOptional<arena::domain::RoomId>(
             w.has_room_id(),
             w.room_id()
-        )
-    };
+        ),
+        joinTrace};
 }
 void encode(
     const match::QueueSearchCheckpoint& v,

@@ -140,6 +140,7 @@ message QueueEntry
     UInt64Slot opponent_ticket = 12;
     bool active = 13;
     UInt64Slot room_id = 14;
+    string join_trace_id = 15;
 }
 message QueueSearch
 {

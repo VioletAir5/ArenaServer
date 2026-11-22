@@ -3538,12 +3538,16 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                     capture(std::unexpected(wire::ERR_UNAVAILABLE));
                     return;
                 }
+                const auto trace = arena::logging::readTraceId(
+                    job->context.correlationId
+                );
                 auto result = work.queue->join(
                     session.playerId,
                     logical,
                     key,
                     job->mmr,
-                    work.now
+                    work.now,
+                    trace.value_or(arena::logging::TraceId{})
                 );
                 if (!result)
                 {

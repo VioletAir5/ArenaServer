@@ -1033,9 +1033,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         workView = std::move(next);
         return workView;
     }
-    arena::internal_rpc::Context context() const
+    arena::internal_rpc::Context
+    context(std::string_view traceId = {}) const
     {
         const auto deadline = Mono::now() + config.client.timeout;
+        if (!traceId.empty())
+            return {deadline, std::string(traceId), {"lobby"}};
         // A coordinator RPC starts from a published room work item.
         // Give that work a local root so both physical ends agree.
         if (config.client.diagnostics)
@@ -2438,9 +2441,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         rpc<pb::CreateReply>(
             id,
             std::move(admission),
-            [&](auto cb) {
+            [&](auto cb)
+            {
+                const auto&
+                    trace = reservation.first_join_trace_id().empty()
+                                ? reservation.second_join_trace_id()
+                                : reservation.first_join_trace_id();
                 return jobClient()
-                    .create(request, context(), std::move(cb));
+                    .create(request, context(trace), std::move(cb));
             },
             [self = shared_from_this(),
              id,
