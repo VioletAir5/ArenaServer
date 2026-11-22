@@ -25,6 +25,12 @@ from BusinessProtocol import Peer, ProtocolError, blob, fields, managed, number,
 
 SECOND = 1_000_000_000
 MAX_RECORDS = 10000
+HDR_MAX_LATENCY_NS = 300 * SECOND
+HDR_SIGNIFICANT_DIGITS = 3
+PHASES = (
+    "login", "resume", "match_join", "match_status", "room_status",
+    "ready", "inputs", "settlement", "session_state",
+)
 SAMPLE_FIELDS = frozenset((
     "phase", "bot", "connection_generation", "message", "event", "window",
     "sequence", "input_status", "intended_due_ns", "scheduler_seen_ns",
@@ -125,9 +131,7 @@ class Recorder:
         self.stream, self.lock = stream, threading.Lock()
         self.count, self.outcomes = 0, Counter()
         self.rpc_elapsed, self.reply_elapsed, self.due_elapsed = array("Q"), array("Q"), array("Q")
-        self.phases = {key: array("Q") for key in (
-            "login", "resume", "match_join", "match_status", "room_status",
-            "ready", "inputs", "settlement", "session_state")}
+        self.phases = {key: array("Q") for key in PHASES}
 
     def observe(self, row):
         with self.lock:
@@ -483,6 +487,54 @@ def exclusive_text(path):
     return os.fdopen(descriptor, "w", encoding="utf-8")
 
 
+def write_latency_histograms(rows, directory, elapsed_ns, histogram_type, log_writer_type):
+    """Export recorded durations as HDR V2 logs without inventing unsent samples."""
+    sent_terminal = "sent-terminal"
+    sent_reply = "sent-reply"
+    due_reply = "due-reply"
+    phase_metrics = {phase: f"{phase}-due-reply" for phase in PHASES}
+    series = (sent_terminal, sent_reply, due_reply, *phase_metrics.values())
+    histograms = {}
+
+    def record(name, latency):
+        require(0 <= latency <= HDR_MAX_LATENCY_NS, "hdr_latency_bound")
+        if name not in histograms:
+            histograms[name] = histogram_type(1, HDR_MAX_LATENCY_NS, HDR_SIGNIFICANT_DIGITS)
+        require(histograms[name].record_value(latency), "hdr_value_rejected")
+
+    for row in rows:
+        sent = row.get("send_started_ns")
+        if sent is None:
+            continue
+        record(sent_terminal, row["terminal_ns"] - sent)
+        reply = row.get("reply_received_ns")
+        if reply is not None:
+            latency = reply - row["intended_due_ns"]
+            record(sent_reply, reply - sent)
+            record(due_reply, latency)
+            record(phase_metrics[row["phase"]], latency)
+
+    directory.mkdir(mode=0o700)
+    manifest = {}
+    for name in series:
+        histogram = histograms.get(name)
+        if histogram is None:
+            manifest[name] = {"count": 0, "path": None}
+            continue
+        filename = name + ".hlog"
+        with exclusive_text(directory / filename) as stream:
+            writer = log_writer_type(stream)
+            writer.output_log_format_version()
+            writer.output_comment("Histogram values are nanoseconds. Interval starts at client launch.")
+            writer.output_legend()
+            writer.output_interval_histogram(histogram, end_time_stamp_sec=elapsed_ns / SECOND)
+            stream.flush()
+            os.fsync(stream.fileno())
+        manifest[name] = {"count": histogram.get_total_count(), "path": f"{directory.name}/{filename}"}
+    return dict(format="HdrHistogram log 1.2, V2 payload", unit="ns",
+                significant_digits=HDR_SIGNIFICANT_DIGITS, series=manifest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
@@ -492,7 +544,16 @@ def main():
     parser.add_argument("--rate", type=int, default=20)
     parser.add_argument("--max-run-seconds", type=int, default=60)
     parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--hdr", action="store_true",
+                        help="export HDR latency logs with tools/load/requirements-hdr.txt")
     args = parser.parse_args()
+    if args.hdr:
+        try:
+            from hdrh.histogram import HdrHistogram
+            from hdrh.log import HistogramLogWriter
+        except ImportError:
+            print(canonical(dict(passed=False, reason="hdr_dependency_missing")))
+            return 2
     try:
         require(1 <= args.port <= 65535, "port_bound")
         spec = Spec(args.seed, args.input_events, args.rate, args.max_run_seconds)
@@ -505,6 +566,16 @@ def main():
             result = Driver(args.port, accounts, spec, Recorder(output)).run()
             output.flush()
             os.fsync(output.fileno())
+        if args.hdr:
+            try:
+                with (args.report_dir / "requests.jsonl").open(encoding="utf-8") as source:
+                    result["hdr"] = write_latency_histograms(
+                        (json.loads(line) for line in source), args.report_dir / "hdr",
+                        result["elapsed_ns"], HdrHistogram, HistogramLogWriter)
+            except (LoadError, OSError, ValueError, KeyError, TypeError):
+                result.update(passed=False, hdr={"error": "hdr_export_failed"})
+            else:
+                result["pending"].remove("HDR artifacts")
         with exclusive_text(args.report_dir / "summary.json") as output:
             output.write(json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n")
             output.flush()

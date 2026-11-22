@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "load"))
-from BusinessLoad import Choices, Recorder, Spec, canonical, percentiles, plan, sample_window
+from BusinessLoad import (Choices, HDR_MAX_LATENCY_NS, Recorder, Spec, canonical, percentiles,
+                          plan, sample_window, write_latency_histograms)
 from BusinessProtocol import MAGIC, Peer, WireResult, fields, scalar
 
 
@@ -123,6 +125,53 @@ class BusinessLoadNormalTest(unittest.TestCase):
         self.assertEqual(summary["intended_due_to_reply_ns"]["p99"], 70)
         self.assertEqual(percentiles([])["p99"], None)
 
+    def test_hdr_logs_count_replies_timeouts_and_skipped_sends(self):
+        try:
+            from hdrh.histogram import HdrHistogram
+            from hdrh.log import HistogramLogReader, HistogramLogWriter
+        except ImportError:
+            self.skipTest("optional load export dependency is unavailable")
+        rows = [
+            dict(phase="login", outcome="business_error", intended_due_ns=10,
+                 send_started_ns=20, reply_received_ns=70, terminal_ns=75),
+            dict(phase="match_join", outcome="transport_timeout", intended_due_ns=200,
+                 send_started_ns=220, reply_received_ns=None, terminal_ns=330),
+            dict(phase="resume", outcome="ok", intended_due_ns=500, send_started_ns=600,
+                 reply_received_ns=640, terminal_ns=650),
+            dict(phase="inputs", outcome="not_sent_busy", intended_due_ns=800,
+                 send_started_ns=None, reply_received_ns=None, terminal_ns=805),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            manifest = write_latency_histograms(
+                iter(rows), parent / "hdr", 1_000_000_000, HdrHistogram, HistogramLogWriter)
+            self.assertEqual(manifest["unit"], "ns")
+            for name, values in {
+                "sent-terminal": [50, 55, 110],
+                "sent-reply": [40, 50],
+                "due-reply": [60, 140],
+                "login-due-reply": [60],
+                "resume-due-reply": [140],
+            }.items():
+                series = manifest["series"][name]
+                self.assertEqual(series["count"], len(values))
+                log_path = parent / series["path"]
+                self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+                reference = HdrHistogram(1, HDR_MAX_LATENCY_NS, 3)
+                reader = HistogramLogReader(str(log_path), reference)
+                try:
+                    histogram = reader.get_next_interval_histogram()
+                    self.assertIsNotNone(histogram)
+                    self.assertEqual(histogram.get_total_count(), len(values))
+                    self.assertEqual(histogram.get_min_value(), values[0])
+                    self.assertEqual(histogram.get_max_value(), values[-1])
+                    self.assertIsNone(reader.get_next_interval_histogram())
+                finally:
+                    reader.close()
+            for phase in ("match_join", "inputs"):
+                self.assertEqual(manifest["series"][f"{phase}-due-reply"],
+                                 {"count": 0, "path": None})
+
     def test_ordinary_fragmented_reply_preserves_literal_public_wire_contract(self):
         # Literal Ping reply: Envelope request_id=1/msg_id=13/Pong nonce=7.
         body = bytes.fromhex("0801200d6a020807")
@@ -165,6 +214,7 @@ if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = dict(passed=result.wasSuccessful(), cases=result.testsRun,
                   failures=len(result.failures), errors=len(result.errors),
+                  skipped=len(result.skipped),
                   scope="pure normal choices, clocks, outcomes and public framing; no network")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
