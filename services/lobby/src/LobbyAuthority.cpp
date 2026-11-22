@@ -33,6 +33,7 @@
 #include "RoomIngress.h"
 #include "lobby/LegacyRoomImport.h"
 #include "lobby/ReplayArchive.h"
+#include "logging/StructuredLog.h"
 #include "room/RoomWire.h"
 #include "rpc/Client.h"
 #include "storage.pb.h"
@@ -387,6 +388,9 @@ bool validMetadata(
             delivery.max_attempts() == 0 ||
             delivery.max_attempts() > 64 ||
             delivery.attempts() > delivery.max_attempts() ||
+            (!delivery.trace_id().empty() &&
+             (!delivery.attempts() ||
+              !arena::logging::readTraceId(delivery.trace_id()))) ||
             delivery.phase() <
                 arena::lobby_meta::SettlementDelivery::PENDING ||
             delivery.phase() >
@@ -3386,6 +3390,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     found->stable_idempotency_key() !=
                         delivery.stable_idempotency_key() ||
                     found->request() != delivery.request() ||
+                    (!delivery.trace_id().empty() &&
+                     found->trace_id() != delivery.trace_id()) ||
+                    (delivery.trace_id().empty() &&
+                     !found->trace_id().empty() &&
+                     found->attempts() == delivery.attempts()) ||
                     found->max_attempts() !=
                         delivery.max_attempts() ||
                     found->first_attempt_nanos() !=

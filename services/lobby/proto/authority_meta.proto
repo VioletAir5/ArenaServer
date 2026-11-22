@@ -43,6 +43,8 @@ message SettlementDelivery {
   bytes request = 11;
   uint32 last_status = 12;
   sint64 retention_deadline_nanos = 13;
+  // Canonical opaque root reserved before the first traced RPC.
+  string trace_id = 14;
 }
 // A durable reservation; remote worker creation occurs outside the owner CAS.
 message PendingRoom {

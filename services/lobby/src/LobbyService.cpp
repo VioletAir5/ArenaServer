@@ -30,6 +30,7 @@
 #include "RoomIngress.h"
 #include "lobby/Protocol.h"
 #include "lobby/RoomCoordinator.h"
+#include "logging/StructuredLog.h"
 #include "room/RoomQuery.h"
 #include "room/RoomWire.h"
 #include "security/SecureErase.h"
@@ -4467,6 +4468,25 @@ void LobbyService::State::reserveIds()
     if (!accepted)
         finish(false);
 }
+namespace
+{
+/** @brief Allocates an opaque settlement trace without making
+ * telemetry a prerequisite for storing a result. */
+std::optional<arena::logging::TraceId> newSettlementTrace() noexcept
+{
+    try
+    {
+        if (auto trace = arena::logging::processTraceSource().next())
+            return *trace;
+    }
+    catch (...)
+    {
+        // The trace nonce may be unavailable during initialization.
+    }
+    return std::nullopt;
+}
+} // namespace
+
 void LobbyService::State::settlements()
 {
     if (settlementPending)
@@ -4592,8 +4612,11 @@ void LobbyService::State::settlements()
                             meta::SettlementDelivery::IN_FLIGHT ||
                         intent.phase() ==
                             meta::SettlementDelivery::OUTCOME_UNKNOWN;
+        const auto trace = intent.trace_id().empty()
+                               ? newSettlementTrace()
+                               : std::nullopt;
         auto accepted = authority->submit(
-            [id](Work& work, Capture capture)
+            [id, trace](Work& work, Capture capture)
             {
                 const auto index = delivery(work.meta, id);
                 if (index < 0)
@@ -4613,6 +4636,13 @@ void LobbyService::State::settlements()
                     capture(std::unexpected(wire::ERR_UNAVAILABLE));
                     return;
                 }
+                // Store the root before any RPC can leave this
+                // process.
+                if (trace && current->trace_id().empty())
+                    current->set_trace_id(
+                        trace->view().data(),
+                        trace->view().size()
+                    );
                 current->set_attempts(current->attempts() + 1);
                 current->set_phase(meta::SettlementDelivery::IN_FLIGHT
                 );
@@ -4650,24 +4680,28 @@ void LobbyService::State::sendSettlement(
     const auto snapshot = authority->snapshot();
     const auto index = delivery(snapshot->meta, id);
     arena::storage::SaveResultRequest request;
-    if (index < 0 || !request.ParseFromString(
-                         snapshot->meta.settlements(index).request()
-                     ))
+    if (index < 0)
+    {
+        recordSettlement(id, rpc::INTERNAL);
+        return;
+    }
+    const auto& intent = snapshot->meta.settlements(index);
+    if (!request.ParseFromString(intent.request()))
     {
         recordSettlement(id, rpc::INTERNAL);
         return;
     }
     const auto context = Context{
         Clock::now() + 1000ms,
-        "lobby-settlement",
+        intent.trace_id().empty() ? "lobby-settlement"
+                                  : intent.trace_id(),
         {"lobby"}};
     if (!reconcile)
     {
         auto accepted = storage.saveResult(
             std::move(request),
             context,
-            snapshot->meta.settlements(index).stable_idempotency_key(
-            ),
+            intent.stable_idempotency_key(),
             backgroundGuard(
                 [self = shared_from_this(), id](auto result)
                 {

@@ -30,6 +30,7 @@
 #include "lobby/LobbyRpcHandlers.h"
 #include "lobby/ReplayArchive.h"
 #include "lobby/RoomClient.h"
+#include "logging/StructuredLog.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
 #include "rpc/MultiplexedClient.h"
@@ -233,7 +234,7 @@ struct Dependencies
         storageReady{true}, holdIdAllocation{false};
     rpc::Status authError{rpc::OK}, playerError{rpc::OK},
         saveError{rpc::OK};
-    bool persistUnknown{false};
+    bool persistUnknown{false}, holdSaveResult{false};
     unsigned authCalls{0}, playerCalls{0}, saveCalls{0},
         matchCalls{0}, receiptCalls{0};
     unsigned cancellations{0};
@@ -243,6 +244,7 @@ struct Dependencies
     std::vector<std::pair<Server::Completion, arena::rpc::Response>>
         held;
     std::vector<std::string> settlementKeys;
+    std::vector<std::pair<std::string, std::string>> settlementTraces;
     explicit Dependencies(boost::asio::io_context& context)
         : io(context)
     {
@@ -374,8 +376,11 @@ struct Dependencies
                 [this, method](auto request, auto, auto complete)
                 {
                     auto response = handle(method, request);
-                    if (holdIdAllocation && std::string_view(method
-                                            ) == "match.allocate_ids")
+                    const std::string_view operation(method);
+                    if ((holdIdAllocation &&
+                         operation == "match.allocate_ids") ||
+                        (holdSaveResult &&
+                         operation == "match.save_result"))
                     {
                         held.emplace_back(
                             std::move(complete),
@@ -451,6 +456,12 @@ struct Dependencies
             reply.SerializeToString(response.mutable_payload());
             return response;
         }
+        if (method == "match.save_result" || method == "match.get" ||
+            method == "settlement.get")
+            settlementTraces.emplace_back(
+                method,
+                request.correlation_id()
+            );
         if (method == "match.save_result")
         {
             ++saveCalls;
@@ -4908,6 +4919,57 @@ TEST(
     );
 }
 
+TEST(
+    LobbyServiceTest,
+    SettlementTraceSurvivesRestartBeforeAcknowledgement
+)
+{
+    Harness h(false);
+    h.config.settlementMaxElapsed = 5s;
+    h.start();
+    h.dependencies.holdSaveResult = true;
+    const auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until([&] { return h.dependencies.saveCalls == 1; })
+    );
+    ASSERT_TRUE(h.dependencies.saved.contains(match.id));
+
+    const auto pending = durableMetadata(h);
+    ASSERT_EQ(pending.settlements_size(), 1);
+    const auto& reserved = pending.settlements(0);
+    ASSERT_EQ(reserved.match_id(), match.id);
+    ASSERT_EQ(
+        reserved.phase(),
+        arena::lobby_meta::SettlementDelivery::IN_FLIGHT
+    );
+    ASSERT_EQ(reserved.attempts(), 1u);
+    ASSERT_TRUE(arena::logging::readTraceId(reserved.trace_id()));
+
+    h.dependencies.holdSaveResult = false;
+    h.start();
+    ASSERT_TRUE(h.until(
+        [&] { return h.service->stats().settlementsCommitted == 1; }
+    ));
+
+    const auto completed = durableMetadata(h);
+    ASSERT_EQ(completed.settlements_size(), 1);
+    const auto& acknowledged = completed.settlements(0);
+    EXPECT_EQ(
+        acknowledged.phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    EXPECT_EQ(acknowledged.attempts(), 2u);
+    EXPECT_EQ(acknowledged.trace_id(), reserved.trace_id());
+    EXPECT_EQ(
+        acknowledged.stable_idempotency_key(),
+        reserved.stable_idempotency_key()
+    );
+    const std::vector<std::pair<std::string, std::string>> expected{
+        {"match.save_result", reserved.trace_id()},
+        {"match.get", reserved.trace_id()},
+        {"settlement.get", reserved.trace_id()}};
+    EXPECT_EQ(h.dependencies.settlementTraces, expected);
+}
 TEST(
     LobbyServiceTest,
     ExhaustedSettlementBudgetRemainsBlockedAcrossRealJournalRecovery
