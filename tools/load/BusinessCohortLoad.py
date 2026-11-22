@@ -23,6 +23,7 @@ from BusinessLoad import (Choices, Driver, LoadError, Recorder, SCENARIOS, SECON
 
 MAX_COHORTS = 20000
 MAX_INFLIGHT = 64
+MAX_COHORT_PERIOD_MS = 60000
 
 
 def make_plan(spec, cohorts, period_ns):
@@ -32,7 +33,7 @@ def make_plan(spec, cohorts, period_ns):
                           for index in range(cohorts)])
 
 
-def schedule(arrivals, origin, period_ns, max_inflight, submit, now_ns, sleep):
+def schedule(arrivals, origin, period_ns, max_inflight, submit, now_ns, sleep, *, transition=None):
     """Submit by monotonic time and give each planned slot one terminal outcome."""
     active = {}
     for entry in arrivals:
@@ -46,8 +47,10 @@ def schedule(arrivals, origin, period_ns, max_inflight, submit, now_ns, sleep):
             row, future = active.pop(key)
             yield dict(row, **future.result())
         seen = now_ns()
+        if transition is not None and entry["offset_ns"] == transition[0]:
+            transition[1](due, seen, tuple(active))
         row = dict(entry, due_ns=due, seen_ns=seen)
-        if seen >= due + period_ns:
+        if seen >= due + entry.get("period_ns", period_ns):
             yield dict(row, state="not_launched_late")
         elif len(active) == max_inflight:
             yield dict(row, state="not_launched_busy")
@@ -104,7 +107,7 @@ def inspect_requests(directory, terminals, input_events, counts):
 def run(args, spec, hdr_types):
     require(1 <= args.port <= 65535, "port_bound")
     require(1 <= args.cohorts <= MAX_COHORTS and 1 <= args.inflight <= MAX_INFLIGHT
-            and 10 <= args.period_ms <= 60000, "cohort_bound")
+            and 10 <= args.period_ms <= MAX_COHORT_PERIOD_MS, "cohort_bound")
     accounts = load_accounts(args.accounts_file, 2 * args.cohorts)
     directory = args.report_dir
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -143,8 +146,19 @@ def run(args, spec, hdr_types):
     process_cpu = (cpu_stopped - cpu_started) / elapsed
     require(host_ticks_stopped > host_ticks_started, "host_cpu_interval")
     host_utilization = (host_stopped - host_started) / (host_ticks_stopped - host_ticks_started)
-    require({row["cohort"] for row in terminals} == set(range(args.cohorts))
-            and len(terminals) == args.cohorts, "cohort_sample_identity")
+    timing = dict(planned_cohorts=args.cohorts, period_ns=period_ns, plan_sha256=digest,
+                  origin_ns=origin, admission_window_end_ns=end, elapsed_ns=elapsed,
+                  process_cpu_fraction_of_one_core=process_cpu, shared_host_cpu_busy_fraction=host_utilization)
+    return summarize_cohorts(directory, terminals, spec, hdr_types, timing)
+
+
+def summarize_cohorts(directory, terminals, spec, hdr_types, timing):
+    """Reconcile one phase's physical requests and serialize its normal report."""
+    cohorts, period_ns = timing["planned_cohorts"], timing["period_ns"]
+    origin, end, elapsed = timing["origin_ns"], timing["admission_window_end_ns"], timing["elapsed_ns"]
+    host_utilization = timing["shared_host_cpu_busy_fraction"]
+    require({row["cohort"] for row in terminals} == set(range(cohorts))
+            and len(terminals) == cohorts, "cohort_sample_identity")
     arrival_count = 0
     scenario_latency = {name: [] for name in SCENARIOS}
     outcomes, states, scenario_attempts = Counter(), Counter(), Counter()
@@ -175,28 +189,28 @@ def run(args, spec, hdr_types):
         hdr = None
     require(sample_counts["physical_rows"] == sum(outcomes.values())
             and sample_counts["inputs_sampled"] + sample_counts["inputs_not_armed"] ==
-            args.cohorts * spec.input_events, "sample_totals")
+            cohorts * spec.input_events, "sample_totals")
     by_scenario = {name: percentiles(values) for name, values in scenario_latency.items()}
     scenario_counts = {}
     for name, series in by_scenario.items():
-        planned = args.cohorts * (2 if name == "login" else 1)
+        planned = cohorts * (2 if name == "login" else 1)
         attempted = scenario_attempts[name]
         succeeded = series["count"]
         require(succeeded <= attempted <= planned, "scenario_reconciliation")
         scenario_counts[name] = dict(planned=planned, attempted=attempted, succeeded=succeeded,
                                      failed=attempted - succeeded, not_started=planned - attempted)
-    error = abs(args.cohorts - arrival_count) / args.cohorts
-    passed = (states["passed"] == args.cohorts and error <= 0.02
+    error = abs(cohorts - arrival_count) / cohorts
+    passed = (states["passed"] == cohorts and error <= 0.02
               and worst_input_arrival_error <= 0.02 and host_utilization < 0.60
               and sample_counts["inputs_not_armed"] == 0)
-    return dict(passed=passed, plan_sha256=digest, planned_cohorts=args.cohorts,
+    return dict(passed=passed, plan_sha256=timing["plan_sha256"], planned_cohorts=cohorts,
                 terminal_cohorts=len(terminals), states=dict(states), request_outcomes=dict(outcomes),
                 origin_ns=origin, admission_window_end_ns=end, elapsed_ns=elapsed,
                 planned_cohorts_per_second=SECOND / period_ns,
                 first_login_frames_in_assigned_slots=arrival_count,
                 measured_cohorts_per_second=arrival_count * SECOND / (end - origin),
                 arrival_rate_error_fraction=error, worst_input_arrival_error_fraction=worst_input_arrival_error,
-                process_cpu_fraction_of_one_core=process_cpu,
+                process_cpu_fraction_of_one_core=timing["process_cpu_fraction_of_one_core"],
                 shared_host_cpu_busy_fraction=host_utilization,
                 client_peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
                 physical_samples=sample_counts["physical_rows"],

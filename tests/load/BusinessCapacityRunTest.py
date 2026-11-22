@@ -94,5 +94,49 @@ class CapacityRunTest(unittest.TestCase):
         self.assertEqual(read(self.output / "fixture.json")["forced_kills"], 0)
 
 
+    def test_recovery_reuses_the_same_stack_and_reports_only_a_qualified_rate(self):
+        configured = profile()
+        configured["recovery"] = dict(deadline_ns=10*SECOND, stable_ns=5*SECOND)
+        self.args.plan = self.root / "recovery-plan.json"
+        write_json(self.args.plan, configured)
+        self.args.prepare_only = False
+        fixture = Mock()
+        fixture.cluster.root = self.root
+        fixture.report = dict(cluster_cleaned=True, shutdowns=list(ROLES), forced_kills=0)
+        pins = dict(host={}, target=dict(binaries={
+            binary: {"path": str(self.root / role)} for role, binary in runner.base.BINARIES.items()}))
+        verdicts = [
+            dict(name="base", generator_limitations=[], slo_breaches=[],
+                 missing_latency_scenarios=[], measured_offered_cohorts_per_second=1/60),
+            dict(name="pressure", generator_limitations=[], slo_breaches=["login_p99"],
+                 missing_latency_scenarios=[], measured_offered_cohorts_per_second=1/50, services={}),
+        ]
+        recovered = dict(status="verified", safe={"measured_offered_cohorts_per_second": 0.013})
+        summary = dict(boundary=runner.boundary(verdicts), rungs=verdicts)
+        with (
+            patch.object(runner, "provenance", return_value=pins),
+            patch.object(runner.base, "environment", return_value={}),
+            patch.object(runner, "MetricsFixture", return_value=fixture),
+            patch.object(runner, "seed_accounts", return_value=[]) as seed,
+            patch.object(runner, "run_client") as client,
+            patch.object(runner, "analyze_plateau", side_effect=verdicts),
+            patch.object(runner, "run_recovery") as load,
+            patch.object(runner, "analyze_recovery", return_value=recovered),
+            patch.object(runner, "summarize", return_value=summary),
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(runner.run(self.args), 0)
+        self.assertEqual(client.call_count, 2)
+        self.assertGreater(seed.call_args.args[-1], 0)
+        self.assertIs(load.call_args.args[0], fixture)
+        self.assertGreater(load.call_args.args[-1].period_ms, 60_000)
+        self.assertLessEqual(load.call_args.args[-1].planned_rate, summary["boundary"]["safe_ceiling_cohorts_per_second"])
+        self.assertIs(client.call_args.args[0], fixture)
+        fixture.close.assert_called_once_with()
+        result = read(self.output / "capacity-report.json")
+        self.assertEqual(result["boundary"]["qualified_safe_cohorts_per_second"], 0.013)
+        self.assertEqual(result["pending_verification"], ["limiting_resource_attribution"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
