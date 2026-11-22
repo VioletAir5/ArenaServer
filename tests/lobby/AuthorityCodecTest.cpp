@@ -6,6 +6,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,7 @@
 
 #include "auth/JwtTokens.h"
 #include "lobby_state.pb.h"
+#include "tracing/TraceParent.h"
 
 namespace
 {
@@ -530,6 +532,46 @@ TEST_F(AuthorityCodecTest, AcceptsOnlyCanonicalJoinTraceOnQueueEntry)
         "trace-0000000000000000-0000000000000000-0000000000000001"
     );
     EXPECT_FALSE(decodeCoreCheckpoint(wire.SerializeAsString()));
+}
+
+TEST_F(AuthorityCodecTest, AcceptsOnlyCanonicalJoinTraceParent)
+{
+    constexpr std::string_view valid =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03";
+    const auto parent = arena::tracing::parseTraceParent(valid);
+    ASSERT_TRUE(parent);
+    auto original = image();
+    ASSERT_FALSE(original.queue.entries.empty());
+
+    const auto legacy = encodeCoreCheckpoint(original);
+    ASSERT_TRUE(legacy);
+    const auto restored = decodeCoreCheckpoint(*legacy);
+    ASSERT_TRUE(restored);
+    EXPECT_FALSE(restored->queue.entries.front().joinTraceParent);
+
+    original.queue.entries.front().joinTraceParent = parent;
+    const auto encoded = encodeCoreCheckpoint(original);
+    ASSERT_TRUE(encoded);
+    const auto decoded = decodeCoreCheckpoint(*encoded);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->queue, original.queue);
+    EXPECT_EQ(encodeCoreCheckpoint(*decoded), encoded);
+
+    wire::CoreCheckpoint checkpoint;
+    ASSERT_TRUE(checkpoint.ParseFromString(*encoded));
+    auto* entry = checkpoint.mutable_queue()->mutable_entries(0);
+    EXPECT_EQ(entry->join_traceparent(), valid);
+    for (const auto* invalid :
+         {"00-00000000000000000000000000000000-00f067aa0ba902b7-03",
+          "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-03",
+          "00-4Bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03",
+          "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-030"})
+    {
+        entry->set_join_traceparent(invalid);
+        EXPECT_FALSE(
+            decodeCoreCheckpoint(checkpoint.SerializeAsString())
+        );
+    }
 }
 
 TEST_F(

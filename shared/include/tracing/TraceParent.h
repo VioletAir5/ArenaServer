@@ -58,6 +58,8 @@ public:
         return {m_value.data() + 36, 16};
     }
 
+    bool operator==(const TraceParent&) const = default;
+
 private:
     TraceParent() = default;
     friend std::optional<TraceParent>

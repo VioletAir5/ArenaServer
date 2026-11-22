@@ -565,6 +565,16 @@ void roomFields(Sink& sink, const RoomRouteRecord& room)
         Room::kSecondJoinTraceIdFieldNumber,
         room.matchJoinTraces[1].view()
     );
+    if (room.matchJoinTraceParents[0])
+        sink.bytesField(
+            Room::kFirstJoinTraceparentFieldNumber,
+            room.matchJoinTraceParents[0]->view()
+        );
+    if (room.matchJoinTraceParents[1])
+        sink.bytesField(
+            Room::kSecondJoinTraceparentFieldNumber,
+            room.matchJoinTraceParents[1]->view()
+        );
 }
 
 /** @brief Counts the canonical room encoding, saturated at wireLimit
@@ -680,6 +690,19 @@ bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
             if (!trace)
                 return false;
             room.matchJoinTraces[i] = *trace;
+        }
+    const std::array parents{
+        std::string_view(in.first_join_traceparent()),
+        std::string_view(in.second_join_traceparent())};
+    for (std::size_t i = 0; i < parents.size(); ++i)
+        if (!parents[i].empty())
+        {
+            const auto parent = arena::tracing::parseTraceParent(
+                parents[i]
+            );
+            if (!parent)
+                return false;
+            room.matchJoinTraceParents[i] = parent;
         }
     return encodeRoom(room, roomWireSize(room)) == bytes;
 }
@@ -1577,6 +1600,8 @@ RoomMigration::planImpl(
                                            room->image == c.image &&
                                            room->matchJoinTraces ==
                                                c.matchJoinTraces &&
+                                           room->matchJoinTraceParents ==
+                                               c.matchJoinTraceParents &&
                                            room->inbox.empty() &&
                                            !room->handoff
                                        ? std::expected<void, Error>{}
@@ -1598,6 +1623,8 @@ RoomMigration::planImpl(
                         room->owner = c.owner;
                         room->image = c.image;
                         room->matchJoinTraces = c.matchJoinTraces;
+                        room->matchJoinTraceParents =
+                            c.matchJoinTraceParents;
                         room->initialTick = c.image.tick;
                         room->admittedTick = c.image.logicalTick;
                         return {};

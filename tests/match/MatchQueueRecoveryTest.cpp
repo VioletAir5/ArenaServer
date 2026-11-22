@@ -247,16 +247,28 @@ TEST(
                            .value();
     const auto second = arena::logging::makeTraceId(21, 22, 23)
                             .value();
+    const auto firstParent = arena::tracing::parseTraceParent(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    );
+    const auto retryParent = arena::tracing::parseTraceParent(
+        "00-5bf92f3577b34da6a3ce929d0e0e4736-10f067aa0ba902b7-00"
+    );
+    const auto secondParent = arena::tracing::parseTraceParent(
+        "00-6bf92f3577b34da6a3ce929d0e0e4736-20f067aa0ba902b7-00"
+    );
+    ASSERT_TRUE(firstParent && retryParent && secondParent);
     const auto admitted = queue.join(
         PlayerId{1},
         SessionId{11},
         41,
         1000,
         origin,
-        first
+        first,
+        firstParent
     );
     ASSERT_TRUE(admitted);
     EXPECT_EQ(admitted->joinTrace, first);
+    EXPECT_EQ(admitted->joinTraceParent, firstParent);
     auto restored = MatchQueue::restore(queue.checkpoint(), config);
     ASSERT_TRUE(restored);
     for (auto key : {41u, 42u})
@@ -267,11 +279,13 @@ TEST(
             key,
             1000,
             origin,
-            retry
+            retry,
+            retryParent
         );
         ASSERT_TRUE(replay);
         EXPECT_EQ(replay->ticketId, admitted->ticketId);
         EXPECT_EQ(replay->joinTrace, first);
+        EXPECT_EQ(replay->joinTraceParent, firstParent);
     }
     ASSERT_TRUE((*restored)->join(
         PlayerId{2},
@@ -279,12 +293,15 @@ TEST(
         43,
         1000,
         origin,
-        second
+        second,
+        secondParent
     ));
     const auto pairs = (*restored)->advance(origin);
     ASSERT_EQ(pairs.size(), 1u);
     EXPECT_EQ(pairs[0].first.joinTrace, first);
     EXPECT_EQ(pairs[0].second.joinTrace, second);
+    EXPECT_EQ(pairs[0].first.joinTraceParent, firstParent);
+    EXPECT_EQ(pairs[0].second.joinTraceParent, secondParent);
 }
 
 TEST(

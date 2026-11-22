@@ -48,6 +48,9 @@ message SettlementDelivery {
   // Original managed-room join sources, in pair order.
   string first_join_trace_id = 15;
   string second_join_trace_id = 16;
+  // Validated W3C contexts for the original admissions in pair order.
+  string first_join_traceparent = 17;
+  string second_join_traceparent = 18;
 }
 // A durable reservation; remote worker creation occurs outside the owner CAS.
 message PendingRoom {
@@ -59,6 +62,8 @@ message PendingRoom {
   // Managed-room source requests in deterministic pair order.
   string first_join_trace_id = 6;
   string second_join_trace_id = 7;
+  string first_join_traceparent = 8;
+  string second_join_traceparent = 9;
 }
 message Metadata {
   uint32 version = 1;

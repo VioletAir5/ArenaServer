@@ -245,6 +245,7 @@ struct Dependencies
         held;
     std::vector<std::string> settlementKeys;
     std::vector<std::pair<std::string, std::string>> settlementTraces;
+    std::vector<std::string> settlementTraceParents;
     explicit Dependencies(boost::asio::io_context& context)
         : io(context)
     {
@@ -458,10 +459,13 @@ struct Dependencies
         }
         if (method == "match.save_result" || method == "match.get" ||
             method == "settlement.get")
+        {
             settlementTraces.emplace_back(
                 method,
                 request.correlation_id()
             );
+            settlementTraceParents.push_back(request.traceparent());
+        }
         if (method == "match.save_result")
         {
             ++saveCalls;
@@ -1093,7 +1097,10 @@ struct Harness
         std::uint64_t id, room, incarnation, aliceEpoch, bobEpoch;
         arena::lobby::ExecuteReply alice, bob;
     };
-    Match match(std::array<std::string_view, 2> joinTraces = {})
+    Match match(
+        std::array<std::string_view, 2> joinTraces = {},
+        std::array<std::string_view, 2> joinTraceParents = {}
+    )
     {
         auto alice = login("alice", 1, "match-alice-00000001");
         auto bob = login("bob", 2, "match-bob-0000000001");
@@ -1104,9 +1111,13 @@ struct Harness
                 ->mutable_match_join_request()
                 ->set_join_key(9);
             auto parent = context();
-            const auto trace = joinTraces[session == &alice ? 0 : 1];
+            const auto slot = session == &alice ? 0 : 1;
+            const auto trace = joinTraces[slot];
             if (!trace.empty())
                 parent.correlationId = trace;
+            parent.traceParent = arena::tracing::parseTraceParent(
+                joinTraceParents[slot]
+            );
             auto joined = execute(
                 std::move(value),
                 std::move(parent)
@@ -4938,7 +4949,9 @@ TEST(
     h.config.settlementMaxElapsed = 5s;
     h.start();
     h.dependencies.holdSaveResult = true;
-    const auto match = h.match();
+    constexpr auto parent =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const auto match = h.match({}, {"", parent});
     h.ready(match);
     ASSERT_TRUE(h.until([&] { return h.dependencies.saveCalls == 1; })
     );
@@ -4954,6 +4967,8 @@ TEST(
     );
     ASSERT_EQ(reserved.attempts(), 1u);
     ASSERT_TRUE(arena::logging::readTraceId(reserved.trace_id()));
+    EXPECT_TRUE(reserved.first_join_traceparent().empty());
+    EXPECT_EQ(reserved.second_join_traceparent(), parent);
 
     h.dependencies.holdSaveResult = false;
     h.start();
@@ -4979,6 +4994,11 @@ TEST(
         {"match.get", reserved.trace_id()},
         {"settlement.get", reserved.trace_id()}};
     EXPECT_EQ(h.dependencies.settlementTraces, expected);
+    EXPECT_EQ(acknowledged.second_join_traceparent(), parent);
+    EXPECT_EQ(
+        h.dependencies.settlementTraceParents,
+        (std::vector<std::string>{parent, parent, parent})
+    );
 }
 TEST(
     LobbyServiceTest,
@@ -4988,11 +5008,18 @@ TEST(
     using arena::logging::makeTraceId;
     const auto first = makeTraceId(1, 2, 3).value();
     const auto second = makeTraceId(4, 5, 6).value();
+    constexpr auto firstParent =
+        "00-5bf92f3577b34da6a3ce929d0e0e4736-10f067aa0ba902b7-01";
+    constexpr auto secondParent =
+        "00-6bf92f3577b34da6a3ce929d0e0e4736-20f067aa0ba902b7-00";
     Harness h(false);
     h.config.authority.queue.retention = 25ms;
     h.config.settlementMaxElapsed = 5s;
     h.start();
-    const auto match = h.match({first.view(), second.view()});
+    const auto match = h.match(
+        {first.view(), second.view()},
+        {firstParent, secondParent}
+    );
     h.pump(150ms);
 
     DurableRooms rooms;
@@ -5012,6 +5039,12 @@ TEST(
     const auto& settled = after.settlements(0);
     EXPECT_EQ(settled.first_join_trace_id(), first.view());
     EXPECT_EQ(settled.second_join_trace_id(), second.view());
+    EXPECT_EQ(settled.first_join_traceparent(), firstParent);
+    EXPECT_EQ(settled.second_join_traceparent(), secondParent);
+    EXPECT_EQ(
+        h.dependencies.settlementTraceParents,
+        (std::vector<std::string>{firstParent})
+    );
     EXPECT_EQ(settled.trace_id(), first.view());
     EXPECT_EQ(settled.attempts(), 1u);
     ASSERT_EQ(h.dependencies.settlementTraces.size(), 1u);

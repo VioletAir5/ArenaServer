@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <boost/asio/io_context.hpp>
 #include <gtest/gtest.h>
@@ -21,6 +22,7 @@
 #include "lobby_state.pb.h"
 #include "room/RoomRuntime.h"
 #include "room/RoomWire.h"
+#include "tracing/TraceParent.h"
 
 namespace
 {
@@ -351,6 +353,67 @@ TEST_F(
     const auto saved = room();
     reopen();
     EXPECT_EQ(room(), saved);
+}
+
+TEST_F(RoomMigrationTest, JoinTraceParentsSurviveOwnershipHandoff)
+{
+    const std::array parents{
+        arena::tracing::parseTraceParent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        ),
+        arena::tracing::parseTraceParent(
+            "00-5bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-00"
+        )};
+    ASSERT_TRUE(parents[0]);
+    ASSERT_TRUE(parents[1]);
+    const RoomCreate creation{key, "source", image(), {}, parents};
+    commit({creation});
+    const auto createdRevision = committed->revision();
+    reopen();
+    EXPECT_EQ(room().matchJoinTraceParents, parents);
+    commit({creation});
+    EXPECT_EQ(committed->revision(), createdRevision);
+
+    auto swapped = creation;
+    std::swap(
+        swapped.matchJoinTraceParents[0],
+        swapped.matchJoinTraceParents[1]
+    );
+    const auto conflict = migration->plan(*committed, {swapped}, 1);
+    ASSERT_FALSE(conflict);
+    EXPECT_EQ(conflict.error(), Error::Conflict);
+
+    const auto transfer = prepare();
+    const auto fingerprint = roomImageFingerprint(key, room().image);
+    commit(
+        {transfer,
+         RoomFreeze{key, transfer.migration, true},
+         RoomTransferred{
+             key,
+             transfer.migration,
+             "target",
+             2,
+             fingerprint},
+         RoomCommit{key, transfer.migration}}
+    );
+    reopen();
+    EXPECT_EQ(room().owner, "target");
+    EXPECT_EQ(room().matchJoinTraceParents, parents);
+
+    arena::lobby_state::DirectoryRoom record;
+    ASSERT_TRUE(record.ParseFromString(
+        store->snapshot()->values.at(roomStorageKey())
+    ));
+    EXPECT_EQ(record.first_join_traceparent(), parents[0]->view());
+    EXPECT_EQ(record.second_join_traceparent(), parents[1]->view());
+    record.set_second_join_traceparent("invalid");
+    ASSERT_TRUE(write(
+        store->snapshot()->revision,
+        {{roomStorageKey(), record.SerializeAsString()}}
+    ));
+    const auto invalid = migration->load(*store);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), Error::Invalid);
 }
 
 TEST_F(

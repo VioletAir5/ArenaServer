@@ -2447,8 +2447,17 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                     trace = reservation.first_join_trace_id().empty()
                                 ? reservation.second_join_trace_id()
                                 : reservation.first_join_trace_id();
+                const auto& parent =
+                    reservation.first_join_traceparent().empty()
+                        ? reservation.second_join_traceparent()
+                        : reservation.first_join_traceparent();
+                auto rpcContext = context(trace);
+                rpcContext
+                    .traceParent = arena::tracing::parseTraceParent(
+                    parent
+                );
                 return jobClient()
-                    .create(request, context(trace), std::move(cb));
+                    .create(request, rpcContext, std::move(cb));
             },
             [self = shared_from_this(),
              id,
@@ -2505,7 +2514,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                          arena::logging::readTraceId(
                              reservation.second_join_trace_id()
                          )
-                             .value_or(arena::logging::TraceId{})}});
+                             .value_or(arena::logging::TraceId{})},
+                        {arena::tracing::parseTraceParent(
+                             reservation.first_join_traceparent()
+                         ),
+                         arena::tracing::parseTraceParent(
+                             reservation.second_join_traceparent()
+                         )}});
                     if (reservation.match_id())
                     {
                         work.queue->release(

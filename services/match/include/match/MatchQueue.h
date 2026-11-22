@@ -14,6 +14,7 @@
 
 #include "arena/domain/Ticket.h"
 #include "logging/StructuredLog.h"
+#include "tracing/TraceParent.h"
 
 namespace service::match
 {
@@ -113,6 +114,8 @@ struct TicketSnapshot
     std::optional<arena::domain::RoomId> roomId;
     /// Original public admission trace, empty for legacy callers.
     arena::logging::TraceId joinTrace{};
+    /// W3C context captured by the same original admission.
+    std::optional<arena::tracing::TraceParent> joinTraceParent{};
     bool operator==(const TicketSnapshot&) const = default;
 };
 using QueueResult = std::expected<TicketSnapshot, QueueError>;
@@ -219,6 +222,8 @@ struct QueueEntryCheckpoint
     std::optional<arena::domain::RoomId> roomId;
     /// Opaque admission trace retained along with the original key.
     arena::logging::TraceId joinTrace{};
+    /// W3C context captured by the same original admission.
+    std::optional<arena::tracing::TraceParent> joinTraceParent{};
     bool operator==(const QueueEntryCheckpoint&) const = default;
 };
 
@@ -306,6 +311,8 @@ public:
      * operation.
      * @param[in] joinTrace Canonical correlation retained on new
      * admission.
+     * @param[in] joinTraceParent Optional W3C context from the
+     * original admission.
      */
     QueueResult join(
         PlayerId,
@@ -313,7 +320,9 @@ public:
         std::uint64_t joinKey,
         std::uint32_t mmr,
         Clock::time_point now,
-        arena::logging::TraceId joinTrace = {}
+        arena::logging::TraceId joinTrace = {},
+        std::optional<arena::tracing::TraceParent> joinTraceParent =
+            {}
     );
     /** @brief Recovers an existing operation or active ticket before
      * rating lookup. Returns empty only when a new admission is

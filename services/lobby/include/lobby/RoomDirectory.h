@@ -21,6 +21,7 @@
 #include "lobby/ReplayArchiveStore.h"
 #include "logging/StructuredLog.h"
 #include "persistence/AtomicJournal.h"
+#include "tracing/TraceParent.h"
 
 namespace service::lobby
 {
@@ -156,6 +157,9 @@ struct RoomRouteRecord
     RoomRouteLifecycle lifecycle{RoomRouteLifecycle::Active};
     /// Original admission correlations for the managed cohort.
     std::array<arena::logging::TraceId, 2> matchJoinTraces{};
+    /// Original W3C contexts in managed cohort admission order.
+    std::array<std::optional<arena::tracing::TraceParent>, 2>
+        matchJoinTraceParents{};
     bool operator==(const RoomRouteRecord&) const = default;
 };
 /** @brief Anchors an immutable file chain while keeping only its live

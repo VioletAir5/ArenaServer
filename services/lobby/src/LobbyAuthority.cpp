@@ -52,6 +52,19 @@ bool known(const google::protobuf::Message& message)
 {
     return message.GetReflection()->GetUnknownFields(message).empty();
 }
+/** @brief Views optional validated context as its durable spelling.
+ */
+std::string_view traceParentValue(
+    const std::optional<arena::tracing::TraceParent>& parent
+) noexcept
+{
+    return parent ? parent->view() : std::string_view{};
+}
+bool validOptionalTraceParent(std::string_view value) noexcept
+{
+    return value.empty() ||
+           arena::tracing::parseTraceParent(value).has_value();
+}
 std::int64_t nanos(Clock::time_point point) noexcept
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -202,7 +215,11 @@ bool validMetadata(
             return false;
         const auto view = saved.roomImages.find(id);
         if ((route->lifecycle != RoomRouteLifecycle::Retired) !=
-            (view != saved.roomImages.end()))
+                (view != saved.roomImages.end()) ||
+            (view != saved.roomImages.end() && view->second &&
+             !view->second->managed &&
+             (route->matchJoinTraceParents[0] ||
+              route->matchJoinTraceParents[1])))
             return false;
     }
     for (const auto& [id, image] : saved.roomImages)
@@ -279,12 +296,17 @@ bool validMetadata(
         pendingWithoutImage += !stagedManual;
         const auto& firstTrace = pending.first_join_trace_id();
         const auto& secondTrace = pending.second_join_trace_id();
+        const auto& firstParent = pending.first_join_traceparent();
+        const auto& secondParent = pending.second_join_traceparent();
         if ((!firstTrace.empty() &&
              !arena::logging::readTraceId(firstTrace)) ||
             (!secondTrace.empty() &&
              !arena::logging::readTraceId(secondTrace)) ||
+            !validOptionalTraceParent(firstParent) ||
+            !validOptionalTraceParent(secondParent) ||
             (!pending.match_id() &&
-             (!firstTrace.empty() || !secondTrace.empty())))
+             (!firstTrace.empty() || !secondTrace.empty() ||
+              !firstParent.empty() || !secondParent.empty())))
             return false;
         if (pending.match_id())
         {
@@ -300,22 +322,26 @@ bool validMetadata(
             if (allocation == nullptr || !allocation->managed ||
                 allocation->managed->matchId != pending.match_id())
                 return false;
-            std::array<std::string_view, 2> traces{};
+            using Source = std::
+                pair<std::string_view, std::string_view>;
+            std::array<Source, 2> sources{};
             std::size_t pins = 0;
             for (const auto& ticket : saved.core.queue.entries)
                 if (ticket.matchId == pending.match_id() &&
                     ticket.active && !ticket.reclaimFrom &&
                     !ticket.roomId)
                 {
-                    if (pins == traces.size())
+                    if (pins == sources.size())
                         return false;
-                    traces[pins++] = ticket.joinTrace.view();
+                    sources[pins++] = {
+                        ticket.joinTrace.view(),
+                        traceParentValue(ticket.joinTraceParent)};
                 }
-            if (pins != traces.size() ||
-                !((firstTrace == traces[0] && secondTrace == traces[1]
-                  ) ||
-                  (firstTrace == traces[1] && secondTrace == traces[0]
-                  )))
+            const Source first{firstTrace, firstParent};
+            const Source second{secondTrace, secondParent};
+            if (pins != sources.size() ||
+                !((first == sources[0] && second == sources[1]) ||
+                  (first == sources[1] && second == sources[0])))
                 return false;
         }
         else if (pending.room_id() >= idCeiling)
@@ -397,10 +423,14 @@ bool validMetadata(
         arena::storage::SaveResultRequest request;
         const auto& first = delivery.first_join_trace_id();
         const auto& second = delivery.second_join_trace_id();
+        const auto& firstParent = delivery.first_join_traceparent();
+        const auto& secondParent = delivery.second_join_traceparent();
         const auto& primary = first.empty() ? second : first;
         if ((!first.empty() && !arena::logging::readTraceId(first)) ||
             (!second.empty() && !arena::logging::readTraceId(second)
             ) ||
+            !validOptionalTraceParent(firstParent) ||
+            !validOptionalTraceParent(secondParent) ||
             (delivery.attempts() && !primary.empty() &&
              delivery.trace_id() != primary))
             return false;
@@ -515,6 +545,10 @@ bool validMetadata(
                 if (!route ||
                     route->matchJoinTraces[0].view() != first ||
                     route->matchJoinTraces[1].view() != second ||
+                    traceParentValue(route->matchJoinTraceParents[0]
+                    ) != firstParent ||
+                    traceParentValue(route->matchJoinTraceParents[1]
+                    ) != secondParent ||
                     !managed->result ||
                     managed->result->finalTick !=
                         record.final_tick() ||
@@ -3087,6 +3121,24 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     trace.data(),
                     trace.size()
                 );
+            if (pair.first.joinTraceParent)
+            {
+                const auto parent = pair.first.joinTraceParent->view(
+                );
+                pending->set_first_join_traceparent(
+                    parent.data(),
+                    parent.size()
+                );
+            }
+            if (pair.second.joinTraceParent)
+            {
+                const auto parent = pair.second.joinTraceParent->view(
+                );
+                pending->set_second_join_traceparent(
+                    parent.data(),
+                    parent.size()
+                );
+            }
             pending->set_created_unix_ms(std::max<std::uint64_t>(
                 1,
                 static_cast<std::uint64_t>(candidate.wallNow) * 1000
@@ -3270,20 +3322,22 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                                        id.incarnation;
                         }
                     );
+                    const auto* route = planned->planned().find(id);
                     if (reservation ==
                             previous->meta.pending_rooms().end() ||
                         reservation->deadline_nanos() <=
                             nanos(candidate.now) ||
-                        planned->planned()
-                                .find(id)
-                                ->matchJoinTraces[0]
-                                .view() !=
+                        !route ||
+                        route->matchJoinTraces[0].view() !=
                             reservation->first_join_trace_id() ||
-                        planned->planned()
-                                .find(id)
-                                ->matchJoinTraces[1]
-                                .view() !=
+                        route->matchJoinTraces[1].view() !=
                             reservation->second_join_trace_id() ||
+                        traceParentValue(
+                            route->matchJoinTraceParents[0]
+                        ) != reservation->first_join_traceparent() ||
+                        traceParentValue(
+                            route->matchJoinTraceParents[1]
+                        ) != reservation->second_join_traceparent() ||
                         (image->managed
                              ? image->managed->allocation.matchId !=
                                        reservation->match_id() ||
@@ -3441,6 +3495,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                     found->request() != delivery.request() ||
                     found->first_join_trace_id() != delivery.first_join_trace_id() ||
                     found->second_join_trace_id() != delivery.second_join_trace_id() ||
+                    found->first_join_traceparent() != delivery.first_join_traceparent() ||
+                    found->second_join_traceparent() != delivery.second_join_traceparent() ||
                     (!delivery.trace_id().empty() &&
                      found->trace_id() != delivery.trace_id()) ||
                     (delivery.trace_id().empty() &&

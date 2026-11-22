@@ -212,14 +212,21 @@ void scalar(
     case Field::TYPE_STRING:
         require(
             wireType == 2 &&
-            field.containing_type() ==
-                wire::QueueEntry::descriptor() &&
-            field.number() ==
-                wire::QueueEntry::kJoinTraceIdFieldNumber
+            field.containing_type() == wire::QueueEntry::descriptor()
         );
-        require(
-            arena::logging::readTraceId(reader.length()).has_value()
-        );
+        if (field.number() ==
+            wire::QueueEntry::kJoinTraceIdFieldNumber)
+            require(arena::logging::readTraceId(reader.length())
+                        .has_value());
+        else
+        {
+            require(
+                field.number() ==
+                wire::QueueEntry::kJoinTraceparentFieldNumber
+            );
+            require(arena::tracing::parseTraceParent(reader.length())
+                        .has_value());
+        }
         return;
     default:
         throw Rejected{CodecError::Invalid};
@@ -518,6 +525,11 @@ void encode(
         w->mutable_room_id()->set_value(v.roomId->value());
     if (const auto trace = v.joinTrace.view(); !trace.empty())
         w->set_join_trace_id(trace.data(), trace.size());
+    if (v.joinTraceParent)
+    {
+        const auto parent = v.joinTraceParent->view();
+        w->set_join_traceparent(parent.data(), parent.size());
+    }
 }
 match::QueueEntryCheckpoint decode(const wire::QueueEntry& w, Budget&)
 {
@@ -531,6 +543,10 @@ match::QueueEntryCheckpoint decode(const wire::QueueEntry& w, Budget&)
         require(trace.has_value());
         joinTrace = *trace;
     }
+    const auto parent = arena::tracing::parseTraceParent(
+        w.join_traceparent()
+    );
+    require(w.join_traceparent().empty() || parent.has_value());
     return {
         match::TicketId{identity(w.ticket_id())},
         match::PlayerId{identity(w.player_id())},
@@ -556,7 +572,8 @@ match::QueueEntryCheckpoint decode(const wire::QueueEntry& w, Budget&)
             w.has_room_id(),
             w.room_id()
         ),
-        joinTrace};
+        joinTrace,
+        parent};
 }
 void encode(
     const match::QueueSearchCheckpoint& v,

@@ -141,6 +141,7 @@ message QueueEntry
     bool active = 13;
     UInt64Slot room_id = 14;
     string join_trace_id = 15;
+    string join_traceparent = 16;
 }
 message QueueSearch
 {
@@ -423,6 +424,8 @@ message DirectoryRoom
     uint32 lifecycle = 14;
     string first_join_trace_id = 15;
     string second_join_trace_id = 16;
+    string first_join_traceparent = 17;
+    string second_join_traceparent = 18;
 }
 message DirectoryReplay
 {

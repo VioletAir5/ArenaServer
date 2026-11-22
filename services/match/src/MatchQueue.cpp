@@ -231,7 +231,8 @@ struct MatchQueue::State
             std::uint64_t operation,
             std::uint32_t rating,
             Clock::time_point now,
-            arena::logging::TraceId trace
+            arena::logging::TraceId trace,
+            std::optional<arena::tracing::TraceParent> traceParent
         )
             : ticket(id, player)
             , sessionId(session)
@@ -239,6 +240,7 @@ struct MatchQueue::State
             , mmr(rating)
             , admitted(now)
             , joinTrace(trace)
+            , joinTraceParent(traceParent)
         {
         }
 
@@ -262,6 +264,7 @@ struct MatchQueue::State
             , active(restored.active)
             , roomId(restored.roomId)
             , joinTrace(restored.joinTrace)
+            , joinTraceParent(restored.joinTraceParent)
         {
         }
         /** @brief Reconstructs the immutable retry index key. */
@@ -323,6 +326,8 @@ struct MatchQueue::State
         std::optional<arena::domain::RoomId> roomId;
         /// Immutable trace of the original admission.
         arena::logging::TraceId joinTrace;
+        /// W3C context remains stable across replay and release.
+        std::optional<arena::tracing::TraceParent> joinTraceParent;
     };
 
     struct Candidate
@@ -453,7 +458,8 @@ struct MatchQueue::State
             entry.opponentTicket,
             entry.active,
             entry.roomId,
-            entry.joinTrace};
+            entry.joinTrace,
+            entry.joinTraceParent};
     }
 
     /** @brief Accounts for a rejected public command without mutating
@@ -974,7 +980,8 @@ QueueResult MatchQueue::join(
     std::uint64_t joinKey,
     std::uint32_t mmr,
     Clock::time_point now,
-    arena::logging::TraceId joinTrace
+    arena::logging::TraceId joinTrace,
+    std::optional<arena::tracing::TraceParent> joinTraceParent
 )
 {
     auto& state = *m_state;
@@ -1025,7 +1032,8 @@ QueueResult MatchQueue::join(
         joinKey,
         mmr,
         now,
-        joinTrace
+        joinTrace,
+        joinTraceParent
     );
     const auto inserted = state.tickets.emplace(
         *id,
@@ -1157,7 +1165,8 @@ QueueCheckpoint MatchQueue::checkpoint() const
              entry->opponentTicket,
              entry->active,
              entry->roomId,
-             entry->joinTrace}
+             entry->joinTrace,
+             entry->joinTraceParent}
         );
     }
     result.lastNow = state.lastNow;

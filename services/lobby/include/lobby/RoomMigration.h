@@ -35,6 +35,9 @@ struct RoomCreate
     RoomWorkerImage image;
     /// Original managed cohort in the same order as its reservation.
     std::array<arena::logging::TraceId, 2> matchJoinTraces{};
+    /// W3C contexts from the same reservation.
+    std::array<std::optional<arena::tracing::TraceParent>, 2>
+        matchJoinTraceParents{};
 };
 struct RoomAccept
 {

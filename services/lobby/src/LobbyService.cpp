@@ -3547,7 +3547,8 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                     key,
                     job->mmr,
                     work.now,
-                    trace.value_or(arena::logging::TraceId{})
+                    trace.value_or(arena::logging::TraceId{}),
+                    job->context.traceParent
                 );
                 if (!result)
                 {
@@ -4561,6 +4562,26 @@ void LobbyService::State::settlements()
                             second.data(),
                             second.size()
                         );
+                    if (route->matchJoinTraceParents[0])
+                    {
+                        const auto
+                            parent = route->matchJoinTraceParents[0]
+                                         ->view();
+                        intent->set_first_join_traceparent(
+                            parent.data(),
+                            parent.size()
+                        );
+                    }
+                    if (route->matchJoinTraceParents[1])
+                    {
+                        const auto
+                            parent = route->matchJoinTraceParents[1]
+                                         ->view();
+                        intent->set_second_join_traceparent(
+                            parent.data(),
+                            parent.size()
+                        );
+                    }
                     intent->set_stable_idempotency_key(
                         "lobby-settlement/" + std::to_string(id)
                     );
@@ -4725,11 +4746,16 @@ void LobbyService::State::sendSettlement(
         recordSettlement(id, rpc::INTERNAL);
         return;
     }
+    const auto& parent = intent.first_join_traceparent().empty()
+                             ? intent.second_join_traceparent()
+                             : intent.first_join_traceparent();
     const auto context = Context{
         Clock::now() + 1000ms,
         intent.trace_id().empty() ? "lobby-settlement"
                                   : intent.trace_id(),
-        {"lobby"}};
+        {"lobby"},
+        {},
+        arena::tracing::parseTraceParent(parent)};
     if (!reconcile)
     {
         auto accepted = storage.saveResult(
