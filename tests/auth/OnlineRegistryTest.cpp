@@ -996,6 +996,17 @@ TEST_F(OnlineRegistryPresenceTest, MovingSoleMemberReusesFullRoomSlot)
     const auto joined = registry->joinRoom(binding, RoomId{7});
     ASSERT_TRUE(joined);
     const auto previousEpoch = joined->session.roomEpoch;
+    const auto bob = login(2, 2);
+    ASSERT_TRUE(bob);
+    ASSERT_TRUE(registry->joinRoom(bob->lease->binding, RoomId{7}));
+    const auto blocked = registry->joinRoom(binding, RoomId{8});
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), service::lobby::OnlineError::Capacity);
+    EXPECT_EQ(registry->roomMembers(RoomId{7}).size(), 2U);
+    const auto unchanged = registry->state(binding);
+    ASSERT_TRUE(unchanged);
+    EXPECT_EQ(unchanged->session.roomEpoch, previousEpoch);
+    ASSERT_TRUE(registry->leaveRoom(bob->lease->binding));
 
     EXPECT_FALSE(registry->finishMatch(RoomId{7}, 7));
     EXPECT_EQ(registry->roomMembers(RoomId{7}).size(), 1U);
@@ -1083,6 +1094,12 @@ TEST_F(
         EXPECT_EQ(result.error(), error);
     };
     rejected(0, participants, OnlineError::InvalidRoom);
+    auto duplicate = participants;
+    duplicate[1] = duplicate[0];
+    rejected(1, duplicate, OnlineError::InvalidRoom);
+    auto invalidFirstRating = participants;
+    invalidFirstRating[0].initialMmr = 10001;
+    rejected(1, invalidFirstRating, OnlineError::InvalidRoom);
     rejected(
         UINT64_C(1) << 63,
         participants,
@@ -1322,6 +1339,16 @@ TEST_F(
     ASSERT_TRUE(
         registry->joinRoom(replacement->lease->binding, RoomId{7})
     );
+    const auto retried = registry->allocateMatch(
+        room->matchId,
+        {{{PlayerId{1}, replacement->snapshot.sessionId},
+          {PlayerId{2}, bob->snapshot.sessionId}}}
+    );
+    ASSERT_FALSE(retried);
+    EXPECT_EQ(
+        retried.error(),
+        service::lobby::OnlineError::InvalidRoom
+    );
     EXPECT_TRUE(registry->finishMatch(room->roomId, room->matchId));
     EXPECT_EQ(registry->snapshot(PlayerId{1})->roomId, RoomId{7});
     EXPECT_FALSE(registry->snapshot(PlayerId{2})->roomId);
@@ -1446,5 +1473,241 @@ TEST_F(
                 ->roomId
         );
 }
+
+TEST_F(
+    OnlineRegistryPresenceTest, InstallRequiresUsableTransportOwner
+)
+{
+    EXPECT_THROW(login(1, 0), std::invalid_argument);
+    EXPECT_THROW(login(1, 1, {}), std::invalid_argument);
+    service::lobby::OnlineRegistry unowned(configuration());
+    EXPECT_THROW(
+        unowned.install(PlayerId{1}, 1, {}, *tokens, [] {}),
+        std::invalid_argument
+    );
+    EXPECT_EQ(unowned.retainedCount(), 0U);
+    EXPECT_EQ(registry->retainedCount(), 0U);
+    EXPECT_TRUE(login());
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    FailedGraceClockRemovesClosedTransportAndRoom
+)
+{
+    const auto clockUnavailable = std::make_shared<bool>(false);
+    auto config = configuration();
+    const auto manualClock = config.now;
+    config.now = [clockUnavailable, manualClock]
+    {
+        if (*clockUnavailable)
+            throw std::runtime_error(
+                "grace clock temporarily unavailable"
+            );
+        return manualClock();
+    };
+    registry = std::make_shared<service::lobby::OnlineRegistry>(config
+    );
+    const auto alice = login();
+    ASSERT_TRUE(alice);
+    ASSERT_TRUE(registry->joinRoom(alice->lease->binding, RoomId{7}));
+    const auto resume = claims(*alice);
+    *clockUnavailable = true;
+    alice->lease->release();
+    EXPECT_FALSE(alice->lease->current());
+    EXPECT_EQ(registry->retainedCount(), 0U);
+    EXPECT_EQ(registry->roomCount(), 0U);
+
+    *clockUnavailable = false;
+    const auto result = registry->install(
+        PlayerId{1},
+        2,
+        resume,
+        *tokens,
+        [] {}
+    );
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), AuthError::Superseded);
+    EXPECT_TRUE(login(1, 2));
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    ResumeRefusesExpirySeenByNewTransportClock
+)
+{
+    const auto old = login();
+    ASSERT_TRUE(old);
+    const auto expired = claims(*old);
+    wallSeconds += 1;
+    const auto later = tokens->issue(PlayerId{1}, expired.epoch + 1);
+    ASSERT_TRUE(later);
+    ASSERT_GT(later->claims.expiresAt, expired.expiresAt);
+    const auto rejectedResume = registry->installVerified(
+        *later,
+        2,
+        expired,
+        [expired] { return expired.expiresAt; },
+        [] {}
+    );
+    ASSERT_FALSE(rejectedResume);
+    EXPECT_EQ(rejectedResume.error(), AuthError::Superseded);
+    EXPECT_EQ(registry->currentEpoch(PlayerId{1}), expired.epoch);
+    EXPECT_TRUE(old->lease->current());
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    JoinRechecksCallerAfterDestinationAndCapacityPrune
+)
+{
+    using service::lobby::OnlineError;
+    for (const auto destination : {RoomId{7}, RoomId{8}})
+    {
+        SCOPED_TRACE(destination.value());
+        auto config = configuration();
+        config.maxRooms = 1;
+        registry = std::make_shared<service::lobby::OnlineRegistry>(
+            config
+        );
+        wallSeconds = 1700000000;
+        const auto alice = login(1, 1);
+        ASSERT_TRUE(alice);
+        const auto aliceExpiry = claims(*alice).expiresAt;
+        const auto bob = tokens->issue(
+            PlayerId{2},
+            alice->snapshot.epoch + 1
+        );
+        ASSERT_TRUE(bob);
+        const auto bobWall = wallSeconds.load();
+        const auto advance = std::make_shared<bool>(false);
+        const auto peer = registry->installVerified(
+            *bob,
+            2,
+            {},
+            [this, advance, aliceExpiry, bobWall]
+            {
+                if (*advance)
+                    wallSeconds = aliceExpiry;
+                return bobWall;
+            },
+            [] {}
+        );
+        ASSERT_TRUE(peer);
+        ASSERT_TRUE(
+            registry->joinRoom(peer->lease->binding, RoomId{7})
+        );
+        *advance = true;
+
+        const auto refused = registry->joinRoom(
+            alice->lease->binding,
+            destination
+        );
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error(), OnlineError::NotCurrent);
+        EXPECT_EQ(registry->roomCount(), 1U);
+        const auto retained = registry->roomMembers(RoomId{7});
+        ASSERT_EQ(retained.size(), 1U);
+        EXPECT_EQ(retained[0].playerId, PlayerId{2});
+        EXPECT_FALSE(registry->snapshot(PlayerId{1}));
+        EXPECT_TRUE(peer->lease->current());
+    }
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    MatchRechecksSignedExpiryAndLeaseBeforeBinding
+)
+{
+    using service::lobby::OnlineError;
+    for (const auto readsBeforeExpiry : {1U, 2U})
+    {
+        SCOPED_TRACE(readsBeforeExpiry);
+        const auto alice = login(1, 1);
+        ASSERT_TRUE(alice);
+        const auto bob = tokens->issue(
+            PlayerId{2},
+            alice->snapshot.epoch + 1
+        );
+        ASSERT_TRUE(bob);
+        struct ClockObservation
+        {
+            bool observing{false};
+            unsigned reads{0};
+        };
+        const auto observation = std::make_shared<ClockObservation>();
+        const auto bobWall = wallSeconds.load();
+        const auto bobExpiry = bob->claims.expiresAt;
+        const auto peer = registry->installVerified(
+            *bob,
+            2,
+            {},
+            [observation, readsBeforeExpiry, bobWall, bobExpiry]
+            {
+                const bool expired = observation->observing &&
+                                     observation->reads++ >=
+                                         readsBeforeExpiry;
+                return expired ? bobExpiry : bobWall;
+            },
+            [] {}
+        );
+        ASSERT_TRUE(peer);
+        observation->observing = true;
+        const auto refused = registry->allocateMatch(
+            31,
+            {{
+                {PlayerId{1}, alice->snapshot.sessionId},
+                {PlayerId{2}, peer->snapshot.sessionId},
+            }}
+        );
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error(), OnlineError::NotCurrent);
+        EXPECT_FALSE(registry->snapshot(PlayerId{1})->roomId);
+        EXPECT_EQ(registry->roomCount(), 0U);
+        EXPECT_FALSE(peer->lease->current());
+        EXPECT_EQ(registry->sweep(), 1U);
+        EXPECT_TRUE(alice->lease->current());
+        registry = std::make_shared<service::lobby::OnlineRegistry>(
+            configuration()
+        );
+    }
+}
+
+TEST_F(
+    OnlineRegistryPresenceTest,
+    ActiveCountExcludesLeaseExpiringDuringQuery
+)
+{
+    const auto grant = tokens->issue(
+        PlayerId{1},
+        registry->epochWatermark() + 1
+    );
+    ASSERT_TRUE(grant);
+    const auto baseline = wallSeconds.load();
+    const auto expiry = grant->claims.expiresAt;
+    const auto nextWall = std::make_shared<std::int64_t>(baseline);
+    const auto advance = std::make_shared<bool>(false);
+    auto installed = registry->installVerified(
+        *grant,
+        1,
+        {},
+        [nextWall, advance, expiry]
+        {
+            const auto observed = *nextWall;
+            if (*advance)
+                *nextWall = expiry;
+            return observed;
+        },
+        [] {}
+    );
+    ASSERT_TRUE(installed);
+    EXPECT_EQ(registry->activeCount(), 1U);
+    *advance = true;
+    EXPECT_EQ(registry->activeCount(), 0U);
+    EXPECT_EQ(registry->retainedCount(), 1U);
+    EXPECT_EQ(registry->sweep(), 1U);
+    EXPECT_FALSE(installed->lease->current());
+}
+
 } // namespace
 } // namespace service::gateway

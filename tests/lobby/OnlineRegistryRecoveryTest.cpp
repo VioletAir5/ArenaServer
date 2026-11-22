@@ -208,19 +208,27 @@ protected:
         service::lobby::RegistryRecoveryError expected
     )
     {
+        rejected(saved, expected, configuration());
+    }
+    void rejected(
+        const service::lobby::RegistryCheckpoint& saved,
+        service::lobby::RegistryRecoveryError expected,
+        const service::lobby::OnlineRegistryConfig& config
+    )
+    {
         auto effects = std::make_shared<
             std::vector<service::lobby::SessionBinding>>();
         const auto before = describe(online->checkpoint());
         const auto liveBefore = liveEffects->size();
         const auto valid = service::lobby::OnlineRegistry::
-            validateCheckpoint(saved, configuration());
+            validateCheckpoint(saved, config);
         ASSERT_FALSE(valid);
         EXPECT_EQ(valid.error(), expected);
         unsigned factoryCalls = 0;
         const auto factory = effectsFactory(effects);
         auto result = service::lobby::OnlineRegistry::restore(
             saved,
-            configuration(),
+            config,
             wallClock(),
             [&](auto binding)
             {
@@ -721,6 +729,10 @@ TEST_F(
         },
         Error::Identity
     );
+    check(
+        [](auto& s) { s.entries[0].snapshot.epoch = 0; },
+        Error::Identity
+    );
     check([](auto& s) { s.epochWatermark = 0; }, Error::Identity);
     check([](auto& s) { s.sessionWatermark = 0; }, Error::Identity);
     check(
@@ -821,6 +833,7 @@ TEST_F(OnlineRegistryRecoveryTest, RejectsCorruptManagedCohorts)
     check([](auto& s)
           { s.members[0].sessionId = s.members[1].sessionId; });
     check([](auto& s) { s.members[0].initialMmr = 10001; });
+    check([](auto& s) { s.members[0].roomEpoch = 0; });
     check(
         [](auto& s)
         {
@@ -830,6 +843,61 @@ TEST_F(OnlineRegistryRecoveryTest, RejectsCorruptManagedCohorts)
         }
     );
     check([](auto& s) { ++s.members[0].roomEpoch; });
+}
+
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    OrphanedManagedRoomRetainsRequiredCohortAndDirectoryCapacity
+)
+{
+    using Error = service::lobby::RegistryRecoveryError;
+    auto alice = login(1), bob = login(2);
+    const auto allocation = online->allocateMatch(
+        50,
+        {{{PlayerId{1}, alice.snapshot.sessionId},
+          {PlayerId{2}, bob.snapshot.sessionId}}}
+    );
+    ASSERT_TRUE(allocation);
+    wall = claims(alice).expiresAt;
+    ASSERT_EQ(online->sweep(), 2U);
+    const auto pendingCleanup = online->checkpoint();
+    ASSERT_TRUE(pendingCleanup.entries.empty());
+    ASSERT_EQ(pendingCleanup.rooms.size(), 1U);
+    ASSERT_TRUE(pendingCleanup.rooms.front().players.empty());
+
+    auto config = configuration();
+    config.maxRoomMembers = 1;
+    rejected(pendingCleanup, Error::Cohort, config);
+
+    auto stopped = pendingCleanup;
+    stopped.stopped = true;
+    rejected(stopped, Error::Entry);
+
+    auto outsider = login(3);
+    const RoomId ordinary{99};
+    ASSERT_TRUE(online->joinRoom(outsider.lease->binding, ordinary));
+    auto misindexed = online->checkpoint();
+    ASSERT_EQ(misindexed.entries.size(), 1U);
+    ASSERT_EQ(misindexed.rooms.size(), 2U);
+    ASSERT_EQ(misindexed.rooms.front().roomId, ordinary);
+    ASSERT_EQ(misindexed.rooms.back().roomId, allocation->roomId);
+    misindexed.entries.front().snapshot.roomId = allocation->roomId;
+    misindexed.rooms.back().players.push_back(PlayerId{3});
+    misindexed.rooms.erase(misindexed.rooms.begin());
+    rejected(misindexed, Error::Cohort);
+
+    auto restored = clone(
+        pendingCleanup,
+        std::make_shared<std::vector<service::lobby::SessionBinding>>(
+        )
+    );
+    const auto cohort = restored->managedRoom(allocation->roomId);
+    ASSERT_TRUE(cohort);
+    EXPECT_EQ(cohort->members, allocation->members);
+    EXPECT_TRUE(
+        restored->finishMatch(allocation->roomId, allocation->matchId)
+    );
+    EXPECT_EQ(restored->roomCount(), 0U);
 }
 
 TEST_F(
@@ -1038,30 +1106,18 @@ TEST_F(
         EXPECT_TRUE(alice.lease->current());
         EXPECT_TRUE(bob.lease->current());
     };
+    using Error = service::lobby::RegistryRecoveryError;
     auto config = configuration();
     config.grace = 0ms;
-    check(
-        config,
-        wallClock(),
-        effectsFactory(effects),
-        service::lobby::RegistryRecoveryError::Configuration
-    );
-    config = configuration();
-    config.maxPlayers = 1;
-    check(
-        config,
-        wallClock(),
-        effectsFactory(effects),
-        service::lobby::RegistryRecoveryError::Capacity
-    );
-    config = configuration();
-    config.maxRooms = 1;
-    check(
-        config,
-        wallClock(),
-        effectsFactory(effects),
-        service::lobby::RegistryRecoveryError::Capacity
-    );
+    rejected(saved, Error::Configuration, config);
+    for (auto capacity :
+         {&service::lobby::OnlineRegistryConfig::maxPlayers,
+          &service::lobby::OnlineRegistryConfig::maxRooms})
+    {
+        config = configuration();
+        config.*capacity = 1;
+        rejected(saved, Error::Capacity, config);
+    }
     check(
         configuration(),
         std::function<std::int64_t()>{},
@@ -1083,17 +1139,7 @@ TEST_F(
     ASSERT_TRUE(online->joinRoom(bob.lease->binding, RoomId{99}));
     config = configuration();
     config.maxRoomMembers = 1;
-    auto result = service::lobby::OnlineRegistry::restore(
-        online->checkpoint(),
-        config,
-        wallClock(),
-        effectsFactory(effects)
-    );
-    ASSERT_FALSE(result);
-    EXPECT_EQ(
-        result.error(),
-        service::lobby::RegistryRecoveryError::Capacity
-    );
+    rejected(online->checkpoint(), Error::Capacity, config);
 }
 
 TEST_F(
