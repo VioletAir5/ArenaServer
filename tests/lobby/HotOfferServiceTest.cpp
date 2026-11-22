@@ -21,6 +21,9 @@
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/unknown_field_set.h>
 #include <gtest/gtest.h>
 
 #include "../../services/lobby/src/HotOfferAudit.h"
@@ -108,6 +111,11 @@ std::int64_t civilNow()
 struct Harness
 {
     boost::asio::io_context io;
+    // Lobby, Coordinator and Room use separate owner loops in
+    // production. The fixture thread drives Lobby and its stubs.
+    boost::asio::thread_pool coordinatorIo{1};
+    std::array<boost::asio::thread_pool, 2> workerIo{
+        boost::asio::thread_pool{1}, boost::asio::thread_pool{1}};
     std::filesystem::path directory;
     LobbyService::Config config;
     std::unique_ptr<LobbyService> service;
@@ -117,6 +125,10 @@ struct Harness
     std::uint64_t nextId{1000};
     Harness()
     {
+        // Initialize shared protobuf reflection state before work
+        // reaches the independent owner loops.
+        (void)google::protobuf::DescriptorPool::generated_pool();
+        (void)google::protobuf::UnknownFieldSet::default_instance();
         std::string pattern = (std::filesystem::temp_directory_path(
                                ) /
                                "arena-hot-service-XXXXXX")
@@ -205,7 +217,7 @@ struct Harness
             worker.directory = directory / worker.nodeId;
             workers[index] = std::make_unique<
                 ::service::room::RoomWorker>(
-                io.get_executor(),
+                workerIo[index].get_executor(),
                 worker
             );
             config.rooms.nodes.push_back(
@@ -241,7 +253,8 @@ struct Harness
     {
         service = std::make_unique<LobbyService>(
             io.get_executor(),
-            config
+            config,
+            coordinatorIo.get_executor()
         );
         if (!until(
                 [&] {
@@ -287,6 +300,13 @@ struct Harness
             EXPECT_TRUE(worker->stats().journalClosed);
             worker.reset();
         }
+        for (auto& loop : workerIo)
+        {
+            loop.stop();
+            loop.join();
+        }
+        coordinatorIo.stop();
+        coordinatorIo.join();
         auth->stop();
         storage->stop();
         EXPECT_TRUE(until(
