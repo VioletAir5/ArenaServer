@@ -9,3 +9,8 @@ add_test(NAME BusinessBaselineNormal COMMAND "${Python3_EXECUTABLE}"
     -I -B "${CMAKE_CURRENT_SOURCE_DIR}/BusinessBaselineTest.py")
 set_tests_properties(BusinessBaselineNormal PROPERTIES TIMEOUT 10
     LABELS "unit;load;normal")
+
+add_test(NAME PerfFlameReportNormal COMMAND "${Python3_EXECUTABLE}"
+    -I -B "${CMAKE_CURRENT_SOURCE_DIR}/PerfFlameReportTest.py")
+set_tests_properties(PerfFlameReportNormal PROPERTIES TIMEOUT 10
+    LABELS "unit;perf;normal")
