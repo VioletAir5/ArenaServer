@@ -3594,11 +3594,16 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             snapshot.directory->controlRevision())
             return;
         std::map<HintKey, std::pair<std::uint64_t, bool>> desired;
+        retiredReceiptRooms.clear();
         for (const auto id : snapshot.directory->ids())
         {
             const auto& route = *snapshot.directory->find(id);
             if (route.lifecycle == RoomRouteLifecycle::Retired)
+            {
                 desired[{id, route.owner}] = {route.ownerEpoch, true};
+                if (!route.receipts.empty())
+                    retiredReceiptRooms.push_back(id);
+            }
             if (route.handoff)
             {
                 const auto& h = *route.handoff;
@@ -3644,11 +3649,48 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         std::lock_guard lock(mutex);
         ++counts.cacheReconciliations;
     }
+    /** @brief Reclaims expired receipts through the normal Control
+     * lane.
+     * @param[in] snapshot Latest published directory and route
+     * versions.
+     */
+    void pruneRetiredReceipts(const Authority::Snapshot& snapshot)
+    {
+        // Once pruned, a retired route cannot admit another receipt.
+        std::erase_if(
+            retiredReceiptRooms,
+            [&](RoomIdentity id)
+            {
+                const auto* route = snapshot.directory->find(id);
+                return !route || route->receipts.empty();
+            }
+        );
+        const auto now = nanos(config.now());
+        for (const auto id : retiredReceiptRooms)
+        {
+            if (running.size(Lane::Control) >= config.maxInflight)
+                break;
+            const auto& route = *snapshot.directory->find(id);
+            const bool expired = std::any_of(
+                route.receipts.begin(),
+                route.receipts.end(),
+                [now](const auto& entry) {
+                    return entry.second.applied &&
+                           entry.second.expiresAt <= now;
+                }
+            );
+            if (expired && eligible(id))
+                change(route, RoomPruneReceipts{id});
+        }
+    }
+
     /** @brief Dispatches only unfinished intents, with independent
      * finite loans. */
     void cleanup(const Authority::Snapshot& snapshot)
     {
         reconcileHints(snapshot);
+        if (authority->ready())
+            pruneRetiredReceipts(snapshot);
         for (auto pending = pendingHints.begin();
              pending != pendingHints.end() && hintTransports < 16;)
         {
@@ -4014,6 +4056,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
     std::map<HintKey, Hint> hints;
     std::set<HintKey> pendingHints;
     std::optional<std::uint64_t> hintControlRevision;
+    /// Retired routes with retained receipts, rebuilt on control changes.
+    std::vector<RoomIdentity> retiredReceiptRooms;
     std::size_t transports{0}, hintTransports{0};
     /// Fixed ordered window; no new job, queue or command credits.
     std::array<

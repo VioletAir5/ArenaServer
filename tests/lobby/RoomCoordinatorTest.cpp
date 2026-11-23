@@ -2336,6 +2336,66 @@ TEST(
     );
     s.stopCoordinator();
 }
+TEST(RoomCoordinator, ReclaimsAppliedReceiptsAfterRetirement)
+{
+    Stack s;
+    const auto id = s.manual();
+    const auto operation = s.input(id, 1);
+    s.tick(id);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                ->directory->find(id)
+                ->receipts.at(operation)
+                .applied;
+        }
+    ));
+    const auto binding = s.authority->snapshot()
+                             ->core.registry.entries.front()
+                             .binding;
+    s.transact(
+        [id, binding](auto& work, auto complete)
+        {
+            if (!work.online->leaveRoom(binding))
+                throw std::runtime_error("fixture leave failed");
+            const auto& route = *work.base->directory->find(id);
+            work.roomChanges.push_back(RoomRetire{
+                id,
+                route.owner,
+                route.ownerEpoch,
+                route.image.cursor,
+                roomImageFingerprint(id, route.image)});
+            Stack::capture(complete);
+        }
+    );
+    const auto retired = s.authority->snapshot();
+    const auto& route = *retired->directory->find(id);
+    EXPECT_EQ(route.lifecycle, RoomRouteLifecycle::Retired);
+    ASSERT_TRUE(route.receipts.contains(operation));
+
+    s.elapsed += 11000;
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                ->directory->find(id)
+                ->receipts.empty();
+        }
+    ));
+    const auto reclaimed = s.authority->snapshot();
+    const auto* after = reclaimed->directory->find(id);
+    ASSERT_NE(after, nullptr);
+    EXPECT_EQ(after->lifecycle, RoomRouteLifecycle::Retired);
+    EXPECT_EQ(after->image, route.image);
+    EXPECT_EQ(after->ownerEpoch, route.ownerEpoch);
+    EXPECT_EQ(
+        reclaimed->directory->controlRevision(),
+        retired->directory->controlRevision()
+    );
+    s.stopCoordinator();
+}
+
 TEST(
     RoomCoordinator,
     ControlRevisionIgnoresTickReceiptAndCoreWritesButRetirementReconciles
