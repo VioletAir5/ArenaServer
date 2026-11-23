@@ -113,6 +113,8 @@ void encodePlayer(
     member.set_last_seq(player.sequence);
     member.set_last_dx(player.lastDx);
     member.set_last_dy(player.lastDy);
+    member.set_movement_tick(player.movementTick);
+    member.set_movement_credits(player.movementCredits);
 }
 
 void encodeSnapshot(
@@ -126,9 +128,12 @@ void encodeSnapshot(
     response.set_tick(snapshot.tick);
     response.set_checksum(snapshot.checksum);
     response.set_checksum_version(
-        service::room::RoomActor::checksumVersion
+        service::room::RoomActor::checksumVersionFor(
+            snapshot.movementBurst
+        )
     );
     response.set_position_limit(positionLimit);
+    response.set_movement_burst(snapshot.movementBurst);
     for (const auto& player : snapshot.players)
         encodePlayer(player, *response.add_players());
 }
@@ -239,6 +244,8 @@ wireStatus(service::room::InputStatus status)
         return arena::protocol::ROOM_INPUT_NOT_MEMBER;
     case Status::Invalid:
         return arena::protocol::ROOM_INPUT_INVALID;
+    case Status::MovementLimit:
+        return arena::protocol::ROOM_INPUT_MOVEMENT_LIMIT;
     }
     return arena::protocol::ROOM_INPUT_UNSPECIFIED;
 }

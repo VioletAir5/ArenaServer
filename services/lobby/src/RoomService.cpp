@@ -136,10 +136,7 @@ bool RoomPolicy::operator==(const RoomPolicy& other) const noexcept
             p.maxPending,
             p.maxPendingPerRoom,
             p.maxCatchUp,
-            p.actor.maxMembers,
-            p.actor.maxInputsPerTick,
-            p.actor.historyTicks,
-            p.actor.positionLimit,
+            p.actor,
             p.battleDurationTicks,
             p.readyTimeoutTicks,
             p.resultRetention,
@@ -298,17 +295,7 @@ bool sameReplay(
     const service::room::ReplayLog& b
 )
 {
-    const auto config = [](const auto& c)
-    {
-        return std::tie(
-            c.maxMembers,
-            c.maxInputsPerTick,
-            c.historyTicks,
-            c.positionLimit
-        );
-    };
-    if (config(a.config) != config(b.config) ||
-        a.checkpoint != b.checkpoint ||
+    if (a.config != b.config || a.checkpoint != b.checkpoint ||
         a.ticks.size() != b.ticks.size())
         return false;
     for (std::size_t i = 0; i < a.ticks.size(); ++i)

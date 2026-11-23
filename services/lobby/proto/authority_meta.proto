@@ -64,6 +64,7 @@ message PendingRoom {
   string second_join_trace_id = 7;
   string first_join_traceparent = 8;
   string second_join_traceparent = 9;
+  uint32 movement_burst = 10;
 }
 message Metadata {
   uint32 version = 1;

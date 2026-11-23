@@ -758,12 +758,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             );
             const auto& a = log.config;
             const auto& b = image.policy.actor;
-            check(
-                a.maxMembers == b.maxMembers &&
-                a.maxInputsPerTick == b.maxInputsPerTick &&
-                a.historyTicks == b.historyTicks &&
-                a.positionLimit == b.positionLimit
-            );
+            check(a == b);
             const auto replay = RoomActor::replay(log);
             check(bool(replay) && replay->snapshot == image.actor);
         }

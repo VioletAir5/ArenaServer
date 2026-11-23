@@ -732,6 +732,13 @@ try
     );
     config.authority.rooms.maxRooms = config.authority.registry
                                           .maxRooms;
+    config.authority.runtime = store;
+    config.authority.roomMovementPercent = startupSetting(
+        "ARENA_ROOM_MOVEMENT_PERCENT",
+        0,
+        100,
+        0
+    );
     config.authority.rooms.battleDurationTicks = setting(
         "ARENA_BATTLE_TICKS",
         100,

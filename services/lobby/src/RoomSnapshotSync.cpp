@@ -62,7 +62,9 @@ auto playerFields(const wire::RoomPlayerState& player)
         player.y(),
         player.last_seq(),
         player.last_dx(),
-        player.last_dy()};
+        player.last_dy(),
+        player.movement_tick(),
+        player.movement_credits()};
 }
 
 void diffPlayers(
@@ -100,7 +102,8 @@ void diffPlayers(
 bool checksumMatches(const wire::RoomSnapshot& state)
 {
     if (state.checksum_version() !=
-            room::RoomActor::checksumVersion ||
+            room::RoomActor::checksumVersionFor(state.movement_burst()
+            ) ||
         !state.room_id() ||
         static_cast<std::size_t>(state.players_size()) >
             RoomSnapshotSync::maxMembers)
@@ -110,7 +113,8 @@ bool checksumMatches(const wire::RoomSnapshot& state)
         state.incarnation(),
         state.tick(),
         state.checksum(),
-        {}};
+        {},
+        state.movement_burst()};
     snapshot.players.reserve(state.players_size());
     for (const auto& player : state.players())
     {
@@ -124,13 +128,16 @@ bool checksumMatches(const wire::RoomSnapshot& state)
              player.y(),
              player.last_seq(),
              player.last_dx(),
-             player.last_dy()}
+             player.last_dy(),
+             player.movement_tick(),
+             player.movement_credits()}
         );
     }
     try
     {
         room::ActorConfig config;
         config.positionLimit = state.position_limit();
+        config.movementBurst = state.movement_burst();
         config.maxMembers = RoomSnapshotSync::maxMembers;
         return room::RoomActor::checksum(snapshot, config) ==
                state.checksum();
@@ -175,6 +182,7 @@ std::optional<wire::RoomSnapshot> applyDelta(
     next.set_checksum(target.checksum());
     next.set_checksum_version(base.checksum_version());
     next.set_position_limit(base.position_limit());
+    next.set_movement_burst(base.movement_burst());
     for (const auto& entry : players)
         *next.add_players() = *entry.second;
     return next;
@@ -242,6 +250,7 @@ std::optional<wire::RoomSnapshotUpdate> RoomSnapshotSync::update(
                 baseline->size
             ) &&
             base.position_limit() == full.full().position_limit() &&
+            base.movement_burst() == full.full().movement_burst() &&
             base.checksum_version() == full.full().checksum_version())
         {
             delta.emplace();

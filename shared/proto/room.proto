@@ -16,6 +16,8 @@ message Player
     uint64 sequence = 4;
     sint32 last_dx = 5;
     sint32 last_dy = 6;
+    uint64 movement_tick = 7;
+    uint32 movement_credits = 8;
 }
 message ActorPolicy
 {
@@ -23,6 +25,7 @@ message ActorPolicy
     uint32 max_inputs_per_tick = 2;
     uint32 history_ticks = 3;
     sint32 position_limit = 4;
+    uint32 movement_burst = 5;
 }
 message Policy
 {
@@ -39,6 +42,7 @@ message Snapshot
     uint64 tick = 3;
     fixed64 checksum = 4;
     repeated Player players = 5;
+    uint32 movement_burst = 6;
 }
 message Authorization
 {
@@ -194,6 +198,7 @@ enum InputStatus
     CONFLICTING = 4;
     NOT_MEMBER = 5;
     INVALID_INPUT = 6;
+    MOVEMENT_LIMIT = 7;
 }
 message CommandResult
 {

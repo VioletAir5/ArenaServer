@@ -146,6 +146,34 @@ TEST_F(
 }
 
 TEST_F(
+    ReplayFileTest, MovementVersionRetainsCreditInRollingCheckpoint
+)
+{
+    ActorConfig config;
+    config.historyTicks = 2;
+    config.movementBurst = 7;
+    RoomActor actor(RoomId{7}, 9, config);
+    const Member player{PlayerId{1}, SessionId{11}, 1};
+    for (unsigned tick = 0; tick < 10; ++tick)
+        actor.step({player}, {});
+    actor.step({player}, {{player, 1, 1, 0}, {player, 2, 1, 0}});
+    actor.step({player}, {});
+    auto accepted = actor.step({player}, {{player, 3, 1, 0}});
+    const auto original = actor.replayLog();
+    ASSERT_EQ(original.checkpoint.players.size(), 1U);
+    ASSERT_EQ(original.checkpoint.players[0].movementCredits, 5U);
+
+    ASSERT_TRUE(writeReplayFile(path(), original));
+    const auto loaded = readReplayFile(path());
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(loaded->config, config);
+    EXPECT_EQ(loaded->checkpoint, original.checkpoint);
+    const auto replayed = RoomActor::replay(*loaded);
+    ASSERT_TRUE(replayed);
+    EXPECT_EQ(replayed->snapshot, accepted.snapshot);
+}
+
+TEST_F(
     ReplayFileTest,
     VersionOneEncodingMatchesExplicitLittleEndianGolden
 )

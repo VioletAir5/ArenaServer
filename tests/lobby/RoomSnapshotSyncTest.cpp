@@ -101,6 +101,48 @@ TEST_F(
     EXPECT_EQ(client.state()->checksum(), fresh.checksum());
 }
 
+TEST_F(
+    RoomSnapshotSyncTest, MovementCreditSurvivesFullAndDeltaUpdates
+)
+{
+    room::ActorConfig config;
+    config.movementBurst = 7;
+    room::RoomActor movementActor(
+        room::RoomId{stream.roomId},
+        stream.incarnation,
+        config
+    );
+    auto stepMovement = [&](std::vector<room::Input> inputs)
+    {
+        auto result = movementActor.step(roster, std::move(inputs));
+        wire::RoomSnapshot state;
+        encodeSnapshot(result.snapshot, config.positionLimit, state);
+        return state;
+    };
+
+    RoomSnapshotReplica client;
+    client.bind(stream);
+    auto initial = server.update(
+        stream,
+        stepMovement({}),
+        client.request()
+    );
+    ASSERT_TRUE(initial && initial->has_full());
+    const auto& full = initial->full();
+    EXPECT_EQ(full.checksum_version(), 2U);
+    EXPECT_EQ(full.movement_burst(), 7U);
+    ASSERT_EQ(client.apply(*initial), RoomSnapshotApply::Applied);
+    const auto after = stepMovement({{roster.front(), 1, 1, 0}});
+    auto update = server.update(stream, after, client.request());
+    ASSERT_TRUE(update && update->has_delta());
+    ASSERT_EQ(client.apply(*update), RoomSnapshotApply::Applied);
+    ASSERT_TRUE(client.state());
+    EXPECT_EQ(
+        client.state()->SerializeAsString(),
+        after.SerializeAsString()
+    );
+}
+
 TEST_F(RoomSnapshotSyncTest, ReconnectAndEvictionFallBackToFull)
 {
     RoomSnapshotReplica client;

@@ -2419,7 +2419,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         request.set_worker_id(owner);
         request.set_room_id(id.room);
         request.set_incarnation(id.incarnation);
-        auto policy = rw::packPolicy(config.policy);
+        auto selectedPolicy = config.policy;
+        selectedPolicy.actor.movementBurst = reservation
+                                                 .movement_burst();
+        auto policy = rw::packPolicy(selectedPolicy);
         if (!policy)
         {
             done(id);

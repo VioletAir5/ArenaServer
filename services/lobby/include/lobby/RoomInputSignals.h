@@ -34,6 +34,7 @@ private:
         SequenceConflict,
         SequenceGap,
         SequenceStale,
+        MovementLimit,
         Count
     };
 

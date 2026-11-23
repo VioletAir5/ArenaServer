@@ -86,10 +86,7 @@ inline bool sameConfig(
     const service::room::ActorConfig& right
 )
 {
-    return left.maxMembers == right.maxMembers &&
-           left.maxInputsPerTick == right.maxInputsPerTick &&
-           left.historyTicks == right.historyTicks &&
-           left.positionLimit == right.positionLimit;
+    return left == right;
 }
 inline void charge(
     std::uint64_t& current,
@@ -179,6 +176,9 @@ inline void policy(
 {
     if (!config.maxMembers || !config.maxInputsPerTick ||
         !config.historyTicks || config.positionLimit <= 0 ||
+        config.movementBurst >
+            service::room::ActorConfig::maxMovementBurst ||
+        checkpoint.movementBurst != config.movementBurst ||
         config.maxMembers > limits.maxMembers ||
         config.maxInputsPerTick > limits.maxInputsPerTick ||
         config.historyTicks > limits.maxHistoryTicks ||

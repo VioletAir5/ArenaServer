@@ -229,6 +229,7 @@ enum RoomInputStatus {
   ROOM_INPUT_CONFLICT = 5;
   ROOM_INPUT_NOT_MEMBER = 6;
   ROOM_INPUT_INVALID = 7;
+  ROOM_INPUT_MOVEMENT_LIMIT = 8;
 }
 
 // Canonical player state from the last committed room tick.
@@ -241,6 +242,8 @@ message RoomPlayerState {
   uint64 last_seq = 6;
   sint32 last_dx = 7;
   sint32 last_dy = 8;
+  uint64 movement_tick = 9;
+  uint32 movement_credits = 10;
 }
 
 message RoomSnapshot {
@@ -251,6 +254,7 @@ message RoomSnapshot {
   repeated RoomPlayerState players = 5;
   uint64 checksum_version = 6;
   sint32 position_limit = 7;
+  uint32 movement_burst = 8;
 }
 
 // Identity and room come from the current authenticated binding. Controls are

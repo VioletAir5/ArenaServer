@@ -29,7 +29,9 @@ bool policyValid(const RuntimePolicy& p)
            p.actor.maxInputsPerTick &&
            p.actor.maxInputsPerTick <= 65536 &&
            p.actor.historyTicks && p.actor.historyTicks <= 65536 &&
-           p.actor.positionLimit > 0 && p.maxCommands &&
+           p.actor.positionLimit > 0 &&
+           p.actor.movementBurst <= ActorConfig::maxMovementBurst &&
+           p.maxCommands &&
            p.maxCommands <= p.actor.maxInputsPerTick &&
            p.battleDurationTicks && p.readyTimeoutTicks &&
            p.battleDurationTicks < maximum - p.readyTimeoutTicks &&

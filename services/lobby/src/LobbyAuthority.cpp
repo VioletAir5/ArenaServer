@@ -36,6 +36,7 @@
 #include "logging/StructuredLog.h"
 #include "room/RoomWire.h"
 #include "rpc/Client.h"
+#include "runtime/RuntimeConfig.h"
 #include "storage.pb.h"
 
 namespace service::lobby
@@ -287,6 +288,11 @@ bool validMetadata(
         if (!known(pending) || !pending.room_id() ||
             !pending.incarnation() || !pending.created_unix_ms() ||
             pending.deadline_nanos() <= 0 ||
+            pending.movement_burst() >
+                room::ActorConfig::maxMovementBurst ||
+            (stagedManual &&
+             live->second->policy.actor.movementBurst !=
+                 pending.movement_burst()) ||
             pending.incarnation() > meta.incarnation_high_water() ||
             !pendingRooms.insert(pending.room_id()).second ||
             (roomIds.contains(pending.room_id()) && !stagedManual) ||
@@ -686,10 +692,7 @@ bool samePolicy(const RoomPolicy& a, const RoomPolicy& b)
             p.maxPending,
             p.maxPendingPerRoom,
             p.maxCatchUp,
-            p.actor.maxMembers,
-            p.actor.maxInputsPerTick,
-            p.actor.historyTicks,
-            p.actor.positionLimit,
+            p.actor,
             p.battleDurationTicks,
             p.readyTimeoutTicks,
             p.resultRetention,
@@ -3067,6 +3070,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         expireMetadata(candidate);
         candidate.online->sweep();
         const auto pairs = candidate.queue->advance(candidate.now);
+        const auto
+            movementPercent = pairs.empty()
+                                  ? 0
+                                  : config.currentRoomMovementPercent(
+                                    );
         for (const auto& pair : pairs)
         {
             auto room = candidate.online->allocateMatch(
@@ -3109,6 +3117,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 pending->incarnation()
             );
             pending->set_match_id(room->matchId);
+            pending->set_movement_burst(roomMovementBurst(
+                pending->incarnation(),
+                movementPercent
+            ));
             if (const auto trace = pair.first.joinTrace.view();
                 !trace.empty())
                 pending->set_first_join_trace_id(
@@ -3328,6 +3340,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         reservation->deadline_nanos() <=
                             nanos(candidate.now) ||
                         !route ||
+                        image->policy.actor.movementBurst !=
+                            reservation->movement_burst() ||
                         route->matchJoinTraces[0].view() !=
                             reservation->first_join_trace_id() ||
                         route->matchJoinTraces[1].view() !=
@@ -5400,13 +5414,34 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     boost::asio::steady_timer recoveryTailTimer;
 };
 
+std::uint32_t
+LobbyAuthority::Config::currentRoomMovementPercent() const noexcept
+{
+    if (runtime)
+        return runtime->snapshot()->roomMovementPercent().value_or(
+            roomMovementPercent
+        );
+    return roomMovementPercent;
+}
+
+std::uint32_t LobbyAuthority::roomMovementBurst(
+    std::uint64_t incarnation, std::uint32_t percent
+) noexcept
+{
+    // Multiplying within the bucket range spreads adjacent rooms
+    // across the cohort. Seven steps cover 300 ms plus the current
+    // tick.
+    constexpr std::uint32_t burst = 7;
+    return ((incarnation % 100) * 61) % 100 < percent ? burst : 0;
+}
+
 LobbyAuthority::LobbyAuthority(
     boost::asio::any_io_executor executor, Config config
 )
 {
     if (config.bootId.empty() || config.bootId.size() > 128 ||
         !config.maxPending || !config.maxRoomPending ||
-        !config.maxReceipts ||
+        !config.maxReceipts || config.roomMovementPercent > 100 ||
         config.maxPending > authorityCodecMaxItems ||
         config.maxRoomPending > authorityCodecMaxItems ||
         config.maxReceipts > authorityCodecMaxItems || !config.now)

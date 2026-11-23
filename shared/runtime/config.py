@@ -87,6 +87,7 @@ class ConfigSnapshot:
     desired_ready: bool
     drain_grace_ms: int
     nodes: tuple[Node, ...]
+    room_movement_percent: int | None = None
 
     def __post_init__(self):
         if (type(self.version) is not int or not 1 <= self.version < (1 << 64)
@@ -94,7 +95,10 @@ class ConfigSnapshot:
                 or not 0 <= self.drain_grace_ms <= 10000 or type(self.nodes) is not tuple
                 or not 1 <= len(self.nodes) <= 128 or any(type(node) is not Node for node in self.nodes)
                 or len({(node.service, node.id) for node in self.nodes}) != len(self.nodes)
-                or self.nodes != tuple(sorted(self.nodes, key=lambda node:(node.service,node.id)))):
+                or self.nodes != tuple(sorted(self.nodes, key=lambda node:(node.service,node.id)))
+                or (self.room_movement_percent is not None
+                    and (type(self.room_movement_percent) is not int
+                         or not 0 <= self.room_movement_percent <= 100))):
             raise ConfigError('invalid')
 
     def resolve(self, service):
@@ -111,6 +115,14 @@ class ConfigSnapshot:
                 raise ConfigError('invalid')
             document = json.loads(data, object_pairs_hook=_members,
                                   parse_constant=_invalid_constant)
+            if not isinstance(document, dict):
+                raise ConfigError('invalid')
+            for name in ('roomMovementPercent', 'room_movement_percent'):
+                if name in document:
+                    percent = document[name]
+                    if (type(percent) not in (int, float) or not 0 <= percent <= 100
+                            or int(percent) != percent):
+                        raise ConfigError('invalid')
             message = protocol.message('arena.runtime.config.RuntimeConfig')()
             json_format.ParseDict(document, message, ignore_unknown_fields=False,
                                   descriptor_pool=protocol.pool, max_recursion_depth=16)
@@ -122,7 +134,8 @@ class ConfigSnapshot:
                     raise ConfigError('invalid')
                 nodes.append(Node(node.service,node.node_id,node.host,node.port,node.ready))
             return cls(message.version,message.desired_ready,message.drain_grace_ms,
-                       tuple(sorted(nodes,key=lambda node:(node.service,node.id))))
+                       tuple(sorted(nodes,key=lambda node:(node.service,node.id))),
+                       message.room_movement_percent if message.HasField('room_movement_percent') else None)
         except ConfigError:
             raise
         except (ValueError, TypeError, UnicodeError, RecursionError, json_format.ParseError, OverflowError):

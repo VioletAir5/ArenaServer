@@ -404,6 +404,74 @@ TEST(
     EXPECT_EQ(actor.snapshot().players[0].y, 2);
 }
 
+TEST(RoomActorTest, MovementCreditBoundsCatchUpAndSurvivesRestore)
+{
+    ActorConfig config;
+    config.movementBurst = 7;
+    config.historyTicks = 4;
+    RoomActor actor(RoomId{9}, 1, config);
+    const auto a = member(1);
+    const auto b = member(2);
+    for (unsigned tick = 0; tick < 12; ++tick)
+        actor.step({a, b}, {});
+
+    std::vector<Input> attempts;
+    for (std::uint64_t sequence = 8; sequence; --sequence)
+        attempts.push_back({a, sequence, 1, 0});
+    attempts.push_back({b, 1, -1, 0});
+    const auto burst = actor.step({a, b}, std::move(attempts));
+    ASSERT_EQ(burst.results.size(), 9U);
+    EXPECT_EQ(burst.results.front(), InputStatus::MovementLimit);
+    EXPECT_TRUE(std::all_of(
+        burst.results.begin() + 1,
+        burst.results.end(),
+        [](auto status) { return status == InputStatus::Applied; }
+    ));
+    EXPECT_EQ(burst.snapshot.players[0].x, 7);
+    EXPECT_EQ(burst.snapshot.players[0].sequence, 7U);
+    EXPECT_EQ(burst.snapshot.players[0].movementCredits, 0U);
+    EXPECT_EQ(burst.snapshot.players[1].movementCredits, 6U);
+    EXPECT_EQ(burst.snapshot.movementBurst, 7U);
+
+    auto restored = RoomActor::restore(burst.snapshot, config);
+    ASSERT_TRUE(restored);
+    const std::vector<Input> next{
+        {a, 7, 1, 0},
+        {a, 8, 1, 0},
+        {a, 9, 0, 0},
+        {a, 10, 1, 0}};
+    const auto applied = actor.step({a, b}, next);
+    const auto resumed = (*restored)->step({a, b}, next);
+    EXPECT_EQ(
+        applied.results,
+        (std::vector{
+            InputStatus::Duplicate,
+            InputStatus::Applied,
+            InputStatus::Applied,
+            InputStatus::MovementLimit})
+    );
+    EXPECT_EQ(resumed.results, applied.results);
+    EXPECT_EQ(resumed.snapshot, applied.snapshot);
+    EXPECT_EQ(applied.snapshot.players[0].x, 8);
+    EXPECT_EQ(applied.snapshot.players[0].sequence, 9U);
+
+    const auto replay = RoomActor::replay(actor.replayLog());
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay->snapshot, applied.snapshot);
+
+    const auto replacement = member(1, 2);
+    const auto joined = actor.step(
+        {replacement, b},
+        {{replacement, 1, 1, 0}, {replacement, 2, 1, 0}}
+    );
+    EXPECT_EQ(
+        joined.results,
+        (std::vector{InputStatus::Applied, InputStatus::MovementLimit}
+        )
+    );
+    EXPECT_EQ(joined.snapshot.players[0].x, 1);
+}
+
 TEST(RoomActorTest, InvalidControlsAndForeignMembersCannotMoveAPlayer)
 {
     RoomActor actor(RoomId{7}, 9);

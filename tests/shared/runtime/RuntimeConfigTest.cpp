@@ -97,6 +97,40 @@ TEST(RuntimeConfigTest, BooleanFieldsRequireJsonBooleanTokens)
     }
 }
 
+TEST(RuntimeConfigTest, RoomMovementRolloutIsBoundedAndVersioned)
+{
+    ConfigStore store(snapshot(1));
+    const auto original = store.snapshot();
+    EXPECT_FALSE(original->roomMovementPercent());
+    auto candidate = [](const char* fields, std::uint64_t version)
+    {
+        return ConfigSnapshot::parse(
+            std::string("{") + fields + "," +
+            document(version).substr(1)
+        );
+    };
+    for (const auto* invalid :
+         {"\"roomMovementPercent\":\"10\"",
+          "\"roomMovementPercent\":null",
+          "\"roomMovementPercent\":true",
+          "\"roomMovementPercent\":50.5",
+          "\"roomMovementPercent\":-1",
+          "\"roomMovementPercent\":101",
+          "\"roomMovementPercent\":0,\"room_movement_percent\":0"})
+        EXPECT_FALSE(candidate(invalid, 2)) << invalid;
+
+    auto canary = candidate("\"roomMovementPercent\":50", 2);
+    ASSERT_TRUE(canary);
+    ASSERT_TRUE(store.publish(*canary));
+    EXPECT_EQ(store.snapshot()->roomMovementPercent(), 50U);
+    auto rollback = candidate("\"room_movement_percent\":0", 3);
+    ASSERT_TRUE(rollback);
+    ASSERT_TRUE(store.publish(*rollback));
+    EXPECT_EQ(store.snapshot()->roomMovementPercent(), 0U);
+    EXPECT_EQ((*canary)->roomMovementPercent(), 50U);
+    EXPECT_FALSE(original->roomMovementPercent());
+}
+
 TEST(
     RuntimeConfigTest,
     RetainsOldSnapshotAndRestoresContentAtNewVersion

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -98,9 +99,9 @@ bool uniqueMembers(const boost::property_tree::ptree& value)
     return true;
 }
 
-/** @brief Retains JSON boolean kinds before older protobuf parsers
- * coerce strings. */
-bool strictBooleans(std::string_view json)
+/** @brief Checks JSON token kinds before protobuf can coerce strings.
+ */
+bool strictJsonKinds(std::string_view json)
 {
     google::protobuf::Struct document;
     if (!google::protobuf::util::JsonStringToMessage(
@@ -115,6 +116,20 @@ bool strictBooleans(std::string_view json)
         if (field != document.fields().end() &&
             field->second.kind_case() !=
                 google::protobuf::Value::kBoolValue)
+            return false;
+    }
+    for (const auto* name :
+         {"roomMovementPercent", "room_movement_percent"})
+    {
+        const auto field = document.fields().find(name);
+        if (field == document.fields().end())
+            continue;
+        const auto& value = field->second;
+        const auto percent = value.number_value();
+        if (value.kind_case() !=
+                google::protobuf::Value::kNumberValue ||
+            !(percent >= 0 && percent <= 100 &&
+              std::trunc(percent) == percent))
             return false;
     }
     const auto nodes = document.fields().find("nodes");
@@ -148,7 +163,7 @@ bool validDocument(std::string_view json)
         std::istringstream input{std::string(json)};
         boost::property_tree::ptree tree;
         boost::property_tree::read_json(input, tree);
-        return uniqueMembers(tree) && strictBooleans(json);
+        return uniqueMembers(tree) && strictJsonKinds(json);
     }
     catch (const boost::property_tree::json_parser_error&)
     {
@@ -199,6 +214,9 @@ ConfigSnapshot::parse(std::string_view json)
     result->m_version = document.version();
     result->m_ready = document.desired_ready();
     result->m_drainGraceMs = document.drain_grace_ms();
+    if (document.has_room_movement_percent())
+        result->m_roomMovementPercent = document
+                                            .room_movement_percent();
     std::set<std::pair<std::string, std::string>> identities;
     for (const auto& node : document.nodes())
     {

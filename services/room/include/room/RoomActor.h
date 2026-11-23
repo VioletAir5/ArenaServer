@@ -32,6 +32,11 @@ struct ActorConfig
     /// Inclusive integer coordinate limit; movement clamps at either
     /// boundary.
     std::int32_t positionLimit{1000000};
+    /// Maximum saved grid steps. Each owner tick earns one step.
+    /// Zero preserves the version-one simulation for legacy rooms.
+    std::uint32_t movementBurst{0};
+    static constexpr std::uint32_t maxMovementBurst = 64;
+    bool operator==(const ActorConfig&) const = default;
 };
 
 /** @brief Identifies one roster membership across leave/rejoin and
@@ -72,7 +77,8 @@ enum class InputStatus
     Stale,
     Conflict,
     NotMember,
-    Invalid
+    Invalid,
+    MovementLimit
 };
 
 /** @brief Captures every player field that can affect a future input.
@@ -89,6 +95,10 @@ struct PlayerState
     std::uint64_t sequence{0};
     /// Controls associated with the last applied sequence.
     std::int32_t lastDx{0}, lastDy{0};
+    /// Latest tick at which the saved movement credit was evaluated.
+    std::uint64_t movementTick{0};
+    /// Unspent movement credit at movementTick.
+    std::uint32_t movementCredits{0};
     bool operator==(const PlayerState&) const = default;
 };
 
@@ -109,6 +119,8 @@ struct Snapshot
     std::uint64_t checksum{0};
     /// Complete canonical member state, sorted by PlayerId.
     std::vector<PlayerState> players;
+    /// Movement policy pinned to this actor incarnation.
+    std::uint32_t movementBurst{0};
     bool operator==(const Snapshot&) const = default;
 };
 
@@ -191,6 +203,13 @@ class RoomActor final
 {
 public:
     static constexpr std::uint64_t checksumVersion = 1;
+    static constexpr std::uint64_t movementChecksumVersion = 2;
+    static constexpr std::uint64_t
+    checksumVersionFor(std::uint32_t movementBurst) noexcept
+    {
+        return movementBurst ? movementChecksumVersion
+                             : checksumVersion;
+    }
     /** @brief Creates an empty tick-zero room with explicit
      * incarnation identity. */
     RoomActor(RoomId, std::uint64_t incarnation, ActorConfig = {});

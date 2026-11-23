@@ -26,7 +26,8 @@ namespace
 void validateConfig(const ActorConfig& config)
 {
     if (!config.maxMembers || !config.maxInputsPerTick ||
-        !config.historyTicks || config.positionLimit <= 0)
+        !config.historyTicks || config.positionLimit <= 0 ||
+        config.movementBurst > ActorConfig::maxMovementBurst)
         throw std::invalid_argument(
             "invalid room actor configuration"
         );
@@ -100,13 +101,22 @@ bool validSnapshot(
 ) noexcept
 {
     if (!snapshot.incarnation ||
+        snapshot.movementBurst != config.movementBurst ||
         snapshot.players.size() > config.maxMembers)
         return false;
     for (std::size_t index = 0; index < snapshot.players.size();
          ++index)
     {
         const auto& player = snapshot.players[index];
-        if (!player.member.epoch ||
+        const auto invalidCredit = config.movementBurst
+                                       ? (!player.movementTick ||
+                                          player.movementTick >
+                                              snapshot.tick ||
+                                          player.movementCredits >
+                                              config.movementBurst)
+                                       : (player.movementTick ||
+                                          player.movementCredits);
+        if (invalidCredit || !player.member.epoch ||
             (index && !memberLess(
                           snapshot.players[index - 1].member,
                           player.member
@@ -175,11 +185,13 @@ std::uint64_t stateChecksum(
 ) noexcept
 {
     StateHash hash;
-    hash.u64(RoomActor::checksumVersion);
+    hash.u64(RoomActor::checksumVersionFor(config.movementBurst));
     hash.u64(snapshot.roomId.value());
     hash.u64(snapshot.incarnation);
     hash.u64(snapshot.tick);
     hash.u32(static_cast<std::uint32_t>(config.positionLimit));
+    if (config.movementBurst)
+        hash.u32(config.movementBurst);
     hash.u64(static_cast<std::uint64_t>(snapshot.players.size()));
     for (const auto& player : snapshot.players)
     {
@@ -191,6 +203,11 @@ std::uint64_t stateChecksum(
         hash.u64(player.sequence);
         hash.u32(static_cast<std::uint32_t>(player.lastDx));
         hash.u32(static_cast<std::uint32_t>(player.lastDy));
+        if (config.movementBurst)
+        {
+            hash.u64(player.movementTick);
+            hash.u32(player.movementCredits);
+        }
     }
     return hash.value();
 }
@@ -227,7 +244,7 @@ struct RoomActor::State
     )
         : roomId(roomId)
         , config(limits)
-        , current{roomId, incarnation, 0, 0, {}}
+        , current{roomId, incarnation, 0, 0, {}, limits.movementBurst}
         , checkpoint(current)
     {
         current.checksum = stateChecksum(current, config);
@@ -246,8 +263,9 @@ struct RoomActor::State
 
     /** @brief Reconciles the entire roster, preserving only exact
      * memberships. */
-    std::vector<PlayerState>
-    reconcile(const std::vector<Member>& members) const
+    std::vector<PlayerState> reconcile(
+        const std::vector<Member>& members, std::uint64_t tick
+    ) const
     {
         std::vector<PlayerState> players;
         players.reserve(members.size());
@@ -261,7 +279,15 @@ struct RoomActor::State
                 previous->member == member)
                 players.push_back(*previous);
             else
-                players.push_back({member});
+            {
+                auto& player = players.emplace_back(PlayerState{
+                    member});
+                if (config.movementBurst)
+                {
+                    player.movementTick = tick;
+                    player.movementCredits = 1;
+                }
+            }
         }
         return players;
     }
@@ -286,13 +312,12 @@ struct RoomActor::State
 
     /** @brief Validates and applies one nonconflicting sequence
      * attempt. */
-    InputStatus apply(
-        std::vector<PlayerState>& players, const Input& input
-    ) const noexcept
+    InputStatus
+    apply(Snapshot& working, const Input& input) const noexcept
     {
         if (!validControls(input))
             return InputStatus::Invalid;
-        auto* player = find(players, input.member);
+        auto* player = find(working.players, input.member);
         if (!player)
             return InputStatus::NotMember;
         if (input.sequence == player->sequence)
@@ -305,6 +330,24 @@ struct RoomActor::State
         if (player->sequence == UINT64_MAX ||
             input.sequence != player->sequence + 1)
             return InputStatus::Gap;
+        if (config.movementBurst && (input.dx || input.dy))
+        {
+            // Idle ticks earn bounded credit. Rejected input keeps
+            // its sequence available for a later retry.
+            const auto elapsed = std::min<std::uint64_t>(
+                working.tick - player->movementTick,
+                config.movementBurst
+            );
+            const auto available = std::min<std::uint32_t>(
+                player->movementCredits +
+                    static_cast<std::uint32_t>(elapsed),
+                config.movementBurst
+            );
+            if (!available)
+                return InputStatus::MovementLimit;
+            player->movementTick = working.tick;
+            player->movementCredits = available - 1;
+        }
         player->x = moved(player->x, input.dx, config.positionLimit);
         player->y = moved(player->y, input.dy, config.positionLimit);
         player->sequence = input.sequence;
@@ -371,8 +414,8 @@ TickResult RoomActor::step(
         state.current.incarnation,
         state.current.tick + 1,
         0,
-        state.reconcile(members)
-    };
+        state.reconcile(members, state.current.tick + 1),
+        state.config.movementBurst};
     std::vector<std::size_t> order(inputs.size());
     std::iota(order.begin(), order.end(), 0);
     std::sort(
@@ -413,7 +456,7 @@ TickResult RoomActor::step(
             results[order[index]] = conflict
                                         ? InputStatus::Conflict
                                         : state.apply(
-                                              working.players,
+                                              working,
                                               inputs[order[index]]
                                           );
         first = end;

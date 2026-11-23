@@ -30,6 +30,11 @@
 #include "persistence/DurationStats.h"
 #include "room/RoomRuntime.h"
 
+namespace arena::runtime
+{
+class ConfigStore;
+}
+
 namespace arena::internal_rpc
 {
 class ResultAdmission;
@@ -78,6 +83,12 @@ public:
         Clock::time_point acknowledged;
     };
 
+    /** @brief Selects a deterministic cohort from the server-assigned
+     * incarnation and returns its saved movement capacity. */
+    static std::uint32_t roomMovementBurst(
+        std::uint64_t incarnation, std::uint32_t percent
+    ) noexcept;
+
     struct Config
     {
         /// Exclusive local journal; opening/recovery precedes
@@ -89,6 +100,13 @@ public:
         OnlineRegistryConfig registry;
         service::match::QueueConfig queue;
         RoomServiceConfig rooms;
+        /// Share of newly reserved room incarnations using tick
+        /// credit.
+        std::uint32_t roomMovementPercent{0};
+        /// Published runtime documents may override the startup
+        /// percentage.
+        std::shared_ptr<arena::runtime::ConfigStore> runtime;
+        std::uint32_t currentRoomMovementPercent() const noexcept;
         RoomDirectoryLimits directoryLimits;
         /// Optional shared archive capability. This instance also
         /// authorizes RoomMigration receipts. Authority retains it

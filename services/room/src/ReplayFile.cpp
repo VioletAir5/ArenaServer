@@ -24,6 +24,7 @@ constexpr std::array<char, 8> magic{
 constexpr std::uint32_t tickTag = UINT32_C(0x4b434954);
 constexpr std::uint32_t endTag = UINT32_C(0x21444e45);
 constexpr std::uint64_t footerBytes = 24;
+constexpr std::uint32_t movementFormatVersion = 2;
 using Bytes = std::vector<char>;
 
 struct Failure
@@ -77,7 +78,7 @@ void input(Bytes& bytes, const Input& value)
     u32(bytes, static_cast<std::uint32_t>(value.dy));
 }
 
-void player(Bytes& bytes, const PlayerState& value)
+void player(Bytes& bytes, const PlayerState& value, bool movement)
 {
     member(bytes, value.member);
     u32(bytes, static_cast<std::uint32_t>(value.x));
@@ -85,6 +86,11 @@ void player(Bytes& bytes, const PlayerState& value)
     u64(bytes, value.sequence);
     u32(bytes, static_cast<std::uint32_t>(value.lastDx));
     u32(bytes, static_cast<std::uint32_t>(value.lastDy));
+    if (movement)
+    {
+        u64(bytes, value.movementTick);
+        u32(bytes, value.movementCredits);
+    }
 }
 
 /** @brief Checks policy sizes before converting or allocating them.
@@ -94,7 +100,8 @@ void validateConfig(
 )
 {
     if (!config.maxMembers || !config.maxInputsPerTick ||
-        !config.historyTicks || config.positionLimit <= 0)
+        !config.historyTicks || config.positionLimit <= 0 ||
+        config.movementBurst > ActorConfig::maxMovementBurst)
         fail(
             ReplayFileErrorCode::Invalid,
             "invalid actor configuration"
@@ -193,8 +200,10 @@ Bytes header(
             "checkpoint count exceeds format",
             checkpoint.tick
         );
-    const auto size = UINT64_C(80) +
-                      UINT64_C(48) * checkpoint.players.size();
+    const bool movement = config.movementBurst != 0;
+    const auto playerBytes = movement ? UINT64_C(60) : UINT64_C(48);
+    const auto size = UINT64_C(80) + (movement ? 4 : 0) +
+                      playerBytes * checkpoint.players.size();
     if (size > limits.maxFileBytes ||
         footerBytes > limits.maxFileBytes - size)
         fail(
@@ -204,20 +213,26 @@ Bytes header(
     Bytes bytes;
     bytes.reserve(static_cast<std::size_t>(size));
     bytes.insert(bytes.end(), magic.begin(), magic.end());
-    u32(bytes, ReplayWriter::formatVersion);
     u32(bytes,
-        static_cast<std::uint32_t>(RoomActor::checksumVersion));
+        movement ? movementFormatVersion : ReplayWriter::formatVersion
+    );
+    u32(bytes,
+        static_cast<std::uint32_t>(
+            RoomActor::checksumVersionFor(config.movementBurst)
+        ));
     u64(bytes, config.maxMembers);
     u64(bytes, config.maxInputsPerTick);
     u64(bytes, config.historyTicks);
     u32(bytes, static_cast<std::uint32_t>(config.positionLimit));
+    if (movement)
+        u32(bytes, config.movementBurst);
     u64(bytes, checkpoint.roomId.value());
     u64(bytes, checkpoint.incarnation);
     u64(bytes, checkpoint.tick);
     u64(bytes, checkpoint.checksum);
     u32(bytes, static_cast<std::uint32_t>(checkpoint.players.size()));
     for (const auto& value : checkpoint.players)
-        player(bytes, value);
+        player(bytes, value, movement);
     return bytes;
 }
 
@@ -299,7 +314,7 @@ public:
         const auto dy = i32();
         return {std::move(identity), sequence, dx, dy};
     }
-    PlayerState player()
+    PlayerState player(bool movement)
     {
         auto identity = member();
         const auto x = i32();
@@ -307,7 +322,14 @@ public:
         const auto sequence = u64();
         const auto dx = i32();
         const auto dy = i32();
-        return {std::move(identity), x, y, sequence, dx, dy};
+        PlayerState
+            value{std::move(identity), x, y, sequence, dx, dy};
+        if (movement)
+        {
+            value.movementTick = u64();
+            value.movementCredits = u32();
+        }
+        return value;
     }
     std::uint64_t remaining() const noexcept
     {
@@ -349,12 +371,18 @@ ReplayLog decode(
     read.bytes(signature.data(), signature.size());
     if (signature != magic)
         fail(ReplayFileErrorCode::Invalid, "invalid replay magic");
-    if (read.u32() != ReplayWriter::formatVersion)
+    const auto version = read.u32();
+    const bool movement = version == movementFormatVersion;
+    if (!movement && version != ReplayWriter::formatVersion)
         fail(
             ReplayFileErrorCode::Invalid,
             "unsupported replay format version"
         );
-    if (read.u32() != RoomActor::checksumVersion)
+    const auto
+        expectedVersion = movement
+                              ? RoomActor::movementChecksumVersion
+                              : RoomActor::checksumVersion;
+    if (read.u32() != expectedVersion)
         fail(
             ReplayFileErrorCode::Invalid,
             "unsupported replay checksum version"
@@ -369,7 +397,15 @@ ReplayLog decode(
         limits.maxHistoryTicks
     );
     const auto position = read.i32();
-    ActorConfig config{members, inputs, history, position};
+    const auto movementBurst = movement ? read.u32() : 0;
+    if (movement && !movementBurst)
+        fail(ReplayFileErrorCode::Invalid, "missing movement policy");
+    ActorConfig config{
+        members,
+        inputs,
+        history,
+        position,
+        movementBurst};
     validateConfig(config, limits);
     const auto room = read.u64();
     const auto incarnation = read.u64();
@@ -384,7 +420,8 @@ ReplayLog decode(
             "checkpoint exceeds member limit",
             checkpointTick
         );
-    if (UINT64_C(48) * playerCount > read.remaining())
+    const auto playerBytes = movement ? UINT64_C(60) : UINT64_C(48);
+    if (playerBytes * playerCount > read.remaining())
         fail(
             ReplayFileErrorCode::Invalid,
             "truncated checkpoint",
@@ -392,12 +429,16 @@ ReplayLog decode(
         );
     ReplayLog log{
         config,
-        {RoomId(room), incarnation, checkpointTick, checksum, {}},
-        {}
-    };
+        {RoomId(room),
+         incarnation,
+         checkpointTick,
+         checksum,
+         {},
+         movementBurst},
+        {}};
     log.checkpoint.players.reserve(playerCount);
     for (std::uint32_t index = 0; index < playerCount; ++index)
-        log.checkpoint.players.push_back(read.player());
+        log.checkpoint.players.push_back(read.player(movement));
     std::uint64_t lastTick = checkpointTick;
     for (;;)
     {

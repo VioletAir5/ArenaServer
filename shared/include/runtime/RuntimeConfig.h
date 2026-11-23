@@ -84,6 +84,12 @@ public:
     {
         return m_drainGraceMs;
     }
+    /** @brief Returns the optional rollout for newly reserved rooms.
+     */
+    std::optional<std::uint32_t> roomMovementPercent() const noexcept
+    {
+        return m_roomMovementPercent;
+    }
     /** @brief Returns the immutable canonical node order. */
     const std::vector<Node>& nodes() const noexcept
     {
@@ -101,6 +107,8 @@ private:
     bool m_ready{false};
     /// Finite drain bound, separate from request deadlines.
     std::uint32_t m_drainGraceMs{0};
+    /// Percentage used by Lobby when this version overrides startup.
+    std::optional<std::uint32_t> m_roomMovementPercent;
     /// Sorted by logical service and stable node identity.
     std::vector<Node> m_nodes;
 };

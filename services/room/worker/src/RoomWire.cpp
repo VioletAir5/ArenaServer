@@ -151,6 +151,8 @@ void put(const PlayerState& v, pb::Player& p)
     p.set_sequence(v.sequence);
     p.set_last_dx(v.lastDx);
     p.set_last_dy(v.lastDy);
+    p.set_movement_tick(v.movementTick);
+    p.set_movement_credits(v.movementCredits);
 }
 PlayerState take(const pb::Player& p)
 {
@@ -161,8 +163,9 @@ PlayerState take(const pb::Player& p)
         p.y(),
         p.sequence(),
         p.last_dx(),
-        p.last_dy()
-    };
+        p.last_dy(),
+        p.movement_tick(),
+        p.movement_credits()};
 }
 void put(const RuntimeAuthorization& v, pb::Authorization& p)
 {
@@ -209,6 +212,7 @@ void put(const RuntimePolicy& v, pb::Policy& p)
         static_cast<std::uint32_t>(v.actor.historyTicks)
     );
     a.set_position_limit(v.actor.positionLimit);
+    a.set_movement_burst(v.actor.movementBurst);
     p.set_max_commands(static_cast<std::uint32_t>(v.maxCommands));
     p.set_battle_duration_ticks(v.battleDurationTicks);
     p.set_ready_timeout_ticks(v.readyTimeoutTicks);
@@ -222,12 +226,12 @@ RuntimePolicy take(const pb::Policy& p)
         {a.max_members(),
          a.max_inputs_per_tick(),
          a.history_ticks(),
-         a.position_limit()},
+         a.position_limit(),
+         a.movement_burst()},
         p.max_commands(),
         p.battle_duration_ticks(),
         p.ready_timeout_ticks(),
-        p.result_retention_nanos()
-    };
+        p.result_retention_nanos()};
     pb::Policy checked;
     put(v, checked);
     return v;
@@ -240,6 +244,7 @@ void put(const Snapshot& v, pb::Snapshot& p)
     p.set_incarnation(v.incarnation);
     p.set_tick(v.tick);
     p.set_checksum(v.checksum);
+    p.set_movement_burst(v.movementBurst);
     std::uint64_t previous = 0;
     for (const auto& player : v.players)
     {
@@ -260,8 +265,8 @@ Snapshot take(const pb::Snapshot& p)
         p.incarnation(),
         p.tick(),
         p.checksum(),
-        {}
-    };
+        {},
+        p.movement_burst()};
     for (const auto& player : p.players())
         v.players.push_back(take(player));
     pb::Snapshot checked;
@@ -993,6 +998,7 @@ encodeReplayLog(const ReplayLog& v)
                 static_cast<std::uint32_t>(v.config.historyTicks)
             );
             c->set_position_limit(v.config.positionLimit);
+            c->set_movement_burst(v.config.movementBurst);
             put(v.checkpoint, *p.mutable_checkpoint());
             for (const auto& tick : v.ticks)
             {
@@ -1039,10 +1045,10 @@ decodeReplayLog(std::string_view bytes)
                 {p.config().max_members(),
                  p.config().max_inputs_per_tick(),
                  p.config().history_ticks(),
-                 p.config().position_limit()},
+                 p.config().position_limit(),
+                 p.config().movement_burst()},
                 take(p.checkpoint()),
-                {}
-            };
+                {}};
             for (const auto& tick : p.ticks())
             {
                 auto encoded = serializeMessage(tick, kMaxImageBytes);

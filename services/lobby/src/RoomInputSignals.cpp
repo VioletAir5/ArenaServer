@@ -58,6 +58,9 @@ void RoomInputSignals::observe(
     case wire::ROOM_INPUT_GAP:
         record(Reason::SequenceGap);
         return;
+    case wire::ROOM_INPUT_MOVEMENT_LIMIT:
+        record(Reason::MovementLimit);
+        return;
     case wire::ROOM_INPUT_STALE:
         record(Reason::SequenceStale);
         return;
@@ -68,12 +71,13 @@ void RoomInputSignals::observe(
 
 std::string RoomInputSignals::expose() const
 {
-    static constexpr std::array<std::string_view, 5> names{
+    static constexpr std::array<std::string_view, 6> names{
         "direction_bounds",
         "empty_sequence",
         "sequence_conflict",
         "sequence_gap",
-        "sequence_stale"};
+        "sequence_stale",
+        "movement_limit"};
     static_assert(
         names.size() == static_cast<std::size_t>(Reason::Count)
     );

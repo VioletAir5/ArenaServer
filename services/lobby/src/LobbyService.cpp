@@ -614,6 +614,8 @@ struct HotOfferControl
                 return HotAudit::Receipt::NotMember;
             case wire::ROOM_INPUT_INVALID:
                 return HotAudit::Receipt::Invalid;
+            case wire::ROOM_INPUT_MOVEMENT_LIMIT:
+                return HotAudit::Receipt::DomainReject;
             default:
                 return HotAudit::Receipt::Malformed;
             }
@@ -3277,6 +3279,11 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
     const auto lease = config.transportLease;
     const auto limits = config.authority.directoryLimits;
     const auto maxRooms = config.authority.rooms.maxRooms;
+    const auto movementPercent =
+        job->kind == Job::Kind::Execute &&
+                job->execute.message().has_room_join_request()
+            ? config.authority.currentRoomMovementPercent()
+            : 0;
     struct AdmissionValue
     {
         Job::RoomWait kind{Job::RoomWait::None};
@@ -3291,7 +3298,7 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                       ) >= 50;
     transact(
         job,
-        [job, lease, limits, admitted, maxRooms](
+        [job, lease, limits, admitted, maxRooms, movementPercent](
             Work& work,
             Capture capture
         )
@@ -3451,6 +3458,12 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
                             work.meta.incarnation_high_water()
                         );
                         reservation->set_match_id(0);
+                        reservation->set_movement_burst(
+                            LobbyAuthority::roomMovementBurst(
+                                reservation->incarnation(),
+                                movementPercent
+                            )
+                        );
                         reservation->set_created_unix_ms(
                             static_cast<std::uint64_t>(work.wallNow) *
                             1000
