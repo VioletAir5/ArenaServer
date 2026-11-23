@@ -1850,7 +1850,7 @@ TEST(RoomServiceTimerTest, OneOwnerKeepsThreeRoomsAtTwentyHertz)
     auto online = std::make_shared<service::lobby::OnlineRegistry>();
     auto jwt = tokens();
     service::lobby::RoomServiceConfig config;
-    config.actor.historyTicks = 1;
+    config.actor.historyTicks = config.maxCatchUp;
     std::size_t ready = 0;
     RoomService rooms(online, config);
     boost::asio::steady_timer watchdog(context);
@@ -1881,6 +1881,7 @@ TEST(RoomServiceTimerTest, OneOwnerKeepsThreeRoomsAtTwentyHertz)
     execution.reserve(cutoffs);
     std::optional<Clock::time_point> firstDue;
     Clock::duration observed{};
+    std::size_t catchUpCallbacks = 0;
     auto scheduler = arena::runtime::ownerScheduler(
         context.get_executor()
     );
@@ -1908,26 +1909,77 @@ TEST(RoomServiceTimerTest, OneOwnerKeepsThreeRoomsAtTwentyHertz)
                     stop();
                     return;
                 }
+                auto latest = index;
                 for (const auto id : ids)
                 {
                     const auto history = rooms.replayLog(id);
-                    if (!history || history->ticks.size() != 1 ||
-                        history->ticks.back().tick != index + 1)
+                    if (!history || history->ticks.empty())
                     {
                         ADD_FAILURE()
-                            << "missing or duplicate room tick "
-                            << index + 1 << " for " << id.value();
+                            << "missing history for " << id.value();
+                        stop();
+                        return;
+                    }
+                    const auto through = history->ticks.back().tick;
+                    if (through <= index ||
+                        through - index > history->ticks.size() ||
+                        (latest != index && through != latest))
+                    {
+                        ADD_FAILURE() << "invalid tick range for "
+                                      << id.value();
+                        stop();
+                        return;
+                    }
+                    latest = through;
+                    auto expected = index + 1;
+                    for (const auto& frame : history->ticks)
+                    {
+                        if (frame.tick <= index)
+                            continue;
+                        if (frame.tick != expected++)
+                        {
+                            ADD_FAILURE()
+                                << "missing or duplicate tick for "
+                                << id.value();
+                            stop();
+                            return;
+                        }
+                    }
+                    if (expected != through + 1)
+                    {
+                        ADD_FAILURE()
+                            << "incomplete tick history for "
+                            << id.value();
                         stop();
                         return;
                     }
                 }
-                scheduling.push_back(
-                    std::chrono::duration_cast<Sample>(begin - due)
-                );
-                execution.push_back(
-                    std::chrono::duration_cast<Sample>(finish - begin)
-                );
-                if (scheduling.size() == cutoffs)
+                if (latest - index > 1)
+                    ++catchUpCallbacks;
+                for (auto tick = index; tick < latest; ++tick)
+                {
+                    const auto
+                        scheduled = due +
+                                    interval *
+                                        static_cast<std::int64_t>(
+                                            tick - index
+                                        );
+                    // Subsequent catch-up steps begin before this
+                    // same callback returns.
+                    const auto enteredBy = tick == index ? begin
+                                                         : finish;
+                    scheduling.push_back(
+                        std::chrono::duration_cast<Sample>(
+                            enteredBy - scheduled
+                        )
+                    );
+                    execution.push_back(
+                        std::chrono::duration_cast<Sample>(
+                            finish - begin
+                        )
+                    );
+                }
+                if (scheduling.size() >= cutoffs)
                 {
                     observed = finish - (*firstDue - interval);
                     stop();
@@ -1960,9 +2012,10 @@ TEST(RoomServiceTimerTest, OneOwnerKeepsThreeRoomsAtTwentyHertz)
         }
     );
     context.run();
-    ASSERT_EQ(scheduling.size(), cutoffs);
+    ASSERT_GE(scheduling.size(), cutoffs);
+    ASSERT_LT(scheduling.size(), cutoffs + config.maxCatchUp);
     EXPECT_EQ(ready, ids.size());
-    EXPECT_EQ(rooms.metrics().ticks, ids.size() * cutoffs);
+    EXPECT_EQ(rooms.metrics().ticks, ids.size() * scheduling.size());
     EXPECT_EQ(rooms.metrics().skippedWallSlots, 0U);
     EXPECT_GE(observed, span);
     const auto p99 = [](std::vector<Sample>& samples)
@@ -1988,6 +2041,10 @@ TEST(RoomServiceTimerTest, OneOwnerKeepsThreeRoomsAtTwentyHertz)
     RecordProperty(
         "room_ticks",
         std::to_string(rooms.metrics().ticks)
+    );
+    RecordProperty(
+        "catch_up_callbacks",
+        std::to_string(catchUpCallbacks)
     );
     RecordProperty(
         "p99_scheduling_ns",
