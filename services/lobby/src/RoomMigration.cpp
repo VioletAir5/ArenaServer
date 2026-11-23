@@ -2048,6 +2048,16 @@ RoomMigration::planImpl(
                                 }
                             );
                             receipts.erase(remaining, receipts.end());
+                            if (room->lifecycle ==
+                                    RoomRouteLifecycle::Retired &&
+                                receipts.empty())
+                            {
+                                // A retired route cannot acquire any
+                                // more receipts.
+                                decltype(room->receipts){}.swap(
+                                    receipts
+                                );
+                            }
                             return {};
                         }
                         else

@@ -2387,6 +2387,7 @@ TEST(RoomCoordinator, ReclaimsAppliedReceiptsAfterRetirement)
     const auto* after = reclaimed->directory->find(id);
     ASSERT_NE(after, nullptr);
     EXPECT_EQ(after->lifecycle, RoomRouteLifecycle::Retired);
+    EXPECT_EQ(after->receipts.capacity(), 0u);
     EXPECT_EQ(after->image, route.image);
     EXPECT_EQ(after->ownerEpoch, route.ownerEpoch);
     EXPECT_EQ(
