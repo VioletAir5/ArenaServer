@@ -71,14 +71,18 @@ def canonical_checksum(snapshot):
     return result
 
 
+def decode_player(raw):
+    f = decode_fields(raw)
+    return dict(player=scalar(f, 1), session=scalar(f, 2), epoch=scalar(f, 3),
+                x=signed(scalar(f, 4)), y=signed(scalar(f, 5)), seq=scalar(f, 6),
+                dx=signed(scalar(f, 7)), dy=signed(scalar(f, 8)))
+
+
 def snapshot(raw):
     fields = decode_fields(raw)
     players = {}
     for value in fields.get(5, []):
-        f = decode_fields(value)
-        player = dict(player=scalar(f, 1), session=scalar(f, 2), epoch=scalar(f, 3),
-                      x=signed(scalar(f, 4)), y=signed(scalar(f, 5)), seq=scalar(f, 6),
-                      dx=signed(scalar(f, 7)), dy=signed(scalar(f, 8)))
+        player = decode_player(value)
         assert player["player"] not in players
         players[player["player"]] = player
     assert list(players) == sorted(players), "snapshot is not canonical"

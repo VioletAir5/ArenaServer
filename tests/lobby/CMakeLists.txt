@@ -190,6 +190,12 @@ if(ARENA_ENABLE_POSTGRES_TESTS)
         ${service_boundary_arguments})
     set_tests_properties(ServiceBoundaryProcessAcceptance PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
         LABELS "integration;process;contract;rpc;postgresql;deadline")
+    add_test(NAME RoomSnapshotSyncProcessNormal COMMAND ${lobby_process_clock}
+        "${lobby_process_python}" "${CMAKE_CURRENT_SOURCE_DIR}/RoomSnapshotSyncProcessTest.py"
+        ${supervised_process_arguments}
+        --report "${CMAKE_CURRENT_BINARY_DIR}/room-snapshot-sync-report.json")
+    set_tests_properties(RoomSnapshotSyncProcessNormal PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+        LABELS "integration;process;snapshot;postgresql;normal")
 endif()
 
 add_executable(arena_room_aggregate_tests RoomAggregateTest.cpp)

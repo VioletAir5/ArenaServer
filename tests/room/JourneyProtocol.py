@@ -25,6 +25,11 @@ def managed(raw):
 
 
 class Bot(RoomPeer):
+    def sync_snapshot(self, replica, payload=None):
+        request = replica.payload() if payload is None else payload
+        reply = self.rpc(52, request, 53)
+        return replica.apply(reply), len(reply)
+
     def match_join(self, key):
         return parse(scalar(parse(self.rpc(40, unsigned_field(1, key), 41)), 1))
 

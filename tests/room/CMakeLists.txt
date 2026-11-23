@@ -9,6 +9,9 @@ include(GoogleTest)
 gtest_discover_tests(arena_room_tests)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME RoomSnapshotSyncClientNormal
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/SnapshotSyncClientTest.py")
+set_tests_properties(RoomSnapshotSyncClientNormal PROPERTIES TIMEOUT 15 LABELS "unit;room;snapshot;normal")
 add_dependencies(arena_room_tests arena_tcp_server_test_host
     arena_asio_tcp_server_test_host arena_websocket_test_host)
 foreach(backend epoll asio)
