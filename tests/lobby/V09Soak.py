@@ -254,6 +254,7 @@ class Journey:
         self.operations = 0
         self.errors = 0
         self.wall_step_retries = 0
+        self.last_reconnect_rejection = None
         self.last_rejected_reply = None
 
     def sample(self, force=False):
@@ -321,7 +322,12 @@ class Journey:
                 if rejected.details["error_code"] != 1003:
                     raise
                 active_at = token_active_at(token)
-                if not 0 < active_at - attempt_wall <= WALL_STEP_RECOVERY_SECONDS:
+                observed_wall = time.time()
+                self.last_reconnect_rejection = dict(request_started_wall=attempt_wall,
+                                                     rejection_seen_wall=observed_wall,
+                                                     token_active_from_wall=active_at)
+                # A realtime step can occur while Auth is handling the request.
+                if not 0 < active_at - min(attempt_wall, observed_wall) <= WALL_STEP_RECOVERY_SECONDS:
                     raise
                 # Real UTC stepped backwards. Wait for the same token's strict
                 # not-before boundary; the rejected request stays in the error rate.
@@ -601,6 +607,7 @@ def run_fixture(args, output, report, protocol, fixture, audit, ledger):
                         report.update(elapsed_seconds=time.monotonic() - start,
                                       operations=journey.operations, business_errors=journey.errors,
                                       wall_step_retries=journey.wall_step_retries,
+                                      last_reconnect_rejection=journey.last_reconnect_rejection,
                                       last_rejected_reply=journey.last_rejected_reply)
                     report["season"] = run_season(fixture, connection, redis_path, ledger, baseline)
                     idle(journey, start + args.seconds)
