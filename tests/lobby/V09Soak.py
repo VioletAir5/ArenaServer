@@ -3,6 +3,7 @@
 
 import argparse
 import asyncio
+import base64
 from collections import Counter
 import csv
 from dataclasses import asdict
@@ -34,6 +35,7 @@ from shared.runtime.protocol import Protocol
 FULL_SECONDS = 7200
 FULL_MATCHES = 1000
 BATTLE_TICKS = 100
+WALL_STEP_RECOVERY_SECONDS = 4
 SEASON_ITEM = 1
 SEASON_UNITS = 3
 SLO = {"arena_rpc_server_duration_seconds": 0.1,
@@ -204,6 +206,36 @@ def resource_slopes(samples):
     return groups
 
 
+
+class ReplyRejected(Exception):
+    """Keep a business error attributable without retaining the wire payload."""
+
+    def __init__(self, request_id, request_msg, expected_msg, error_code):
+        super().__init__(f"request {request_id} message {request_msg} rejected with code {error_code}")
+        self.details = {"request_id": request_id, "request_msg": request_msg,
+                        "expected_msg": expected_msg, "error_code": error_code}
+
+
+def rejected_reply(error, request_id, request_msg, expected_msg):
+    fields = error.args[0] if len(error.args) == 1 else None
+    if not isinstance(fields, dict) or scalar(fields, 1) != request_id or scalar(fields, 4) != 14:
+        return None
+    payload = scalar(fields, 14, b"")
+    if not isinstance(payload, bytes):
+        return None
+    error_code = scalar(parse(payload), 1)
+    return ReplyRejected(request_id, request_msg, expected_msg, error_code)
+
+
+def token_active_at(token):
+    """Read the signature-independent absolute boundary for the test's own token."""
+    _, claims, _ = token.split(b".")
+    payload = json.loads(base64.urlsafe_b64decode(claims + b"=" * (-len(claims) % 4)))
+    issued, active = payload["iat"], payload["nbf"]
+    require(type(issued) is int and issued == active, "invalid local fixture token time")
+    return active
+
+
 class Journey:
     def __init__(self, fixture, protocol, epoch, redis_pid, samples_path):
         self.fixture = fixture
@@ -215,6 +247,8 @@ class Journey:
         self.samples_path = samples_path
         self.operations = 0
         self.errors = 0
+        self.wall_step_retries = 0
+        self.last_rejected_reply = None
 
     def sample(self, force=False):
         now = time.monotonic()
@@ -246,12 +280,19 @@ class Journey:
         bot = Bot((port, ws))
         original = bot.rpc
 
-        def counted(*args, **kwargs):
+        def counted(msg, payload, response_msg=None, error=None):
             self.operations += 1
             try:
-                return original(*args, **kwargs)
-            except (OSError, AssertionError):
+                return original(msg, payload, response_msg, error)
+            except OSError:
                 self.errors += 1
+                raise
+            except AssertionError as exc:
+                self.errors += 1
+                rejected = rejected_reply(exc, bot.request_id, msg, response_msg)
+                if rejected is not None:
+                    self.last_rejected_reply = dict(rejected.details, websocket=ws)
+                    raise rejected from None
                 raise
         bot.rpc = counted
         return bot
@@ -262,6 +303,30 @@ class Journey:
         fields = parse(bot.rpc(10, payload, 11))
         require(scalar(fields, 1) == 1 and scalar(fields, 4) == account.player_id, "incorrect login identity")
         return account.player_id, scalar(fields, 2), scalar(fields, 6)
+
+    def reconnect(self, token):
+        peer = self.bot(True)
+        try:
+            attempt_wall = time.time()
+            deadline = time.monotonic() + WALL_STEP_RECOVERY_SECONDS
+            try:
+                return peer, peer.login(token=token)
+            except ReplyRejected as rejected:
+                if rejected.details["error_code"] != 1003:
+                    raise
+                active_at = token_active_at(token)
+                if not 0 < active_at - attempt_wall <= WALL_STEP_RECOVERY_SECONDS:
+                    raise
+                # Real UTC stepped backwards. Wait for the same token's strict
+                # not-before boundary; the rejected request stays in the error rate.
+                self.wait(lambda: time.time() >= active_at, deadline, "token UTC validity")
+                self.wall_step_retries += 1
+                peer.close()
+                peer = self.bot(True)
+                return peer, peer.login(token=token)
+        except BaseException:
+            peer.close()
+            raise
 
     def message(self, name):
         return self.protocol.message("arena.protocol." + name)
@@ -329,8 +394,7 @@ class Journey:
                     == [(receipt.event_id, first, room, body)], "chat was not delivered exactly once")
 
             alice.close()
-            alice = self.bot(True)
-            grant = alice.login(token=token)
+            alice, grant = self.reconnect(token)
             require(grant["resumed"] and grant["session"] == session and grant["room"] == room,
                     "reconnect changed session or room")
             resumed = self.aoi(alice, departed.target)
@@ -516,21 +580,26 @@ def run_fixture(args, output, report, protocol, fixture, audit, ledger):
                                                                "tick", "checksum", "winner", "elapsed_ms"))
                     writer.writeheader()
                     period = (args.seconds - 8) / args.matches
-                    for index in range(args.matches):
-                        idle(journey, start + index * period)
-                        state = journey.run_match(index)
-                        ledger.append(state)
-                        writer.writerow(state)
-                        stream.flush()
-                        report["completed_matches"] = len(ledger)
-                        if len(ledger) % 25 == 0:
-                            print(json.dumps({"completed": len(ledger), "seconds": time.monotonic() - start}),
-                                  flush=True)
+                    try:
+                        for index in range(args.matches):
+                            idle(journey, start + index * period)
+                            state = journey.run_match(index)
+                            ledger.append(state)
+                            writer.writerow(state)
+                            stream.flush()
+                            report["completed_matches"] = len(ledger)
+                            if len(ledger) % 25 == 0:
+                                print(json.dumps({"completed": len(ledger), "seconds": time.monotonic() - start}),
+                                      flush=True)
+                    finally:
+                        report.update(elapsed_seconds=time.monotonic() - start,
+                                      operations=journey.operations, business_errors=journey.errors,
+                                      wall_step_retries=journey.wall_step_retries,
+                                      last_rejected_reply=journey.last_rejected_reply)
                     report["season"] = run_season(fixture, connection, redis_path, ledger, baseline)
                     idle(journey, start + args.seconds)
                     journey.sample(force=True)
                     report.update(elapsed_seconds=time.monotonic() - start, audit_events=audit.chat_count(),
-                                  operations=journey.operations, business_errors=journey.errors,
                                   slo=evaluate_slo(journey.samples),
                                   steady_percent_per_hour=resource_slopes(
                                       [row for row in journey.samples if row["seconds"] >= 900]))
