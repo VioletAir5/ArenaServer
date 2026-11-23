@@ -430,10 +430,11 @@ private:
         m_delivering = true;
         try
         {
-            const auto* data = asio::buffer_cast<const std::byte*>(
-                m_input.data()
+            const auto readable = m_input.data();
+            const auto* data = static_cast<const std::byte*>(
+                readable.data()
             );
-            m_handler(*this, std::span(data, m_input.size()));
+            m_handler(*this, std::span(data, readable.size()));
         }
         catch (const std::exception& exception)
         {
