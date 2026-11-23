@@ -32,6 +32,14 @@ if(BUILD_TESTING)
     enable_testing()
 endif()
 
+# Keep checkout and build paths out of release compiler output.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(
+        "$<$<CONFIG:Release>:-ffile-prefix-map=${PROJECT_SOURCE_DIR}=/arena/source>"
+        "$<$<CONFIG:Release>:-ffile-prefix-map=${PROJECT_BINARY_DIR}=/arena/build>"
+    )
+endif()
+
 add_subdirectory(shared)
 add_subdirectory(domain)
 add_subdirectory(services/auth)
@@ -42,3 +50,10 @@ add_subdirectory(services/gateway)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+install(TARGETS ArenaAuth RUNTIME DESTINATION services/auth COMPONENT Runtime)
+install(TARGETS ArenaLobby RUNTIME DESTINATION services/lobby COMPONENT Runtime)
+install(TARGETS ArenaRoom RUNTIME DESTINATION services/room/worker COMPONENT Runtime)
+install(TARGETS ArenaServer RUNTIME DESTINATION services/gateway/app COMPONENT Runtime)
+install(FILES "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
+        DESTINATION shared/generated COMPONENT Runtime)

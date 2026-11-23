@@ -71,7 +71,6 @@ Testing/
 
 # note in local
 local-notes
-.clang-format
 .clangd
 AGENTS.md
 # Python runtime caches

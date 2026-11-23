@@ -30,11 +30,7 @@ RUN cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DARENA_ENABLE_UBSAN=OFF -DBUILD_TESTING=OFF \
     && cmake --build /build --parallel "$BUILD_JOBS" \
         --target ArenaAuth ArenaLobby ArenaRoom ArenaServer \
-    && install -Ds /build/services/auth/ArenaAuth /runtime/build/services/auth/ArenaAuth \
-    && install -Ds /build/services/lobby/ArenaLobby /runtime/build/services/lobby/ArenaLobby \
-    && install -Ds /build/services/room/worker/ArenaRoom /runtime/build/services/room/worker/ArenaRoom \
-    && install -Ds /build/services/gateway/app/ArenaServer /runtime/build/services/gateway/app/ArenaServer \
-    && install -Dm644 /build/shared/generated/rpc.desc /runtime/build/shared/generated/rpc.desc
+    && cmake --install /build --prefix /runtime/build --component Runtime --strip
 RUN python3 -m pip --isolated install --disable-pip-version-check \
         --target /python --no-cache-dir --only-binary=:all: --require-hashes \
         -r deploy/container/requirements.lock \
