@@ -5630,6 +5630,92 @@ TEST(
 
 TEST(
     LobbyServiceTest,
+    RoomInputSignalsPreserveRetryAndExplainRejections
+)
+{
+    auto signals = std::make_shared<RoomInputSignals>();
+    Harness h(false);
+    h.config.transportLease = 2s;
+    h.config.roomInputSignals = signals;
+    h.start();
+    const auto alice = h.login(
+        "alice",
+        1,
+        "input-signals-alice-0001"
+    );
+    h.joinRoom(1, alice, 86);
+
+    auto query = h.request(1, &alice);
+    query.mutable_message()->mutable_room_snapshot_request();
+    const auto initial = h.execute(query);
+    ASSERT_TRUE(
+        initial && initial->message().has_room_snapshot_response()
+    );
+    const auto&
+        room = initial->message().room_snapshot_response().state();
+    ASSERT_EQ(room.players_size(), 1);
+
+    const auto submit = [&](std::uint64_t sequence, std::int32_t dx)
+    {
+        auto request = h.request(1, &alice);
+        auto& input = *request.mutable_message()
+                           ->mutable_room_input_request();
+        input.set_actor_incarnation(room.incarnation());
+        input.set_membership_epoch(room.players(0).member_epoch());
+        input.set_seq(sequence);
+        input.set_dx(dx);
+        return h.execute(request);
+    };
+    const auto result = [&](std::uint64_t sequence,
+                            std::int32_t dx,
+                            wire::RoomInputStatus expected)
+    {
+        const auto response = submit(sequence, dx);
+        ASSERT_TRUE(
+            response && response->message().has_room_input_response()
+        );
+        EXPECT_EQ(
+            response->message().room_input_response().result(),
+            expected
+        );
+    };
+
+    businessError(submit(1, 2), wire::ERR_INVALID_REQUEST);
+    businessError(submit(0, 1), wire::ERR_INVALID_REQUEST);
+    result(1, 1, wire::ROOM_INPUT_APPLIED);
+    result(3, 1, wire::ROOM_INPUT_GAP);
+    result(2, 1, wire::ROOM_INPUT_APPLIED);
+    result(3, 1, wire::ROOM_INPUT_APPLIED);
+    result(3, 1, wire::ROOM_INPUT_DUPLICATE);
+    result(1, 1, wire::ROOM_INPUT_STALE);
+    result(3, -1, wire::ROOM_INPUT_CONFLICT);
+
+    const auto final = h.execute(query);
+    ASSERT_TRUE(
+        final && final->message().has_room_snapshot_response()
+    );
+    const auto& player = final->message()
+                             .room_snapshot_response()
+                             .state()
+                             .players(0);
+    EXPECT_EQ(player.x(), room.players(0).x() + 3);
+    EXPECT_EQ(player.last_seq(), 3u);
+    const auto text = signals->expose();
+    for (const std::string_view reason :
+         {"direction_bounds",
+          "empty_sequence",
+          "sequence_gap",
+          "sequence_stale",
+          "sequence_conflict"})
+        EXPECT_NE(
+            text.find("reason=\"" + std::string(reason) + "\"} 1\n"),
+            std::string::npos
+        );
+    EXPECT_EQ(text.find("player_id="), std::string::npos);
+}
+
+TEST(
+    LobbyServiceTest,
     InvalidTypedInputRenewsTransportBeforePayloadFailure
 )
 {

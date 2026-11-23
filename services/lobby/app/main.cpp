@@ -836,6 +836,10 @@ try
         auto node = distinct.extract(distinct.begin());
         arena::security::eraseSecret(node.value());
     }
+    const auto roomInputSignals =
+        metrics ? std::make_shared<service::lobby::RoomInputSignals>()
+                : nullptr;
+    config.roomInputSignals = roomInputSignals;
     if (metrics)
     {
         metrics->setGauge(
@@ -898,7 +902,8 @@ try
         return owner ? owner->stats().active : 0;
     };
     if (metrics)
-        controlConfig.prometheus = [metrics, weakService]
+        controlConfig.prometheus =
+            [metrics, weakService, roomInputSignals]
         {
             if (const auto owner = weakService.lock())
             {
@@ -921,7 +926,7 @@ try
                     work.queuedControlActions
                 );
             }
-            return metrics->expose();
+            return metrics->expose() + roomInputSignals->expose();
         };
     auto control = std::make_shared<arena::runtime::RuntimeControl>(
         std::move(controlConfig)

@@ -21,6 +21,7 @@
 #include "lobby/ReplayArchiver.h"
 #include "lobby/RoomChat.h"
 #include "lobby/RoomClient.h"
+#include "lobby/RoomInputSignals.h"
 #include "lobby/StorageClient.h"
 #include "persistence/DurationStats.h"
 
@@ -93,6 +94,9 @@ public:
         /// Authenticated chat is available when a metadata audit sink
         /// is bound.
         RoomChat::Audit chatAudit;
+        /// Optional fixed counters for authoritative Room input
+        /// results.
+        std::shared_ptr<RoomInputSignals> roomInputSignals;
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;

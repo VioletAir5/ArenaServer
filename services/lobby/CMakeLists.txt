@@ -60,6 +60,7 @@ target_compile_options(arena_lobby_authority PRIVATE -Wall -Wextra -Wpedantic
 add_library(arena_lobby_service
     src/LobbyRpcHandlers.cpp
     src/LobbyService.cpp
+    src/RoomInputSignals.cpp
 )
 target_link_libraries(arena_lobby_service PUBLIC arena_lobby_authority arena_lobby_auth arena_lobby_storage arena_lobby_room_coordinator arena_room_query)
 target_compile_options(arena_lobby_service PRIVATE -Wall -Wextra -Wpedantic

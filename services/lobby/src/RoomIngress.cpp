@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "lobby/Protocol.h"
+#include "room/ControlShape.h"
 #include "room/RoomWire.h"
 
 namespace service::lobby::detail
@@ -349,8 +350,11 @@ RoomIngressOutcome interpret(
     else if (ingress.kind == Authority::RoomIngress::Kind::Input)
     {
         if (!ingress.actorIncarnation || !ingress.membershipEpoch ||
-            !ingress.sequence || ingress.dx < -1 || ingress.dx > 1 ||
-            ingress.dy < -1 || ingress.dy > 1)
+            room::classifyControl(
+                ingress.sequence,
+                ingress.dx,
+                ingress.dy
+            ) != room::ControlShape::Valid)
             return failed(wire::ERR_INVALID_REQUEST);
         command.kind = service::room::RuntimeCommandKind::Input;
         command.incarnation = ingress.actorIncarnation;

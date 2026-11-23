@@ -2244,6 +2244,12 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         reply.mutable_message()->set_request_id(
             job->execute.message().request_id()
         );
+        if (config.roomInputSignals &&
+            job->execute.message().has_room_input_request())
+            config.roomInputSignals->observe(
+                job->execute.message().room_input_request(),
+                reply.message()
+            );
         reply.set_committed_revision(committed.committed->revision);
         const auto index = transport(
             committed.committed->meta,

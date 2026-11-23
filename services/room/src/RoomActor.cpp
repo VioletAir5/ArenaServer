@@ -3,6 +3,7 @@
  * self-contained replay.
  */
 #include "room/RoomActor.h"
+#include "room/ControlShape.h"
 
 #include <algorithm>
 #include <deque>
@@ -87,8 +88,9 @@ bool validRoster(
  * mutation. */
 bool validControls(const Input& input) noexcept
 {
-    return input.sequence && input.member.epoch && input.dx >= -1 &&
-           input.dx <= 1 && input.dy >= -1 && input.dy <= 1;
+    return input.member.epoch &&
+           classifyControl(input.sequence, input.dx, input.dy) ==
+               ControlShape::Valid;
 }
 
 /** @brief Validates every checkpoint field that influences later
