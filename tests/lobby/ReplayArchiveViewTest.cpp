@@ -1272,9 +1272,7 @@ TEST_F(
     EXPECT_EQ(physics.error().tick, 2);
 }
 } // namespace
-extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
-extern "C" ssize_t
-__wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
+static void awaitArchiveRead(int fd)
 {
     struct stat info{};
     if (holdRead.load() && ::fstat(fd, &info) == 0 &&
@@ -1284,8 +1282,30 @@ __wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
         std::unique_lock lock(readMutex);
         readWake.wait(lock, [] { return !holdRead.load(); });
     }
+}
+extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+extern "C" ssize_t
+__wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
+{
+    awaitArchiveRead(fd);
     return __real_pread(fd, bytes, size, offset);
 }
+
+#if defined(__GLIBC__)
+extern "C" ssize_t
+__real___pread_chk(int, void*, std::size_t, off_t, std::size_t);
+extern "C" ssize_t __wrap___pread_chk(
+    int fd,
+    void* bytes,
+    std::size_t size,
+    off_t offset,
+    std::size_t capacity
+)
+{
+    awaitArchiveRead(fd);
+    return __real___pread_chk(fd, bytes, size, offset, capacity);
+}
+#endif
 extern "C" void* __real__Znwm(std::size_t);
 extern "C" void* __wrap__Znwm(std::size_t size)
 {

@@ -154,9 +154,7 @@ extern "C" int __wrap_fdatasync(int descriptor)
     return __real_fdatasync(descriptor);
 }
 
-extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
-extern "C" ssize_t
-__wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
+static void awaitArchiveRead(int fd)
 {
     struct stat info
     {
@@ -171,8 +169,30 @@ __wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
             [] { return !holdArchiveRead.load(); }
         );
     }
+}
+extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+extern "C" ssize_t
+__wrap_pread(int fd, void* bytes, std::size_t size, off_t offset)
+{
+    awaitArchiveRead(fd);
     return __real_pread(fd, bytes, size, offset);
 }
+
+#if defined(__GLIBC__)
+extern "C" ssize_t
+__real___pread_chk(int, void*, std::size_t, off_t, std::size_t);
+extern "C" ssize_t __wrap___pread_chk(
+    int fd,
+    void* bytes,
+    std::size_t size,
+    off_t offset,
+    std::size_t capacity
+)
+{
+    awaitArchiveRead(fd);
+    return __real___pread_chk(fd, bytes, size, offset, capacity);
+}
+#endif
 
 namespace
 {

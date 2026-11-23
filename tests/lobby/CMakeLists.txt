@@ -113,7 +113,7 @@ add_executable(arena_lobby_authority_tests LobbyAuthorityTest.cpp)
 target_link_libraries(arena_lobby_authority_tests PRIVATE arena_lobby_authority arena_lobby_replay_archiver arena_room_runtime arena_room_wire GTest::gtest_main)
 target_compile_options(arena_lobby_authority_tests PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
-target_link_options(arena_lobby_authority_tests PRIVATE -Wl,--wrap=fdatasync -Wl,--wrap=pread
+target_link_options(arena_lobby_authority_tests PRIVATE -Wl,--wrap=fdatasync -Wl,--wrap=pread -Wl,--wrap=__pread_chk
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_lobby_authority_tests)
 
@@ -263,7 +263,7 @@ target_link_libraries(arena_lobby_archive_view_tests PRIVATE
     arena_lobby_replay arena_lobby_migration arena_room_runtime GTest::gtest_main ${CMAKE_DL_LIBS})
 target_compile_options(arena_lobby_archive_view_tests PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
-target_link_options(arena_lobby_archive_view_tests PRIVATE -Wl,--wrap=pread -Wl,--wrap=_Znwm -rdynamic
+target_link_options(arena_lobby_archive_view_tests PRIVATE -Wl,--wrap=pread -Wl,--wrap=__pread_chk -Wl,--wrap=_Znwm -rdynamic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_lobby_archive_view_tests)
 add_dependencies(arena_lobby_archive_view_tests arena_replay_export)

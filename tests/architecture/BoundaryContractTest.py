@@ -60,7 +60,8 @@ def main():
         'match.save_result','match.get','settlement.get','lobby.execute','lobby.detach','lobby.heartbeat',
         'room.migration.start','room.migration.status','room.create','room.stage','room.activate',
         'room.execute','room.freeze','room.retire',
-        'lobby.normal_ack.arm','lobby.normal_ack.status','lobby.normal_ack.stop','lobby.hot_offer.status'},
+        'lobby.normal_ack.arm','lobby.normal_ack.status','lobby.normal_ack.stop','lobby.hot_offer.status',
+        'lobby.activity.status','lobby.activity.approve','lobby.activity.execute'},
         'actual service method contract set changed')
     check(baseline['contracts']['declared'] == baseline['contracts']['registered'],
           'a declared method is missing an actual dispatch registration')
@@ -79,6 +80,7 @@ def main():
               'lobby/room.migration.start','lobby/room.migration.status',
               'lobby/lobby.normal_ack.arm','lobby/lobby.normal_ack.status',
               'lobby/lobby.normal_ack.stop','lobby/lobby.hot_offer.status',
+              'lobby/lobby.activity.status','lobby/lobby.activity.approve','lobby/lobby.activity.execute',
               'room/health.ready','room/room.create','room/room.stage','room/room.activate',
               'room/room.execute','room/room.freeze','room/room.retire'},
           'service-qualified registrations must include every real service health and business handler')
