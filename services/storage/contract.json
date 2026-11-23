@@ -202,6 +202,9 @@
     "arena.settlement_reward_projection": "storage",
     "arena.runtime_ids": "storage",
     "arena.item": "storage",
+    "arena.season_close": "storage",
+    "arena.season_standing": "storage",
+    "arena.season_reward": "storage",
     "public.arena_schema_migrations": "storage"
   },
   "service_class": "StorageService"

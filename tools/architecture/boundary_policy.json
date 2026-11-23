@@ -46,6 +46,7 @@
     "services/storage/ids.py",
     "services/storage/assets.py",
     "services/storage/settlement.py",
+    "services/storage/seasons.py",
     "services/storage/outbox.py",
     "services/storage/deadlines.py"
   ],

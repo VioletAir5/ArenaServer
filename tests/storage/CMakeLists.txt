@@ -170,4 +170,16 @@ if(ARENA_ENABLE_REDIS_TESTS)
         --report "${CMAKE_CURRENT_BINARY_DIR}/redis-cache-report.json")
     set_tests_properties(RedisCacheAcceptance PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
         LABELS "integration;storage;redis;cache")
+    if(ARENA_ENABLE_POSTGRES_TESTS)
+        set(season_test_arguments --repository-root "${PROJECT_SOURCE_DIR}"
+            --pg-bin "${ARENA_POSTGRES_BIN}" --redis-server "${ARENA_REDIS_SERVER}"
+            --report "${CMAKE_CURRENT_BINARY_DIR}/season-settlement-report.json")
+        if(ARENA_POSTGRES_SHARE)
+            list(APPEND season_test_arguments --pg-share "${ARENA_POSTGRES_SHARE}")
+        endif()
+        add_test(NAME SeasonSettlementAcceptance COMMAND "${redis_python}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/SeasonSettlementTest.py" ${season_test_arguments})
+        set_tests_properties(SeasonSettlementAcceptance PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+            LABELS "integration;storage;redis;postgresql;season")
+    endif()
 endif()

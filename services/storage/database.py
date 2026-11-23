@@ -14,6 +14,7 @@ from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequest
 from .transactions import RetryBudget, StorageError, _Lease, _run_transaction
 from .repositories import AccountRepository, MatchRepository
 from .settlement import SettlementRepository
+from .seasons import SeasonRepository
 from .outbox import OutboxRepository
 from .ids import IdRepository
 from .deadlines import RequestGuard, GuardedPool, connection_type, current_guard, guard_scope
@@ -45,6 +46,7 @@ class UnitOfWork:
         self.accounts = AccountRepository(session)
         self.matches = MatchRepository(session)
         self.settlements = SettlementRepository(session)
+        self.seasons = SeasonRepository(session)
         self.outbox = OutboxRepository(session)
         self.ids = IdRepository(session)
 

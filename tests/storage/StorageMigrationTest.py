@@ -16,8 +16,11 @@ import time
 sys.dont_write_bytecode = True
 from storage_cases import negative_cases
 
-TABLES = ("account", "player", "item", "inventory", "game_match", "match_player", "settlement", "outbox", "asset_transfer", "asset_ledger", "outbox_delivery", "consumer_receipt", "settlement_reward_projection", "runtime_ids")
-COUNTS = dict(zip(TABLES, (5,4,3,5,6,11,4,2,0,0,0,0,0,1)))
+TABLES = ("account", "player", "item", "inventory", "game_match", "match_player", "settlement", "outbox", "asset_transfer", "asset_ledger", "outbox_delivery", "consumer_receipt", "settlement_reward_projection", "runtime_ids",
+          "season_close", "season_standing", "season_reward")
+COUNTS = dict(zip(TABLES, (5,4,3,5,6,11,4,2,0,0,0,0,0,1,0,0,0)))
+MIGRATION_NAMES = ("001_initial", "002_asset_transfer", "003_settlement_outbox",
+                   "004_runtime_ids", "005_result_controls", "006_season_settlement")
 CATALOG = """
 SELECT jsonb_build_object(
  'schemas',(SELECT jsonb_agg(jsonb_build_array(nspname,nspacl::text) ORDER BY nspname)
@@ -176,12 +179,12 @@ class Acceptance:
         value=json.loads(result.stdout)
         require(value["action"]==action and value["state"] in ("applied","unapplied"),"migration JSON mismatch")
         if value["state"] == "applied":
-            require(value["version"] in (1,2,3,4,5),"bad applied migration version")
+            require(value["version"] in range(1, len(MIGRATION_NAMES)+1),"bad applied migration version")
         else:
             require(value["version"] is None,"unapplied migration has a version")
         if version is not None:
             require(value["version"] == version,"unexpected migration head version")
-        head = {1: "001_initial", 2: "002_asset_transfer", 3: "003_settlement_outbox", 4: "004_runtime_ids", 5: "005_result_controls", None: "005_result_controls"}[value["version"]]
+        head = MIGRATION_NAMES[(value["version"] or len(MIGRATION_NAMES))-1]
         for key,direction in (("up_sha256","up"),("down_sha256","down")):
             artifact=(storage or self.storage)/"migrations"/(head+"."+direction+".sql")
             require(value[key] == hashlib.sha256(artifact.read_bytes()).hexdigest(),
@@ -249,7 +252,7 @@ class Acceptance:
             self.same(self.schema(),schema,"failed reverse-version down schema")
             self.same(self.catalog(),catalog,"failed reverse-version down catalog")
             self.same(self.data(),injected_data,"failed reverse-version down data")
-            self.report["migration_cases"].append("mid-down-DDL-22012-atomic-across-005-004-003-002-001")
+            self.report["migration_cases"].append("mid-down-DDL-22012-atomic-across-006-005-004-003-002-001")
             self.cluster.sql("UPDATE public.arena_schema_migrations SET down_sha256='"+
                              hashlib.sha256(raw).hexdigest()+"' WHERE version=1;")
             self.same(self.data(),data,"down fault restoration")
@@ -270,9 +273,10 @@ class Acceptance:
             ("checksum-003","UPDATE public.arena_schema_migrations SET down_sha256=repeat('0',64) WHERE version=3;"),
             ("checksum-004","UPDATE public.arena_schema_migrations SET down_sha256=repeat('0',64) WHERE version=4;"),
             ("checksum-005","UPDATE public.arena_schema_migrations SET down_sha256=repeat('0',64) WHERE version=5;"),
-            ("version","UPDATE public.arena_schema_migrations SET version=6 WHERE version=5;"),
+            ("checksum-006","UPDATE public.arena_schema_migrations SET down_sha256=repeat('0',64) WHERE version=6;"),
+            ("version","UPDATE public.arena_schema_migrations SET version=7 WHERE version=6;"),
             ("name","UPDATE public.arena_schema_migrations SET name='002_other' WHERE version=2;"),
-            ("order","INSERT INTO public.arena_schema_migrations(version,name,up_sha256,down_sha256) SELECT 6,'006_other',up_sha256,down_sha256 FROM public.arena_schema_migrations WHERE version=2;"),
+            ("order","INSERT INTO public.arena_schema_migrations(version,name,up_sha256,down_sha256) SELECT 7,'007_other',up_sha256,down_sha256 FROM public.arena_schema_migrations WHERE version=2;"),
             ("gap","DELETE FROM public.arena_schema_migrations WHERE version=1;"),
             ("shape","ALTER TABLE public.arena_schema_migrations ADD COLUMN extra integer;")):
             self.cluster.sql(mutate)
@@ -286,7 +290,7 @@ class Acceptance:
                 restore_history()
             self.same(self.data(),data,label+" drift restoration")
             self.report["migration_cases"].append(label+"-drift-refused")
-        for name in ("001_initial","002_asset_transfer","003_settlement_outbox","004_runtime_ids","005_result_controls"):
+        for name in MIGRATION_NAMES:
             for direction in ("up","down"):
                 with tempfile.TemporaryDirectory(prefix="arena-artifact-drift-") as directory:
                     copy=Path(directory)/"storage"
@@ -301,8 +305,8 @@ class Acceptance:
                     self.report["migration_cases"].append(name+"-"+direction+"-artifact-drift-refused")
 
     def legacy_prefix(self, prefix=1):
-        """Deploy the previous five-column 001 history independently of the new CLI."""
-        db="arena_legacy_upgrade"+("_one","_two","_three","_four")[prefix-1]
+        """Deploy a previous five-column migration history independently of the new CLI."""
+        db="arena_legacy_upgrade"+("_one","_two","_three","_four","_five")[prefix-1]
         self.cluster.create(db)
         self.cluster.sql("CREATE TABLE public.unrelated_guard(id integer PRIMARY KEY,value text NOT NULL);"
                          "INSERT INTO public.unrelated_guard VALUES(1,'preserve me');",db)
@@ -319,9 +323,8 @@ class Acceptance:
         """+("INSERT INTO public.arena_schema_migrations(version,name,up_sha256,down_sha256) "
              "VALUES(1,'001_initial','"+hashlib.sha256(up.read_bytes()).hexdigest()+"','"
              +hashlib.sha256(down.read_bytes()).hexdigest()+"');")
-        names={2:"002_asset_transfer",3:"003_settlement_outbox",4:"004_runtime_ids"}
         for version in range(2,prefix+1):
-            name=names[version]
+            name=MIGRATION_NAMES[version-1]
             up_artifact=self.storage/"migrations"/(name+".up.sql")
             down_artifact=self.storage/"migrations"/(name+".down.sql")
             legacy += up_artifact.read_text()+("INSERT INTO public.arena_schema_migrations "
@@ -337,29 +340,29 @@ class Acceptance:
         with tempfile.TemporaryDirectory(prefix="arena-upgrade-fault-") as directory:
             copy=Path(directory)/"storage"
             shutil.copytree(self.storage,copy)
-            next_name={1:"002_asset_transfer",2:"003_settlement_outbox",3:"004_runtime_ids",4:"005_result_controls"}[prefix]
+            next_name=MIGRATION_NAMES[prefix]
             artifact=copy/"migrations"/(next_name+".up.sql")
             artifact.write_bytes(artifact.read_bytes()+b"\nSELECT 1/0;\n")
             result=self.migrate("up",db,storage=copy,expected=2)
             require("22012" in result.stderr,"002 upgrade fault was not reached")
             self.same((self.schema(db),self.catalog(db),self.data(db)),before,
                       "failed 002 upgrade preserves deployed 001 and data")
-        self.migrate("up",db,changed=True,version=5)
+        self.migrate("up",db,changed=True,version=6)
         after=self.data(db)
         for table,rows in before[2].items():
             if table=="public.arena_schema_migrations":
                 rows_after=[row for row in after[table] if row["version"]<=prefix]
             else:
                 rows_after=after[table]
-            if table == "arena.match_player":
+            if table == "arena.match_player" and prefix < 5:
                 require(all(row["last_dx"] == row["last_dy"] == 0 for row in rows_after),
                         "005 did not initialize legacy control directions to zero")
                 rows_after=[{key:value for key,value in row.items() if key not in ("last_dx","last_dy")}
                             for row in rows_after]
             self.same(rows_after,rows,"existing data/history survives additive upgrade: "+table)
         self.same(after["arena.asset_transfer"],[],"new transfer receipt table")
-        self.migrate("status",db,changed=False,version=5)
-        self.migrate("up",db,changed=False,version=5)
+        self.migrate("status",db,changed=False,version=6)
+        self.migrate("up",db,changed=False,version=6)
         self.migrate("down",db,changed=True)
         self.same((self.schema(db),self.catalog(db)),empty,"upgraded prefix down to empty")
         self.cluster.sql(legacy,db,single=True)
@@ -367,7 +370,7 @@ class Acceptance:
         self.migrate("down",db,changed=True)
         self.same((self.schema(db),self.catalog(db)),empty,"001-only prefix down to empty")
         self.report["migration_cases"] += ["deployed-001-prefix-readonly-status",
-            "failed-002-upgrade-preserves-001", "prefix-to-005-preserves-data-and-history",
+            "failed-002-upgrade-preserves-001", "prefix-to-006-preserves-data-and-history",
             "001-only-prefix-reverse-down"]
 
     def concurrency(self):
@@ -433,7 +436,7 @@ class Acceptance:
             self.migrate("up",expected=2,environment=environment)
         self.report["migration_cases"].append("explicit-connection-required")
         self.migrate("down",changed=False)
-        for prefix in (1,2,3,4):
+        for prefix in (1,2,3,4,5):
             self.legacy_prefix(prefix)
         schema=catalog=None
         for cycle in range(self.args.cycles):
@@ -480,7 +483,7 @@ class Acceptance:
         with tempfile.TemporaryDirectory(prefix="arena-002-up-fault-") as directory:
             copy=Path(directory)/"storage"
             shutil.copytree(self.storage,copy)
-            next_name={1:"002_asset_transfer",2:"003_settlement_outbox",3:"004_runtime_ids",4:"005_result_controls"}[prefix]
+            next_name="002_asset_transfer"
             artifact=copy/"migrations"/(next_name+".up.sql")
             artifact.write_bytes(artifact.read_bytes()+b"\nSELECT 1/0;\n")
             result=self.migrate("up",storage=copy,expected=2)
@@ -531,7 +534,7 @@ class Acceptance:
         self.migrate("down",changed=True)
         self.same((self.schema(),self.catalog()),(empty_schema,empty_catalog),"post-concurrent down")
         self.concurrency()
-        self.report.update(passed=True,supported_migrations=[1,2,3,4,5],hard_acceptance=self.args.cycles>=20,cycle_count=len(self.report["cycles"]),schema_sha256=digest(schema),catalog_sha256=digest(catalog))
+        self.report.update(passed=True,supported_migrations=list(range(1,len(MIGRATION_NAMES)+1)),hard_acceptance=self.args.cycles>=20,cycle_count=len(self.report["cycles"]),schema_sha256=digest(schema),catalog_sha256=digest(catalog))
         if self.args.report:
             self.args.report.with_suffix(".schema.sql").write_text(schema)
             self.args.report.with_suffix(".catalog.json").write_text(json.dumps(catalog,indent=2,sort_keys=True)+"\n")
