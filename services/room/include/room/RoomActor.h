@@ -35,7 +35,12 @@ struct ActorConfig
     /// Maximum saved grid steps. Each owner tick earns one step.
     /// Zero preserves the version-one simulation for legacy rooms.
     std::uint32_t movementBurst{0};
+    /// Enables the finite dash ability for this simulation.
+    bool dashEnabled{false};
     static constexpr std::uint32_t maxMovementBurst = 64;
+    static constexpr std::uint32_t dashDistance = 2;
+    static constexpr std::uint32_t dashCapacity = 3;
+    static constexpr std::uint64_t dashCooldownTicks = 20;
     bool operator==(const ActorConfig&) const = default;
 };
 
@@ -66,6 +71,9 @@ struct Input
     std::int32_t dx;
     /// Vertical control with the same range as dx.
     std::int32_t dy;
+    /// Requests a dash. Cost, cooldown and remaining uses are
+    /// server-owned.
+    bool dash{false};
     bool operator==(const Input&) const = default;
 };
 
@@ -78,7 +86,9 @@ enum class InputStatus
     Conflict,
     NotMember,
     Invalid,
-    MovementLimit
+    MovementLimit,
+    DashCooldown,
+    DashDepleted
 };
 
 /** @brief Captures every player field that can affect a future input.
@@ -99,6 +109,13 @@ struct PlayerState
     std::uint64_t movementTick{0};
     /// Unspent movement credit at movementTick.
     std::uint32_t movementCredits{0};
+    /// Most recent accepted dash tick, zero before the first spend.
+    std::uint64_t lastDashTick{0};
+    /// Lifetime spends for this membership. Remaining uses are
+    /// derived.
+    std::uint32_t dashUses{0};
+    /// Dash bit in the last applied input for exact retry detection.
+    bool lastDash{false};
     bool operator==(const PlayerState&) const = default;
 };
 
@@ -114,13 +131,15 @@ struct Snapshot
     /// Logical 50 ms step index, independent of callback wall-time
     /// delay.
     std::uint64_t tick{0};
-    /// Version-one FNV-1a64 over explicit little-endian integer
+    /// Versioned FNV-1a64 over explicit little-endian integer
     /// state.
     std::uint64_t checksum{0};
     /// Complete canonical member state, sorted by PlayerId.
     std::vector<PlayerState> players;
     /// Movement policy pinned to this actor incarnation.
     std::uint32_t movementBurst{0};
+    /// Pinned dash availability for this actor incarnation.
+    bool dashEnabled{false};
     bool operator==(const Snapshot&) const = default;
 };
 
@@ -204,9 +223,15 @@ class RoomActor final
 public:
     static constexpr std::uint64_t checksumVersion = 1;
     static constexpr std::uint64_t movementChecksumVersion = 2;
-    static constexpr std::uint64_t
-    checksumVersionFor(std::uint32_t movementBurst) noexcept
+    static constexpr std::uint64_t dashChecksumVersion = 3;
+    /** @brief Finds the checksum format for a pinned rules profile.
+     */
+    static constexpr std::uint64_t checksumVersionFor(
+        std::uint32_t movementBurst, bool dashEnabled = false
+    ) noexcept
     {
+        if (dashEnabled)
+            return dashChecksumVersion;
         return movementBurst ? movementChecksumVersion
                              : checksumVersion;
     }

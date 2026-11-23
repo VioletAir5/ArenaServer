@@ -2422,6 +2422,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         auto selectedPolicy = config.policy;
         selectedPolicy.actor.movementBurst = reservation
                                                  .movement_burst();
+        selectedPolicy.actor.dashEnabled = reservation.dash_enabled();
         auto policy = rw::packPolicy(selectedPolicy);
         if (!policy)
         {

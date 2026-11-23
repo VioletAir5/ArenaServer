@@ -707,6 +707,7 @@ void encode(const room::ActorConfig& v, wire::ActorConfig* w, Budget&)
     w->set_history_ticks(v.historyTicks);
     w->set_position_limit(v.positionLimit);
     w->set_movement_burst(v.movementBurst);
+    w->set_dash_enabled(v.dashEnabled);
 }
 room::ActorConfig decode(const wire::ActorConfig& w, Budget&)
 {
@@ -715,7 +716,8 @@ room::ActorConfig decode(const wire::ActorConfig& w, Budget&)
         sizeValue(w.max_inputs_per_tick()),
         sizeValue(w.history_ticks()),
         w.position_limit(),
-        w.movement_burst()};
+        w.movement_burst(),
+        w.dash_enabled()};
 }
 void encode(const room::Member& v, wire::Member* w, Budget&)
 {
@@ -739,11 +741,17 @@ void encode(const room::Input& v, wire::Input* w, Budget& budget)
     w->set_sequence(v.sequence);
     w->set_dx(v.dx);
     w->set_dy(v.dy);
+    w->set_dash(v.dash);
 }
 room::Input decode(const wire::Input& w, Budget& budget)
 {
     require(w.has_member());
-    return {decode(w.member(), budget), w.sequence(), w.dx(), w.dy()};
+    return {
+        decode(w.member(), budget),
+        w.sequence(),
+        w.dx(),
+        w.dy(),
+        w.dash()};
 }
 void encode(
     const room::PlayerState& v, wire::PlayerState* w, Budget& budget
@@ -757,6 +765,9 @@ void encode(
     w->set_last_dy(v.lastDy);
     w->set_movement_tick(v.movementTick);
     w->set_movement_credits(v.movementCredits);
+    w->set_last_dash_tick(v.lastDashTick);
+    w->set_dash_uses(v.dashUses);
+    w->set_last_dash(v.lastDash);
 }
 room::PlayerState decode(const wire::PlayerState& w, Budget& budget)
 {
@@ -769,7 +780,10 @@ room::PlayerState decode(const wire::PlayerState& w, Budget& budget)
         w.last_dx(),
         w.last_dy(),
         w.movement_tick(),
-        w.movement_credits()};
+        w.movement_credits(),
+        w.last_dash_tick(),
+        w.dash_uses(),
+        w.last_dash()};
 }
 void encode(
     const room::Snapshot& v, wire::ActorSnapshot* w, Budget& budget
@@ -780,6 +794,7 @@ void encode(
     w->set_tick(v.tick);
     w->set_checksum(v.checksum);
     w->set_movement_burst(v.movementBurst);
+    w->set_dash_enabled(v.dashEnabled);
     budget.collection(v.players.size());
     for (const auto& p : v.players)
         encode(p, w->add_players(), budget);
@@ -792,7 +807,8 @@ room::Snapshot decode(const wire::ActorSnapshot& w, Budget& budget)
         w.tick(),
         w.checksum(),
         {},
-        w.movement_burst()};
+        w.movement_burst(),
+        w.dash_enabled()};
     budget.collection(w.players_size());
     for (const auto& p : w.players())
         v.players.push_back(decode(p, budget));
@@ -806,15 +822,15 @@ bool inputLess(const room::Input& a, const room::Input& b)
                a.member.epoch,
                a.sequence,
                a.dx,
-               a.dy
-           } < std::tuple{
-                   b.member.playerId.value(),
-                   b.member.sessionId.value(),
-                   b.member.epoch,
-                   b.sequence,
-                   b.dx,
-                   b.dy
-               };
+               a.dy,
+               a.dash} < std::tuple{
+                             b.member.playerId.value(),
+                             b.member.sessionId.value(),
+                             b.member.epoch,
+                             b.sequence,
+                             b.dx,
+                             b.dy,
+                             b.dash};
 }
 void encode(
     const room::TickRecord& v, wire::TickRecord* w, Budget& budget

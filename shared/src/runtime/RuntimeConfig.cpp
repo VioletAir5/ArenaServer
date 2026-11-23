@@ -119,7 +119,10 @@ bool strictJsonKinds(std::string_view json)
             return false;
     }
     for (const auto* name :
-         {"roomMovementPercent", "room_movement_percent"})
+         {"roomMovementPercent",
+          "room_movement_percent",
+          "roomDashPercent",
+          "room_dash_percent"})
     {
         const auto field = document.fields().find(name);
         if (field == document.fields().end())
@@ -217,6 +220,8 @@ ConfigSnapshot::parse(std::string_view json)
     if (document.has_room_movement_percent())
         result->m_roomMovementPercent = document
                                             .room_movement_percent();
+    if (document.has_room_dash_percent())
+        result->m_roomDashPercent = document.room_dash_percent();
     std::set<std::pair<std::string, std::string>> identities;
     for (const auto& node : document.nodes())
     {

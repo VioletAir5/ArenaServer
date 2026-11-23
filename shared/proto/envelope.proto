@@ -230,6 +230,8 @@ enum RoomInputStatus {
   ROOM_INPUT_NOT_MEMBER = 6;
   ROOM_INPUT_INVALID = 7;
   ROOM_INPUT_MOVEMENT_LIMIT = 8;
+  ROOM_INPUT_DASH_COOLDOWN = 9;
+  ROOM_INPUT_DASH_DEPLETED = 10;
 }
 
 // Canonical player state from the last committed room tick.
@@ -244,6 +246,9 @@ message RoomPlayerState {
   sint32 last_dy = 8;
   uint64 movement_tick = 9;
   uint32 movement_credits = 10;
+  uint64 last_dash_tick = 11;
+  uint32 dash_uses = 12;
+  bool last_dash = 13;
 }
 
 message RoomSnapshot {
@@ -255,6 +260,7 @@ message RoomSnapshot {
   uint64 checksum_version = 6;
   sint32 position_limit = 7;
   uint32 movement_burst = 8;
+  bool dash_enabled = 9;
 }
 
 // Identity and room come from the current authenticated binding. Controls are
@@ -265,6 +271,8 @@ message RoomInputRequest {
   uint64 seq = 3;
   sint32 dx = 4;
   sint32 dy = 5;
+  // Ability intent only. The server owns eligibility, cost and cooldown.
+  bool dash = 6;
 }
 // Completed after the input tick, including a typed rejected-input outcome.
 message RoomInputResponse {

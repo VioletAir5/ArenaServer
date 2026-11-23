@@ -31,6 +31,8 @@ bool policyValid(const RuntimePolicy& p)
            p.actor.historyTicks && p.actor.historyTicks <= 65536 &&
            p.actor.positionLimit > 0 &&
            p.actor.movementBurst <= ActorConfig::maxMovementBurst &&
+           (!p.actor.dashEnabled ||
+            p.actor.movementBurst >= ActorConfig::dashDistance) &&
            p.maxCommands &&
            p.maxCommands <= p.actor.maxInputsPerTick &&
            p.battleDurationTicks && p.readyTimeoutTicks &&
@@ -334,6 +336,7 @@ RoomRuntime::validate(const RuntimeImage& image)
 try
 {
     if (!policyValid(image.policy) ||
+        (image.policy.actor.dashEnabled && !image.managed) ||
         image.actor.tick > image.logicalCutoff ||
         !RoomActor::replay(
             ReplayLog{image.policy.actor, image.actor, {}}
@@ -722,16 +725,22 @@ try
                 if (authorized[j] && cutoff.commands[j].kind ==
                                          RuntimeCommandKind::Input)
                 {
-                    if (managed && managed->phase != Phase::Playing)
+                    const auto& c = cutoff.commands[j];
+                    if ((managed && managed->phase != Phase::Playing
+                        ) ||
+                        (c.dash && !image.policy.actor.dashEnabled))
                     {
                         authorized[j] = false;
                         out.results[j].error = Error::BusinessFailure;
                     }
                     else
                     {
-                        const auto& c = cutoff.commands[j];
                         inputs.push_back(
-                            {c.caller->member, c.sequence, c.dx, c.dy}
+                            {c.caller->member,
+                             c.sequence,
+                             c.dx,
+                             c.dy,
+                             c.dash}
                         );
                         indexes.push_back(j);
                     }

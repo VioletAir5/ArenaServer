@@ -27,7 +27,9 @@ void validateConfig(const ActorConfig& config)
 {
     if (!config.maxMembers || !config.maxInputsPerTick ||
         !config.historyTicks || config.positionLimit <= 0 ||
-        config.movementBurst > ActorConfig::maxMovementBurst)
+        config.movementBurst > ActorConfig::maxMovementBurst ||
+        (config.dashEnabled &&
+         config.movementBurst < ActorConfig::dashDistance))
         throw std::invalid_argument(
             "invalid room actor configuration"
         );
@@ -50,15 +52,15 @@ bool inputLess(const Input& left, const Input& right) noexcept
                left.member.epoch,
                left.sequence,
                left.dx,
-               left.dy
-           } < std::tuple{
-                   right.member.playerId.value(),
-                   right.member.sessionId.value(),
-                   right.member.epoch,
-                   right.sequence,
-                   right.dx,
-                   right.dy
-               };
+               left.dy,
+               left.dash} < std::tuple{
+                                right.member.playerId.value(),
+                                right.member.sessionId.value(),
+                                right.member.epoch,
+                                right.sequence,
+                                right.dx,
+                                right.dy,
+                                right.dash};
 }
 
 /** @brief Identifies attempts sharing one membership's sequence
@@ -102,6 +104,7 @@ bool validSnapshot(
 {
     if (!snapshot.incarnation ||
         snapshot.movementBurst != config.movementBurst ||
+        snapshot.dashEnabled != config.dashEnabled ||
         snapshot.players.size() > config.maxMembers)
         return false;
     for (std::size_t index = 0; index < snapshot.players.size();
@@ -116,7 +119,23 @@ bool validSnapshot(
                                               config.movementBurst)
                                        : (player.movementTick ||
                                           player.movementCredits);
-        if (invalidCredit || !player.member.epoch ||
+        const bool hasDashState = player.lastDashTick ||
+                                  player.dashUses || player.lastDash;
+        const auto invalidDash = hasDashState &&
+                                 (!config.dashEnabled ||
+                                  !player.lastDashTick ||
+                                  !player.dashUses ||
+                                  player.dashUses >
+                                      ActorConfig::dashCapacity ||
+                                  player.dashUses > player.sequence ||
+                                  player.lastDashTick >
+                                      player.movementTick ||
+                                  (player.lastDash &&
+                                   (player.lastDashTick !=
+                                        player.movementTick ||
+                                    (!player.lastDx && !player.lastDy)
+                                   )));
+        if (invalidCredit || invalidDash || !player.member.epoch ||
             (index && !memberLess(
                           snapshot.players[index - 1].member,
                           player.member
@@ -185,7 +204,10 @@ std::uint64_t stateChecksum(
 ) noexcept
 {
     StateHash hash;
-    hash.u64(RoomActor::checksumVersionFor(config.movementBurst));
+    hash.u64(RoomActor::checksumVersionFor(
+        config.movementBurst,
+        config.dashEnabled
+    ));
     hash.u64(snapshot.roomId.value());
     hash.u64(snapshot.incarnation);
     hash.u64(snapshot.tick);
@@ -207,6 +229,12 @@ std::uint64_t stateChecksum(
         {
             hash.u64(player.movementTick);
             hash.u32(player.movementCredits);
+        }
+        if (config.dashEnabled)
+        {
+            hash.u64(player.lastDashTick);
+            hash.u32(player.dashUses);
+            hash.u32(player.lastDash);
         }
     }
     return hash.value();
@@ -244,7 +272,7 @@ struct RoomActor::State
     )
         : roomId(roomId)
         , config(limits)
-        , current{roomId, incarnation, 0, 0, {}, limits.movementBurst}
+        , current{roomId, incarnation, 0, 0, {}, limits.movementBurst, limits.dashEnabled}
         , checkpoint(current)
     {
         current.checksum = stateChecksum(current, config);
@@ -315,14 +343,16 @@ struct RoomActor::State
     InputStatus
     apply(Snapshot& working, const Input& input) const noexcept
     {
-        if (!validControls(input))
+        if (!validControls(input) ||
+            (input.dash && !input.dx && !input.dy))
             return InputStatus::Invalid;
         auto* player = find(working.players, input.member);
         if (!player)
             return InputStatus::NotMember;
         if (input.sequence == player->sequence)
             return input.dx == player->lastDx &&
-                           input.dy == player->lastDy
+                           input.dy == player->lastDy &&
+                           input.dash == player->lastDash
                        ? InputStatus::Duplicate
                        : InputStatus::Conflict;
         if (input.sequence < player->sequence)
@@ -330,6 +360,17 @@ struct RoomActor::State
         if (player->sequence == UINT64_MAX ||
             input.sequence != player->sequence + 1)
             return InputStatus::Gap;
+        const auto distance = input.dash ? ActorConfig::dashDistance
+                                         : 1U;
+        if (input.dash)
+        {
+            if (player->dashUses == ActorConfig::dashCapacity)
+                return InputStatus::DashDepleted;
+            if (player->lastDashTick &&
+                working.tick - player->lastDashTick <
+                    ActorConfig::dashCooldownTicks)
+                return InputStatus::DashCooldown;
+        }
         if (config.movementBurst && (input.dx || input.dy))
         {
             // Idle ticks earn bounded credit. Rejected input keeps
@@ -343,16 +384,34 @@ struct RoomActor::State
                     static_cast<std::uint32_t>(elapsed),
                 config.movementBurst
             );
-            if (!available)
+            if (available < distance)
                 return InputStatus::MovementLimit;
             player->movementTick = working.tick;
-            player->movementCredits = available - 1;
+            player->movementCredits = available - distance;
         }
-        player->x = moved(player->x, input.dx, config.positionLimit);
-        player->y = moved(player->y, input.dy, config.positionLimit);
+        if (input.dash)
+        {
+            // Spend and position updates belong to the same working
+            // tick.
+            ++player->dashUses;
+            player->lastDashTick = working.tick;
+        }
+        const auto signedDistance = static_cast<std::int32_t>(distance
+        );
+        player->x = moved(
+            player->x,
+            input.dx * signedDistance,
+            config.positionLimit
+        );
+        player->y = moved(
+            player->y,
+            input.dy * signedDistance,
+            config.positionLimit
+        );
         player->sequence = input.sequence;
         player->lastDx = input.dx;
         player->lastDy = input.dy;
+        player->lastDash = input.dash;
         return InputStatus::Applied;
     }
 
@@ -403,6 +462,11 @@ TickResult RoomActor::step(
         throw std::invalid_argument(
             "room tick exceeds configured bounds"
         );
+    if (!state.config.dashEnabled &&
+        std::ranges::any_of(inputs, &Input::dash))
+        throw std::invalid_argument(
+            "dash input requires a dash-enabled room"
+        );
     std::sort(members.begin(), members.end(), memberLess);
     if (!validRoster(members, state.config))
         throw std::invalid_argument("invalid room roster");
@@ -415,7 +479,8 @@ TickResult RoomActor::step(
         state.current.tick + 1,
         0,
         state.reconcile(members, state.current.tick + 1),
-        state.config.movementBurst};
+        state.config.movementBurst,
+        state.config.dashEnabled};
     std::vector<std::size_t> order(inputs.size());
     std::iota(order.begin(), order.end(), 0);
     std::sort(
@@ -449,7 +514,8 @@ TickResult RoomActor::step(
         {
             const auto& attempt = inputs[order[end]];
             conflict = conflict || initial.dx != attempt.dx ||
-                       initial.dy != attempt.dy;
+                       initial.dy != attempt.dy ||
+                       initial.dash != attempt.dash;
             ++end;
         }
         for (auto index = first; index < end; ++index)
@@ -612,6 +678,12 @@ RoomActor::replay(const ReplayLog& log)
             return invalid(
                 expectedTick,
                 "input batch exceeds tick limit"
+            );
+        if (!log.config.dashEnabled &&
+            std::ranges::any_of(record.inputs, &Input::dash))
+            return invalid(
+                expectedTick,
+                "dash input in a legacy room"
             );
         if (!std::is_sorted(
                 record.inputs.begin(),

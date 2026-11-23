@@ -43,6 +43,15 @@ namespace service::lobby
 {
 namespace
 {
+/** @brief Selects the stable cohort of a server-reserved incarnation.
+ */
+bool inRoomCohort(
+    std::uint64_t incarnation, std::uint32_t percent
+) noexcept
+{
+    return ((incarnation % 100) * 61) % 100 < percent;
+}
+
 using Clock = LobbyAuthority::Clock;
 using Error = LobbyAuthority::Error;
 constexpr std::string_view coreKey = "authority/core";
@@ -290,6 +299,10 @@ bool validMetadata(
             pending.deadline_nanos() <= 0 ||
             pending.movement_burst() >
                 room::ActorConfig::maxMovementBurst ||
+            (pending.dash_enabled() &&
+             (!pending.match_id() ||
+              pending.movement_burst() <
+                  room::ActorConfig::dashDistance)) ||
             (stagedManual &&
              live->second->policy.actor.movementBurst !=
                  pending.movement_burst()) ||
@@ -3070,11 +3083,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         expireMetadata(candidate);
         candidate.online->sweep();
         const auto pairs = candidate.queue->advance(candidate.now);
-        const auto
-            movementPercent = pairs.empty()
-                                  ? 0
-                                  : config.currentRoomMovementPercent(
-                                    );
+        if (pairs.empty())
+            return;
+        const auto rollout = config.currentRoomRollout();
         for (const auto& pair : pairs)
         {
             auto room = candidate.online->allocateMatch(
@@ -3117,10 +3128,23 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 pending->incarnation()
             );
             pending->set_match_id(room->matchId);
-            pending->set_movement_burst(roomMovementBurst(
+            const auto movementBurst = roomMovementBurst(
                 pending->incarnation(),
-                movementPercent
-            ));
+                rollout.movementPercent
+            );
+            const bool dashEnabled = movementBurst &&
+                                     inRoomCohort(
+                                         pending->incarnation(),
+                                         rollout.dashPercent
+                                     );
+            // The cooldown admits at most one dash per 300 ms.
+            // Reserve its extra grid step without changing refill.
+            pending->set_movement_burst(
+                movementBurst +
+                (dashEnabled ? room::ActorConfig::dashDistance - 1 : 0
+                )
+            );
+            pending->set_dash_enabled(dashEnabled);
             if (const auto trace = pair.first.joinTrace.view();
                 !trace.empty())
                 pending->set_first_join_trace_id(
@@ -3342,6 +3366,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         !route ||
                         image->policy.actor.movementBurst !=
                             reservation->movement_burst() ||
+                        image->policy.actor.dashEnabled !=
+                            reservation->dash_enabled() ||
                         route->matchJoinTraces[0].view() !=
                             reservation->first_join_trace_id() ||
                         route->matchJoinTraces[1].view() !=
@@ -5414,25 +5440,27 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     boost::asio::steady_timer recoveryTailTimer;
 };
 
-std::uint32_t
-LobbyAuthority::Config::currentRoomMovementPercent() const noexcept
+LobbyAuthority::RoomRollout
+LobbyAuthority::Config::currentRoomRollout() const noexcept
 {
-    if (runtime)
-        return runtime->snapshot()->roomMovementPercent().value_or(
-            roomMovementPercent
-        );
-    return roomMovementPercent;
+    if (!runtime)
+        return roomRollout;
+    const auto snapshot = runtime->snapshot();
+    return {
+        snapshot->roomMovementPercent().value_or(
+            roomRollout.movementPercent
+        ),
+        snapshot->roomDashPercent().value_or(roomRollout.dashPercent
+        )};
 }
 
 std::uint32_t LobbyAuthority::roomMovementBurst(
     std::uint64_t incarnation, std::uint32_t percent
 ) noexcept
 {
-    // Multiplying within the bucket range spreads adjacent rooms
-    // across the cohort. Seven steps cover 300 ms plus the current
-    // tick.
+    // Seven steps cover 300 ms plus the current tick.
     constexpr std::uint32_t burst = 7;
-    return ((incarnation % 100) * 61) % 100 < percent ? burst : 0;
+    return inRoomCohort(incarnation, percent) ? burst : 0;
 }
 
 LobbyAuthority::LobbyAuthority(
@@ -5441,7 +5469,9 @@ LobbyAuthority::LobbyAuthority(
 {
     if (config.bootId.empty() || config.bootId.size() > 128 ||
         !config.maxPending || !config.maxRoomPending ||
-        !config.maxReceipts || config.roomMovementPercent > 100 ||
+        !config.maxReceipts ||
+        config.roomRollout.movementPercent > 100 ||
+        config.roomRollout.dashPercent > 100 ||
         config.maxPending > authorityCodecMaxItems ||
         config.maxRoomPending > authorityCodecMaxItems ||
         config.maxReceipts > authorityCodecMaxItems || !config.now)

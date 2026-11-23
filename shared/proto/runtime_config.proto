@@ -16,4 +16,6 @@ message RuntimeConfig {
   repeated Node nodes = 4;
   // Share of new Lobby room incarnations using the movement budget.
   optional uint32 room_movement_percent = 5;
+  // Managed room cohort that may additionally enable the dash ability.
+  optional uint32 room_dash_percent = 6;
 }

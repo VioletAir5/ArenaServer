@@ -143,6 +143,62 @@ TEST_F(
     );
 }
 
+TEST_F(
+    RoomSnapshotSyncTest, DashSpendIsCheckedAcrossFullAndDeltaUpdates
+)
+{
+    room::ActorConfig config;
+    config.movementBurst = 7;
+    config.dashEnabled = true;
+    room::RoomActor match(
+        room::RoomId{stream.roomId},
+        stream.incarnation,
+        config
+    );
+    const auto encode = [&](const room::Snapshot& snapshot)
+    {
+        wire::RoomSnapshot message;
+        encodeSnapshot(snapshot, config.positionLimit, message);
+        return message;
+    };
+    RoomSnapshotReplica client;
+    client.bind(stream);
+    const auto start = server.update(
+        stream,
+        encode(match.step(roster, {}).snapshot),
+        client.request()
+    );
+    ASSERT_TRUE(start && start->has_full());
+    ASSERT_TRUE(start->full().dash_enabled());
+    EXPECT_EQ(start->full().checksum_version(), 3U);
+    ASSERT_EQ(client.apply(*start), RoomSnapshotApply::Applied);
+
+    const auto cast = match.step(
+        roster,
+        {{roster.front(), 1, 1, 0, true}}
+    );
+    ASSERT_EQ(cast.results.front(), room::InputStatus::Applied);
+    const auto state = encode(cast.snapshot);
+    const auto update = server
+                            .update(stream, state, client.request());
+    ASSERT_TRUE(update && update->has_delta());
+    RoomSnapshotReplica damaged;
+    damaged.bind(stream);
+    ASSERT_EQ(damaged.apply(*start), RoomSnapshotApply::Applied);
+    auto tampered = *update;
+    tampered.mutable_delta()
+        ->mutable_upsert_players(0)
+        ->set_dash_uses(0);
+    EXPECT_EQ(damaged.apply(tampered), RoomSnapshotApply::NeedsFull);
+    EXPECT_FALSE(damaged.request().has_ack());
+    EXPECT_EQ(damaged.state()->checksum(), start->full().checksum());
+    ASSERT_EQ(client.apply(*update), RoomSnapshotApply::Applied);
+    EXPECT_EQ(
+        client.state()->SerializeAsString(),
+        state.SerializeAsString()
+    );
+}
+
 TEST_F(RoomSnapshotSyncTest, ReconnectAndEvictionFallBackToFull)
 {
     RoomSnapshotReplica client;

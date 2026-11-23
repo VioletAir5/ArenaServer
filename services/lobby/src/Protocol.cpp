@@ -115,6 +115,9 @@ void encodePlayer(
     member.set_last_dy(player.lastDy);
     member.set_movement_tick(player.movementTick);
     member.set_movement_credits(player.movementCredits);
+    member.set_last_dash_tick(player.lastDashTick);
+    member.set_dash_uses(player.dashUses);
+    member.set_last_dash(player.lastDash);
 }
 
 void encodeSnapshot(
@@ -129,11 +132,13 @@ void encodeSnapshot(
     response.set_checksum(snapshot.checksum);
     response.set_checksum_version(
         service::room::RoomActor::checksumVersionFor(
-            snapshot.movementBurst
+            snapshot.movementBurst,
+            snapshot.dashEnabled
         )
     );
     response.set_position_limit(positionLimit);
     response.set_movement_burst(snapshot.movementBurst);
+    response.set_dash_enabled(snapshot.dashEnabled);
     for (const auto& player : snapshot.players)
         encodePlayer(player, *response.add_players());
 }
@@ -246,6 +251,10 @@ wireStatus(service::room::InputStatus status)
         return arena::protocol::ROOM_INPUT_INVALID;
     case Status::MovementLimit:
         return arena::protocol::ROOM_INPUT_MOVEMENT_LIMIT;
+    case Status::DashCooldown:
+        return arena::protocol::ROOM_INPUT_DASH_COOLDOWN;
+    case Status::DashDepleted:
+        return arena::protocol::ROOM_INPUT_DASH_DEPLETED;
     }
     return arena::protocol::ROOM_INPUT_UNSPECIFIED;
 }

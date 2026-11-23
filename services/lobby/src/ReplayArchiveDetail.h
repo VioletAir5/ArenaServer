@@ -179,6 +179,10 @@ inline void policy(
         config.movementBurst >
             service::room::ActorConfig::maxMovementBurst ||
         checkpoint.movementBurst != config.movementBurst ||
+        checkpoint.dashEnabled != config.dashEnabled ||
+        (config.dashEnabled &&
+         config.movementBurst <
+             service::room::ActorConfig::dashDistance) ||
         config.maxMembers > limits.maxMembers ||
         config.maxInputsPerTick > limits.maxInputsPerTick ||
         config.historyTicks > limits.maxHistoryTicks ||

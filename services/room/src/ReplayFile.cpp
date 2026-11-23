@@ -25,6 +25,7 @@ constexpr std::uint32_t tickTag = UINT32_C(0x4b434954);
 constexpr std::uint32_t endTag = UINT32_C(0x21444e45);
 constexpr std::uint64_t footerBytes = 24;
 constexpr std::uint32_t movementFormatVersion = 2;
+constexpr std::uint32_t dashFormatVersion = 3;
 using Bytes = std::vector<char>;
 
 struct Failure
@@ -70,15 +71,19 @@ void member(Bytes& bytes, const Member& value)
     u64(bytes, value.epoch);
 }
 
-void input(Bytes& bytes, const Input& value)
+void input(Bytes& bytes, const Input& value, bool dash)
 {
     member(bytes, value.member);
     u64(bytes, value.sequence);
     u32(bytes, static_cast<std::uint32_t>(value.dx));
     u32(bytes, static_cast<std::uint32_t>(value.dy));
+    if (dash)
+        u32(bytes, value.dash);
 }
 
-void player(Bytes& bytes, const PlayerState& value, bool movement)
+void player(
+    Bytes& bytes, const PlayerState& value, const ActorConfig& config
+)
 {
     member(bytes, value.member);
     u32(bytes, static_cast<std::uint32_t>(value.x));
@@ -86,10 +91,16 @@ void player(Bytes& bytes, const PlayerState& value, bool movement)
     u64(bytes, value.sequence);
     u32(bytes, static_cast<std::uint32_t>(value.lastDx));
     u32(bytes, static_cast<std::uint32_t>(value.lastDy));
-    if (movement)
+    if (config.movementBurst)
     {
         u64(bytes, value.movementTick);
         u32(bytes, value.movementCredits);
+    }
+    if (config.dashEnabled)
+    {
+        u64(bytes, value.lastDashTick);
+        u32(bytes, value.dashUses);
+        u32(bytes, value.lastDash);
     }
 }
 
@@ -101,7 +112,9 @@ void validateConfig(
 {
     if (!config.maxMembers || !config.maxInputsPerTick ||
         !config.historyTicks || config.positionLimit <= 0 ||
-        config.movementBurst > ActorConfig::maxMovementBurst)
+        config.movementBurst > ActorConfig::maxMovementBurst ||
+        (config.dashEnabled &&
+         config.movementBurst < ActorConfig::dashDistance))
         fail(
             ReplayFileErrorCode::Invalid,
             "invalid actor configuration"
@@ -125,15 +138,15 @@ bool inputLess(const Input& left, const Input& right)
                left.member.epoch,
                left.sequence,
                left.dx,
-               left.dy
-           } < std::tuple{
-                   right.member.playerId.value(),
-                   right.member.sessionId.value(),
-                   right.member.epoch,
-                   right.sequence,
-                   right.dx,
-                   right.dy
-               };
+               left.dy,
+               left.dash} < std::tuple{
+                                right.member.playerId.value(),
+                                right.member.sessionId.value(),
+                                right.member.epoch,
+                                right.sequence,
+                                right.dx,
+                                right.dy,
+                                right.dash};
 }
 
 /** @brief Bounds each record without dropping rejected input
@@ -159,6 +172,13 @@ void validateRecord(
                 "noncanonical tick roster",
                 record.tick
             );
+    if (!config.dashEnabled &&
+        std::ranges::any_of(record.inputs, &Input::dash))
+        fail(
+            ReplayFileErrorCode::Invalid,
+            "dash input without enabled rules",
+            record.tick
+        );
     if (!std::is_sorted(
             record.inputs.begin(),
             record.inputs.end(),
@@ -201,7 +221,8 @@ Bytes header(
             checkpoint.tick
         );
     const bool movement = config.movementBurst != 0;
-    const auto playerBytes = movement ? UINT64_C(60) : UINT64_C(48);
+    const auto playerBytes = UINT64_C(48) + (movement ? 12 : 0) +
+                             (config.dashEnabled ? 16 : 0);
     const auto size = UINT64_C(80) + (movement ? 4 : 0) +
                       playerBytes * checkpoint.players.size();
     if (size > limits.maxFileBytes ||
@@ -214,12 +235,15 @@ Bytes header(
     bytes.reserve(static_cast<std::size_t>(size));
     bytes.insert(bytes.end(), magic.begin(), magic.end());
     u32(bytes,
-        movement ? movementFormatVersion : ReplayWriter::formatVersion
-    );
+        config.dashEnabled
+            ? dashFormatVersion
+            : (movement ? movementFormatVersion
+                        : ReplayWriter::formatVersion));
     u32(bytes,
-        static_cast<std::uint32_t>(
-            RoomActor::checksumVersionFor(config.movementBurst)
-        ));
+        static_cast<std::uint32_t>(RoomActor::checksumVersionFor(
+            config.movementBurst,
+            config.dashEnabled
+        )));
     u64(bytes, config.maxMembers);
     u64(bytes, config.maxInputsPerTick);
     u64(bytes, config.historyTicks);
@@ -232,7 +256,7 @@ Bytes header(
     u64(bytes, checkpoint.checksum);
     u32(bytes, static_cast<std::uint32_t>(checkpoint.players.size()));
     for (const auto& value : checkpoint.players)
-        player(bytes, value, movement);
+        player(bytes, value, config);
     return bytes;
 }
 
@@ -306,15 +330,31 @@ public:
             );
         return {PlayerId(player), SessionId(session), epoch};
     }
-    Input input()
+    bool boolean()
+    {
+        const auto value = u32();
+        if (value > 1)
+            fail(
+                ReplayFileErrorCode::Invalid,
+                "invalid replay boolean",
+                tick
+            );
+        return value != 0;
+    }
+    Input input(bool dash)
     {
         auto identity = member();
         const auto sequence = u64();
         const auto dx = i32();
         const auto dy = i32();
-        return {std::move(identity), sequence, dx, dy};
+        return {
+            std::move(identity),
+            sequence,
+            dx,
+            dy,
+            dash && boolean()};
     }
-    PlayerState player(bool movement)
+    PlayerState player(const ActorConfig& config)
     {
         auto identity = member();
         const auto x = i32();
@@ -324,10 +364,16 @@ public:
         const auto dy = i32();
         PlayerState
             value{std::move(identity), x, y, sequence, dx, dy};
-        if (movement)
+        if (config.movementBurst)
         {
             value.movementTick = u64();
             value.movementCredits = u32();
+        }
+        if (config.dashEnabled)
+        {
+            value.lastDashTick = u64();
+            value.dashUses = u32();
+            value.lastDash = boolean();
         }
         return value;
     }
@@ -372,16 +418,17 @@ ReplayLog decode(
     if (signature != magic)
         fail(ReplayFileErrorCode::Invalid, "invalid replay magic");
     const auto version = read.u32();
-    const bool movement = version == movementFormatVersion;
+    const bool dash = version == dashFormatVersion;
+    const bool movement = dash || version == movementFormatVersion;
     if (!movement && version != ReplayWriter::formatVersion)
         fail(
             ReplayFileErrorCode::Invalid,
             "unsupported replay format version"
         );
-    const auto
-        expectedVersion = movement
-                              ? RoomActor::movementChecksumVersion
-                              : RoomActor::checksumVersion;
+    const auto expectedVersion = RoomActor::checksumVersionFor(
+        movement ? 1 : 0,
+        dash
+    );
     if (read.u32() != expectedVersion)
         fail(
             ReplayFileErrorCode::Invalid,
@@ -405,7 +452,8 @@ ReplayLog decode(
         inputs,
         history,
         position,
-        movementBurst};
+        movementBurst,
+        dash};
     validateConfig(config, limits);
     const auto room = read.u64();
     const auto incarnation = read.u64();
@@ -420,7 +468,8 @@ ReplayLog decode(
             "checkpoint exceeds member limit",
             checkpointTick
         );
-    const auto playerBytes = movement ? UINT64_C(60) : UINT64_C(48);
+    const auto playerBytes = UINT64_C(48) + (movement ? 12 : 0) +
+                             (dash ? 16 : 0);
     if (playerBytes * playerCount > read.remaining())
         fail(
             ReplayFileErrorCode::Invalid,
@@ -434,11 +483,12 @@ ReplayLog decode(
          checkpointTick,
          checksum,
          {},
-         movementBurst},
+         movementBurst,
+         dash},
         {}};
     log.checkpoint.players.reserve(playerCount);
     for (std::uint32_t index = 0; index < playerCount; ++index)
-        log.checkpoint.players.push_back(read.player(movement));
+        log.checkpoint.players.push_back(read.player(config));
     std::uint64_t lastTick = checkpointTick;
     for (;;)
     {
@@ -503,7 +553,8 @@ ReplayLog decode(
             );
         const auto needed = UINT64_C(24) +
                             UINT64_C(24) * memberCount +
-                            UINT64_C(40) * inputCount;
+                            (dash ? UINT64_C(44) : UINT64_C(40)) *
+                                inputCount;
         if (needed != length)
             fail(
                 ReplayFileErrorCode::Invalid,
@@ -516,7 +567,7 @@ ReplayLog decode(
         for (std::uint32_t index = 0; index < memberCount; ++index)
             record.members.push_back(read.member());
         for (std::uint32_t index = 0; index < inputCount; ++index)
-            record.inputs.push_back(read.input());
+            record.inputs.push_back(read.input(dash));
         log.ticks.push_back(std::move(record));
         lastTick = tick;
     }
@@ -655,9 +706,12 @@ ReplayWriter::append(const TickRecord& record)
                 record.tick
             );
         validateRecord(record, state.config);
+        const auto inputBytes = state.config.dashEnabled
+                                    ? UINT64_C(44)
+                                    : UINT64_C(40);
         const auto payload = UINT64_C(24) +
                              UINT64_C(24) * record.members.size() +
-                             UINT64_C(40) * record.inputs.size();
+                             inputBytes * record.inputs.size();
         const auto bytes = payload + 8;
         if (payload > UINT32_MAX ||
             bytes > state.limits.maxFileBytes - state.bytes ||
@@ -681,7 +735,7 @@ ReplayWriter::append(const TickRecord& record)
         for (const auto& value : record.members)
             member(encoded, value);
         for (const auto& value : record.inputs)
-            input(encoded, value);
+            input(encoded, value, state.config.dashEnabled);
         state.write(encoded);
         state.lastTick = record.tick;
         ++state.ticks;

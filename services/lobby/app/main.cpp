@@ -733,8 +733,14 @@ try
     config.authority.rooms.maxRooms = config.authority.registry
                                           .maxRooms;
     config.authority.runtime = store;
-    config.authority.roomMovementPercent = startupSetting(
+    config.authority.roomRollout.movementPercent = startupSetting(
         "ARENA_ROOM_MOVEMENT_PERCENT",
+        0,
+        100,
+        0
+    );
+    config.authority.roomRollout.dashPercent = startupSetting(
+        "ARENA_ROOM_DASH_PERCENT",
         0,
         100,
         0

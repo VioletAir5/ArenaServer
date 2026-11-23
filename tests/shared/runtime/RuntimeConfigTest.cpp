@@ -102,6 +102,7 @@ TEST(RuntimeConfigTest, RoomMovementRolloutIsBoundedAndVersioned)
     ConfigStore store(snapshot(1));
     const auto original = store.snapshot();
     EXPECT_FALSE(original->roomMovementPercent());
+    EXPECT_FALSE(original->roomDashPercent());
     auto candidate = [](const char* fields, std::uint64_t version)
     {
         return ConfigSnapshot::parse(
@@ -116,19 +117,30 @@ TEST(RuntimeConfigTest, RoomMovementRolloutIsBoundedAndVersioned)
           "\"roomMovementPercent\":50.5",
           "\"roomMovementPercent\":-1",
           "\"roomMovementPercent\":101",
+          "\"roomDashPercent\":101",
+          "\"roomDashPercent\":false",
           "\"roomMovementPercent\":0,\"room_movement_percent\":0"})
         EXPECT_FALSE(candidate(invalid, 2)) << invalid;
 
-    auto canary = candidate("\"roomMovementPercent\":50", 2);
+    auto canary = candidate(
+        "\"roomMovementPercent\":50,\"roomDashPercent\":25",
+        2
+    );
     ASSERT_TRUE(canary);
     ASSERT_TRUE(store.publish(*canary));
     EXPECT_EQ(store.snapshot()->roomMovementPercent(), 50U);
-    auto rollback = candidate("\"room_movement_percent\":0", 3);
+    EXPECT_EQ(store.snapshot()->roomDashPercent(), 25U);
+    auto rollback = candidate(
+        "\"room_movement_percent\":0,\"room_dash_percent\":0",
+        3
+    );
     ASSERT_TRUE(rollback);
     ASSERT_TRUE(store.publish(*rollback));
     EXPECT_EQ(store.snapshot()->roomMovementPercent(), 0U);
+    EXPECT_EQ(store.snapshot()->roomDashPercent(), 0U);
     EXPECT_EQ((*canary)->roomMovementPercent(), 50U);
     EXPECT_FALSE(original->roomMovementPercent());
+    EXPECT_FALSE(original->roomDashPercent());
 }
 
 TEST(

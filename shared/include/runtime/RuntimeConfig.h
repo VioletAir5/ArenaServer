@@ -90,6 +90,11 @@ public:
     {
         return m_roomMovementPercent;
     }
+    /** @brief Returns the optional dash rollout for matched rooms. */
+    std::optional<std::uint32_t> roomDashPercent() const noexcept
+    {
+        return m_roomDashPercent;
+    }
     /** @brief Returns the immutable canonical node order. */
     const std::vector<Node>& nodes() const noexcept
     {
@@ -109,6 +114,8 @@ private:
     std::uint32_t m_drainGraceMs{0};
     /// Percentage used by Lobby when this version overrides startup.
     std::optional<std::uint32_t> m_roomMovementPercent;
+    /// Optional managed-match dash cohort override.
+    std::optional<std::uint32_t> m_roomDashPercent;
     /// Sorted by logical service and stable node identity.
     std::vector<Node> m_nodes;
 };

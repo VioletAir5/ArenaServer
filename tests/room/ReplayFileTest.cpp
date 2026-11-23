@@ -174,6 +174,41 @@ TEST_F(
 }
 
 TEST_F(
+    ReplayFileTest, DashVersionRetainsIntentAndSpendAcrossCheckpoint
+)
+{
+    ActorConfig config;
+    config.movementBurst = 7;
+    config.dashEnabled = true;
+    config.historyTicks = 2;
+    RoomActor actor(RoomId{7}, 9, config);
+    const Member player{PlayerId{1}, SessionId{11}, 1};
+    actor.step({player}, {});
+    ASSERT_EQ(
+        actor.step({player}, {{player, 1, 1, 0, true}}).results[0],
+        InputStatus::Applied
+    );
+    actor.step({player}, {});
+    const auto committed = actor.step(
+        {player},
+        {{player, 2, 1, 0, true}}
+    );
+    ASSERT_EQ(committed.results[0], InputStatus::DashCooldown);
+    const auto log = actor.replayLog();
+    ASSERT_TRUE(writeReplayFile(path(), log));
+    const auto loaded = readReplayFile(path());
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(loaded->config, config);
+    EXPECT_EQ(loaded->checkpoint, log.checkpoint);
+    ASSERT_EQ(loaded->ticks.size(), 2U);
+    ASSERT_EQ(loaded->ticks.back().inputs.size(), 1U);
+    EXPECT_TRUE(loaded->ticks.back().inputs.front().dash);
+    const auto replay = RoomActor::replay(*loaded);
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay->snapshot, committed.snapshot);
+}
+
+TEST_F(
     ReplayFileTest,
     VersionOneEncodingMatchesExplicitLittleEndianGolden
 )

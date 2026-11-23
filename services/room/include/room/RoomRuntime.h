@@ -257,6 +257,9 @@ struct RuntimeCommand
     bool ready{false};
     /// Trusted external persistence outcome for SettlementAck.
     bool committed{false};
+    /// Dash intent on an Input command. No client-supplied cost or
+    /// time.
+    bool dash{false};
 };
 /** @brief Correlates a command outcome by its position in the ordered
  * cutoff. */

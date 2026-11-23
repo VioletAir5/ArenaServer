@@ -35,6 +35,8 @@ private:
         SequenceGap,
         SequenceStale,
         MovementLimit,
+        DashCooldown,
+        DashDepleted,
         Count
     };
 

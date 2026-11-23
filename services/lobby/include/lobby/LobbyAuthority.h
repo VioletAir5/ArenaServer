@@ -89,6 +89,16 @@ public:
         std::uint64_t incarnation, std::uint32_t percent
     ) noexcept;
 
+    struct RoomRollout
+    {
+        /// Share of newly reserved room incarnations using tick
+        /// credit.
+        std::uint32_t movementPercent{0};
+        /// Share of matched rooms also eligible for the finite dash
+        /// ability.
+        std::uint32_t dashPercent{0};
+    };
+
     struct Config
     {
         /// Exclusive local journal; opening/recovery precedes
@@ -100,13 +110,14 @@ public:
         OnlineRegistryConfig registry;
         service::match::QueueConfig queue;
         RoomServiceConfig rooms;
-        /// Share of newly reserved room incarnations using tick
-        /// credit.
-        std::uint32_t roomMovementPercent{0};
+        /// Startup cohorts used when the runtime document omits them.
+        RoomRollout roomRollout;
         /// Published runtime documents may override the startup
         /// percentage.
         std::shared_ptr<arena::runtime::ConfigStore> runtime;
-        std::uint32_t currentRoomMovementPercent() const noexcept;
+        /** @brief Reads both cohorts from the same published version.
+         */
+        RoomRollout currentRoomRollout() const noexcept;
         RoomDirectoryLimits directoryLimits;
         /// Optional shared archive capability. This instance also
         /// authorizes RoomMigration receipts. Authority retains it
@@ -335,6 +346,8 @@ public:
         /// Trusted service policy; never sourced from a public
         /// payload.
         std::chrono::milliseconds transportLease{0};
+        /// Original dash intent on Input commands.
+        bool dash{false};
     };
     /** @brief Selects the durable receipt awaited by the public
      * caller. */

@@ -153,6 +153,9 @@ void put(const PlayerState& v, pb::Player& p)
     p.set_last_dy(v.lastDy);
     p.set_movement_tick(v.movementTick);
     p.set_movement_credits(v.movementCredits);
+    p.set_last_dash_tick(v.lastDashTick);
+    p.set_dash_uses(v.dashUses);
+    p.set_last_dash(v.lastDash);
 }
 PlayerState take(const pb::Player& p)
 {
@@ -165,7 +168,10 @@ PlayerState take(const pb::Player& p)
         p.last_dx(),
         p.last_dy(),
         p.movement_tick(),
-        p.movement_credits()};
+        p.movement_credits(),
+        p.last_dash_tick(),
+        p.dash_uses(),
+        p.last_dash()};
 }
 void put(const RuntimeAuthorization& v, pb::Authorization& p)
 {
@@ -213,6 +219,7 @@ void put(const RuntimePolicy& v, pb::Policy& p)
     );
     a.set_position_limit(v.actor.positionLimit);
     a.set_movement_burst(v.actor.movementBurst);
+    a.set_dash_enabled(v.actor.dashEnabled);
     p.set_max_commands(static_cast<std::uint32_t>(v.maxCommands));
     p.set_battle_duration_ticks(v.battleDurationTicks);
     p.set_ready_timeout_ticks(v.readyTimeoutTicks);
@@ -227,7 +234,8 @@ RuntimePolicy take(const pb::Policy& p)
          a.max_inputs_per_tick(),
          a.history_ticks(),
          a.position_limit(),
-         a.movement_burst()},
+         a.movement_burst(),
+         a.dash_enabled()},
         p.max_commands(),
         p.battle_duration_ticks(),
         p.ready_timeout_ticks(),
@@ -245,6 +253,7 @@ void put(const Snapshot& v, pb::Snapshot& p)
     p.set_tick(v.tick);
     p.set_checksum(v.checksum);
     p.set_movement_burst(v.movementBurst);
+    p.set_dash_enabled(v.dashEnabled);
     std::uint64_t previous = 0;
     for (const auto& player : v.players)
     {
@@ -266,7 +275,8 @@ Snapshot take(const pb::Snapshot& p)
         p.tick(),
         p.checksum(),
         {},
-        p.movement_burst()};
+        p.movement_burst(),
+        p.dash_enabled()};
     for (const auto& player : p.players())
         v.players.push_back(take(player));
     pb::Snapshot checked;
@@ -488,6 +498,7 @@ pb::Command commandMessage(const RuntimeCommand& v)
     p.set_dy(v.dy);
     p.set_ready(v.ready);
     p.set_committed(v.committed);
+    p.set_dash(v.dash);
     return p;
 }
 RuntimeCommand commandValue(const pb::Command& p)
@@ -504,6 +515,7 @@ RuntimeCommand commandValue(const pb::Command& p)
     v.dy = p.dy();
     v.ready = p.ready();
     v.committed = p.committed();
+    v.dash = p.dash();
     return v;
 }
 /** @brief Compares canonical input tuples without evaluating their
@@ -516,7 +528,8 @@ auto inputKey(const Input& v)
         v.member.epoch,
         v.sequence,
         v.dx,
-        v.dy
+        v.dy,
+        v.dash
     );
 }
 } // namespace
@@ -799,6 +812,7 @@ std::expected<std::string, CodecError> encodeTick(const TickRecord& v)
                 q.set_sequence(i.sequence);
                 q.set_dx(i.dx);
                 q.set_dy(i.dy);
+                q.set_dash(i.dash);
             }
             return p;
         }
@@ -832,7 +846,11 @@ decodeTick(std::string_view bytes)
             {
                 require(i.has_member());
                 v.inputs.push_back(
-                    {take(i.member()), i.sequence(), i.dx(), i.dy()}
+                    {take(i.member()),
+                     i.sequence(),
+                     i.dx(),
+                     i.dy(),
+                     i.dash()}
                 );
             }
             auto checked = encodeTick(v);
@@ -999,6 +1017,7 @@ encodeReplayLog(const ReplayLog& v)
             );
             c->set_position_limit(v.config.positionLimit);
             c->set_movement_burst(v.config.movementBurst);
+            c->set_dash_enabled(v.config.dashEnabled);
             put(v.checkpoint, *p.mutable_checkpoint());
             for (const auto& tick : v.ticks)
             {
@@ -1046,7 +1065,8 @@ decodeReplayLog(std::string_view bytes)
                  p.config().max_inputs_per_tick(),
                  p.config().history_ticks(),
                  p.config().position_limit(),
-                 p.config().movement_burst()},
+                 p.config().movement_burst(),
+                 p.config().dash_enabled()},
                 take(p.checkpoint()),
                 {}};
             for (const auto& tick : p.ticks())

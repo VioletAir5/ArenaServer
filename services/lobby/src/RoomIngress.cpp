@@ -362,6 +362,7 @@ RoomIngressOutcome interpret(
         command.sequence = ingress.sequence;
         command.dx = ingress.dx;
         command.dy = ingress.dy;
+        command.dash = ingress.dash;
     }
     else
         return failed(wire::ERR_INVALID_REQUEST);

@@ -18,6 +18,9 @@ message Player
     sint32 last_dy = 6;
     uint64 movement_tick = 7;
     uint32 movement_credits = 8;
+    uint64 last_dash_tick = 9;
+    uint32 dash_uses = 10;
+    bool last_dash = 11;
 }
 message ActorPolicy
 {
@@ -26,6 +29,7 @@ message ActorPolicy
     uint32 history_ticks = 3;
     sint32 position_limit = 4;
     uint32 movement_burst = 5;
+    bool dash_enabled = 6;
 }
 message Policy
 {
@@ -43,6 +47,7 @@ message Snapshot
     fixed64 checksum = 4;
     repeated Player players = 5;
     uint32 movement_burst = 6;
+    bool dash_enabled = 7;
 }
 message Authorization
 {
@@ -154,6 +159,7 @@ message Command
     sint32 dy = 8;
     bool ready = 9;
     bool committed = 10;
+    bool dash = 11;
 }
 // Ordered commands live in separate operations, never inside the
 // final cutoff.
@@ -171,6 +177,7 @@ message InputAttempt
     uint64 sequence = 2;
     sint32 dx = 3;
     sint32 dy = 4;
+    bool dash = 5;
 }
 message TickRecord
 {
@@ -199,6 +206,8 @@ enum InputStatus
     NOT_MEMBER = 5;
     INVALID_INPUT = 6;
     MOVEMENT_LIMIT = 7;
+    DASH_COOLDOWN = 8;
+    DASH_DEPLETED = 9;
 }
 message CommandResult
 {

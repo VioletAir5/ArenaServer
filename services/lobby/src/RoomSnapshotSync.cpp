@@ -64,7 +64,10 @@ auto playerFields(const wire::RoomPlayerState& player)
         player.last_dx(),
         player.last_dy(),
         player.movement_tick(),
-        player.movement_credits()};
+        player.movement_credits(),
+        player.last_dash_tick(),
+        player.dash_uses(),
+        player.last_dash()};
 }
 
 void diffPlayers(
@@ -102,7 +105,9 @@ void diffPlayers(
 bool checksumMatches(const wire::RoomSnapshot& state)
 {
     if (state.checksum_version() !=
-            room::RoomActor::checksumVersionFor(state.movement_burst()
+            room::RoomActor::checksumVersionFor(
+                state.movement_burst(),
+                state.dash_enabled()
             ) ||
         !state.room_id() ||
         static_cast<std::size_t>(state.players_size()) >
@@ -114,7 +119,8 @@ bool checksumMatches(const wire::RoomSnapshot& state)
         state.tick(),
         state.checksum(),
         {},
-        state.movement_burst()};
+        state.movement_burst(),
+        state.dash_enabled()};
     snapshot.players.reserve(state.players_size());
     for (const auto& player : state.players())
     {
@@ -130,7 +136,10 @@ bool checksumMatches(const wire::RoomSnapshot& state)
              player.last_dx(),
              player.last_dy(),
              player.movement_tick(),
-             player.movement_credits()}
+             player.movement_credits(),
+             player.last_dash_tick(),
+             player.dash_uses(),
+             player.last_dash()}
         );
     }
     try
@@ -138,6 +147,7 @@ bool checksumMatches(const wire::RoomSnapshot& state)
         room::ActorConfig config;
         config.positionLimit = state.position_limit();
         config.movementBurst = state.movement_burst();
+        config.dashEnabled = state.dash_enabled();
         config.maxMembers = RoomSnapshotSync::maxMembers;
         return room::RoomActor::checksum(snapshot, config) ==
                state.checksum();
@@ -183,6 +193,7 @@ std::optional<wire::RoomSnapshot> applyDelta(
     next.set_checksum_version(base.checksum_version());
     next.set_position_limit(base.position_limit());
     next.set_movement_burst(base.movement_burst());
+    next.set_dash_enabled(base.dash_enabled());
     for (const auto& entry : players)
         *next.add_players() = *entry.second;
     return next;
@@ -251,6 +262,7 @@ std::optional<wire::RoomSnapshotUpdate> RoomSnapshotSync::update(
             ) &&
             base.position_limit() == full.full().position_limit() &&
             base.movement_burst() == full.full().movement_burst() &&
+            base.dash_enabled() == full.full().dash_enabled() &&
             base.checksum_version() == full.full().checksum_version())
         {
             delta.emplace();

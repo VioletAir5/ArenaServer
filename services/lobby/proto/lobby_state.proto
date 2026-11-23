@@ -190,6 +190,7 @@ message ActorConfig
     uint64 history_ticks = 3;
     sint32 position_limit = 4;
     uint32 movement_burst = 5;
+    bool dash_enabled = 6;
 }
 message Member
 {
@@ -203,6 +204,7 @@ message Input
     uint64 sequence = 2;
     sint32 dx = 3;
     sint32 dy = 4;
+    bool dash = 5;
 }
 message PlayerState
 {
@@ -214,6 +216,9 @@ message PlayerState
     sint32 last_dy = 6;
     uint64 movement_tick = 7;
     uint32 movement_credits = 8;
+    uint64 last_dash_tick = 9;
+    uint32 dash_uses = 10;
+    bool last_dash = 11;
 }
 message ActorSnapshot
 {
@@ -223,6 +228,7 @@ message ActorSnapshot
     fixed64 checksum = 4;
     repeated PlayerState players = 5;
     uint32 movement_burst = 6;
+    bool dash_enabled = 7;
 }
 message TickRecord
 {

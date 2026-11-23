@@ -88,6 +88,7 @@ class ConfigSnapshot:
     drain_grace_ms: int
     nodes: tuple[Node, ...]
     room_movement_percent: int | None = None
+    room_dash_percent: int | None = None
 
     def __post_init__(self):
         if (type(self.version) is not int or not 1 <= self.version < (1 << 64)
@@ -96,9 +97,8 @@ class ConfigSnapshot:
                 or not 1 <= len(self.nodes) <= 128 or any(type(node) is not Node for node in self.nodes)
                 or len({(node.service, node.id) for node in self.nodes}) != len(self.nodes)
                 or self.nodes != tuple(sorted(self.nodes, key=lambda node:(node.service,node.id)))
-                or (self.room_movement_percent is not None
-                    and (type(self.room_movement_percent) is not int
-                         or not 0 <= self.room_movement_percent <= 100))):
+                or any(percent is not None and (type(percent) is not int or not 0 <= percent <= 100)
+                       for percent in (self.room_movement_percent, self.room_dash_percent))):
             raise ConfigError('invalid')
 
     def resolve(self, service):
@@ -117,7 +117,7 @@ class ConfigSnapshot:
                                   parse_constant=_invalid_constant)
             if not isinstance(document, dict):
                 raise ConfigError('invalid')
-            for name in ('roomMovementPercent', 'room_movement_percent'):
+            for name in ('roomMovementPercent', 'room_movement_percent', 'roomDashPercent', 'room_dash_percent'):
                 if name in document:
                     percent = document[name]
                     if (type(percent) not in (int, float) or not 0 <= percent <= 100
@@ -135,7 +135,8 @@ class ConfigSnapshot:
                 nodes.append(Node(node.service,node.node_id,node.host,node.port,node.ready))
             return cls(message.version,message.desired_ready,message.drain_grace_ms,
                        tuple(sorted(nodes,key=lambda node:(node.service,node.id))),
-                       message.room_movement_percent if message.HasField('room_movement_percent') else None)
+                       message.room_movement_percent if message.HasField('room_movement_percent') else None,
+                       message.room_dash_percent if message.HasField('room_dash_percent') else None)
         except ConfigError:
             raise
         except (ValueError, TypeError, UnicodeError, RecursionError, json_format.ParseError, OverflowError):

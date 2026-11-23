@@ -472,6 +472,87 @@ TEST(RoomActorTest, MovementCreditBoundsCatchUpAndSurvivesRestore)
     EXPECT_EQ(joined.snapshot.players[0].x, 1);
 }
 
+TEST(
+    RoomActorTest, DashSpendsOnceAndUsesAuthoritativeTicksAfterRestore
+)
+{
+    ActorConfig config;
+    config.movementBurst = 7;
+    config.dashEnabled = true;
+    RoomActor actor(RoomId{9}, 1, config);
+    const auto player = member(1);
+    auto intent = [&](std::uint64_t seq) {
+        return Input{player, seq, 1, 0, true};
+    };
+    auto initial = actor.step({player}, {intent(1)});
+    EXPECT_EQ(initial.results[0], InputStatus::MovementLimit);
+    EXPECT_EQ(initial.snapshot.players[0].dashUses, 0U);
+
+    auto first = actor.step({player}, {intent(1), intent(1)});
+    EXPECT_EQ(
+        first.results,
+        (std::vector{InputStatus::Applied, InputStatus::Duplicate})
+    );
+    EXPECT_EQ(first.snapshot.players[0].x, 2);
+    EXPECT_EQ(first.snapshot.players[0].dashUses, 1U);
+    EXPECT_EQ(
+        first.snapshot.players[0].lastDashTick,
+        first.snapshot.tick
+    );
+    EXPECT_EQ(
+        actor.step({player}, {{player, 1, 1, 0}}).results[0],
+        InputStatus::Conflict
+    );
+    auto cooling = actor.step({player}, {intent(2)});
+    EXPECT_EQ(cooling.results[0], InputStatus::DashCooldown);
+    EXPECT_EQ(cooling.snapshot.players[0], first.snapshot.players[0]);
+
+    auto ready = first.snapshot.tick + ActorConfig::dashCooldownTicks;
+    while (actor.snapshot().tick + 2 < ready)
+        actor.step({player}, {});
+    EXPECT_EQ(
+        actor.step({player}, {intent(2)}).results[0],
+        InputStatus::DashCooldown
+    );
+    auto recovered = RoomActor::restore(actor.snapshot(), config);
+    ASSERT_TRUE(recovered);
+    auto second = actor.step({player}, {intent(2)});
+    EXPECT_EQ(second.results[0], InputStatus::Applied);
+    EXPECT_EQ(second.snapshot.tick, ready);
+    EXPECT_EQ(
+        (*recovered)->step({player}, {intent(2)}).snapshot,
+        second.snapshot
+    );
+    EXPECT_EQ(second.snapshot.players[0].dashUses, 2U);
+
+    ready = second.snapshot.tick + ActorConfig::dashCooldownTicks;
+    while (actor.snapshot().tick + 1 < ready)
+        actor.step({player}, {});
+    const auto third = actor.step({player}, {intent(3)});
+    EXPECT_EQ(third.results[0], InputStatus::Applied);
+    EXPECT_EQ(third.snapshot.players[0].x, 6);
+    EXPECT_EQ(
+        third.snapshot.players[0].dashUses,
+        ActorConfig::dashCapacity
+    );
+    const auto denied = actor.step({player}, {intent(4)});
+    EXPECT_EQ(denied.results[0], InputStatus::DashDepleted);
+    EXPECT_EQ(denied.snapshot.players[0], third.snapshot.players[0]);
+    const auto ordinary = actor.step({player}, {{player, 4, -1, 0}});
+    EXPECT_EQ(ordinary.results[0], InputStatus::Applied);
+    EXPECT_EQ(
+        ordinary.snapshot.players[0].dashUses,
+        ActorConfig::dashCapacity
+    );
+
+    const auto replay = RoomActor::replay(actor.replayLog());
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay->snapshot, ordinary.snapshot);
+    auto impossible = ordinary.snapshot;
+    ++impossible.players[0].dashUses;
+    EXPECT_FALSE(RoomActor::restore(impossible, config));
+}
+
 TEST(RoomActorTest, InvalidControlsAndForeignMembersCannotMoveAPlayer)
 {
     RoomActor actor(RoomId{7}, 9);

@@ -65,6 +65,7 @@ message PendingRoom {
   string first_join_traceparent = 8;
   string second_join_traceparent = 9;
   uint32 movement_burst = 10;
+  bool dash_enabled = 11;
 }
 message Metadata {
   uint32 version = 1;

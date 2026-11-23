@@ -615,6 +615,8 @@ struct HotOfferControl
             case wire::ROOM_INPUT_INVALID:
                 return HotAudit::Receipt::Invalid;
             case wire::ROOM_INPUT_MOVEMENT_LIMIT:
+            case wire::ROOM_INPUT_DASH_COOLDOWN:
+            case wire::ROOM_INPUT_DASH_DEPLETED:
                 return HotAudit::Receipt::DomainReject;
             default:
                 return HotAudit::Receipt::Malformed;
@@ -3170,6 +3172,7 @@ void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
         intent.sequence = value.seq();
         intent.dx = value.dx();
         intent.dy = value.dy();
+        intent.dash = value.dash();
     }
     // Original cancellation alias and deadline are prepared before
     // the bracket.
@@ -3279,11 +3282,13 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
     const auto lease = config.transportLease;
     const auto limits = config.authority.directoryLimits;
     const auto maxRooms = config.authority.rooms.maxRooms;
-    const auto movementPercent =
-        job->kind == Job::Kind::Execute &&
-                job->execute.message().has_room_join_request()
-            ? config.authority.currentRoomMovementPercent()
-            : 0;
+    const auto movementPercent = job->kind == Job::Kind::Execute &&
+                                         job->execute.message()
+                                             .has_room_join_request()
+                                     ? config.authority
+                                           .currentRoomRollout()
+                                           .movementPercent
+                                     : 0;
     struct AdmissionValue
     {
         Job::RoomWait kind{Job::RoomWait::None};
