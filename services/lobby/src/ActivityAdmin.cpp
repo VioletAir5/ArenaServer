@@ -11,7 +11,7 @@
 #include <boost/asio/strand.hpp>
 #include <openssl/sha.h>
 
-#include "activity_admin.pb.h"
+#include "ActivityAdminReply.h"
 #include "lobby/ActivityConfig.h"
 #include "persistence/AtomicJournal.h"
 #include "security/SecureErase.h"
@@ -48,15 +48,6 @@ read(const Journal::Snapshot& state, std::string_view key)
     if (!record.ParseFromString(found->second))
         throw std::runtime_error("invalid activity journal record");
     return record;
-}
-
-rpc::Response reply(rpc::Status code, const dto::Result& result = {})
-{
-    rpc::Response value;
-    value.set_status(code);
-    if (code == rpc::OK)
-        value.set_payload(result.SerializeAsString());
-    return value;
 }
 
 void encodeWindow(const ActivityWindow& entry, dto::Window& wire)
@@ -215,36 +206,38 @@ public:
     {
     }
 
-    void query(
-        const rpc::Request& request,
-        const Server::Completion& complete
-    )
+    void
+    query(const dto::Query& input, const Server::Completion& complete)
     {
-        dto::Query input;
-        if (!input.ParseFromString(request.payload()) ||
-            !knownFields(input))
+        if (!knownFields(input))
         {
-            complete(reply(rpc::INVALID_ARGUMENT));
+            complete(activityReply(rpc::INVALID_ARGUMENT));
             return;
         }
         const auto current = publisher.snapshot();
-        auto result = resultOf(*current);
+        std::optional<dto::Window> window;
         if (const auto entry = current->config->active(
                 input.activity_id(),
                 wallNow()
             ))
-            encodeWindow(*entry, *result.mutable_active());
-        complete(reply(rpc::OK, result));
+            encodeWindow(*entry, window.emplace());
+        complete(activityReply(
+            rpc::OK,
+            current->epoch,
+            current->config->version(),
+            false,
+            window ? &*window : nullptr
+        ));
     }
 
     void command(
-        const rpc::Request& request,
+        std::string_view actor,
+        const dto::Command& input,
+        bool decoded,
         bool approval,
         const Server::Completion& complete
     )
     {
-        dto::Command input;
-        const bool decoded = input.ParseFromString(request.payload());
         const auto before = publisher.snapshot();
         const auto saved = journal.snapshot();
         const auto now = wallNow();
@@ -261,7 +254,7 @@ public:
                 authorized = approval
                                  ? ActivityAdminServer::approverId
                                  : ActivityAdminServer::operatorId;
-            if (request.caller_service() != authorized)
+            if (actor != authorized)
                 return rpc::UNAUTHENTICATED;
             if (!decoded || !knownFields(input) || !input.id() ||
                 !input.expected_epoch())
@@ -340,7 +333,7 @@ public:
         dto::Audit audit;
         audit.set_revision(saved->revision + 1);
         audit.set_command_id(input.id());
-        audit.set_actor(request.caller_service());
+        audit.set_actor(std::string(actor));
         audit.set_approval(approval);
         audit.set_action(input.action_case());
         audit.set_digest(digest);
@@ -356,7 +349,12 @@ public:
              audit.SerializeAsString()}
         );
 
-        auto response = reply(decision, result);
+        auto response = activityReply(
+            decision,
+            result.epoch(),
+            result.version(),
+            result.replayed()
+        );
         if (!journal.commit(
                 saved->revision,
                 std::move(changes),
@@ -368,7 +366,7 @@ public:
                 {
                     if (!durable)
                     {
-                        complete(reply(
+                        complete(activityReply(
                             durable.error() ==
                                     Journal::Error::OutcomeUnknown
                                 ? rpc::OUTCOME_UNKNOWN
@@ -382,13 +380,13 @@ public:
                         !self->publisher.install(before, after))
                     {
                         self->journal.stop();
-                        complete(reply(rpc::OUTCOME_UNKNOWN));
+                        complete(activityReply(rpc::OUTCOME_UNKNOWN));
                         return;
                     }
                     complete(std::move(response));
                 }
             ))
-            complete(reply(rpc::UNAVAILABLE));
+            complete(activityReply(rpc::UNAVAILABLE));
     }
 
     /// Single writer with bounded durable approvals, receipts and
@@ -446,7 +444,7 @@ ActivityAdminServer::ActivityAdminServer(
     native.maxPeers = 16;
     native.maxActive = 1;
     native.maxFrame = 16 * 1024;
-    native.maxBudget = 5s;
+    native.maxBudget = 5000ms;
     native.strictRequestWire = true;
     native.diagnostics = std::move(config.diagnostics);
     Server::Handlers handlers;
@@ -454,23 +452,50 @@ ActivityAdminServer::ActivityAdminServer(
         "lobby.activity.status",
         [owner = m_owner](auto request, auto, auto complete)
         {
-            owner->query(request, complete);
+            dto::Query input;
+            if (input.ParseFromString(request.payload()))
+                owner->query(input, complete);
+            else
+                complete(activityReply(rpc::INVALID_ARGUMENT));
             return Server::Cancellation{};
         }
     );
-    for (const bool approval : {false, true})
-    {
-        handlers.emplace(
-            approval ? "lobby.activity.approve"
-                     : "lobby.activity.execute",
-            [owner = m_owner,
-             approval](auto request, auto, auto complete)
-            {
-                owner->command(request, approval, complete);
-                return Server::Cancellation{};
-            }
-        );
-    }
+    handlers.emplace(
+        "lobby.activity.approve",
+        [owner = m_owner](auto request, auto, auto complete)
+        {
+            dto::Command input;
+            const bool decoded = input.ParseFromString(
+                request.payload()
+            );
+            owner->command(
+                request.caller_service(),
+                input,
+                decoded,
+                true,
+                complete
+            );
+            return Server::Cancellation{};
+        }
+    );
+    handlers.emplace(
+        "lobby.activity.execute",
+        [owner = m_owner](auto request, auto, auto complete)
+        {
+            dto::Command input;
+            const bool decoded = input.ParseFromString(
+                request.payload()
+            );
+            owner->command(
+                request.caller_service(),
+                input,
+                decoded,
+                false,
+                complete
+            );
+            return Server::Cancellation{};
+        }
+    );
     m_server = std::make_unique<Server>(
         std::move(ownerExecutor),
         std::move(native),

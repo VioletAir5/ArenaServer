@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "service": "lobby",
+  "implementation": "services/lobby/src/ActivityAdmin.cpp",
+  "registration_kind": "native_server",
+  "transport": {
+    "request": "arena.rpc.Request",
+    "response": "arena.rpc.Response",
+    "max_timeout_ms": 5000,
+    "max_frame_bytes": 16384,
+    "compatibility": "loopback-only-strict-v1-separate-GM-principals",
+    "automatic_transport_retries": 0
+  },
+  "common_errors": [
+    "CANCELLED",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
+    "INVALID_ARGUMENT",
+    "OUTCOME_UNKNOWN",
+    "OVERLOADED",
+    "UNAUTHENTICATED",
+    "UNAVAILABLE",
+    "INCOMPATIBLE_VERSION",
+    "CALL_CYCLE",
+    "CONFLICT"
+  ],
+  "methods": [
+    {
+      "name": "lobby.activity.status",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "gm-operator",
+        "gm-approver"
+      ],
+      "handler": "lobby.activity.status",
+      "request": "arena.lobby.activity.Query",
+      "response": "arena.lobby.activity.Result",
+      "response_implementation": "services/lobby/src/ActivityAdminReply.cpp",
+      "deadline_ms": 5000,
+      "errors": [],
+      "idempotency": {
+        "kind": "read_only",
+        "key": null,
+        "automatic_retries": 0
+      },
+      "cancellation": "Release the read request on completion.",
+      "result_semantics": "Read the durable activity epoch and whether the specified activity is currently active."
+    },
+    {
+      "name": "lobby.activity.approve",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "gm-approver"
+      ],
+      "handler": "lobby.activity.approve",
+      "request": "arena.lobby.activity.Command",
+      "response": "arena.lobby.activity.Result",
+      "response_implementation": "services/lobby/src/ActivityAdminReply.cpp",
+      "deadline_ms": 5000,
+      "errors": [],
+      "idempotency": {
+        "kind": "non_idempotent",
+        "key": null,
+        "automatic_retries": 0
+      },
+      "cancellation": "A command admitted to the journal finishes even after its response is cancelled.",
+      "result_semantics": "Approve one canonical command digest for five minutes. Repeating approval renews its expiry."
+    },
+    {
+      "name": "lobby.activity.execute",
+      "owner": "lobby",
+      "logical_owner": "lobby",
+      "callers": [
+        "gm-operator"
+      ],
+      "handler": "lobby.activity.execute",
+      "request": "arena.lobby.activity.Command",
+      "response": "arena.lobby.activity.Result",
+      "response_implementation": "services/lobby/src/ActivityAdminReply.cpp",
+      "deadline_ms": 5000,
+      "errors": [],
+      "idempotency": {
+        "kind": "semantic_key",
+        "key": "Command.id and canonical command digest",
+        "automatic_retries": 0
+      },
+      "cancellation": "A command admitted to the journal finishes even after its response is cancelled.",
+      "result_semantics": "Apply an approved publish or rollback once, with its receipt and typed audit in the same durable batch."
+    }
+  ],
+  "target_service": "lobby-gm"
+}

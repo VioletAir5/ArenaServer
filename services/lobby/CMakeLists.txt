@@ -89,7 +89,7 @@ add_custom_command(
     COMMAND ${Protobuf_PROTOC_EXECUTABLE} --cpp_out "${lobby_proto_out}"
         --proto_path "${CMAKE_CURRENT_SOURCE_DIR}/proto" "${CMAKE_CURRENT_SOURCE_DIR}/proto/activity_admin.proto"
     DEPENDS proto/activity_admin.proto VERBATIM)
-add_library(arena_lobby_activity_admin src/ActivityAdmin.cpp "${lobby_proto_out}/activity_admin.pb.cc")
+add_library(arena_lobby_activity_admin src/ActivityAdmin.cpp src/ActivityAdminReply.cpp "${lobby_proto_out}/activity_admin.pb.cc")
 target_include_directories(arena_lobby_activity_admin PUBLIC "${lobby_proto_out}")
 target_link_libraries(arena_lobby_activity_admin PUBLIC arena_lobby_core protobuf::libprotobuf PRIVATE OpenSSL::Crypto)
 target_compile_options(arena_lobby_activity_admin PRIVATE -Wall -Wextra -Wpedantic
