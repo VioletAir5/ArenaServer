@@ -4,11 +4,13 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cstdlib>
 #include <future>
 #include <latch>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -22,6 +24,7 @@
 #include "net/EventLoop.h"
 
 #include "runtime/OwnerScheduler.h"
+#include "runtime/TimerCancellation.h"
 
 using namespace service::gateway;
 using namespace std::chrono_literals;
@@ -1827,6 +1830,180 @@ TEST(
     EXPECT_EQ(replies, 1);
     EXPECT_GE(rooms.metrics().ticks, 3U);
     EXPECT_EQ(rooms.metrics().actors, 0U);
+}
+
+TEST(RoomServiceTimerTest, OneOwnerKeepsThreeRoomsAtTwentyHertz)
+{
+    using service::lobby::RoomService;
+    using Clock = arena::runtime::OwnerClock;
+    using Sample = std::chrono::nanoseconds;
+    const auto* timing = std::getenv("ARENA_ROOM_TIMING_FULL_SCALE");
+    const bool full = timing && std::string_view(timing) == "1";
+    const std::size_t cutoffs = full ? 36'000 : 10;
+    const auto interval = RoomService::tickInterval;
+    const auto span = interval * static_cast<std::int64_t>(cutoffs);
+    const std::array ids{
+        arena::domain::RoomId{81},
+        arena::domain::RoomId{82},
+        arena::domain::RoomId{83}};
+    boost::asio::io_context context;
+    auto online = std::make_shared<service::lobby::OnlineRegistry>();
+    auto jwt = tokens();
+    service::lobby::RoomServiceConfig config;
+    config.actor.historyTicks = 1;
+    std::size_t ready = 0;
+    RoomService rooms(online, config);
+    boost::asio::steady_timer watchdog(context);
+    const auto stop = [&]
+    {
+        rooms.stop();
+        boost::system::error_code error;
+        arena::runtime::cancelTimer(watchdog, error);
+    };
+    std::vector<service::lobby::SessionGrant> grants;
+    for (const auto id : ids)
+    {
+        auto session = online->install(
+            arena::domain::PlayerId{id.value()},
+            id.value(),
+            {},
+            jwt,
+            [] {}
+        );
+        ASSERT_TRUE(session);
+        ASSERT_TRUE(online->joinRoom(session->lease->binding, id));
+        grants.push_back(std::move(*session));
+    }
+
+    const auto owner = std::this_thread::get_id();
+    std::vector<Sample> scheduling, execution;
+    scheduling.reserve(cutoffs);
+    execution.reserve(cutoffs);
+    std::optional<Clock::time_point> firstDue;
+    Clock::duration observed{};
+    auto scheduler = arena::runtime::ownerScheduler(
+        context.get_executor()
+    );
+    scheduler.at =
+        [&, arm = std::move(scheduler.at)](auto due, auto action)
+    {
+        return arm(
+            due,
+            [&, due, action = std::move(action)]
+            {
+                const auto begin = Clock::now();
+                action();
+                const auto finish = Clock::now();
+                if (!firstDue)
+                    firstDue = due;
+                const auto index = scheduling.size();
+                if (begin < due ||
+                    std::this_thread::get_id() != owner ||
+                    due != *firstDue +
+                               interval *
+                                   static_cast<std::int64_t>(index))
+                {
+                    ADD_FAILURE()
+                        << "invalid owner or wall slot at " << index;
+                    stop();
+                    return;
+                }
+                for (const auto id : ids)
+                {
+                    const auto history = rooms.replayLog(id);
+                    if (!history || history->ticks.size() != 1 ||
+                        history->ticks.back().tick != index + 1)
+                    {
+                        ADD_FAILURE()
+                            << "missing or duplicate room tick "
+                            << index + 1 << " for " << id.value();
+                        stop();
+                        return;
+                    }
+                }
+                scheduling.push_back(
+                    std::chrono::duration_cast<Sample>(begin - due)
+                );
+                execution.push_back(
+                    std::chrono::duration_cast<Sample>(finish - begin)
+                );
+                if (scheduling.size() == cutoffs)
+                {
+                    observed = finish - (*firstDue - interval);
+                    stop();
+                }
+            }
+        );
+    };
+    rooms.start(std::move(scheduler));
+    for (std::size_t index = 0; index < ids.size(); ++index)
+        ASSERT_TRUE(rooms.snapshot(
+            grants[index].lease->binding,
+            grants[index].snapshot.sessionId,
+            ids[index],
+            [&](auto result)
+            {
+                EXPECT_TRUE(result);
+                ++ready;
+            }
+        ));
+    watchdog.expires_after(span + 10s);
+    watchdog.async_wait(
+        [&](auto error)
+        {
+            if (!error)
+            {
+                ADD_FAILURE(
+                ) << "owner timing acceptance exceeded its deadline";
+                stop();
+            }
+        }
+    );
+    context.run();
+    ASSERT_EQ(scheduling.size(), cutoffs);
+    EXPECT_EQ(ready, ids.size());
+    EXPECT_EQ(rooms.metrics().ticks, ids.size() * cutoffs);
+    EXPECT_EQ(rooms.metrics().skippedWallSlots, 0U);
+    EXPECT_GE(observed, span);
+    const auto p99 = [](std::vector<Sample>& samples)
+    {
+        const auto rank = (samples.size() * 99 + 99) / 100 - 1;
+        const auto
+            at = samples.begin() +
+                 static_cast<std::vector<Sample>::difference_type>(
+                     rank
+                 );
+        std::nth_element(samples.begin(), at, samples.end());
+        return *at;
+    };
+    const auto schedulingP99 = p99(scheduling);
+    const auto executionP99 = p99(execution);
+    RecordProperty("timing_profile", full ? "full" : "smoke");
+    RecordProperty(
+        "observed_ns",
+        std::to_string(
+            std::chrono::duration_cast<Sample>(observed).count()
+        )
+    );
+    RecordProperty(
+        "room_ticks",
+        std::to_string(rooms.metrics().ticks)
+    );
+    RecordProperty(
+        "p99_scheduling_ns",
+        std::to_string(schedulingP99.count())
+    );
+    RecordProperty(
+        "p99_owner_batch_execution_ns",
+        std::to_string(executionP99.count())
+    );
+    // One callback executes all three rooms. Its duration bounds
+    // each individual room step at that cutoff.
+    if (full)
+    {
+        EXPECT_LE(schedulingP99, 5ms);
+        EXPECT_LE(executionP99, 10ms);
+    }
 }
 
 struct DurableRoomServiceTest : ManagedRoomServiceTest
