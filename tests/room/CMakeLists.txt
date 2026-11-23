@@ -119,3 +119,20 @@ target_compile_options(arena_room_query_tests PRIVATE -Wall -Wextra -Wpedantic
 target_link_options(arena_room_query_tests PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_room_query_tests)
+
+add_executable(arena_room_aoi_tests AoiTest.cpp)
+target_link_libraries(arena_room_aoi_tests PRIVATE arena_room GTest::gtest_main)
+target_compile_options(arena_room_aoi_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_room_aoi_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_room_aoi_tests)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(arena_room_aoi_benchmark AoiBenchmark.cpp)
+    target_link_libraries(arena_room_aoi_benchmark PRIVATE arena_room)
+    target_compile_options(arena_room_aoi_benchmark PRIVATE -Wall -Wextra -Wpedantic
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+    target_link_options(arena_room_aoi_benchmark PRIVATE
+        $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+endif()

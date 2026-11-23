@@ -2,6 +2,7 @@ find_package(Threads REQUIRED)
 
 add_library(arena_room
     src/RoomActor.cpp
+    src/Aoi.cpp
     src/ReplayFile.cpp
     src/ReplayRecorder.cpp
 )
