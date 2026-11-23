@@ -136,8 +136,10 @@ class SettlementRepository:
                            (command.settlement_id, command.match_id, match[0],
                             command.idempotency_key, request_hash, command.result_version,
                             Jsonb(payload)))
+            # Use the same transaction timestamp as the INSERT defaults.
+            # A UTC adjustment between statements cannot reverse this lifecycle.
             cursor.execute("UPDATE arena.settlement SET state='applying',attempt_count=1,"
-                           "last_attempt_at=statement_timestamp(),updated_at=statement_timestamp() "
+                           "last_attempt_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP "
                            "WHERE settlement_id=%s", (command.settlement_id,))
             # A global player/item ordering also agrees with asset transfers.
             for reward in rewards:
@@ -160,7 +162,7 @@ class SettlementRepository:
                                (command.settlement_id, reward.player_id, reward.item_id,
                                 reward.quantity))
             cursor.execute("UPDATE arena.settlement SET state='committed',"
-                           "committed_at=statement_timestamp(),updated_at=statement_timestamp() "
+                           "committed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP "
                            "WHERE settlement_id=%s", (command.settlement_id,))
             cursor.execute("INSERT INTO arena.outbox(event_id,settlement_id,payload) "
                            "VALUES (%s,%s,%s)",
