@@ -371,8 +371,8 @@ def main():
     xml_bytes = args.xml.read_bytes()
     tree = ET.fromstring(xml_bytes)
     cases = tree.findall(".//testcase")
-    if len(cases) != 15 or tree.findall(".//failure") or tree.findall(".//error") or tree.findall(".//skipped"):
-        raise RuntimeError("actual complete successful 15-case C++ XML is required")
+    if len(cases) != 16 or tree.findall(".//failure") or tree.findall(".//error") or tree.findall(".//skipped"):
+        raise RuntimeError("actual complete successful 16-case C++ XML is required")
     for prop in tree.findall(".//properties/property"):
         if prop.attrib["name"] in WITNESSES:
             raise RuntimeError("duplicate C++ witness name")

@@ -136,7 +136,7 @@ def run(binary, mode, workers):
             "packet_rate_exceeded": n, "packet_type_not_allowed": n,
             "unauthenticated": 3 * n, "invalid_frame": n, "invalid_envelope": n,
             "handler_rejected": 0, "callback_failure": 0, "slow_client": 0,
-            "routed": n,
+            "room_input_pending_limit": 0, "routed": n,
         }
         assert counts == expected, (counts, expected, output)
         passed = True
