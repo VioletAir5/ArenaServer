@@ -3741,11 +3741,12 @@ TEST_F(
         nextWal
     );
 
-    // The accepted Ready precedes the retention deadline. Only the
-    // later typed Apply must perform genuine queue maintenance.
+    // The accepted Ready precedes the retention deadline. Request
+    // maintenance for the advanced clock before releasing the WAL.
     milliseconds = 888;
     const auto maintainedAt = Authority::Clock::time_point{} + 888ms;
     auto pending = queuedApply(firstApply);
+    authority->requestTick();
     unblockSync();
     const auto prior = await(barrier);
     ASSERT_TRUE(prior);
