@@ -936,7 +936,22 @@ TEST(
              {"last_dy", 8}}
         }
     );
-    EXPECT_EQ(wire::RoomInputRequest::descriptor()->field_count(), 5);
+    checkFields(
+        wire::RoomInputRequest::descriptor(),
+        std::array<std::pair<std::string_view, int>, 6>{
+            {{"actor_incarnation", 1},
+             {"membership_epoch", 2},
+             {"seq", 3},
+             {"dx", 4},
+             {"dy", 5},
+             {"dash", 6}}}
+    );
+    EXPECT_EQ(
+        wire::RoomInputRequest::descriptor()
+            ->FindFieldByName("dash")
+            ->type(),
+        google::protobuf::FieldDescriptor::TYPE_BOOL
+    );
     EXPECT_EQ(
         wire::RoomInputRequest::descriptor()->FindFieldByName(
             "player_id"
@@ -967,9 +982,15 @@ TEST(
             ->type(),
         google::protobuf::FieldDescriptor::TYPE_SINT32
     );
-    EXPECT_EQ(
-        wire::RoomSnapshotRequest::descriptor()->field_count(),
-        0
+    checkFields(
+        wire::RoomSnapshotRequest::descriptor(),
+        std::array<std::pair<std::string_view, int>, 2>{
+            {{"sync", 1}, {"aoi", 2}}}
+    );
+    checkFields(
+        wire::RoomSnapshotResponse::descriptor(),
+        std::array<std::pair<std::string_view, int>, 3>{
+            {{"state", 1}, {"update", 2}, {"aoi", 3}}}
     );
     EXPECT_EQ(
         wire::RoomInputResponse::descriptor()
