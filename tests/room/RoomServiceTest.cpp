@@ -4,6 +4,8 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <future>
+#include <latch>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -1227,6 +1229,120 @@ TEST_F(
     auto restored = sim::RoomActor::replay(*replay);
     ASSERT_TRUE(restored);
     EXPECT_EQ(restored->snapshot, (**replies[0]).snapshot);
+}
+
+TEST_F(
+    RoomServiceTest,
+    OneHundredConcurrentSessionsCommitOnlyAtTheOwnerCutoff
+)
+{
+    constexpr std::size_t clients = 100;
+    service::lobby::OnlineRegistryConfig registryConfig;
+    registryConfig.maxRoomMembers = clients;
+    online = std::make_shared<service::lobby::OnlineRegistry>(
+        registryConfig
+    );
+    std::vector<service::lobby::SessionGrant> grants;
+    grants.reserve(clients);
+    for (std::size_t index = 0; index < clients; ++index)
+    {
+        grants.push_back(login(index + 1, index + 1));
+        join(grants.back());
+    }
+    service::lobby::RoomServiceConfig serviceConfig;
+    serviceConfig.actor.maxMembers = clients;
+    start(serviceConfig);
+    const auto initial = initialize(grants.front());
+    ASSERT_EQ(initial.players.size(), clients);
+    ASSERT_EQ(initial.tick, 1U);
+    for (std::size_t index = 0; index < clients; ++index)
+        ASSERT_EQ(
+            initial.players[index].member.playerId,
+            grants[index].snapshot.playerId
+        );
+
+    struct Receipt
+    {
+        std::thread::id thread;
+        service::lobby::RoomService::InputResult result;
+    };
+    const auto owner = std::this_thread::get_id();
+    std::array<bool, clients> admitted{};
+    const auto replies = std::make_shared<
+        std::array<std::optional<Receipt>, clients>>();
+    std::latch ready(clients);
+    std::vector<std::jthread> producers;
+    producers.reserve(clients);
+    std::promise<void> release;
+    const auto go = release.get_future().share();
+    for (std::size_t index = 0; index < clients; ++index)
+        producers.emplace_back(
+            [&, index, go]
+            {
+                ready.count_down();
+                try
+                {
+                    go.get();
+                }
+                catch (const std::future_error&)
+                {
+                    return;
+                }
+                admitted[index] = rooms->input(
+                    grants[index].lease->binding,
+                    grants[index].snapshot.sessionId,
+                    roomId,
+                    initial.incarnation,
+                    initial.players[index].member.epoch,
+                    1,
+                    1,
+                    0,
+                    [replies, index](auto reply)
+                    {
+                        (*replies)[index].emplace(Receipt{
+                            std::this_thread::get_id(),
+                            std::move(reply)});
+                    }
+                );
+            }
+        );
+    ready.wait();
+    release.set_value();
+    for (auto& producer : producers)
+        producer.join();
+
+    EXPECT_EQ(rooms->metrics().applied, 0U);
+    for (std::size_t index = 0; index < clients; ++index)
+    {
+        EXPECT_TRUE(admitted[index]) << index;
+        EXPECT_FALSE((*replies)[index]) << index;
+    }
+    at(100ms);
+    EXPECT_EQ(rooms->metrics().applied, clients);
+    for (std::size_t index = 0; index < clients; ++index)
+    {
+        const auto& receipt = (*replies)[index];
+        ASSERT_TRUE(receipt) << index;
+        EXPECT_EQ(receipt->thread, owner) << index;
+        ASSERT_TRUE(receipt->result) << index;
+        EXPECT_EQ(receipt->result->status, sim::InputStatus::Applied)
+            << index;
+        EXPECT_EQ(receipt->result->snapshot.tick, 2U) << index;
+    }
+    const auto replay = rooms->replayLog(roomId);
+    ASSERT_TRUE(replay);
+    const auto restored = sim::RoomActor::replay(*replay);
+    ASSERT_TRUE(restored);
+    const auto& committed = (*replies)[0]->result->snapshot;
+    EXPECT_EQ(restored->snapshot, committed);
+    for (const auto& receipt : *replies)
+        EXPECT_EQ(receipt->result->snapshot, committed);
+    ASSERT_EQ(committed.players.size(), clients);
+    for (const auto& player : committed.players)
+    {
+        EXPECT_EQ(player.sequence, 1U);
+        EXPECT_EQ(player.x, 1);
+    }
 }
 
 TEST_F(
