@@ -70,8 +70,11 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(first_safe["period_ns"], safe.period_ns)
 
     def test_two_phase_client_produces_reconcilable_artifacts_with_live_overlap(self):
-        from hdrh.histogram import HdrHistogram
-        from hdrh.log import HistogramLogWriter
+        try:
+            from hdrh.histogram import HdrHistogram
+            from hdrh.log import HistogramLogWriter
+        except ImportError:
+            self.skipTest("optional HDR package not available")
 
         now = 100 * SECOND
         pressure, safe = Plateau("pressure", 25000, 24), Plateau("safe", 40000, 15)
