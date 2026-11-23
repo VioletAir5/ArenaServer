@@ -16,7 +16,7 @@ target_link_options(arena_lobby_auth_tests PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 gtest_discover_tests(arena_lobby_auth_tests)
 
-target_sources(arena_verified_session_tests PRIVATE OnlineRegistryRecoveryTest.cpp RoomSnapshotSyncTest.cpp)
+target_sources(arena_verified_session_tests PRIVATE OnlineRegistryRecoveryTest.cpp RoomSnapshotSyncTest.cpp RoomChatTest.cpp)
 
 add_executable(arena_room_service_recovery_tests RoomServiceRecoveryTest.cpp)
 target_link_libraries(arena_room_service_recovery_tests PRIVATE arena_lobby_core GTest::gtest_main)
