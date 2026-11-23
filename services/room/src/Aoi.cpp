@@ -54,13 +54,13 @@ AoiIndex::cellAt(std::int64_t x, std::int64_t y) const noexcept
     return {floorDivide(x, m_cellSize), floorDivide(y, m_cellSize)};
 }
 
-std::size_t AoiIndex::addToCell(Cell cell, AoiId id)
+std::size_t AoiIndex::addToCell(Cell cell, Entry& entry)
 {
     const auto [position, inserted] = m_cells.try_emplace(cell);
     auto& ids = position->second;
     try
     {
-        ids.push_back(id);
+        ids.push_back(&entry);
     }
     catch (...)
     {
@@ -79,7 +79,7 @@ void AoiIndex::removeFromCell(const Entry& entry)
     {
         const auto replacement = ids.back();
         ids[entry.slot] = replacement;
-        m_entities.find(replacement)->second.slot = entry.slot;
+        replacement->slot = entry.slot;
     }
     ids.pop_back();
     if (ids.empty())
@@ -101,7 +101,7 @@ std::optional<AoiIdentity> AoiIndex::insert(AoiId id, AoiPoint point)
         return std::nullopt;
     try
     {
-        position->second.slot = addToCell(cell, id);
+        position->second.slot = addToCell(cell, position->second);
     }
     catch (...)
     {
@@ -123,7 +123,7 @@ bool AoiIndex::move(AoiIdentity identity, AoiPoint point)
     if (next != entry.cell)
     {
         // Reserve the new slot before removing the old one.
-        const auto slot = addToCell(next, identity.id);
+        const auto slot = addToCell(next, entry);
         removeFromCell(entry);
         entry.cell = next;
         entry.slot = slot;
@@ -167,12 +167,12 @@ void AoiIndex::query(
     const auto height = static_cast<std::uint64_t>(
         high.y - low.y + 1
     );
-    const auto visit = [&](const std::vector<AoiId>& ids)
+    const auto visit = [&](const std::vector<Entry*>& entries)
     {
-        for (const auto id : ids)
+        for (const auto* entry : entries)
         {
-            const auto& entity = m_entities.find(id)->second.entity;
-            if (id != exclude &&
+            const auto& entity = entry->entity;
+            if (entity.identity.id != exclude &&
                 inside(center, entity.position, radius))
                 output.push_back(entity);
         }

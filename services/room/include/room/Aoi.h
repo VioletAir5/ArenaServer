@@ -36,7 +36,7 @@ struct AoiEntity
 };
 
 /** @brief Owns spatial entities on one room tick thread. Queries
- * return PlayerId-ordered owning values and do not invoke callbacks.
+ * return Entity-ID-ordered owning values and do not invoke callbacks.
  */
 class AoiIndex final
 {
@@ -78,7 +78,7 @@ private:
     };
 
     Cell cellAt(std::int64_t, std::int64_t) const noexcept;
-    std::size_t addToCell(Cell, AoiId);
+    std::size_t addToCell(Cell, Entry&);
     void removeFromCell(const Entry&);
 
     /// Number of coordinates on each side of a cell.
@@ -89,8 +89,9 @@ private:
     std::uint64_t m_generation{0};
     /// Each entity stores its reverse slot for constant-time removal.
     std::unordered_map<AoiId, Entry> m_entities;
-    /// Live cells only. Removing the final entity releases its cell.
-    std::unordered_map<Cell, std::vector<AoiId>, CellHash> m_cells;
+    /// Entity nodes remain stable across rehash. Erase unlinks the
+    /// cell first.
+    std::unordered_map<Cell, std::vector<Entry*>, CellHash> m_cells;
 };
 
 enum class AoiChangeKind : std::uint8_t
