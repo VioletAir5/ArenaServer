@@ -853,10 +853,8 @@ struct Harness
                           roomExecutors->workers[index].get_executor()
                       )
                     : boost::asio::any_io_executor(io.get_executor());
-            workers[index] = std::make_unique<service::room::RoomWorker>(
-                workerExecutor,
-                worker
-            );
+            workers[index] = std::make_unique<
+                service::room::RoomWorker>(workerExecutor, worker);
             config.rooms.nodes.push_back(
                 {worker.nodeId,
                  {boost::asio::ip::address_v4::loopback(),
@@ -2846,6 +2844,34 @@ TEST(
         first = snapshot->message().room_snapshot_response().state();
     ASSERT_EQ(first.players_size(), 1);
     EXPECT_GT(first.tick(), 0u);
+    EXPECT_FALSE(
+        snapshot->message().room_snapshot_response().has_update()
+    );
+
+    auto syncRequest = h.request(1, &alice);
+    syncRequest.mutable_message()
+        ->mutable_room_snapshot_request()
+        ->mutable_sync();
+    const auto synced = h.execute(syncRequest);
+    ASSERT_TRUE(synced);
+    const auto& response = synced->message().room_snapshot_response();
+    ASSERT_TRUE(response.has_update());
+    EXPECT_FALSE(response.has_state());
+    ASSERT_TRUE(response.update().has_full());
+    EXPECT_EQ(response.update().target().room_id(), first.room_id());
+    EXPECT_EQ(
+        response.update().target().incarnation(),
+        first.incarnation()
+    );
+    EXPECT_EQ(
+        response.update().target().snapshot_id(),
+        response.update().full().tick()
+    );
+    EXPECT_EQ(
+        response.update().target().checksum(),
+        response.update().full().checksum()
+    );
+
     auto input = h.request(1, &alice);
     auto* control = input.mutable_message()
                         ->mutable_room_input_request();
@@ -5235,10 +5261,7 @@ TEST(
     EXPECT_FALSE(h.service->stats().failed);
 }
 
-TEST(
-    LobbyServiceTest,
-    RoomInputServiceOverloadCountsOnlyTheJobLimit
-)
+TEST(LobbyServiceTest, RoomInputServiceOverloadCountsOnlyTheJobLimit)
 {
     using Heartbeat = LobbyService::Result<
         arena::lobby::HeartbeatReply>;
@@ -5340,7 +5363,6 @@ TEST(
     EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 1u);
     EXPECT_FALSE(refusedCallback);
 }
-
 
 TEST(
     LobbyServiceTest,

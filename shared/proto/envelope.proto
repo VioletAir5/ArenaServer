@@ -259,10 +259,42 @@ message RoomInputResponse {
   RoomSnapshot state = 1;
   RoomInputStatus result = 2;
 }
-// Initializes an actor lazily for an already joined authoritative roster.
-message RoomSnapshotRequest {}
+// Identifies a committed tick for one authorized room stream.
+message RoomSnapshotVersion {
+  uint64 room_id = 1;
+  uint64 incarnation = 2;
+  uint64 route_epoch = 3;
+  uint64 session_epoch = 4;
+  uint64 membership_epoch = 5;
+  uint64 snapshot_id = 6; // The committed simulation tick, including tick zero.
+  fixed64 checksum = 7;
+}
+
+message RoomSnapshotSyncRequest {
+  RoomSnapshotVersion ack = 1; // The last snapshot successfully applied and validated.
+}
+
+message RoomSnapshotDelta {
+  RoomSnapshotVersion baseline = 1;
+  repeated RoomPlayerState upsert_players = 2;
+  repeated uint64 removed_player_ids = 3;
+}
+
+message RoomSnapshotUpdate {
+  RoomSnapshotVersion target = 1;
+  oneof payload {
+    RoomSnapshot full = 2;
+    RoomSnapshotDelta delta = 3;
+  }
+}
+
+// Clients with no sync field retain the original full-state response.
+message RoomSnapshotRequest {
+  RoomSnapshotSyncRequest sync = 1;
+}
 message RoomSnapshotResponse {
-  RoomSnapshot state = 1;
+  RoomSnapshot state = 1; // Legacy response.
+  RoomSnapshotUpdate update = 2; // Present for an opted-in request.
 }
 
 enum RoomPhase {

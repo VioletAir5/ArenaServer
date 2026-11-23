@@ -19,7 +19,7 @@ target_link_libraries(arena_lobby_core PUBLIC
 target_compile_options(arena_lobby_core PRIVATE -Wall -Wextra -Wpedantic
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
 
-target_sources(arena_lobby_core PRIVATE src/Protocol.cpp)
+target_sources(arena_lobby_core PRIVATE src/Protocol.cpp src/RoomSnapshotSync.cpp)
 
 find_package(Protobuf REQUIRED)
 set(lobby_proto_out "${CMAKE_CURRENT_BINARY_DIR}/generated")

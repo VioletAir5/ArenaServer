@@ -30,6 +30,7 @@
 #include "RoomIngress.h"
 #include "lobby/Protocol.h"
 #include "lobby/RoomCoordinator.h"
+#include "lobby/RoomSnapshotSync.h"
 #include "logging/StructuredLog.h"
 #include "room/RoomQuery.h"
 #include "room/RoomWire.h"
@@ -457,9 +458,9 @@ struct HotOfferControl
         std::int64_t handedOff
     ) noexcept
     {
-        if (admitted < hotNanos(start) || handedOff >= hotNanos(end) ||
-            admitted > owner || owner > before || before > after ||
-            after > handedOff)
+        if (admitted < hotNanos(start) ||
+            handedOff >= hotNanos(end) || admitted > owner ||
+            owner > before || before > after || after > handedOff)
             return;
         auto& timing = admissionTimings[accepted];
         const std::array elapsed{
@@ -2456,6 +2457,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     std::shared_ptr<HotOfferControl> hotOffers;
     const std::shared_ptr<LobbyAuthority> authority;
     RoomCoordinator coordinator;
+    /// Opt-in read history, confined to the Lobby strand.
+    RoomSnapshotSync roomSnapshotSync;
     /// Borrows the value member Authority until its physical pipeline
     /// stops.
     std::unique_ptr<ReplayArchiver> archiver;
@@ -3846,6 +3849,29 @@ void LobbyService::State::readRoom(
         return;
     }
     auto reply = encodeRoomReply(command, result, *image->second);
+    if (reply && command.kind == Kind::Snapshot &&
+        message.room_snapshot_request().has_sync())
+    {
+        auto& response = *reply->mutable_room_snapshot_response();
+        const RoomSnapshotStream stream{
+            route->identity.room,
+            route->identity.incarnation,
+            route->ownerEpoch,
+            caller->snapshot.epoch,
+            caller->snapshot.roomEpoch};
+        auto update = roomSnapshotSync.update(
+            stream,
+            std::move(*response.mutable_state()),
+            message.room_snapshot_request().sync()
+        );
+        if (!update)
+        {
+            finish(std::unexpected(wire::ERR_UNAVAILABLE));
+            return;
+        }
+        response.clear_state();
+        *response.mutable_update() = std::move(*update);
+    }
     if (fromPublication && permitted && reply && !reply->has_error())
         ++roomQueriesOnPublication;
     finish(std::move(reply));

@@ -1,0 +1,206 @@
+#include "lobby/RoomSnapshotSync.h"
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "lobby/Protocol.h"
+#include "room/RoomActor.h"
+
+namespace
+{
+namespace wire = arena::protocol;
+using namespace service::lobby;
+namespace room = service::room;
+using arena::domain::PlayerId;
+using arena::domain::RoomId;
+using arena::domain::SessionId;
+
+struct RoomSnapshotSyncTest : testing::Test
+{
+    RoomSnapshotStream stream{31, 2, 3, 4, 5};
+    room::RoomActor actor{RoomId{31}, 2};
+    RoomSnapshotSync server;
+    std::vector<room::Member> roster;
+
+    RoomSnapshotSyncTest()
+    {
+        for (std::uint64_t id = 1; id <= 9; ++id)
+            roster.push_back({PlayerId{id}, SessionId{id + 30}, 5});
+    }
+
+    wire::RoomSnapshot step(std::vector<room::Input> inputs = {})
+    {
+        const auto result = actor.step(roster, std::move(inputs));
+        wire::RoomSnapshot snapshot;
+        encodeSnapshot(result.snapshot, 1'000'000, snapshot);
+        return snapshot;
+    }
+};
+
+TEST_F(RoomSnapshotSyncTest, AcknowledgedDeltaMatchesCanonicalState)
+{
+    RoomSnapshotReplica client;
+    client.bind(stream);
+    auto initial = server.update(stream, step(), client.request());
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(initial->has_full());
+    ASSERT_EQ(client.apply(*initial), RoomSnapshotApply::Applied);
+    ASSERT_TRUE(client.request().has_ack());
+
+    roster.pop_back();
+    const auto state = step({{roster.front(), 1, 1, 0}});
+    auto next = server.update(stream, state, client.request());
+    ASSERT_TRUE(next);
+    ASSERT_TRUE(next->has_delta());
+    EXPECT_EQ(next->delta().upsert_players_size(), 1);
+    EXPECT_EQ(next->delta().removed_player_ids(0), 9U);
+    ASSERT_EQ(client.apply(*next), RoomSnapshotApply::Applied);
+    ASSERT_NE(client.state(), nullptr);
+    EXPECT_EQ(
+        client.state()->SerializeAsString(),
+        state.SerializeAsString()
+    );
+    EXPECT_EQ(client.apply(*initial), RoomSnapshotApply::Ignored);
+}
+
+TEST_F(
+    RoomSnapshotSyncTest, MissingBaselineRequestsFullAndRetainsState
+)
+{
+    RoomSnapshotReplica client;
+    client.bind(stream);
+    const auto initial = server.update(
+        stream,
+        step(),
+        client.request()
+    );
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(client.apply(*initial), RoomSnapshotApply::Applied);
+    const auto oldChecksum = client.state()->checksum();
+    const auto middle = server
+                            .update(stream, step(), client.request());
+    ASSERT_TRUE(middle);
+    RoomSnapshotReplica ahead;
+    ahead.bind(stream);
+    ASSERT_EQ(ahead.apply(*initial), RoomSnapshotApply::Applied);
+    ASSERT_EQ(ahead.apply(*middle), RoomSnapshotApply::Applied);
+    const auto fresh = step();
+    const auto delta = server.update(stream, fresh, ahead.request());
+    ASSERT_TRUE(delta);
+    ASSERT_TRUE(delta->has_delta());
+    EXPECT_EQ(client.apply(*delta), RoomSnapshotApply::NeedsFull);
+    EXPECT_FALSE(client.request().has_ack());
+    EXPECT_EQ(client.state()->checksum(), oldChecksum);
+    const auto full = server.update(stream, fresh, client.request());
+    ASSERT_TRUE(full);
+    ASSERT_TRUE(full->has_full());
+    EXPECT_EQ(client.apply(*full), RoomSnapshotApply::Applied);
+    EXPECT_EQ(client.state()->checksum(), fresh.checksum());
+}
+
+TEST_F(RoomSnapshotSyncTest, ReconnectAndEvictionFallBackToFull)
+{
+    RoomSnapshotReplica client;
+    client.bind(stream);
+    const auto first = server
+                           .update(stream, step(), client.request());
+    ASSERT_TRUE(first);
+    ASSERT_EQ(client.apply(*first), RoomSnapshotApply::Applied);
+    const auto ack = client.request();
+    auto replacement = stream;
+    ++replacement.sessionEpoch;
+    client.bind(replacement);
+    EXPECT_EQ(client.apply(*first), RoomSnapshotApply::Ignored);
+    const auto resync = server.update(replacement, step(), ack);
+    ASSERT_TRUE(resync);
+    EXPECT_TRUE(resync->has_full());
+
+    for (std::size_t index = 0;
+         index < RoomSnapshotSync::historyEntries;
+         ++index)
+        ASSERT_TRUE(server.update(stream, step(), {}));
+    const auto afterEviction = server.update(stream, step(), ack);
+    ASSERT_TRUE(afterEviction);
+    EXPECT_TRUE(afterEviction->has_full());
+}
+
+TEST_F(
+    RoomSnapshotSyncTest, AThousandClientsApplyTheSameCommittedTick
+)
+{
+    std::vector<RoomSnapshotReplica> clients(1000);
+    const auto initial = step();
+    for (std::size_t index = 0; index < clients.size(); ++index)
+    {
+        RoomSnapshotStream recipient = stream;
+        recipient.sessionEpoch += index;
+        clients[index].bind(recipient);
+        const auto update = server.update(
+            recipient,
+            initial,
+            clients[index].request()
+        );
+        ASSERT_TRUE(update);
+        ASSERT_TRUE(update->has_full());
+        EXPECT_EQ(
+            clients[index].apply(*update),
+            RoomSnapshotApply::Applied
+        );
+    }
+
+    const auto latest = step({{roster.front(), 1, 0, 1}});
+    for (std::size_t index = 0; index < clients.size(); ++index)
+    {
+        RoomSnapshotStream recipient = stream;
+        recipient.sessionEpoch += index;
+        const auto update = server.update(
+            recipient,
+            latest,
+            clients[index].request()
+        );
+        ASSERT_TRUE(update);
+        ASSERT_TRUE(update->has_delta());
+        wire::RoomSnapshotUpdate decoded;
+        ASSERT_TRUE(decoded.ParseFromString(update->SerializeAsString(
+        )));
+        EXPECT_EQ(
+            clients[index].apply(decoded),
+            RoomSnapshotApply::Applied
+        );
+        EXPECT_EQ(
+            clients[index].state()->checksum(),
+            latest.checksum()
+        );
+    }
+}
+
+TEST_F(
+    RoomSnapshotSyncTest,
+    ByteBudgetAndChecksumGateLeaveReplicaUnchanged
+)
+{
+    RoomSnapshotReplica client;
+    client.bind(stream);
+    auto state = step();
+    const auto good = server.update(stream, state, {});
+    ASSERT_TRUE(good);
+    ASSERT_EQ(client.apply(*good), RoomSnapshotApply::Applied);
+    const auto hash = client.state()->checksum();
+    auto damaged = server.update(stream, step(), {});
+    ASSERT_TRUE(damaged);
+    damaged->mutable_full()->mutable_players(0)->set_x(7);
+    EXPECT_EQ(client.apply(*damaged), RoomSnapshotApply::NeedsFull);
+    EXPECT_EQ(client.state()->checksum(), hash);
+
+    state.GetReflection()
+        ->MutableUnknownFields(&state)
+        ->AddLengthDelimited(
+            40,
+            std::string(RoomSnapshotSync::maxBytes, 'a')
+        );
+    EXPECT_FALSE(server.update(stream, std::move(state), {}));
+}
+} // namespace
