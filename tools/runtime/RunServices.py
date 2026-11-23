@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import re
 from pathlib import Path
 import select
 import signal
@@ -266,6 +267,8 @@ def arguments(argv=None):
     for role, port in zip(ROLES, (17105, 17101, 17102, 18888)):
         parser.add_argument("--" + role + "-health-port", default=str(port))
         parser.add_argument("--" + role + "-runtime-config", type=Path)
+    parser.add_argument("--gateway-ws-origin",
+                        help="exact HTTP(S) browser Origin for WebSocket upgrades")
     parser.add_argument("--room-bin", type=Path,
                         help="defaults to BUILD/services/room/worker/ArenaRoom")
     parser.add_argument("--room-node", action="append", default=[], metavar="NODE_ID:PORT",
@@ -428,6 +431,12 @@ def configuration(args, environment):
     elif INPUT_MUX_WINDOW in environment or INPUT_MUX_RESULT_WINDOW in environment:
         raise ConfigurationError("RoomInput windows require " + INPUT_MUX_PORT)
     workers = bounded_int(args.storage_workers, 16, "storage workers")
+    websocket_origin = args.gateway_ws_origin
+    if websocket_origin is not None and (
+            len(websocket_origin) > 255
+            or not websocket_origin.isascii()
+            or not re.fullmatch(r"https?://[^/?#@\x00-\x20\x7f]+", websocket_origin)):
+        raise ConfigurationError("invalid gateway WebSocket Origin")
     credentials = {name: secret(environment, name) for name in TOKENS}
     credentials["ARENA_JWT_KEY"] = secret(environment, "ARENA_JWT_KEY", 4096)
     if "ARENA_OPERATIONS_TOKEN" in environment:
@@ -590,6 +599,8 @@ def configuration(args, environment):
                          ARENA_LOBBY_PORT=str(ports["lobby"]),
                          ARENA_LOBBY_TOKEN=credentials["ARENA_LOBBY_TOKEN"])
             command = (str(binaries[role]), "asio", "handshake")
+            if websocket_origin is not None:
+                command += (websocket_origin,)
         specs.append(ChildSpec(role, service, role, command, child, health[role], runtime is not None))
     return Settings(repo, state, logs, tuple(specs), all_ports, args.startup_timeout,
                     args.stop_timeout, args.probe_timeout, args.kill_timeout,

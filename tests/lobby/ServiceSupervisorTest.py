@@ -761,6 +761,21 @@ class ServiceSupervisorTest(unittest.TestCase):
         self.assertEqual(configured.ports, original.ports)
         self.assertFalse(self.launchers)
 
+    def test_websocket_origin_configures_only_the_gateway_command(self):
+        module = self.operations_module()
+        args = self.command()[2:]
+        original = module.configuration(module.arguments(args), self.environment)
+        origin = "https://arena.local:8443"
+        configured = module.configuration(
+            module.arguments([*args, "--gateway-ws-origin", origin]), self.environment)
+        for before, after in zip(original.specs, configured.specs, strict=True):
+            command = (*before.command, origin) if before.role == "gateway" else before.command
+            self.assertEqual(after.command, command)
+            self.assertEqual(after.environment, before.environment)
+        with self.assertRaisesRegex(module.ConfigurationError, "invalid gateway WebSocket Origin"):
+            module.configuration(
+                module.arguments([*args, "--gateway-ws-origin", origin + "/ws"]), self.environment)
+
     def test_rpc_startup_environment_has_literal_role_owners_and_no_defaults(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])
