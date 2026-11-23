@@ -124,9 +124,15 @@ class Fixture(PublicProcessFixture):
 
 def proc_resources(pid):
     status = Path("/proc") / str(pid) / "status"
-    rss = next(int(line.split()[1]) for line in status.read_text().splitlines()
-               if line.startswith("VmRSS:"))
-    return {"fd": sum(1 for entry in status.parent.joinpath("fd").iterdir()), "rss_kib": rss}
+    labels = {"VmRSS": "rss_kib", "RssAnon": "rss_anon_kib",
+              "RssFile": "rss_file_kib", "RssShmem": "rss_shmem_kib"}
+    memory = {}
+    for line in status.read_text().splitlines():
+        name, _, value = line.partition(":")
+        if name in labels:
+            memory[labels[name]] = int(value.split()[0])
+    require("rss_kib" in memory, "process RSS unavailable")
+    return {"fd": sum(1 for entry in status.parent.joinpath("fd").iterdir()), **memory}
 
 
 def read_slo(port):
