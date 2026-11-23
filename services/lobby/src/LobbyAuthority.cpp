@@ -2386,14 +2386,35 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::uint64_t newlyDue = 0;
         for (const auto& [id, image] : source.roomImages)
         {
-            (void)image;
             if (manualPending(source, id))
                 continue;
             auto [position, inserted] = schedules.try_emplace(id);
             auto& cell = position->second;
+            const auto* route = source.directory->find(id);
+            if (scheduleOrigin && image->managed &&
+                image->managed->phase ==
+                    service::room::RuntimePhase::Finished)
+            {
+                // The frozen result needs only an expiry cutoff or
+                // an inbox drain. Any durable pending Tick keeps its
+                // original ACK provenance.
+                cell.observedDue = cell.admitted;
+                if (route && !pendingTick(*route) &&
+                    (!route->inbox.empty() ||
+                     (image->managed->expiresAtNanos &&
+                      *image->managed->expiresAtNanos <=
+                          nanos(config.now()))))
+                {
+                    if (route->admittedTick == UINT64_MAX)
+                        throw std::overflow_error(
+                            "authority logical cutoff exhausted"
+                        );
+                    cell.manualTarget = route->admittedTick + 1;
+                }
+                continue;
+            }
             if (inserted && scheduleOrigin)
                 cell.firstDue = nextDueAfter(*scheduleOrigin, now);
-            const auto* route = source.directory->find(id);
             if (cell.firstDue && route &&
                 route->lifecycle == RoomRouteLifecycle::Active)
             {
