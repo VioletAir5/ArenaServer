@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/load"))
 import BusinessCapacityRecovery as recovery
 from BusinessBaseline import read, write_json
 from BusinessCapacity import QUEUE_ROLES, ROLES, Limits, Plateau, reconcile_workload
+from BusinessCapacitySlo import SERVER_RESULTS
 import BusinessCapacityRecoveryLoad as client
 from BusinessCapacityRecoveryLoad import schedule_entries
 from BusinessCohortLoad import schedule
@@ -167,18 +168,29 @@ class RecoveryTest(unittest.TestCase):
             offer.write_text(canonical(dict(phase="login", write_completed_ns=cutover + 1)) + "\n")
             in_flight = workload / "pressure/2/requests.jsonl"
             in_flight.write_text(canonical(dict(terminal_ns=cutover + 2)) + "\n")
-            high = dict(origin_ns=600*SECOND, end_ns=cutover, slo_breaches=["battle_p99"],
+            high = dict(origin_ns=600*SECOND, end_ns=cutover, slo_breaches=[],
                         generator_limitations=[], uncontrolled_request_outcomes=0)
             low = dict(origin_ns=cutover, end_ns=1800*SECOND, slo_breaches=[], missing_latency_scenarios=[],
                        generator_limitations=[], uncontrolled_request_outcomes=0)
-            limits = type("Limits", (), {"max_observation_gap_ns": 8*SECOND})()
+            limits = Limits(dict.fromkeys(SCENARIOS, SECOND), 0.01, 0.02, 0.6, 8*SECOND, [1005],
+                            required_runtime_slos=[SERVER_RESULTS])
             pressure, safe = Plateau("pressure", 2000, 300), Plateau("safe", 3000, 200)
             policy = recovery.Recovery(deadline_ns=6*SECOND, stable_ns=3*SECOND)
-            options = (root, policy, limits, Spec(), pressure, safe, dict(services=services), high, 4, 0.35)
+            failed = f"lobby:{SERVER_RESULTS}"
+            high_services = {role: dict(row, runtime_slos={
+                SERVER_RESULTS: {"status": "alert" if role == "lobby" else "within_alert_budget"}
+            }) for role, row in services.items()}
+            low_services = {role: dict(row, runtime_slos={
+                SERVER_RESULTS: {"status": "within_alert_budget"}
+            }) for role, row in services.items()}
+            options = (root, policy, limits, Spec(), pressure, safe, dict(services=services),
+                       dict(slo_breaches=[failed]), 4, 0.35)
             with patch.object(recovery, "reconcile_workload", side_effect=(high, low, high, low)), \
-                    patch.object(recovery, "observations", return_value=services):
+                    patch.object(recovery, "observations", side_effect=(services, high_services, low_services) * 2):
                 report = recovery.analyze(*options)
                 self.assertEqual(report["status"], "verified")
+                self.assertEqual(report["pressure"]["slo_breaches"], [failed])
+                self.assertEqual(report["safe"]["slo_breaches"], [])
                 self.assertEqual(report["carried_pressure_cohorts"], [2])
                 self.assertEqual(report["queues"]["observed_recovery_ns"], 2*SECOND)
                 in_flight.write_text(canonical(dict(terminal_ns=cutover - 1)) + "\n")

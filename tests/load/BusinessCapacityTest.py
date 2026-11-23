@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/load"))
 from BusinessBaseline import fingerprint, read, write_json
 from BusinessCapacity import QUEUE_ROLES, ROLES, Plateau, boundary, observe_service, parse_gauges, summarize
+from BusinessCapacitySlo import HISTOGRAMS, MINIMUM_GOOD, SERVER_RESULTS, capture, summarize as summarize_slos
 from BusinessCohortLoad import make_plan
 from BusinessLoad import LoadError, SCENARIOS, SECOND, Spec, canonical, percentiles, write_latency_histograms
 
@@ -32,7 +33,7 @@ class BusinessCapacityTest(unittest.TestCase):
                                 controlled_error_codes=[1005]))
         write_json(self.root / "capacity-plan.json", dict(plan=plan, sha256=fingerprint(plan)))
 
-    def phase(self, index, *, slow=False, busy=False, queue_over=False):
+    def phase(self, index, *, slow=False, busy=False, queue_over=False, runtime_counters=False):
         try:
             from hdrh.histogram import HdrHistogram
             from hdrh.log import HistogramLogWriter
@@ -100,6 +101,10 @@ class BusinessCapacityTest(unittest.TestCase):
                     if role in QUEUE_ROLES:
                         peak = (11 if queue_over else 10) if slow and role == "lobby" else 1
                         row.update(queue_depth=peak, queue_capacity=10)
+                    if runtime_counters:
+                        row["slo_counters"] = {name: [20 * tick, 20 * tick] for name in MINIMUM_GOOD}
+                        if index == 1 and role == "lobby":
+                            row["slo_counters"]["arena_tick_durable_ack_lag_seconds"][1] = 17 * tick
                     stream.write(canonical(row) + "\n")
         return destination
 
@@ -127,6 +132,56 @@ class BusinessCapacityTest(unittest.TestCase):
         self.assertEqual(result["rungs"][1]["generator_limitations"],
                          ["offered_rate_miss", "client_inflight_limit"])
         self.assertIn("match_p99", result["rungs"][1]["slo_breaches"])
+
+    def test_runtime_alert_is_reported_even_when_scenario_limits_pass(self):
+        self.phase(0, runtime_counters=True)
+        self.phase(1, runtime_counters=True)
+        result = summarize(self.root)
+        self.assertEqual(result["boundary"]["status"], "no_breach_observed")
+        pressure = result["rungs"][1]
+        self.assertEqual(pressure["slo_breaches"], [])
+        slos = pressure["services"]["lobby"]["runtime_slos"]
+        ack = slos["arena_tick_durable_ack_lag_seconds"]
+        self.assertEqual((ack["observed"], ack["compliant"], ack["status"]), (1200, 1020, "alert"))
+        self.assertEqual(ack["cutoff_seconds"], 0.01)
+        self.assertEqual(slos[SERVER_RESULTS]["status"], "within_alert_budget")
+
+        plan_path = self.root / "capacity-plan.json"
+        plan = read(plan_path)["plan"]
+        plan["limits"]["required_runtime_slos"] = ["arena_tick_durable_ack_lag_seconds"]
+        plan_path.unlink()
+        write_json(plan_path, dict(plan=plan, sha256=fingerprint(plan)))
+        result = summarize(self.root)
+        self.assertEqual(result["boundary"]["first_breach"], "pressure")
+        self.assertEqual(result["rungs"][1]["slo_breaches"], ["lobby:arena_tick_durable_ack_lag_seconds"])
+
+        plan["limits"]["required_runtime_slos"] = [SERVER_RESULTS]
+        plan_path.unlink()
+        write_json(plan_path, dict(plan=plan, sha256=fingerprint(plan)))
+        result = summarize(self.root)
+        self.assertEqual(result["boundary"]["status"], "no_breach_observed")
+        self.assertEqual(result["rungs"][1]["runtime_slo_alerts"],
+                         [dict(role="lobby", metric="arena_tick_durable_ack_lag_seconds")])
+
+    def test_required_runtime_slo_cannot_pass_on_an_older_tape(self):
+        self.phase(0)
+        plan_path = self.root / "capacity-plan.json"
+        plan = read(plan_path)["plan"]
+        plan["limits"]["required_runtime_slos"] = [SERVER_RESULTS]
+        plan_path.unlink()
+        write_json(plan_path, dict(plan=plan, sha256=fingerprint(plan)))
+        result = summarize(self.root)
+        self.assertEqual(result["boundary"]["status"], "inconclusive_runtime_slos")
+        self.assertEqual(result["rungs"][0]["missing_required_runtime_slos"], [SERVER_RESULTS])
+
+    def test_slo_prefix_supports_older_tapes_and_rejects_counter_regression(self):
+        self.assertIsNone(summarize_slos([{"monotonic_ns": 0}], 0, SECOND))
+        first = {"monotonic_ns": 0, "slo_counters": {name: [20, 19] for name in MINIMUM_GOOD}}
+        next_rows = {name: [30, 29] for name in MINIMUM_GOOD}
+        next_rows[SERVER_RESULTS] = [21, 21]
+        second = {"monotonic_ns": SECOND, "slo_counters": next_rows}
+        with self.assertRaisesRegex(LoadError, "slo_counter_regression"):
+            summarize_slos([first, second], 0, SECOND)
 
     def test_missing_rungs_cannot_be_replaced_by_later_passing_evidence(self):
         self.phase(0)
@@ -162,9 +217,18 @@ class BusinessCapacityTest(unittest.TestCase):
             parse_gauges(body.replace('saturated{service="room"} 0', 'saturated{service="room"} 1'), "room")
 
     def test_loopback_observation_reads_metrics_and_process_identity(self):
-        body = bytes('arena_queue_depth{service="room"} 5' + chr(10)
-                     + 'arena_queue_capacity{service="room"} 12' + chr(10)
-                     + 'arena_metrics_saturated{service="room"} 0' + chr(10), "ascii")
+        lines = ['arena_queue_depth{service="room"} 5',
+                 'arena_queue_capacity{service="room"} 12',
+                 'arena_metrics_saturated{service="room"} 0']
+        for name, bound in HISTOGRAMS.items():
+            lines.append(f'{name}_count{{service="room"}} 50')
+            lines.append(f'{name}_bucket{{service="room",le="{bound}"}} 49')
+        for status in range(13):
+            count = {0: 48, 4: 2}.get(status, 0)
+            lines.append(f'{SERVER_RESULTS}{{service="room",status="{status}"}} {count}')
+        body = ("\n".join(lines) + "\n").encode("ascii")
+        with self.assertRaisesRegex(LoadError, "slo_counter_coverage"):
+            capture("\n".join(lines[:-1]), "room")
 
         class MetricsHandler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -191,6 +255,8 @@ class BusinessCapacityTest(unittest.TestCase):
         self.assertGreater(observation["rss_bytes"], 0)
         self.assertEqual(observation["queue_depth"], 5)
         self.assertEqual(observation["queue_capacity"], 12)
+        self.assertEqual(observation["slo_counters"]["arena_rpc_server_duration_seconds"], [50, 49])
+        self.assertEqual(observation["slo_counters"][SERVER_RESULTS], [50, 48])
 
     def test_an_increase_in_planned_rate_cannot_substitute_for_measured_rate(self):
         valid = dict(generator_limitations=[], slo_breaches=[], missing_latency_scenarios=[])

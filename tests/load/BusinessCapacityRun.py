@@ -37,6 +37,7 @@ def provenance(args):
         release_manifest=artifact(args.release_manifest),
         fixture_sources=[artifact(base.ROOT / name) for name in (*base.SOURCES,
                            "tests/load/BusinessCapacityRun.py", "tools/load/BusinessCapacity.py",
+                           "tools/load/BusinessCapacitySlo.py",
                            "tools/load/BusinessCapacityRecovery.py", "tools/load/BusinessCapacityRecoveryLoad.py")],
         storage_source=artifact(args.service_root / "services/storage/server.py"),
         clock_shim=artifact(args.clock_shim),
