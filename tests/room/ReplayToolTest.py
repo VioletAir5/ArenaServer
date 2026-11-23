@@ -1,12 +1,16 @@
 """Validate all saved live tick checksums with the standalone replay process."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
+import time
+
+FULL_INPUTS_PER_MATCH = 10_000
+LIVE_TICK_NS = 50_000_000
 
 
 def execute(arguments, expected, environment):
@@ -53,10 +57,11 @@ def frames(data):
     return records
 
 
-def run(tests, tool):
+def run(tests, tool, full_scale=False):
     environment = os.environ.copy()
     environment.setdefault("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1:abort_on_error=1")
     environment.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    environment["ARENA_REPLAY_ACCEPTANCE_FULL_SCALE"] = "1" if full_scale else "0"
     with tempfile.TemporaryDirectory(prefix="arena-replay-cli-") as root:
         directory = Path(root)
         environment["ARENA_REPLAY_ACCEPTANCE_DIR"] = str(directory)
@@ -67,12 +72,16 @@ def run(tests, tool):
         manifests = sorted(directory.glob("seed-*.checksums"))
         assert len(manifests) == 100, len(manifests)
         compared = 0
+        input_count = 0
+        worst_replay_fraction = 0
         for expected_path in manifests + [directory / "diagnostic.checksums",
                                           directory / "owner.checksums"]:
             assert expected_path.is_file(), expected_path
             checkpoint, _, expected = manifest(expected_path)
             replay_path = expected_path.with_suffix(".arena")
+            started = time.monotonic_ns()
             report = execute([tool, str(replay_path)], 0, environment)
+            elapsed = time.monotonic_ns() - started
             assert report["status"] == "ok" and report["failed_tick"] is None, report
             actual = [(int(row["tick"]), int(row["checksum"])) for row in report["checksums"]]
             assert actual == expected, (expected_path.name, actual, expected)
@@ -80,9 +89,25 @@ def run(tests, tool):
             assert int(report["final_tick"]) == expected[-1][0]
             assert int(report["final_checksum"]) == expected[-1][1]
             if expected_path.name.startswith("seed-"):
-                assert len(actual) == 256 and checkpoint == 0
+                assert checkpoint == 0
                 compared += len(actual)
-        assert compared == 25600
+                if full_scale:
+                    data = replay_path.read_bytes()
+                    layout = frames(data)
+                    assert len(layout) == len(actual), expected_path
+                    attempts = sum(struct.unpack_from("<I", data, body + 20)[0]
+                                   for _, body, _ in layout.values())
+                    assert attempts == FULL_INPUTS_PER_MATCH, (expected_path, attempts)
+                    input_count += attempts
+                    live_duration = len(actual) * LIVE_TICK_NS
+                    assert elapsed * 5 <= live_duration, (expected_path, elapsed, live_duration)
+                    worst_replay_fraction = max(worst_replay_fraction, elapsed / live_duration)
+                else:
+                    assert len(actual) == 256
+        if full_scale:
+            assert input_count == len(manifests) * FULL_INPUTS_PER_MATCH
+        else:
+            assert compared == 25600
 
         fixture = directory / "diagnostic.arena"
         original = fixture.read_bytes()
@@ -161,9 +186,17 @@ def run(tests, tool):
         alias = execute([tool, str(fixture), "--report", str(fixture)], 2, environment)
         assert alias["status"] == "invalid" and fixture.read_bytes() == before
 
-        print("100 seeded matches / 25600 live ticks match saved CLI replay; "
+        print(f"100 seeded matches / {compared} live ticks match saved CLI replay; "
               "real owner archive, absolute first failure and exit 0/1/2 boundaries passed")
+        if full_scale:
+            print(json.dumps(dict(profile="full_scale", matches=len(manifests), compared_ticks=compared,
+                                  ordered_inputs=input_count, worst_replay_fraction=worst_replay_fraction)))
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tests", type=Path)
+    parser.add_argument("tool", type=Path)
+    parser.add_argument("--full-scale", action="store_true")
+    args = parser.parse_args()
+    run(args.tests, args.tool, args.full_scale)

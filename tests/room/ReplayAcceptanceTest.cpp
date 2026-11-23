@@ -2,24 +2,27 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <map>
+#include <numeric>
 #include <random>
 #include <sstream>
+#include <string_view>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <gtest/gtest.h>
 
 #include "lobby/RoomService.h"
-#include "runtime/TimerCancellation.h"
 #include "room/ReplayFile.h"
 #include "room/ReplayRecorder.h"
 #include "runtime/OwnerScheduler.h"
+#include "runtime/TimerCancellation.h"
 
 using namespace service::room;
 namespace
@@ -90,6 +93,13 @@ TEST(
 )
 {
     ArtifactDirectory output;
+    constexpr std::uint64_t ordinaryTicks = 256;
+    constexpr std::size_t fullInputCount = 10'000;
+    const auto* scale = std::getenv(
+        "ARENA_REPLAY_ACCEPTANCE_FULL_SCALE"
+    );
+    const bool fullScale = scale && std::string_view(scale) == "1";
+    const auto tickLimit = fullScale ? fullInputCount : ordinaryTicks;
     for (std::uint32_t seed = 0; seed < 100; ++seed)
     {
         SCOPED_TRACE(testing::Message() << "seed=" << seed);
@@ -128,7 +138,8 @@ TEST(
             {3, 103},
             {4, 104}
         };
-        for (std::uint64_t tick = 1; tick <= 256; ++tick)
+        std::size_t submittedInputs = 0;
+        for (std::uint64_t tick = 1; tick <= tickLimit; ++tick)
         {
             SCOPED_TRACE(
                 testing::Message() << "absolute_tick=" << tick
@@ -207,6 +218,20 @@ TEST(
             }
             std::shuffle(roster.begin(), roster.end(), random);
             std::shuffle(inputs.begin(), inputs.end(), random);
+            if (fullScale)
+            {
+                // Trim the final cutoff so each seed has exactly
+                // the same number of ordered input attempts.
+                const auto remaining = fullInputCount -
+                                       submittedInputs;
+                if (inputs.size() > remaining)
+                    inputs.erase(
+                        inputs.begin() +
+                            static_cast<std::ptrdiff_t>(remaining),
+                        inputs.end()
+                    );
+                submittedInputs += inputs.size();
+            }
             auto result = actor.step(
                 std::move(roster),
                 std::move(inputs)
@@ -220,6 +245,8 @@ TEST(
             manifest << tick << ' ' << result.snapshot.checksum
                      << '\n';
             ASSERT_TRUE((*writer)->append(result.record));
+            if (fullScale && submittedInputs == fullInputCount)
+                break;
         }
         ASSERT_TRUE((*writer)->finish());
         manifest.close();
@@ -230,11 +257,85 @@ TEST(
         );
         ASSERT_TRUE(loaded);
         EXPECT_EQ(loaded->checkpoint, checkpoint);
-        ASSERT_EQ(loaded->ticks.size(), 256U);
+        ASSERT_EQ(loaded->ticks.size(), live.size());
+        if (fullScale)
+        {
+            ASSERT_EQ(submittedInputs, fullInputCount);
+            const auto stored = std::accumulate(
+                loaded->ticks.begin(),
+                loaded->ticks.end(),
+                std::size_t{0},
+                [](auto count, const auto& record)
+                { return count + record.inputs.size(); }
+            );
+            EXPECT_EQ(stored, fullInputCount);
+        }
+        else
+            EXPECT_EQ(loaded->ticks.size(), ordinaryTicks);
         auto replayed = RoomActor::replay(*loaded);
         ASSERT_TRUE(replayed);
         EXPECT_EQ(replayed->checksums, live);
         EXPECT_EQ(replayed->snapshot, actor.snapshot());
+    }
+}
+
+TEST(
+    ReplayCheckpointRecoveryTest,
+    SavedCheckpointContinuesTenThousandTicksWithIdenticalResults
+)
+{
+    ArtifactDirectory output;
+    ActorConfig config;
+    config.historyTicks = 8;
+    RoomActor uninterrupted(RoomId{61021}, 81021, config);
+    const std::vector<Member> members{
+        {PlayerId{1}, SessionId{1021}, 1},
+        {PlayerId{2}, SessionId{2021}, 1}};
+    std::mt19937 random(0xD210C0DEU);
+    const auto inputAt = [&](std::uint64_t tick)
+    {
+        std::vector<Input> inputs;
+        for (const auto& member : members)
+            inputs.push_back(
+                {member,
+                 tick,
+                 static_cast<std::int32_t>(random() % 3) - 1,
+                 static_cast<std::int32_t>(random() % 3) - 1}
+            );
+        return inputs;
+    };
+    constexpr std::uint64_t checkpointTick = 128;
+    constexpr std::uint64_t continuationTicks = 10'000;
+    for (std::uint64_t tick = 1; tick <= checkpointTick; ++tick)
+        uninterrupted.step(members, inputAt(tick));
+    const auto before = uninterrupted.snapshot();
+    ASSERT_EQ(before.tick, checkpointTick);
+    ASSERT_EQ(before.players.size(), members.size());
+    const auto path = output.path / "recovery-start.arena";
+    ASSERT_TRUE(writeReplayFile(path, {config, before, {}}));
+    const auto saved = readReplayFile(path);
+    ASSERT_TRUE(saved);
+    ASSERT_EQ(saved->checkpoint, before);
+    ASSERT_EQ(saved->config, config);
+    ASSERT_TRUE(saved->ticks.empty());
+    auto restored = RoomActor::restore(
+        saved->checkpoint,
+        saved->config
+    );
+    ASSERT_TRUE(restored);
+    for (std::uint64_t offset = 1; offset <= continuationTicks;
+         ++offset)
+    {
+        const auto tick = checkpointTick + offset;
+        auto input = inputAt(tick);
+        const auto expected = uninterrupted.step(members, input);
+        const auto resumed = (*restored)->step(
+            members,
+            std::move(input)
+        );
+        ASSERT_EQ(resumed.snapshot.tick, tick);
+        ASSERT_EQ(resumed.snapshot, expected.snapshot) << tick;
+        ASSERT_EQ(resumed.results, expected.results) << tick;
     }
 }
 
