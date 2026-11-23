@@ -3,7 +3,7 @@
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPConnection
 import json
 import math
@@ -14,6 +14,7 @@ import sys
 import time
 
 from BusinessBaseline import artifact, check_hdr, fingerprint, read, terminal_rows, write_json
+from BusinessCapacitySlo import MINIMUM_GOOD, capture as capture_slos, summarize as summarize_slos
 from BusinessCohortLoad import MAX_COHORTS, MAX_COHORT_PERIOD_MS, inspect_requests, make_plan
 from BusinessLoad import LoadError, SCENARIOS, SECOND, Spec, percentiles, require
 
@@ -61,6 +62,7 @@ class Limits:
     max_client_cpu_cores: float
     max_observation_gap_ns: int
     controlled_error_codes: list
+    required_runtime_slos: list = field(default_factory=list)
 
     def __post_init__(self):
         require(set(self.scenario_p99_ns) == set(SCENARIOS)
@@ -74,6 +76,10 @@ class Limits:
         require(isinstance(self.controlled_error_codes, list)
                 and all(type(code) is int and code > 0 for code in self.controlled_error_codes),
                 "controlled_error_codes")
+        required = self.required_runtime_slos
+        require(isinstance(required, list)
+                and all(isinstance(name, str) and name in MINIMUM_GOOD for name in required)
+                and len(set(required)) == len(required), "required_runtime_slos")
 
 
 def records(path):
@@ -118,7 +124,11 @@ def observe_service(role, pid, port):
     require(before[19] == fields[19] and fields[0] != "Z", "service_process_changed")
     service = "room" if role.startswith("room-") else role
     timestamp = time.monotonic_ns()
-    gauges = parse_gauges(payload.decode("ascii"), service)
+    text = payload.decode("ascii")
+    gauges = parse_gauges(text, service)
+    counters = capture_slos(text, service)
+    if counters is not None:
+        gauges["slo_counters"] = counters
     return dict(role=role, pid=pid, monotonic_ns=timestamp, start_ticks=int(fields[19]),
                 cpu_time_ns=(int(fields[11]) + int(fields[12])) * SECOND // os.sysconf("SC_CLK_TCK"),
                 rss_bytes=int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), **gauges)
@@ -171,6 +181,9 @@ def observations(path, origin, end, max_gap):
                     "worker_capacity")
             result["workers_capacity"] = capacity.pop()
             require(result["peak_workers_busy"] <= result["workers_capacity"], "worker_capacity_exceeded")
+        slos = summarize_slos(rows, origin, end)
+        if slos is not None:
+            result["runtime_slos"] = slos
         results[role] = result
     return results
 
@@ -292,6 +305,8 @@ def boundary(rungs):
                                                     if stats.get("peak_queue_fraction") == 1
                                                     or ("workers_capacity" in stats and
                                                         stats["peak_workers_busy"] == stats["workers_capacity"])])
+        if rung.get("missing_required_runtime_slos"):
+            return dict(status="inconclusive_runtime_slos", first_unverified_rung=rung["name"])
         if rung["missing_latency_scenarios"]:
             return dict(status="inconclusive_latency", first_unverified_rung=rung["name"])
         last_passing = rung
@@ -311,11 +326,26 @@ def validate_plan(plan):
     return limits, spec, plateaus
 
 
+def with_runtime_slos(rung, services, limits):
+    observed = {role: stats.get("runtime_slos", {}) for role, stats in services.items()}
+    alerts = [dict(role=role, metric=metric) for role, metrics in observed.items()
+              for metric, summary in metrics.items() if summary["status"] == "alert"]
+    required = limits.required_runtime_slos
+    measured = {metric for metrics in observed.values() for metric, summary in metrics.items()
+                if summary["status"] != "insufficient_samples"}
+    missing = set(required) - measured
+    if any(not metrics for metrics in observed.values()):
+        missing.update(required)
+    breaches = [f'{alert["role"]}:{alert["metric"]}' for alert in alerts if alert["metric"] in required]
+    return dict(rung, runtime_slo_alerts=alerts, missing_required_runtime_slos=sorted(missing),
+                slo_breaches=rung["slo_breaches"] + breaches)
+
+
 def analyze_plateau(directory, plateau, limits, spec):
     rung = reconcile_workload(directory, plateau, limits, spec)
     path = directory / "observations.jsonl"
     resources = observations(path, rung["origin_ns"], rung["end_ns"], limits.max_observation_gap_ns)
-    return dict(rung, services=resources, observations=artifact(path))
+    return dict(with_runtime_slos(rung, resources, limits), services=resources, observations=artifact(path))
 
 
 def summarize(root):

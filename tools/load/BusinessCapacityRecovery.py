@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import math
 
 from BusinessBaseline import artifact, read
-from BusinessCapacity import MIN_RUNG_NS, QUEUE_ROLES, Plateau, observations, reconcile_workload, records
+from BusinessCapacity import MIN_RUNG_NS, QUEUE_ROLES, Plateau, observations, reconcile_workload, records, with_runtime_slos
 from BusinessLoad import require
 
 
@@ -78,7 +78,12 @@ def analyze(root, policy, limits, spec, pressure, safe, previous, breached, infl
     require(safe.planned_rate <= ceiling and safe.period_ms > pressure.period_ms, "safe_rate_exceeds_ceiling")
 
     tape = workload / "observations.jsonl"
-    services = observations(tape, high["origin_ns"], low["end_ns"], limits.max_observation_gap_ns)
+    max_gap = limits.max_observation_gap_ns
+    services = observations(tape, high["origin_ns"], low["end_ns"], max_gap)
+    high_services = observations(tape, high["origin_ns"], switch, max_gap)
+    low_services = observations(tape, switch, low["end_ns"], max_gap)
+    high = dict(with_runtime_slos(high, high_services, limits), services=high_services)
+    low = dict(with_runtime_slos(low, low_services, limits), services=low_services)
     require(all((stats["pid"], stats["start_ticks"]) ==
                 (previous["services"][role]["pid"], previous["services"][role]["start_ticks"])
                 for role, stats in services.items()), "recovery_service_changed")
@@ -98,6 +103,8 @@ def analyze(root, policy, limits, spec, pressure, safe, previous, breached, infl
         issues.append("pressure_generator_limited")
     if not set(high["slo_breaches"]) & set(breached["slo_breaches"]):
         issues.append("pressure_breach_not_reproduced")
+    if high["missing_required_runtime_slos"] or low["missing_required_runtime_slos"]:
+        issues.append("runtime_slo_coverage")
     if high["uncontrolled_request_outcomes"] or low["uncontrolled_request_outcomes"]:
         issues.append("uncontrolled_request_outcomes")
     if low["generator_limitations"] or low["slo_breaches"] or low["missing_latency_scenarios"]:
