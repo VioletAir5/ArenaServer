@@ -416,3 +416,11 @@ if(UNIX)
     set_tests_properties(PublicFairnessControllerUnit PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE
         LABELS "unit;lobby;public-fairness")
 endif()
+
+add_executable(arena_lobby_activity_admin_tests ActivityAdminTest.cpp)
+target_link_libraries(arena_lobby_activity_admin_tests PRIVATE arena_lobby_activity_admin GTest::gtest_main)
+target_compile_options(arena_lobby_activity_admin_tests PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_options(arena_lobby_activity_admin_tests PRIVATE
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+gtest_discover_tests(arena_lobby_activity_admin_tests)

@@ -70,10 +70,14 @@ ActivityPublisher::ActivityPublisher(ActivityConfig::Ptr initial)
         throw std::invalid_argument(
             "missing initial activity configuration"
         );
-    m_highestVersion = initial->version();
     m_current.store(std::make_shared<const PublishedActivityConfig>(
-        PublishedActivityConfig{1, std::move(initial)}
+        PublishedActivityConfig{1, initial, {}, initial->version()}
     ));
+}
+
+ActivityPublisher::ActivityPublisher(Snapshot recovered)
+    : m_current(std::move(recovered))
+{
 }
 
 ActivityPublisher::Snapshot
@@ -82,54 +86,83 @@ ActivityPublisher::snapshot() const noexcept
     return m_current.load(std::memory_order_acquire);
 }
 
-std::expected<ActivityPublisher::Snapshot, ActivityConfigError>
-ActivityPublisher::replace(
-    std::uint64_t currentEpoch, const ActivityConfig::Ptr& config
-)
-{
-    if (currentEpoch == std::numeric_limits<std::uint64_t>::max())
-        return std::unexpected(ActivityConfigError::Exhausted);
-    auto next = std::make_shared<const PublishedActivityConfig>(
-        PublishedActivityConfig{currentEpoch + 1, config}
-    );
-    m_current.store(next, std::memory_order_release);
-    return next;
-}
-
-std::expected<ActivityPublisher::Snapshot, ActivityConfigError>
-ActivityPublisher::publish(
-    std::uint64_t expectedEpoch, ActivityConfig::Ptr prepared
+ActivityPublisher::Change ActivityPublisher::stagePublish(
+    const Snapshot& current,
+    std::uint64_t expectedEpoch,
+    ActivityConfig::Ptr prepared
 )
 {
     if (!prepared)
         return std::unexpected(ActivityConfigError::Invalid);
-    std::lock_guard lock(m_writer);
-    const auto current = snapshot();
     if (current->epoch != expectedEpoch)
         return std::unexpected(ActivityConfigError::Conflict);
-    if (prepared->version() <= m_highestVersion)
+    if (prepared->version() <= current->versionFence)
         return std::unexpected(ActivityConfigError::StaleContent);
-    auto published = replace(current->epoch, prepared);
-    if (published)
-    {
-        m_highestVersion = prepared->version();
-        m_previous = current->config;
-    }
-    return published;
+    if (current->epoch == std::numeric_limits<std::uint64_t>::max())
+        return std::unexpected(ActivityConfigError::Exhausted);
+    const auto version = prepared->version();
+    return std::make_shared<const PublishedActivityConfig>(
+        PublishedActivityConfig{
+            current->epoch + 1,
+            std::move(prepared),
+            current->config,
+            version}
+    );
 }
 
-std::expected<ActivityPublisher::Snapshot, ActivityConfigError>
-ActivityPublisher::rollback(std::uint64_t expectedEpoch)
+ActivityPublisher::Change ActivityPublisher::stageRollback(
+    const Snapshot& current, std::uint64_t expectedEpoch
+)
 {
-    std::lock_guard lock(m_writer);
-    const auto current = snapshot();
     if (current->epoch != expectedEpoch)
         return std::unexpected(ActivityConfigError::Conflict);
-    if (!m_previous)
+    if (!current->previous)
         return std::unexpected(ActivityConfigError::NoRollback);
-    auto published = replace(current->epoch, m_previous);
-    if (published)
-        m_previous.reset();
-    return published;
+    if (current->epoch == std::numeric_limits<std::uint64_t>::max())
+        return std::unexpected(ActivityConfigError::Exhausted);
+    return std::make_shared<const PublishedActivityConfig>(
+        PublishedActivityConfig{
+            current->epoch + 1,
+            current->previous,
+            {},
+            current->versionFence}
+    );
+}
+
+bool ActivityPublisher::install(
+    Snapshot expected, Snapshot next
+) noexcept
+{
+    return m_current.compare_exchange_strong(
+        expected,
+        std::move(next),
+        std::memory_order_acq_rel,
+        std::memory_order_acquire
+    );
+}
+
+ActivityPublisher::Change ActivityPublisher::publish(
+    std::uint64_t expectedEpoch, ActivityConfig::Ptr prepared
+)
+{
+    const auto current = snapshot();
+    auto next = stagePublish(
+        current,
+        expectedEpoch,
+        std::move(prepared)
+    );
+    if (next && !install(current, *next))
+        return std::unexpected(ActivityConfigError::Conflict);
+    return next;
+}
+
+ActivityPublisher::Change
+ActivityPublisher::rollback(std::uint64_t expectedEpoch)
+{
+    const auto current = snapshot();
+    auto next = stageRollback(current, expectedEpoch);
+    if (next && !install(current, *next))
+        return std::unexpected(ActivityConfigError::Conflict);
+    return next;
 }
 } // namespace service::lobby

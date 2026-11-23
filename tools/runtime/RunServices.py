@@ -43,6 +43,8 @@ METRICS = "ARENA_METRICS"
 TRACE_CONTEXT = "ARENA_TRACE_CONTEXT"
 TRACE_SPAN_SOCKET = "ARENA_TRACE_SPAN_SOCKET"
 STRUCTURED_LOG_PLAYER_KEY = "ARENA_STRUCTURED_LOG_PLAYER_KEY"
+LOBBY_GM_PORT = "ARENA_LOBBY_GM_PORT"
+LOBBY_GM_TOKENS = ("ARENA_LOBBY_GM_OPERATOR_TOKEN", "ARENA_LOBBY_GM_APPROVER_TOKEN")
 NUMERIC_ENV = {
     "gateway": {"ARENA_MAX_CONNECTIONS": 65536,
                 "ARENA_MAX_PENDING_REQUESTS": 1024,
@@ -422,6 +424,17 @@ def configuration(args, environment):
     credentials["ARENA_JWT_KEY"] = secret(environment, "ARENA_JWT_KEY", 4096)
     if "ARENA_OPERATIONS_TOKEN" in environment:
         credentials["ARENA_OPERATIONS_TOKEN"] = secret(environment, "ARENA_OPERATIONS_TOKEN")
+    gm = {}
+    if LOBBY_GM_PORT in environment:
+        port = bounded_int(environment[LOBBY_GM_PORT], 65535, LOBBY_GM_PORT)
+        if port in all_ports:
+            raise ConfigurationError("Lobby GM port must not overlap listeners")
+        all_ports = (*all_ports, port)
+        gm[LOBBY_GM_PORT] = str(port)
+        for name in LOBBY_GM_TOKENS:
+            gm[name] = credentials[name] = secret(environment, name)
+    elif any(name in environment for name in LOBBY_GM_TOKENS):
+        raise ConfigurationError("Lobby GM credentials require " + LOBBY_GM_PORT)
     if len(set(credentials.values())) != len(credentials):
         raise ConfigurationError("role credentials and signer key must differ")
     observation = observation_environment(environment, all_ports, credentials)
@@ -546,6 +559,7 @@ def configuration(args, environment):
             command = (str(binaries["room"]),)
         elif role == "lobby":
             child.update(observation)
+            child.update(gm)
             child.update(ARENA_LOBBY_PORT=str(ports[role]),
                          ARENA_AUTH_PORT=str(ports["auth"]),
                          ARENA_STORAGE_PORT=str(ports["storage"]),

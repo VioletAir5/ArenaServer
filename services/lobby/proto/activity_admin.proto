@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package arena.lobby.activity;
+
+// Private operations wire and journal schema. Actor identity comes from native RPC.
+message Window {
+  uint64 id = 1;
+  int64 start_unix_seconds = 2;
+  int64 end_unix_seconds = 3;
+  uint64 reward_units = 4;
+  uint64 max_grants = 5;
+  uint64 budget = 6;
+  bool enabled = 7;
+}
+message Catalog {
+  uint32 schema = 1;
+  uint64 version = 2;
+  repeated Window windows = 3;
+}
+message Command {
+  uint64 id = 1;
+  uint64 expected_epoch = 2;
+  oneof action {
+    Catalog publish = 3;
+    bool rollback = 4;
+  }
+}
+message Query {
+  uint64 activity_id = 1;
+}
+message Result {
+  uint64 epoch = 1;
+  uint64 version = 2;
+  bool replayed = 3;
+  Window active = 4;
+}
+message State {
+  uint64 epoch = 1;
+  uint64 version_fence = 2;
+  Catalog current = 3;
+  Catalog previous = 4;
+}
+message Approval {
+  bytes digest = 1;
+  int64 expires_at_unix_seconds = 2;
+}
+message Receipt {
+  bytes digest = 1;
+  Result result = 2;
+}
+message Audit {
+  uint64 revision = 1;
+  uint64 command_id = 2;
+  string actor = 3;
+  bool approval = 4;
+  uint32 action = 5;
+  bytes digest = 6;
+  uint32 status = 7;
+  uint64 epoch_before = 8;
+  uint64 epoch_after = 9;
+  uint64 content_version = 10;
+  bool replayed = 11;
+  int64 timestamp_unix_seconds = 12;
+}

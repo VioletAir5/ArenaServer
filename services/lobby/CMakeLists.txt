@@ -83,6 +83,18 @@ target_link_options(arena_replay_export PRIVATE
     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
 
 find_package(OpenSSL REQUIRED)
+add_custom_command(
+    OUTPUT "${lobby_proto_out}/activity_admin.pb.cc" "${lobby_proto_out}/activity_admin.pb.h"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${lobby_proto_out}"
+    COMMAND ${Protobuf_PROTOC_EXECUTABLE} --cpp_out "${lobby_proto_out}"
+        --proto_path "${CMAKE_CURRENT_SOURCE_DIR}/proto" "${CMAKE_CURRENT_SOURCE_DIR}/proto/activity_admin.proto"
+    DEPENDS proto/activity_admin.proto VERBATIM)
+add_library(arena_lobby_activity_admin src/ActivityAdmin.cpp "${lobby_proto_out}/activity_admin.pb.cc")
+target_include_directories(arena_lobby_activity_admin PUBLIC "${lobby_proto_out}")
+target_link_libraries(arena_lobby_activity_admin PUBLIC arena_lobby_core protobuf::libprotobuf PRIVATE OpenSSL::Crypto)
+target_compile_options(arena_lobby_activity_admin PRIVATE -Wall -Wextra -Wpedantic
+    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+target_link_libraries(ArenaLobby PRIVATE arena_lobby_activity_admin)
 add_library(arena_lobby_migration src/RoomDirectory.cpp src/RoomMigration.cpp)
 
 target_link_libraries(arena_lobby_migration PUBLIC arena_lobby_codec arena_shared arena_room_wire

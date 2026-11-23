@@ -31,6 +31,7 @@
 #include "HotOfferOperations.h"
 #include "NormalAckOperationsServer.h"
 #include "RoomInputMultiplexListener.h"
+#include "lobby/ActivityAdmin.h"
 #include "lobby/LobbyRpcHandlers.h"
 #include "lobby/LobbyService.h"
 #include "lobby/RoomInputMuxLimits.h"
@@ -434,6 +435,8 @@ struct InboundLifetime
         operations;
     std::unique_ptr<service::lobby::app::RoomInputMultiplexListener>&
         inputMux;
+    std::unique_ptr<service::lobby::ActivityAdminServer>&
+        activityAdmin;
     Service& service;
     boost::asio::signal_set& signals;
     boost::asio::steady_timer& poll;
@@ -443,7 +446,8 @@ struct InboundLifetime
         return business.stats().stopped &&
                (!operations || (operations->stats().stopped &&
                                 !operations->commandPending())) &&
-               (!inputMux || inputMux->stats().stopped);
+               (!inputMux || inputMux->stats().stopped) &&
+               (!activityAdmin || activityAdmin->stopped());
     }
     ~InboundLifetime()
     {
@@ -456,6 +460,8 @@ struct InboundLifetime
             operations->stop();
         if (inputMux)
             inputMux->stop();
+        if (activityAdmin)
+            activityAdmin->stop();
         while (!stopped())
         {
             if (io.stopped())
@@ -792,6 +798,38 @@ try
                                  distinct.contains(operationsToken)))
         throw std::invalid_argument(
             "service credentials must be role-specific"
+        );
+    std::optional<service::lobby::ActivityAdminServer::Config>
+        gmConfig;
+    if (std::getenv("ARENA_LOBBY_GM_PORT"))
+    {
+        gmConfig.emplace();
+        gmConfig->diagnostics = structuredLog.logger();
+        gmConfig->port = static_cast<std::uint16_t>(
+            setting("ARENA_LOBBY_GM_PORT", 0, 65535)
+        );
+        gmConfig->directory = config.authority.journal.directory /
+                              "activity-admin";
+        gmConfig->operatorToken = required(
+            "ARENA_LOBBY_GM_OPERATOR_TOKEN",
+            true
+        );
+        gmConfig->approverToken = required(
+            "ARENA_LOBBY_GM_APPROVER_TOKEN",
+            true
+        );
+        if (gmConfig->operatorToken == gmConfig->approverToken ||
+            distinct.contains(gmConfig->operatorToken) ||
+            distinct.contains(gmConfig->approverToken) ||
+            operationsToken == gmConfig->operatorToken ||
+            operationsToken == gmConfig->approverToken)
+            throw std::invalid_argument(
+                "Lobby GM credentials must be role-specific"
+            );
+    }
+    else if (std::getenv("ARENA_LOBBY_GM_OPERATOR_TOKEN") || std::getenv("ARENA_LOBBY_GM_APPROVER_TOKEN"))
+        throw std::invalid_argument(
+            "Lobby GM credentials require the private listener"
         );
     while (!distinct.empty())
     {
@@ -1215,6 +1253,8 @@ try
     std::optional<IoWorker> inputExecutor;
     std::unique_ptr<service::lobby::app::RoomInputMultiplexListener>
         inputMux;
+    std::unique_ptr<service::lobby::ActivityAdminServer>
+        activityAdmin;
     boost::asio::signal_set signals(io, SIGINT, SIGTERM, SIGHUP);
     boost::asio::steady_timer poll(io);
     bool stopping = false;
@@ -1227,6 +1267,7 @@ try
         server,
         normalOperations,
         inputMux,
+        activityAdmin,
         *service,
         signals,
         poll,
@@ -1266,6 +1307,16 @@ try
             inputMuxReady,
             inputMuxResultWindow
         );
+    }
+    if (gmConfig)
+    {
+        activityAdmin = std::make_unique<
+            service::lobby::ActivityAdminServer>(
+            io.get_executor(),
+            std::move(*gmConfig)
+        );
+        std::cerr << "lobby_activity_admin port="
+                  << activityAdmin->port() << '\n';
     }
     waitStopped = [&]
     {
@@ -1318,6 +1369,8 @@ try
                         normalOperations->stop(grace);
                     if (inputMux)
                         inputMux->stop();
+                    if (activityAdmin)
+                        activityAdmin->stop(grace);
                     waitStopped();
                 }
             }

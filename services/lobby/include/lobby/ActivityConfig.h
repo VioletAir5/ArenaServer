@@ -8,8 +8,8 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
-#include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace service::lobby
@@ -61,6 +61,12 @@ public:
      */
     std::optional<ActivityWindow>
     active(std::uint64_t id, std::chrono::sys_seconds now) const;
+    /** @brief Borrows entries in canonical order for durable
+     * encoding. */
+    std::span<const ActivityWindow> activities() const noexcept
+    {
+        return m_activities;
+    }
     std::uint64_t version() const noexcept
     {
         return m_version;
@@ -84,6 +90,10 @@ struct PublishedActivityConfig
     std::uint64_t epoch;
     /// Exact catalog pinned for the lifetime of this publication.
     ActivityConfig::Ptr config;
+    /// Previous content retained for one rollback.
+    ActivityConfig::Ptr previous{};
+    /// Highest authored version accepted, including after a rollback.
+    std::uint64_t versionFence{0};
 };
 
 /** @brief Atomically publishes complete Lobby activity catalogs.
@@ -108,18 +118,16 @@ public:
     rollback(std::uint64_t expectedEpoch);
 
 private:
-    std::expected<Snapshot, ActivityConfigError> replace(
-        std::uint64_t currentEpoch, const ActivityConfig::Ptr& config
-    );
+    friend class ActivityAdmin;
+    using Change = std::expected<Snapshot, ActivityConfigError>;
+    static Change
+    stagePublish(const Snapshot&, std::uint64_t, ActivityConfig::Ptr);
+    static Change stageRollback(const Snapshot&, std::uint64_t);
+    bool install(Snapshot expected, Snapshot next) noexcept;
+    explicit ActivityPublisher(Snapshot recovered);
 
-    /// Cross-thread readers acquire a complete immutable publication.
+    /// Readers pin a coherent publication while a writer prepares its
+    /// replacement.
     std::atomic<Snapshot> m_current;
-    /// Serializes publication and owns all preceding content
-    /// metadata.
-    std::mutex m_writer;
-    /// The version fence remains monotonic even after a rollback.
-    std::uint64_t m_highestVersion{0};
-    /// Last active catalog, consumed by rollback.
-    ActivityConfig::Ptr m_previous;
 };
 } // namespace service::lobby
