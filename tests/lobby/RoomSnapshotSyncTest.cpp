@@ -199,6 +199,105 @@ TEST_F(
     );
 }
 
+TEST_F(RoomSnapshotSyncTest, AoiProjectsMovementAndFencesOldViews)
+{
+    roster.erase(roster.begin() + 3, roster.end());
+    const auto observer = roster[0].playerId.value();
+    const auto other = roster[1].playerId.value();
+    const auto distant = roster[2];
+    wire::RoomAoiRequest request;
+    request.set_radius(1);
+
+    const auto query = [&](const wire::RoomSnapshot& snapshot)
+    { return server.updateAoi(stream, snapshot, observer, request); };
+    auto frame = step({{distant, 1, 1, 0}, {distant, 2, 1, 0}});
+    auto current = query(frame);
+    ASSERT_TRUE(current && current->has_full());
+    ASSERT_EQ(current->full().entities_size(), 1);
+    EXPECT_EQ(current->full().entities(0).player_id(), other);
+    EXPECT_EQ(
+        current->full().entities(0).membership_epoch(),
+        roster[1].epoch
+    );
+
+    *request.mutable_ack() = current->target();
+    current = query(step({{roster[1], 1, 1, 0}}));
+    ASSERT_TRUE(current && current->has_delta());
+    ASSERT_EQ(current->delta().changes_size(), 1);
+    EXPECT_EQ(
+        current->delta().changes(0).kind(),
+        wire::ROOM_AOI_MOVE
+    );
+    EXPECT_EQ(current->delta().changes(0).entity().x(), 1);
+    EXPECT_EQ(
+        current->delta().baseline().SerializeAsString(),
+        request.ack().SerializeAsString()
+    );
+
+    *request.mutable_ack() = current->target();
+    current = query(step({{roster[1], 2, 1, 0}}));
+    ASSERT_TRUE(current && current->has_delta());
+    ASSERT_EQ(current->delta().changes_size(), 1);
+    EXPECT_EQ(
+        current->delta().changes(0).kind(),
+        wire::ROOM_AOI_LEAVE
+    );
+    EXPECT_EQ(
+        current->delta().changes(0).entity().player_id(),
+        other
+    );
+    EXPECT_EQ(current->delta().changes(0).entity().x(), 0);
+
+    *request.mutable_ack() = current->target();
+    current = query(step({{roster[1], 3, -1, 0}}));
+    ASSERT_TRUE(current && current->has_delta());
+    ASSERT_EQ(current->delta().changes_size(), 1);
+    EXPECT_EQ(
+        current->delta().changes(0).kind(),
+        wire::ROOM_AOI_ENTER
+    );
+
+    *request.mutable_ack() = current->target();
+    ++roster[1].epoch;
+    frame = step();
+    current = query(frame);
+    ASSERT_TRUE(current && current->has_delta());
+    ASSERT_EQ(current->delta().changes_size(), 2);
+    EXPECT_EQ(
+        current->delta().changes(0).kind(),
+        wire::ROOM_AOI_LEAVE
+    );
+    EXPECT_EQ(
+        current->delta().changes(1).kind(),
+        wire::ROOM_AOI_ENTER
+    );
+    EXPECT_LT(
+        current->delta().changes(0).entity().membership_epoch(),
+        current->delta().changes(1).entity().membership_epoch()
+    );
+
+    auto reconnected = stream;
+    ++reconnected.sessionEpoch;
+    auto refreshed = server.updateAoi(
+        reconnected,
+        frame,
+        observer,
+        request
+    );
+    ASSERT_TRUE(refreshed && refreshed->has_full());
+    EXPECT_EQ(
+        refreshed->target().snapshot().session_epoch(),
+        reconnected.sessionEpoch
+    );
+    request.set_radius(2);
+    refreshed = query(frame);
+    ASSERT_TRUE(refreshed && refreshed->has_full());
+    EXPECT_EQ(refreshed->full().entities_size(), 2);
+    EXPECT_FALSE(server.updateAoi(stream, frame, 99, request));
+    request.set_radius(RoomSnapshotSync::maxAoiRadius + 1);
+    EXPECT_FALSE(query(frame));
+}
+
 TEST_F(RoomSnapshotSyncTest, ReconnectAndEvictionFallBackToFull)
 {
     RoomSnapshotReplica client;

@@ -4015,9 +4015,18 @@ void LobbyService::State::readRoom(
         return;
     }
     auto reply = encodeRoomReply(command, result, *image->second);
+    const auto& requestedView = message.room_snapshot_request();
     if (reply && command.kind == Kind::Snapshot &&
-        message.room_snapshot_request().has_sync())
+        (requestedView.has_sync() || requestedView.has_aoi()))
     {
+        if (requestedView.has_aoi() &&
+            (requestedView.has_sync() ||
+             requestedView.aoi().radius() >
+                 RoomSnapshotSync::maxAoiRadius))
+        {
+            finish(std::unexpected(wire::ERR_INVALID_REQUEST));
+            return;
+        }
         auto& response = *reply->mutable_room_snapshot_response();
         const RoomSnapshotStream stream{
             route->identity.room,
@@ -4025,18 +4034,36 @@ void LobbyService::State::readRoom(
             route->ownerEpoch,
             caller->snapshot.epoch,
             caller->snapshot.roomEpoch};
-        auto update = roomSnapshotSync.update(
-            stream,
-            std::move(*response.mutable_state()),
-            message.room_snapshot_request().sync()
-        );
-        if (!update)
+        if (requestedView.has_aoi())
         {
-            finish(std::unexpected(wire::ERR_UNAVAILABLE));
-            return;
+            auto update = roomSnapshotSync.updateAoi(
+                stream,
+                response.state(),
+                caller->snapshot.playerId.value(),
+                requestedView.aoi()
+            );
+            if (!update)
+            {
+                finish(std::unexpected(wire::ERR_UNAVAILABLE));
+                return;
+            }
+            *response.mutable_aoi() = std::move(*update);
+        }
+        else
+        {
+            auto update = roomSnapshotSync.update(
+                stream,
+                std::move(*response.mutable_state()),
+                requestedView.sync()
+            );
+            if (!update)
+            {
+                finish(std::unexpected(wire::ERR_UNAVAILABLE));
+                return;
+            }
+            *response.mutable_update() = std::move(*update);
         }
         response.clear_state();
-        *response.mutable_update() = std::move(*update);
     }
     if (fromPublication && permitted && reply && !reply->has_error())
         ++roomQueriesOnPublication;

@@ -33,6 +33,7 @@ public:
     static constexpr std::size_t maxBytes = 16 * 1024;
     static constexpr std::size_t maxMembers = 256;
     static constexpr std::size_t historyEntries = 128;
+    static constexpr std::uint32_t maxAoiRadius = 256;
 
     RoomSnapshotSync();
     ~RoomSnapshotSync();
@@ -41,8 +42,16 @@ public:
     std::optional<arena::protocol::RoomSnapshotUpdate>
     update(const RoomSnapshotStream&, arena::protocol::RoomSnapshot, const arena::protocol::RoomSnapshotSyncRequest&);
 
+    /** @brief Projects an authenticated observer's AOI from committed
+     * room frames. */
+    std::optional<arena::protocol::RoomAoiUpdate>
+    updateAoi(const RoomSnapshotStream&, const arena::protocol::RoomSnapshot&, std::uint64_t observer, const arena::protocol::RoomAoiRequest&);
+
 private:
     struct Entry;
+    Entry* find(const arena::protocol::RoomSnapshotVersion&) noexcept;
+    Entry*
+    remember(const arena::protocol::RoomSnapshotVersion&, const arena::protocol::RoomSnapshot&);
     /// Allocates only after the first opted-in snapshot request.
     std::unique_ptr<Entry[]> m_history;
     /// The next bounded history slot to replace.
