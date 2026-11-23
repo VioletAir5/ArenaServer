@@ -219,6 +219,40 @@ class Acceptance:
         return dict(tie_break="score descending, uint64 ID descending", membership_limit=3,
                     rejected_external_value_bytes=2*1024*1024)
 
+    async def frozen_season_cursor(self):
+        store = self.store(namespace="season_cursor", max_members=9, max_batch=9)
+        board, epoch = "ongoing:2026", (1 << 64) - 1
+        submitted = ((1, 52), (50, -7), (198, 52), (4, 4), (17, 52), (99, 52),
+                     (3, -7), (14, 4), ((1 << 64) - 1, 52))
+        expected = tuple(sorted(submitted, key=lambda item: (item[1], item[0]), reverse=True))
+        await self.error(lambda: store.season_page(board, epoch), "season_not_frozen")
+        await store.put_season_scores(board, submitted)
+        await self.error(lambda: store.put_season_scores(board, ((1, -33), (90, 55))), "capacity")
+        require(await store.season_top(board) == expected, "failed batch changed the live board")
+        await store.put_season_scores(board + ":seal", ((6, 10),))
+        require(await store.freeze_season(board, epoch) == len(expected), "wrong frozen cardinality")
+        require(await store.freeze_season(board, epoch) == len(expected), "same freeze must be retryable")
+        await self.error(lambda: store.freeze_season(board, 1), "season_conflict")
+        await self.error(lambda: store.put_season_scores(board, ((1, 999),)), "season_frozen")
+        require(await store.season_top(board + ":seal") == ((6, 10),),
+                "a board identifier collided with another board's seal")
+        cursor, replayed = None, []
+        while True:
+            page = await store.season_page(board, epoch, count=2, cursor=cursor)
+            require(page.total == len(expected) and page.offset == len(replayed), "page coverage drifted")
+            replayed.extend(page.rows)
+            if not page.next_cursor:
+                break
+            cursor = page.next_cursor
+        require(tuple(replayed) == expected, "cursor duplicated or omitted a frozen member")
+        await self.error(lambda: store.season_page(board, epoch, cursor=self.rs.SeasonCursor(
+            board, epoch, 123456)), "invalid_cursor")
+        require(await store.freeze_season("empty", 1) == 0, "empty season did not seal")
+        page = await store.season_page("empty", 1)
+        require(page.total == 0 and page.offset == 0 and not page.rows and page.next_cursor is None,
+                "empty season should return one empty completed page")
+        return dict(sealed_members=len(expected), exact_traversal=True, write_fence=True)
+
     async def cold_singleflight(self):
         store = self.store(namespace="singleflight")
         cache = self.cache(store)
@@ -485,6 +519,7 @@ class Acceptance:
         for name, action in (
             ("session_ttl_epoch_and_pipeline", self.sessions),
             ("leaderboard_and_bounds", self.leaderboard),
+            ("frozen_season_cursor", self.frozen_season_cursor),
             ("1000_concurrent_cold_singleflight", self.cold_singleflight),
             ("negative_cache_jitter_invalidation", self.negative_and_invalidation),
             ("leader_error_timeout_and_cancellation", self.leader_failure),
