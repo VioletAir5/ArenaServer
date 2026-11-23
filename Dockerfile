@@ -80,6 +80,7 @@ ENTRYPOINT ["/usr/bin/python3", "-m", "services.storage.migrate"]
 CMD ["status"]
 
 FROM runtime-base AS runtime
+ENV ARENA_GATEWAY_LOOPBACK_ONLY=0
 USER 10001:10001
 EXPOSE 8888 8889
 STOPSIGNAL SIGTERM

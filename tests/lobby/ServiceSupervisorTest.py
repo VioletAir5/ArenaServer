@@ -741,7 +741,8 @@ class ServiceSupervisorTest(unittest.TestCase):
     def test_public_flow_limits_are_optional_and_have_literal_role_owners(self):
         module = self.operations_module()
         args = module.arguments(self.command()[2:])
-        values = {"ARENA_MAX_PENDING_REQUESTS": "1024", "ARENA_LOBBY_MAX_PEERS": "4096"}
+        values = {"ARENA_GATEWAY_LOOPBACK_ONLY": "0",
+                  "ARENA_MAX_PENDING_REQUESTS": "1024", "ARENA_LOBBY_MAX_PEERS": "4096"}
         with patch.object(module.subprocess, "Popen") as spawn:
             original = module.configuration(args, self.environment)
             configured = module.configuration(args, dict(self.environment, **values))
@@ -752,7 +753,7 @@ class ServiceSupervisorTest(unittest.TestCase):
             for name in values:
                 self.assertNotIn(name, before[child.role].environment)
             if child.role == "gateway":
-                expected["ARENA_MAX_PENDING_REQUESTS"] = "1024"
+                expected.update(ARENA_GATEWAY_LOOPBACK_ONLY="0", ARENA_MAX_PENDING_REQUESTS="1024")
             if child.role == "lobby":
                 expected["ARENA_LOBBY_MAX_PEERS"] = "4096"
             self.assertEqual(child.environment, expected)

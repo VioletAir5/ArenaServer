@@ -445,6 +445,7 @@ try
     std::shared_ptr<LobbyClient> lobby;
     std::uint16_t tcpPort = 8888;
     std::uint16_t wsPort = 8889;
+    bool loopbackOnly = true;
     try
     {
         if (backend == "epoll")
@@ -463,6 +464,12 @@ try
         }
         tcpPort = listenerPort("ARENA_TCP_PORT", tcpPort);
         wsPort = listenerPort("ARENA_WS_PORT", wsPort);
+        loopbackOnly = app::unsignedLimit(
+                           "ARENA_GATEWAY_LOOPBACK_ONLY",
+                           1,
+                           0,
+                           1
+                       ) != 0;
         if (protocol == "handshake" && tcpPort == wsPort)
             throw std::invalid_argument(
                 "ARENA_TCP_PORT and ARENA_WS_PORT must differ"
@@ -720,7 +727,7 @@ try
                      )
                    : ITcpServer::kDefaultStopGrace;
     };
-    const InetAddress address("127.0.0.1", tcpPort);
+    const InetAddress address(tcpPort, loopbackOnly);
     if (backend == "epoll")
     {
         // Blocking precedes worker construction; all signals reach
@@ -804,7 +811,7 @@ try
                                        : "http://localhost:3000";
         wsServer = std::make_unique<WebSocketServer>(
             context,
-            InetAddress("127.0.0.1", wsPort),
+            InetAddress(wsPort, loopbackOnly),
             origin,
             handlerFactory,
             admission->limits().maxConnections,
