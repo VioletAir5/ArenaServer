@@ -117,7 +117,10 @@ def ingress(nginx, prefix, port, upstream):
         finally:
             if child.poll() is None:
                 child.send_signal(signal.SIGQUIT)
-            require(child.wait(timeout=10) == 0, "Nginx did not exit cleanly")
+            try:
+                require(child.wait(timeout=10) == 0, "Nginx did not exit cleanly")
+            finally:
+                key.unlink(missing_ok=True)
 
 
 class SecureBot(Bot):
@@ -235,12 +238,16 @@ def main():
         collector.close()
     require(collector.error is None, "trace collector failed")
     trace_pairs = sum("lobby" in collector.roles[trace] for trace in collector.gateway_matches)
-    require(trace_pairs * 1000 >= len(business) * 999, "missing Gateway to Lobby trace propagation")
+    require(len(collector.gateway_matches) <= len(business) and
+            trace_pairs * 1000 >= len(business) * 999, "invalid Gateway to Lobby trace propagation")
     rows = [json.loads(line) for line in (output / "arena-access.jsonl").read_text().splitlines()]
-    accepted = {row["request_id"]: row for row in rows if row["status"] == 101}
+    upgrades = [row for row in rows if row["status"] == 101]
+    accepted = {row["request_id"]: row for row in upgrades}
+    require(len(upgrades) == len(accepted), "duplicated upgrade request ID")
     require({identity: row["traceparent"] for identity, row in accepted.items()} == expected_edge,
             "edge did not preserve the expected upgrade IDs and trace headers")
-    upstream = [1000 * float(row["upstream_header_time"]) for row in accepted.values()]
+    upstream = [1000 * float(row["upstream_header_time"])
+                for identity, row in accepted.items() if identity != "window-anchor"]
     report = {"source_commit": config.source_commit, "elapsed_seconds": elapsed,
               "full_endurance": args.seconds == FULL_SECONDS and len(business) >= 1000,
               "business_request_id_matches": len(business), "same_trace_gateway_lobby": trace_pairs,
