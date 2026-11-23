@@ -375,8 +375,10 @@ def configuration(args, environment):
     # Resolving a virtualenv Python symlink would discard its package environment.
     python = absolute_path(args.python, "Python executable", file=True, executable=True,
                            preserve_link=True)
-    for source in (repo / "services/storage/server.py",):
-        absolute_path(source, "Storage source", file=True)
+    storage_module = repo / "services/storage/server.py"
+    if not storage_module.is_file():
+        storage_module = storage_module.with_suffix(".pyc")
+    absolute_path(storage_module, "Storage module", file=True)
     descriptor = absolute_path(args.descriptor or build / "shared/generated/rpc.desc",
                                "RPC descriptor", file=True)
     if not 0 < descriptor.stat().st_size <= 4 * 1024 * 1024:

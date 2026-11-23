@@ -14,19 +14,23 @@ option(ARENA_ENABLE_UBSAN "Enable undefined-behavior sanitizer" ON)
 option(ARENA_USE_HEADER_ONLY_SPDLOG
     "Build spdlog with the same instrumentation as ArenaServer" OFF)
 
-include(FetchContent)
+option(BUILD_TESTING "Build the ArenaServer test targets" ON)
 
-FetchContent_Declare(
-    googletest
-    URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
+if(BUILD_TESTING)
+    include(FetchContent)
 
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
 
-FetchContent_MakeAvailable(googletest)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 
-enable_testing()
+    FetchContent_MakeAvailable(googletest)
+
+    enable_testing()
+endif()
 
 add_subdirectory(shared)
 add_subdirectory(domain)
@@ -35,4 +39,6 @@ add_subdirectory(services/match)
 add_subdirectory(services/room)
 add_subdirectory(services/lobby)
 add_subdirectory(services/gateway)
-add_subdirectory(tests)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
