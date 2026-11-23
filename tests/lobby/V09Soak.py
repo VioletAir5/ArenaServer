@@ -488,9 +488,12 @@ def run_fixture(args, output, report, protocol, fixture, audit, ledger):
                                       [row for row in journey.samples if row["seconds"] >= 900]))
                     require(journey.events == args.matches, "missing or repeated chat audit")
             finally:
+                failed = sys.exc_info()[0] is not None
                 if redis.poll() is None:
                     redis.terminate()
-                require(redis.wait(timeout=10) == 0, "private Redis did not close gracefully")
+                report["redis_exit_code"] = redis.wait(timeout=10)
+                if not failed:
+                    require(report["redis_exit_code"] == 0, "private Redis did not close gracefully")
 
 
 
@@ -508,9 +511,13 @@ def main():
         parser.error("outside bounded duration or private seed size")
     if args.seconds - 8 < args.matches * 6:
         parser.error("schedule must leave six seconds per complete match and eight for season close")
-    for key in ("build_dir", "pg_bin", "pg_share", "pg_lib", "redis_bin"):
+    for key in ("build_dir", "pg_bin", "pg_share", "pg_lib"):
         if getattr(args, key) is not None:
             setattr(args, key, getattr(args, key).resolve(strict=True))
+    # Redis dispatches by invocation name, including on symlinked installs.
+    args.redis_bin = args.redis_bin.absolute()
+    if not args.redis_bin.is_file():
+        parser.error("Redis server executable is missing")
     args.output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="v09-", dir=args.output.resolve()))
     report = {"profile": "normal-soak", "requested_seconds": args.seconds, "requested_matches": args.matches,
