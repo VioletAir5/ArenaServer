@@ -82,6 +82,11 @@ class Acceptance(RepositoryAcceptance):
         require(all(r.replayed for r in replay) and self.quantity() == after,
                 "concurrent producer replay minted rewards")
         require(self.receipt_counts(command)[:3] == (1,2,1), "atomic rows incomplete")
+        same_time = self.query(
+            "SELECT created_at = last_attempt_at AND created_at = committed_at "
+            "AND created_at = updated_at FROM arena.settlement WHERE settlement_id=%s",
+            (command.settlement_id,))[0][0]
+        require(same_time, "atomic settlement states must share one transaction timestamp")
         changed = replace(command, rewards=(Reward(42,1,4), Reward(43,1,2)))
         self.error(lambda: settle(self.db, changed, budget=self.budget), "idempotency_conflict")
         self.error(lambda: settle(self.db, replace(command,event_id=UUID(int=1)),
