@@ -139,8 +139,10 @@ def read_slo(port):
             values[name] += int(float(value))
         if name.endswith("_bucket") and name[:-7] in SLO:
             bound = re.search(r'(?:^|,)le="([^"]+)"', labels or "")
-            if bound and float(bound[1]) == SLO[name[:-7]]:
-                values[name] += int(float(value))
+            if bound:
+                values[f"{name}:{bound[1]}"] += int(float(value))
+                if float(bound[1]) == SLO[name[:-7]]:
+                    values[name] += int(float(value))
     return dict(values)
 
 
@@ -169,7 +171,14 @@ def evaluate_slo(samples):
                     longest = max(longest, now - failing_since)
                 else:
                     failing_since = None
+            first = samples[0]["metrics"][role]
+            last = samples[-1]["metrics"][role]
+            bounds = sorted((float(k.split(":", 1)[1]), value - first.get(k, 0))
+                            for k, value in last.items() if k.startswith(bucket + ":"))
+            require(bool(bounds) and bounds[-1][1] == total, "incomplete SLO histogram")
+            p99 = next(limit for limit, observations in bounds if observations * 100 >= total * 99)
             families[family] = {"threshold_ms": threshold * 1000, "count": total, "within": timely,
+                                "p99_upper_ms": None if p99 == float("inf") else p99 * 1000,
                                 "longest_bad_window_s": longest,
                                 "passed": timely * 100 >= total * 99 and longest < 15}
         output[role] = families
@@ -454,7 +463,10 @@ def fixture_config(args, output):
         ROOT, args.build_dir, Path(sys.executable), args.pg_bin, output / "run", commit,
         {name: file_digest(ROOT / name) for name in sources},
         {role: file_digest(args.build_dir / name) for role, name in ARTIFACTS.items()}, port_map(),
-        capacity_environment={"ARENA_TRANSPORT_LEASE_MS": "12000", "ARENA_BATTLE_TICKS": str(BATTLE_TICKS)},
+        capacity_environment={"ARENA_TRANSPORT_LEASE_MS": "12000", "ARENA_BATTLE_TICKS": str(BATTLE_TICKS),
+                              "ARENA_ROOM_RPC_IDLE_CONNECTIONS": "32",
+                              "ARENA_ROOM_RPC_CONNECTION_REUSE": "1",
+                              "ARENA_LOBBY_RPC_CONNECTION_REUSE": "1"},
         pg_share=args.pg_share, pg_lib=args.pg_lib, startup_timeout=25,
         max_run_seconds=args.seconds + 180, input_mux_enabled=True, public_measurement_logs=True,
     )
