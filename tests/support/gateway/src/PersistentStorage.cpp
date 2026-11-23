@@ -3,6 +3,7 @@
  * result jobs.
  */
 #include "gateway_test/PersistentStorage.h"
+#include "runtime/TimerCancellation.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -1804,7 +1805,10 @@ void PersistentStorage::stop() noexcept
                     if (auto self = weak.lock())
                     {
                         boost::system::error_code ignored;
-                        self->healthTimer.cancel(ignored);
+                        arena::runtime::cancelTimer(
+                            self->healthTimer,
+                            ignored
+                        );
                     }
                 }
             );

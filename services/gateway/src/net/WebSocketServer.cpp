@@ -2,6 +2,7 @@
  * @brief Serves WebSocket connections over the gateway transport.
  */
 #include "net/WebSocketServer.h"
+#include "runtime/TimerCancellation.h"
 
 #include <atomic>
 #include <chrono>
@@ -276,8 +277,8 @@ public:
             m_pendingBytes = 0;
         }
         Error ignored;
-        m_handshakeTimer.cancel(ignored);
-        m_closeTimer.cancel(ignored);
+        arena::runtime::cancelTimer(m_handshakeTimer, ignored);
+        arena::runtime::cancelTimer(m_closeTimer, ignored);
         m_ws.next_layer().cancel(ignored);
         m_ws.next_layer().close(ignored);
         if (m_closed)
@@ -341,7 +342,10 @@ private:
                     }
                     self->m_state = State::Open;
                     Error ignored;
-                    self->m_handshakeTimer.cancel(ignored);
+                    arena::runtime::cancelTimer(
+                        self->m_handshakeTimer,
+                        ignored
+                    );
                     if (self->m_opened)
                         self->m_opened();
                     self->readNext();
@@ -838,7 +842,7 @@ struct WebSocketServer::Impl : std::enable_shared_from_this<Impl>
         if (stopping && connections.empty())
         {
             Error ignored;
-            stopTimer.cancel(ignored);
+            arena::runtime::cancelTimer(stopTimer, ignored);
         }
     }
 
@@ -847,7 +851,7 @@ struct WebSocketServer::Impl : std::enable_shared_from_this<Impl>
         stopping = true;
         Error ignored;
         acceptor.close(ignored);
-        stopTimer.cancel(ignored);
+        arena::runtime::cancelTimer(stopTimer, ignored);
         auto pending = std::move(connections);
         connections.clear();
         for (auto& [id, session] : pending)

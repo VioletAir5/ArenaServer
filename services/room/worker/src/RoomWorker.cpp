@@ -3,6 +3,7 @@
  * non-authoritative cache loans.
  */
 #include "room/RoomWorker.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -1449,7 +1450,10 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                                     std::memory_order_release
                                 );
                                 boost::system::error_code ignored;
-                                cell->wakeup.cancel(ignored);
+                                arena::runtime::cancelTimer(
+                                    cell->wakeup,
+                                    ignored
+                                );
                             }
                         );
                         std::lock_guard lock(mutex);
@@ -1469,7 +1473,10 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
                             std::memory_order_release
                         );
                         boost::system::error_code ignored;
-                        cell->wakeup.cancel(ignored);
+                        arena::runtime::cancelTimer(
+                            cell->wakeup,
+                            ignored
+                        );
                     }
                 }
                 catch (const Rejected& error)

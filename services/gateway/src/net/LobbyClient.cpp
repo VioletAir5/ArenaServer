@@ -3,6 +3,7 @@
  * tracking.
  */
 #include "net/LobbyClient.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <map>
@@ -361,7 +362,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
         {
             boost::system::error_code ignored;
             muxConnect->socket.close(ignored);
-            muxConnect->timer.cancel(ignored);
+            arena::runtime::cancelTimer(muxConnect->timer, ignored);
         }
     }
     void finishMuxConnect(const std::shared_ptr<MuxConnect>& attempt
@@ -457,7 +458,10 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 {
                     boost::system::error_code ignored;
                     muxConnect->socket.close(ignored);
-                    muxConnect->timer.cancel(ignored);
+                    arena::runtime::cancelTimer(
+                        muxConnect->timer,
+                        ignored
+                    );
                 }
                 return;
             }
@@ -530,7 +534,10 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                                                      attempt
                                                          ->deadline;
                             boost::system::error_code ignored;
-                            attempt->timer.cancel(ignored);
+                            arena::runtime::cancelTimer(
+                                attempt->timer,
+                                ignored
+                            );
                             self->finishMuxConnect(attempt);
                         }
                     )
@@ -541,7 +548,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 --muxConnectorPending;
                 attempt->connectDone = true;
                 boost::system::error_code ignored;
-                attempt->timer.cancel(ignored);
+                arena::runtime::cancelTimer(attempt->timer, ignored);
                 finishMuxConnect(attempt);
             }
         }
@@ -1151,7 +1158,7 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
                 {
                     --self->posts;
                     boost::system::error_code ignored;
-                    self->timer.cancel(ignored);
+                    arena::runtime::cancelTimer(self->timer, ignored);
                     self->stopMux();
                 }
             );

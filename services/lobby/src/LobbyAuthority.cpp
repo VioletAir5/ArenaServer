@@ -3,6 +3,7 @@
  * publication and replies.
  */
 #include "lobby/LobbyAuthority.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -5021,7 +5022,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 job->viewResult.emplace(std::move(result));
                 job->ready.store(true, std::memory_order_release);
                 boost::system::error_code ignored;
-                job->wake.cancel(ignored);
+                arena::runtime::cancelTimer(job->wake, ignored);
             };
             armRecovery(job);
             try
@@ -5064,7 +5065,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                 job->inspectResult.emplace(std::move(result));
                 job->ready.store(true, std::memory_order_release);
                 boost::system::error_code ignored;
-                job->wake.cancel(ignored);
+                arena::runtime::cancelTimer(job->wake, ignored);
             };
             armRecovery(job);
             try
@@ -5085,7 +5086,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         {
             job->ready.store(true, std::memory_order_release);
             boost::system::error_code ignored;
-            job->wake.cancel(ignored);
+            arena::runtime::cancelTimer(job->wake, ignored);
         }
     }
     /** @brief Consumes one signaled stage after its real producer
@@ -5351,7 +5352,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
             deliver(job, std::unexpected(Error::Cancelled));
         }
         boost::system::error_code ignored;
-        tickTimer.cancel(ignored);
+        arena::runtime::cancelTimer(tickTimer, ignored);
         recoveryDrained();
         if (!store)
         {

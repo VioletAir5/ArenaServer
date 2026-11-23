@@ -3,6 +3,7 @@
  * configuration loader.
  */
 #include "runtime/RuntimeControl.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -535,7 +536,7 @@ void RuntimeControl::State::readLoop()
 void RuntimeControl::State::closeIo()
 {
     boost::system::error_code ignored;
-    acceptRetry.cancel(ignored);
+    arena::runtime::cancelTimer(acceptRetry, ignored);
     acceptor.cancel(ignored);
     acceptor.close(ignored);
     const std::vector<std::shared_ptr<Session>> peers(

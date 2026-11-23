@@ -28,6 +28,7 @@
 #include <google/protobuf/util/json_util.h>
 
 #include "../src/RoomCapacityPlan.h"
+#include "runtime/TimerCancellation.h"
 #include "HotOfferOperations.h"
 #include "NormalAckOperationsServer.h"
 #include "RoomInputMultiplexListener.h"
@@ -454,7 +455,7 @@ struct InboundLifetime
         stopping = true;
         boost::system::error_code ignored;
         signals.cancel(ignored);
-        poll.cancel(ignored);
+        arena::runtime::cancelTimer(poll, ignored);
         business.stop();
         if (operations)
             operations->stop();
@@ -480,7 +481,7 @@ struct InboundLifetime
         // timer during drain. Fence it again before its stack owners
         // retire.
         signals.cancel(ignored);
-        poll.cancel(ignored);
+        arena::runtime::cancelTimer(poll, ignored);
         // Retire canceled main-loop handlers while their referenced
         // signal, timer and std::function owners still exist.
         if (io.stopped())

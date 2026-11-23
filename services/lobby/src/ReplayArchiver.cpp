@@ -3,6 +3,7 @@
  * publication.
  */
 #include "lobby/ReplayArchiver.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -60,7 +61,7 @@ struct ReplayArchiver::State : std::enable_shared_from_this<State>
             }
             ready.store(true, std::memory_order_release);
             boost::system::error_code ignored;
-            wakeup.cancel(ignored);
+            arena::runtime::cancelTimer(wakeup, ignored);
         }
     };
     enum class Phase
@@ -578,7 +579,7 @@ struct ReplayArchiver::State : std::enable_shared_from_this<State>
             if (stopping.load() && job->phase == Phase::Backoff)
             {
                 boost::system::error_code ignored;
-                job->retry.cancel(ignored);
+                arena::runtime::cancelTimer(job->retry, ignored);
             }
             else if (job->phase == Phase::Writing && job->write && job->write->ready.load())
                 writeReady(job, job->write);
@@ -592,7 +593,7 @@ struct ReplayArchiver::State : std::enable_shared_from_this<State>
             if (idlePending)
             {
                 boost::system::error_code ignored;
-                idle.cancel(ignored);
+                arena::runtime::cancelTimer(idle, ignored);
             }
             closeIfDrained();
             return;

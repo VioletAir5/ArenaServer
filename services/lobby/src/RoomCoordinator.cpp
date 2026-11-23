@@ -3,6 +3,7 @@
  * transaction owner.
  */
 #include "lobby/RoomCoordinator.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -3930,7 +3931,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 boost::system::error_code ignored;
                 // Pending remains true until the real cancellation
                 // handler runs.
-                timer.cancel(ignored);
+                arena::runtime::cancelTimer(timer, ignored);
             }
             drainRpcDeliveries();
             drainSubmissions();

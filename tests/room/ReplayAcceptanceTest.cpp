@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "lobby/RoomService.h"
+#include "runtime/TimerCancellation.h"
 #include "room/ReplayFile.h"
 #include "room/ReplayRecorder.h"
 #include "runtime/OwnerScheduler.h"
@@ -369,7 +370,7 @@ TEST(ReplayAcceptanceTest, RoomOwnerArchivePersistsEveryObservedTick)
     {
         rooms.stop();
         boost::system::error_code ignored;
-        watchdog.cancel(ignored);
+        arena::runtime::cancelTimer(watchdog, ignored);
     };
     std::function<void(service::lobby::RoomService::InputResult)>
         receive;

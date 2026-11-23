@@ -3,6 +3,7 @@
  * threads.
  */
 #include "auth/AuthService.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -655,7 +656,10 @@ struct AuthService::State : std::enable_shared_from_this<State>
                     if (auto self = weak.lock())
                     {
                         boost::system::error_code ignored;
-                        self->timer.cancel(ignored);
+                        arena::runtime::cancelTimer(
+                            self->timer,
+                            ignored
+                        );
                         std::lock_guard lock(self->mutex);
                         self->probeStopped = true;
                     }
