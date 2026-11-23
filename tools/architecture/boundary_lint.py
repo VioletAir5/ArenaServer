@@ -553,7 +553,8 @@ def _native_worker_mailbox(clean, bodies):
             catch (const std::bad_alloc&) { cell->response.set_status(arena::rpc::OVERLOADED); }
             catch (...) { cell->response.set_status(arena::rpc::INTERNAL); }
             job.reset(); cell->ready.store(true, std::memory_order_release);
-            boost::system::error_code ignored; cell->wakeup.cancel(ignored);
+            boost::system::error_code ignored;
+            arena::runtime::cancelTimer(cell->wakeup, ignored);
         })
     '''
     if submit != [_compact(expected_submit)]:
