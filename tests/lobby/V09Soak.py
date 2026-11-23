@@ -106,6 +106,8 @@ class AuditReceiver:
 
 
 class Fixture(PublicProcessFixture):
+    max_run_limit_seconds = FULL_SECONDS + 180
+
     def _write_runtime(self):
         super()._write_runtime()
         self.audit.bind(self.config.root / "socket" / "audit.sock")
@@ -456,7 +458,7 @@ def sanitizer_findings(logs):
 
 
 def fixture_config(args, output):
-    sources = ("tests/lobby/V09Soak.py", "tools/runtime/RunServices.py", "deploy/prometheus/arena.rules.yml",
+    sources = ("tests/lobby/V09Soak.py", "tests/lobby/PublicProcessFixture.py", "tools/runtime/RunServices.py", "deploy/prometheus/arena.rules.yml",
                "services/storage/settle_season.py", "shared/proto/envelope.proto")
     commit = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=ROOT, text=True).strip()
     return FixtureConfig(
@@ -468,7 +470,7 @@ def fixture_config(args, output):
                               "ARENA_ROOM_RPC_CONNECTION_REUSE": "1",
                               "ARENA_LOBBY_RPC_CONNECTION_REUSE": "1"},
         pg_share=args.pg_share, pg_lib=args.pg_lib, startup_timeout=25,
-        max_run_seconds=args.seconds + 180, input_mux_enabled=True, public_measurement_logs=True,
+        max_run_seconds=args.seconds + Fixture.max_run_limit_seconds - FULL_SECONDS, input_mux_enabled=True, public_measurement_logs=True,
     )
 
 

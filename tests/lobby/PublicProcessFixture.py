@@ -249,6 +249,8 @@ class PublicProcessFixture:
     are not instantaneous filesystem quotas. snapshot() must be called by the
     later controller between bounded phases. No whole-RSS/SLO verdict is made.
     """
+    max_run_limit_seconds = 600
+
     def __init__(self, config, *, popen=subprocess.Popen, connect=None,
                  inspect=process_identity, details=process_details, groups=group_members,
                  monotonic=time.monotonic, sleep=time.sleep):
@@ -502,7 +504,7 @@ class PublicProcessFixture:
                 len(set(c.ports.values())) == len(expected_ports),
                 "invalid or overlapping fixture ports")
         require(0 < c.startup_timeout <= 120 and 0 < c.stop_timeout <= 30 and
-                1 <= c.max_run_seconds <= 600, "invalid fixture deadlines")
+                1 <= c.max_run_seconds <= self.max_run_limit_seconds, "invalid fixture deadlines")
         require(0 < len(c.source_pins) <= 256 and len(c.artifact_pins) == 5,
                 "fixture source/artifact pins are missing or excessive")
         expected = {"auth": c.build / "services/auth/ArenaAuth",
