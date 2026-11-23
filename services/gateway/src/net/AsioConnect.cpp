@@ -2,6 +2,7 @@
  * @brief Owns one Boost.Asio TCP connection and its asynchronous I/O.
  */
 #include "net/AsioConnect.h"
+#include "runtime/TimerCancellation.h"
 
 #include <fcntl.h>
 
@@ -241,7 +242,7 @@ void AsioConnect::closeOnce()
     }
     boost::system::error_code ignored;
     m_socket.close(ignored);
-    m_idleTimer.cancel(ignored);
+    arena::runtime::cancelTimer(m_idleTimer, ignored);
     m_output.clear();
     m_frontOffset = 0;
     m_readState = ReadState::Idle;

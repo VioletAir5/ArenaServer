@@ -2,6 +2,7 @@
  * @brief Implements cancellable owner timers and executor scheduling.
  */
 #include "runtime/OwnerScheduler.h"
+#include "runtime/TimerCancellation.h"
 
 #include <exception>
 #include <memory>
@@ -71,7 +72,7 @@ OwnerScheduler ownerScheduler(boost::asio::any_io_executor executor)
                 {
                     *live = false;
                     boost::system::error_code ignored;
-                    timer->cancel(ignored);
+                    arena::runtime::cancelTimer(*timer, ignored);
                 }
             );
         }

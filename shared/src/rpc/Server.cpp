@@ -3,6 +3,7 @@
  * on a strand.
  */
 #include "rpc/Server.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -172,8 +173,8 @@ struct ServerState : std::enable_shared_from_this<ServerState>
             peers.empty() && jobs.empty())
         {
             boost::system::error_code ignored;
-            stopTimer.cancel(ignored);
-            completionTimer.cancel(ignored);
+            arena::runtime::cancelTimer(stopTimer, ignored);
+            arena::runtime::cancelTimer(completionTimer, ignored);
             if (!pendingHandlers.load() && !physicalPeers.load() &&
                 !physicalJobCount.load())
                 stopped.store(true);
@@ -326,7 +327,10 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
                                         self->phaseDeadline)
                                     return self->close();
                                 boost::system::error_code ignored;
-                                self->timer.cancel(ignored);
+                                arena::runtime::cancelTimer(
+                                    self->timer,
+                                    ignored
+                                );
                                 if (state->config.strictRequestWire &&
                                     !validRequestWire(self->input))
                                 {
@@ -568,7 +572,7 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
                             std::numeric_limits<std::uint64_t>::max())
                         return self->close();
                     boost::system::error_code ignored;
-                    self->timer.cancel(ignored);
+                    arena::runtime::cancelTimer(self->timer, ignored);
                     eraseSecret(self->output);
                     std::string{}.swap(self->output);
                     // Do not accumulate canceled write timers across
@@ -698,7 +702,7 @@ void ServerPeer::close()
     if (trace)
         trace->finish(arena::rpc::CANCELLED);
     boost::system::error_code ignored;
-    timer.cancel(ignored);
+    arena::runtime::cancelTimer(timer, ignored);
     socket.cancel(ignored);
     socket.close(ignored);
     if (const auto state = owner.lock())
@@ -1021,7 +1025,7 @@ void ServerState::admit(
         peer->jobId = 0;
         peer->jobTimerPending = false;
         boost::system::error_code ignored;
-        job->deadline.cancel(ignored);
+        arena::runtime::cancelTimer(job->deadline, ignored);
         eraseSecret(*request.mutable_payload());
         return peer->close();
     }
@@ -1055,7 +1059,7 @@ void ServerState::complete(std::uint64_t id, OwnedResponse owned)
     auto job = std::move(found->second);
     jobs.erase(found);
     boost::system::error_code ignored;
-    job->deadline.cancel(ignored);
+    arena::runtime::cancelTimer(job->deadline, ignored);
     --activeCount;
     ++completed;
     if (const auto peer = job->peer.lock(); peer && peer->jobId == id)
@@ -1079,7 +1083,7 @@ void ServerState::beginStop(std::chrono::milliseconds grace)
     boost::system::error_code ignored;
     listener.cancel(ignored);
     listener.close(ignored);
-    acceptTimer.cancel(ignored);
+    arena::runtime::cancelTimer(acceptTimer, ignored);
     std::vector<std::shared_ptr<ServerPeer>> idle;
     for (const auto& [id, peer] : peers)
         if (peer->phase == ServerPeer::Phase::Reading ||

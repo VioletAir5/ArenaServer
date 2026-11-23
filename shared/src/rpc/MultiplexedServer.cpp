@@ -3,6 +3,7 @@
  * completion loans on one strand.
  */
 #include "rpc/MultiplexedServer.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -804,7 +805,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             job->gate->release();
         }
         boost::system::error_code ignored;
-        job->deadline.cancel(ignored);
+        arena::runtime::cancelTimer(job->deadline, ignored);
         increment(counters->completed);
         if (!job->responded && !stopping.load())
         {
@@ -905,7 +906,7 @@ struct MultiplexedServer::State : std::enable_shared_from_this<State>
             {
                 counters->drainReady.store(true);
                 boost::system::error_code ignored;
-                poll.cancel(ignored);
+                arena::runtime::cancelTimer(poll, ignored);
             }
         }
         catch (...)

@@ -2,6 +2,7 @@
  * @brief Accepts and manages TCP connections with Boost.Asio.
  */
 #include "net/AsioTcpServer.h"
+#include "runtime/TimerCancellation.h"
 
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -733,7 +734,7 @@ struct AsioTcpServer::Impl : std::enable_shared_from_this<Impl>
         {
             pendingAccept->close(ignored);
         }
-        retryTimer.cancel(ignored);
+        arena::runtime::cancelTimer(retryTimer, ignored);
         if (reserveFd >= 0)
         {
             ::close(std::exchange(reserveFd, -1));
@@ -784,7 +785,7 @@ struct AsioTcpServer::Impl : std::enable_shared_from_this<Impl>
             return;
         }
         Error ignored;
-        stopTimer.cancel(ignored);
+        arena::runtime::cancelTimer(stopTimer, ignored);
         cleanupWorkers();
         state = State::Stopped;
         baseGuard.reset();
@@ -800,7 +801,7 @@ struct AsioTcpServer::Impl : std::enable_shared_from_this<Impl>
         destroying = true;
         stopAccepting();
         Error ignored;
-        stopTimer.cancel(ignored);
+        arena::runtime::cancelTimer(stopTimer, ignored);
         cleanupWorkers();
         admissions.clear();
         state = State::Stopped;

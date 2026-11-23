@@ -1,4 +1,5 @@
 #include "lobby/ReplayArchiveStore.h"
+#include "runtime/TimerCancellation.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -588,7 +589,7 @@ struct ReplayArchiveStore::State : std::enable_shared_from_this<State>
     {
         job->ready.store(true, std::memory_order_release);
         boost::system::error_code error;
-        job->notification.cancel(error);
+        arena::runtime::cancelTimer(job->notification, error);
     }
     std::expected<void, Error> admit(const std::shared_ptr<Job>& job)
     {

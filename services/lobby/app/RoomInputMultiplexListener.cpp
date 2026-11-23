@@ -3,6 +3,7 @@
  * session.
  */
 #include "RoomInputMultiplexListener.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <chrono>
@@ -285,7 +286,7 @@ struct RoomInputMultiplexListener::State
             {
                 drainReady.store(true);
                 boost::system::error_code ignored;
-                watchdog.cancel(ignored);
+                arena::runtime::cancelTimer(watchdog, ignored);
             }
         }
         catch (...)

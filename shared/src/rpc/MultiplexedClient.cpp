@@ -1,4 +1,5 @@
 #include "rpc/MultiplexedClient.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <chrono>
@@ -554,7 +555,7 @@ struct MultiplexedClient::State : std::enable_shared_from_this<State>
             if (due < timerDue || due == Clock::time_point::max())
             {
                 boost::system::error_code ignored;
-                timer.cancel(ignored);
+                arena::runtime::cancelTimer(timer, ignored);
             }
             return;
         }

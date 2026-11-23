@@ -3,6 +3,7 @@
  * threads.
  */
 #include "rpc/Client.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -143,7 +144,7 @@ struct ClientConnection
         removeIdle();
         waiting.reset();
         boost::system::error_code ignored;
-        timer.cancel(ignored);
+        arena::runtime::cancelTimer(timer, ignored);
         socket.cancel(ignored);
         socket.close(ignored);
     }
@@ -497,7 +498,7 @@ struct Operation : std::enable_shared_from_this<Operation>
             return;
         finished = true;
         boost::system::error_code ignored;
-        timer.cancel(ignored);
+        arena::runtime::cancelTimer(timer, ignored);
         const auto owner = state.lock();
         bool cache = false;
         if (owner)
@@ -639,7 +640,7 @@ void ClientConnection::checkout(
     removeIdle();
     waiting = operation;
     boost::system::error_code ignored;
-    timer.cancel(ignored);
+    arena::runtime::cancelTimer(timer, ignored);
     socket.cancel(ignored);
     if (!idlePending)
         retired(false);

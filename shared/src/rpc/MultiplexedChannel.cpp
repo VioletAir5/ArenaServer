@@ -1,4 +1,5 @@
 #include "rpc/MultiplexedChannel.h"
+#include "runtime/TimerCancellation.h"
 
 #include <algorithm>
 #include <array>
@@ -541,7 +542,7 @@ private:
             if (due < watchDue)
             {
                 Error ignored;
-                watchdog.cancel(ignored);
+                arena::runtime::cancelTimer(watchdog, ignored);
             }
             return;
         }
@@ -593,7 +594,7 @@ private:
         Error ignored;
         socket.close(ignored);
         if (watchPending)
-            watchdog.cancel(ignored);
+            arena::runtime::cancelTimer(watchdog, ignored);
         // finishClose releases discarded buffers and loans outside
         // the mutex, after the active write has physically retired.
         if (!started)
