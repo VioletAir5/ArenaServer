@@ -91,6 +91,8 @@ void MessageRegistry::registerHandler(
         id == arena::protocol::MSG_ROOM_READY_RESPONSE ||
         id == arena::protocol::MSG_ROOM_STATUS_RESPONSE ||
         id == arena::protocol::MSG_SETTLEMENT_RESPONSE ||
+        id == arena::protocol::MSG_CHAT_SEND_RESPONSE ||
+        id == arena::protocol::MSG_CHAT_POLL_RESPONSE ||
         options.timeout <= std::chrono::milliseconds::zero() ||
         options.timeout > std::chrono::hours(1))
         throw std::invalid_argument("invalid message route");

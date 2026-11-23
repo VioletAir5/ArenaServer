@@ -224,6 +224,8 @@ bool executeShape(const arena::lobby::ExecuteRequest& request)
     case wire::MSG_ROOM_READY_REQUEST:
     case wire::MSG_ROOM_STATUS_REQUEST:
     case wire::MSG_SETTLEMENT_REQUEST:
+    case wire::MSG_CHAT_SEND_REQUEST:
+    case wire::MSG_CHAT_POLL_REQUEST:
         return request.player_id() && request.session_epoch();
     default:
         return false;
@@ -1481,6 +1483,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
           )
         , timer(strand)
     {
+        if (config.chatAudit)
+            chat.emplace(
+                RoomChat::Limits{},
+                std::move(config.chatAudit)
+            );
     }
     ~State()
     {
@@ -1776,6 +1783,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                                  .has_settlement_request())
                         )
                             self->readRoom(job);
+                        else if (
+                            job->kind == Job::Kind::Execute &&
+                            (job->execute.message().has_chat_send_request() ||
+                             job->execute.message().has_chat_poll_request()))
+                            self->handleChat(job);
                         else
                             self->mutate(job);
                     }
@@ -2262,6 +2274,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         done(job, std::move(reply));
     }
 
+    void handleChat(const std::shared_ptr<Job>&);
     void reserveLogin(const std::shared_ptr<Job>&);
     void authenticate(
         const std::shared_ptr<Job>&, std::string currentToken = {}
@@ -2444,6 +2457,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     /// or mutex-protected.
     boost::asio::strand<boost::asio::any_io_executor> strand;
     Config config;
+    std::optional<RoomChat> chat;
     const std::shared_ptr<JobCredits> jobCredits;
     AuthClient auth;
     StorageClient storage;
@@ -3707,6 +3721,134 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
 }
 /** @brief Reads one coherent published image; gateway heartbeats own
  * lease renewal. */
+void LobbyService::State::handleChat(const std::shared_ptr<Job>& job)
+{
+    const auto snapshot = authority->snapshot();
+    if (!snapshot || !chat)
+    {
+        retire(job, rpc::UNAVAILABLE);
+        return;
+    }
+    const auto now = config.authority.now();
+    const auto wall = config.authority.wallNow();
+    const auto*
+        caller = queryCaller(*snapshot, job->execute, now, wall);
+    if (!caller)
+    {
+        arena::lobby::ExecuteReply reply;
+        *reply.mutable_message() = failure(
+            job->execute.message().request_id(),
+            wire::ERR_UNAUTHENTICATED
+        );
+        reply.set_committed_revision(snapshot->revision);
+        done(job, std::move(reply));
+        return;
+    }
+    const auto asPeer = [](const auto& value, bool online)
+    {
+        return ChatPeer{
+            value.playerId.value(),
+            value.epoch,
+            value.roomId ? value.roomId->value() : 0,
+            value.roomEpoch,
+            online};
+    };
+    const auto actor = asPeer(caller->snapshot, true);
+    const auto& message = job->execute.message();
+    Envelope reply;
+    if (message.has_chat_poll_request())
+    {
+        reply.set_msg_id(wire::MSG_CHAT_POLL_RESPONSE);
+        auto& response = *reply.mutable_chat_poll_response();
+        for (const auto& item : chat->poll(actor, now))
+        {
+            auto& delivery = *response.add_messages();
+            delivery.set_event_id(item->event);
+            delivery.set_sender(item->actor);
+            if (item->scope == ChatScope::Room)
+                delivery.set_room(item->target);
+            else
+                delivery.set_recipient(item->target);
+            delivery.set_body(item->body);
+        }
+        executeReply(job, {std::move(reply), snapshot});
+        return;
+    }
+
+    const auto& request = message.chat_send_request();
+    const auto scope = request.room() ? ChatScope::Room
+                                      : ChatScope::Direct;
+    const auto target = scope == ChatScope::Room
+                            ? actor.room
+                            : request.recipient();
+    using arena::domain::PlayerId;
+    std::vector<ChatPeer> peers;
+    const auto addPeer = [&](PlayerId id)
+    {
+        const auto* peer = player(*snapshot, id.value());
+        if (peer &&
+            peer->snapshot.roomId == caller->snapshot.roomId &&
+            peer->expiresAt > wall &&
+            queryAuthorization(*snapshot, *peer, now).online)
+            peers.push_back(asPeer(peer->snapshot, true));
+    };
+    if (actor.room && target && scope == ChatScope::Direct)
+        addPeer(PlayerId(target));
+    else if (actor.room && scope == ChatScope::Room)
+    {
+        const auto& rooms = snapshot->core.registry.rooms;
+        const auto room = std::lower_bound(
+            rooms.begin(),
+            rooms.end(),
+            *caller->snapshot.roomId,
+            [](const auto& entry, auto id)
+            { return entry.roomId.value() < id.value(); }
+        );
+        if (room != rooms.end() &&
+            room->roomId == *caller->snapshot.roomId)
+        {
+            for (const auto id : room->players)
+                if (id.value() != actor.player)
+                    addPeer(id);
+        }
+    }
+    const auto receipt = chat->send(
+        actor,
+        scope,
+        target,
+        request.body(),
+        peers,
+        now
+    );
+    using enum ChatStatus;
+    const auto outcome = [&]
+    {
+        switch (receipt.status)
+        {
+        case Accepted:
+            return wire::CHAT_ACCEPTED;
+        case Invalid:
+            return wire::CHAT_INVALID;
+        case Forbidden:
+            return wire::CHAT_FORBIDDEN;
+        case Offline:
+            return wire::CHAT_OFFLINE;
+        case RateLimited:
+            return wire::CHAT_RATE_LIMITED;
+        case Full:
+            return wire::CHAT_FULL;
+        case AuditUnavailable:
+            return wire::CHAT_AUDIT_UNAVAILABLE;
+        }
+        return wire::CHAT_OUTCOME_UNSPECIFIED;
+    }();
+    reply.set_msg_id(wire::MSG_CHAT_SEND_RESPONSE);
+    auto& response = *reply.mutable_chat_send_response();
+    response.set_outcome(outcome);
+    response.set_event_id(receipt.event);
+    executeReply(job, {std::move(reply), snapshot});
+}
+
 void LobbyService::State::readRoom(
     const std::shared_ptr<Job>& job, bool fromPublication
 )

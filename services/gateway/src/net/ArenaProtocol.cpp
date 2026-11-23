@@ -70,6 +70,14 @@ std::uint32_t payloadMsgId(const arena::protocol::Envelope& value)
         return arena::protocol::MSG_SETTLEMENT_REQUEST;
     case arena::protocol::Envelope::kSettlementResponse:
         return arena::protocol::MSG_SETTLEMENT_RESPONSE;
+    case arena::protocol::Envelope::kChatSendRequest:
+        return arena::protocol::MSG_CHAT_SEND_REQUEST;
+    case arena::protocol::Envelope::kChatSendResponse:
+        return arena::protocol::MSG_CHAT_SEND_RESPONSE;
+    case arena::protocol::Envelope::kChatPollRequest:
+        return arena::protocol::MSG_CHAT_POLL_REQUEST;
+    case arena::protocol::Envelope::kChatPollResponse:
+        return arena::protocol::MSG_CHAT_POLL_RESPONSE;
     default:
         return arena::protocol::MSG_UNSPECIFIED;
     }
@@ -109,6 +117,10 @@ bool requestPayloadMatches(
         return envelope.has_room_status_request();
     case arena::protocol::MSG_SETTLEMENT_REQUEST:
         return envelope.has_settlement_request();
+    case arena::protocol::MSG_CHAT_SEND_REQUEST:
+        return envelope.has_chat_send_request();
+    case arena::protocol::MSG_CHAT_POLL_REQUEST:
+        return envelope.has_chat_poll_request();
     default:
         return true;
     }
@@ -148,6 +160,10 @@ bool responseMatches(std::uint32_t request, std::uint32_t response)
         return response == arena::protocol::MSG_ROOM_STATUS_RESPONSE;
     case arena::protocol::MSG_SETTLEMENT_REQUEST:
         return response == arena::protocol::MSG_SETTLEMENT_RESPONSE;
+    case arena::protocol::MSG_CHAT_SEND_REQUEST:
+        return response == arena::protocol::MSG_CHAT_SEND_RESPONSE;
+    case arena::protocol::MSG_CHAT_POLL_REQUEST:
+        return response == arena::protocol::MSG_CHAT_POLL_RESPONSE;
     default:
         // Custom routes retain the existing supported reply contract.
         return response == arena::protocol::MSG_LOGIN_RESPONSE ||

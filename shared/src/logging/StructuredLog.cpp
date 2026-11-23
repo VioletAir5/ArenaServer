@@ -58,13 +58,14 @@ constexpr std::array<ErrorDescriptor, rpcStatusCount> catalog{
      {"CALL_CYCLE", Severity::Error, Retryability::Never, true}}};
 constexpr std::array<std::string_view, 6> services{
     "gateway", "lobby", "room", "storage", "auth", "match"};
-constexpr std::array<std::string_view, 6> kinds{
+constexpr std::array<std::string_view, 7> kinds{
     "rpc_request",
     "rpc_result",
     "lifecycle",
     "diagnostic",
     "error_summary",
-    "public_result"};
+    "public_result",
+    "chat_audit"};
 constexpr std::array<std::string_view, 4> operations{
     "rpc", "connection", "process", "persistence"};
 constexpr std::array<std::string_view, 4> severities{
@@ -448,7 +449,18 @@ std::expected<Record, EncodeError> encode(
         (event.publicResponse &&
          (service != Service::Gateway ||
           event.operation != Operation::Connection ||
-          event.rpcRequestId != 0)))
+          event.rpcRequestId != 0)) ||
+        ((event.kind == Kind::ChatAudit) != bool(event.chatAudit)) ||
+        (event.chatAudit &&
+         (service != Service::Lobby ||
+          event.operation != Operation::Connection ||
+          event.status != 0 || !event.playerHash ||
+          !event.chatAudit->eventId || event.chatAudit->outcome < 1 ||
+          event.chatAudit->outcome > 7 ||
+          (event.chatAudit->direct && event.chatAudit->room) ||
+          (!event.chatAudit->direct && event.chatAudit->recipient) ||
+          (event.chatAudit->recipient &&
+           event.chatAudit->recipient->view().size() != 64))))
         return std::unexpected(EncodeError::InvalidEvent);
     Writer out;
     out.append("{\"schema_version\":1,\"service\":");
@@ -501,6 +513,22 @@ std::expected<Record, EncodeError> encode(
         out.number(event.publicResponse->messageId);
         out.append(",\"public_error_code\":");
         out.number(event.publicResponse->errorCode);
+    }
+    if (event.chatAudit)
+    {
+        out.append(",\"chat_event_id\":");
+        out.number(event.chatAudit->eventId);
+        out.append(",\"chat_scope\":");
+        out.string(event.chatAudit->direct ? "direct" : "room");
+        out.append(",\"chat_room_id\":");
+        out.number(event.chatAudit->room);
+        out.append(",\"chat_recipient_hash\":");
+        if (event.chatAudit->recipient)
+            out.string(event.chatAudit->recipient->view());
+        else
+            out.append("null");
+        out.append(",\"chat_outcome\":");
+        out.number(event.chatAudit->outcome);
     }
     if (summary)
     {

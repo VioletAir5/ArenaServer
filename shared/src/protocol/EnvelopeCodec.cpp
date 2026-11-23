@@ -56,6 +56,10 @@ bool validEnvelope(const arena::protocol::Envelope& envelope)
     case arena::protocol::Envelope::kRoomStatusResponse:
     case arena::protocol::Envelope::kSettlementRequest:
     case arena::protocol::Envelope::kSettlementResponse:
+    case arena::protocol::Envelope::kChatSendRequest:
+    case arena::protocol::Envelope::kChatSendResponse:
+    case arena::protocol::Envelope::kChatPollRequest:
+    case arena::protocol::Envelope::kChatPollResponse:
         return true;
     case arena::protocol::Envelope::kLoginResponse:
         return !envelope.login_response().has_error() ||

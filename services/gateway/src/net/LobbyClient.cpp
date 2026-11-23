@@ -175,6 +175,8 @@ unsigned expectedReply(const arena::protocol::Envelope& message)
     case arena::protocol::MSG_ROOM_READY_REQUEST:
     case arena::protocol::MSG_ROOM_STATUS_REQUEST:
     case arena::protocol::MSG_SETTLEMENT_REQUEST:
+    case arena::protocol::MSG_CHAT_SEND_REQUEST:
+    case arena::protocol::MSG_CHAT_POLL_REQUEST:
         return payload + 1;
     default:
         return 0;

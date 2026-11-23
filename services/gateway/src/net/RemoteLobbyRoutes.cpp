@@ -317,8 +317,9 @@ std::shared_ptr<const MessageRegistry> makeRemoteLobbyMessageRegistry(
         arena::protocol::MSG_ROOM_SNAPSHOT_REQUEST,
         arena::protocol::MSG_ROOM_READY_REQUEST,
         arena::protocol::MSG_ROOM_STATUS_REQUEST,
-        arena::protocol::MSG_SETTLEMENT_REQUEST
-    };
+        arena::protocol::MSG_SETTLEMENT_REQUEST,
+        arena::protocol::MSG_CHAT_SEND_REQUEST,
+        arena::protocol::MSG_CHAT_POLL_REQUEST};
     for (const auto message : requests)
         routes->registerHandler(
             message,

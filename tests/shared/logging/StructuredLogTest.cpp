@@ -73,6 +73,37 @@ TypedEvent event(std::uint64_t request = 17, std::uint32_t status = 0)
     result.durationNs = 1234567;
     return result;
 }
+TEST(StructuredLogTest, LobbyChatAuditEncodesOnlyTypedMetadata)
+{
+    const std::array<unsigned char, 32> key{1};
+    const PlayerHasher hasher(key);
+    auto input = event();
+    input.kind = Kind::ChatAudit;
+    input.operation = Operation::Connection;
+    input.playerHash = hasher.hash(12345678).value();
+    const auto recipient = hasher.hash(87654321).value();
+    input.chatAudit = ChatAuditDetails{23, 0, recipient, true, 1};
+    const auto record = encode(Service::Lobby, input);
+    ASSERT_TRUE(record);
+    const auto json = record->view();
+    EXPECT_NE(
+        json.find("\"event\":\"chat_audit\""),
+        std::string_view::npos
+    );
+    EXPECT_NE(
+        json.find("\"chat_event_id\":23"),
+        std::string_view::npos
+    );
+    EXPECT_NE(
+        json.find("\"chat_scope\":\"direct\""),
+        std::string_view::npos
+    );
+    EXPECT_NE(json.find(recipient.view()), std::string_view::npos);
+    EXPECT_EQ(json.find("87654321"), std::string_view::npos);
+    EXPECT_EQ(json.find("\"body\""), std::string_view::npos);
+    EXPECT_FALSE(encode(Service::Gateway, input));
+}
+
 std::string hex(std::string_view bytes)
 {
     constexpr char digits[] = "0123456789abcdef";

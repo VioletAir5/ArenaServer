@@ -655,6 +655,49 @@ try
                                    ? std::getenv("ARENA_NODE_ID")
                                    : "lobby";
     Service::Config config;
+    if (structuredLog.logger() && structuredLog.playerHasher())
+    {
+        using namespace arena::logging;
+        auto& traces = processTraceSource();
+        config.chatAudit =
+            [logger = structuredLog.logger(),
+             hasher = structuredLog.playerHasher(),
+             &traces](const service::lobby::ChatAudit& event)
+        {
+            const auto trace = traces.next();
+            const auto actor = hasher->hash(event.actor);
+            if (!trace || !actor)
+                return false;
+            TypedEvent record;
+            record.kind = Kind::ChatAudit;
+            record.operation = Operation::Connection;
+            record.trace = *trace;
+            record.requestId = trace->requestId();
+            record.playerHash = *actor;
+            record.timestampUnixMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch(
+                    )
+                )
+                    .count();
+            auto& audit = record.chatAudit.emplace();
+            audit.eventId = event.event;
+            audit.direct = event.scope ==
+                           service::lobby::ChatScope::Direct;
+            audit.outcome = static_cast<std::uint8_t>(event.status) +
+                            1;
+            if (!audit.direct)
+                audit.room = event.target;
+            else if (event.target)
+            {
+                const auto recipient = hasher->hash(event.target);
+                if (!recipient)
+                    return false;
+                audit.recipient = *recipient;
+            }
+            return logger->emit(record) == EmitResult::Queued;
+        };
+    }
     config.normalAckObservation = normalAckConfig.has_value();
     config.hotOfferObservation = normalAckConfig.has_value();
     config.authority.journal.directory = required(

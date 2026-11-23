@@ -37,6 +37,10 @@ enum MsgId {
   MSG_ROOM_STATUS_RESPONSE = 57;
   MSG_SETTLEMENT_REQUEST = 58;
   MSG_SETTLEMENT_RESPONSE = 59;
+  MSG_CHAT_SEND_REQUEST = 60;
+  MSG_CHAT_SEND_RESPONSE = 61;
+  MSG_CHAT_POLL_REQUEST = 62;
+  MSG_CHAT_POLL_RESPONSE = 63;
 }
 
 // Stable wire codes. Error.code stays uint32 for v1 descriptor
@@ -91,6 +95,10 @@ message Envelope {
     RoomStatusResponse room_status_response = 57;
     SettlementRequest settlement_request = 58;
     SettlementResponse settlement_response = 59;
+    ChatSendRequest chat_send_request = 60;
+    ChatSendResponse chat_send_response = 61;
+    ChatPollRequest chat_poll_request = 62;
+    ChatPollResponse chat_poll_response = 63;
   }
 }
 
@@ -385,4 +393,41 @@ message Error {
   uint32 code = 1;
   string message = 2;
   repeated Error causes = 3;
+}
+
+message ChatSendRequest {
+  oneof destination {
+    bool room = 1;
+    uint64 recipient = 2;
+  }
+  bytes body = 3;
+}
+
+enum ChatOutcome {
+  CHAT_OUTCOME_UNSPECIFIED = 0;
+  CHAT_ACCEPTED = 1;
+  CHAT_INVALID = 2;
+  CHAT_FORBIDDEN = 3;
+  CHAT_OFFLINE = 4;
+  CHAT_RATE_LIMITED = 5;
+  CHAT_FULL = 6;
+  CHAT_AUDIT_UNAVAILABLE = 7;
+}
+
+message ChatSendResponse {
+  ChatOutcome outcome = 1;
+  uint64 event_id = 2;
+}
+message ChatPollRequest {}
+message ChatDelivery {
+  uint64 event_id = 1;
+  uint64 sender = 2;
+  oneof destination {
+    uint64 room = 3;
+    uint64 recipient = 4;
+  }
+  bytes body = 5;
+}
+message ChatPollResponse {
+  repeated ChatDelivery messages = 1;
 }

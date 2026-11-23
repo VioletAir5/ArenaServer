@@ -19,6 +19,7 @@
 #include "lobby/LobbyAuthority.h"
 #include "lobby/NormalAckControl.h"
 #include "lobby/ReplayArchiver.h"
+#include "lobby/RoomChat.h"
 #include "lobby/RoomClient.h"
 #include "lobby/StorageClient.h"
 #include "persistence/DurationStats.h"
@@ -89,6 +90,9 @@ public:
         /// Optional physical job partition for phased RoomInput RPCs.
         /// Zero preserves the original shared job admission path.
         std::size_t reservedRoomInputJobs{0};
+        /// Authenticated chat is available when a metadata audit sink
+        /// is bound.
+        RoomChat::Audit chatAudit;
     };
     template <class Reply>
     using Result = std::expected<Reply, arena::rpc::Status>;

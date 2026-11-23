@@ -4121,6 +4121,90 @@ TEST(LobbyServiceTest, MultiplexedRoomInputsReplyFromDurableReceipts)
 
 TEST(
     LobbyServiceTest,
+    ChatUsesCommittedRoomMembershipAndCurrentTransport
+)
+{
+    std::vector<ChatAudit> records;
+    Harness h(false);
+    h.config.chatAudit = [&](const ChatAudit& event)
+    {
+        records.push_back(event);
+        return true;
+    };
+    h.start();
+    const auto alice = h.login("alice", 1, "chat-test-alice-0001");
+    const auto bob = h.login("bob", 2, "chat-test-bob-000001");
+    h.joinRoom(1, alice, 76);
+    const auto send = [&](bool room)
+    {
+        auto request = h.request(1, &alice);
+        auto* chat = request.mutable_message()
+                         ->mutable_chat_send_request();
+        if (room)
+            chat->set_room(true);
+        else
+            chat->set_recipient(bob.session().player_id());
+        chat->set_body("fixture-chat-secret");
+        return h.execute(std::move(request));
+    };
+    const auto offline = send(false);
+    ASSERT_TRUE(offline);
+    EXPECT_EQ(
+        offline->message().chat_send_response().outcome(),
+        wire::CHAT_OFFLINE
+    );
+
+    h.joinRoom(2, bob, 76);
+    const auto direct = send(false);
+    const auto channel = send(true);
+    ASSERT_TRUE(direct && channel);
+    ASSERT_EQ(
+        direct->message().chat_send_response().outcome(),
+        wire::CHAT_ACCEPTED
+    );
+    ASSERT_EQ(
+        channel->message().chat_send_response().outcome(),
+        wire::CHAT_ACCEPTED
+    );
+
+    auto foreignPoll = h.request(1, &bob);
+    foreignPoll.mutable_message()->mutable_chat_poll_request();
+    const auto forbidden = h.execute(std::move(foreignPoll));
+    ASSERT_TRUE(forbidden);
+    EXPECT_FALSE(forbidden->has_session());
+    EXPECT_EQ(
+        forbidden->message().error().code(),
+        wire::ERR_UNAUTHENTICATED
+    );
+
+    auto poll = h.request(2, &bob);
+    poll.mutable_message()->mutable_chat_poll_request();
+    const auto received = h.execute(std::move(poll));
+    ASSERT_TRUE(received);
+    const auto& messages = received->message()
+                               .chat_poll_response()
+                               .messages();
+    ASSERT_EQ(messages.size(), 2);
+    EXPECT_EQ(
+        messages[0].event_id(),
+        direct->message().chat_send_response().event_id()
+    );
+    EXPECT_EQ(messages[0].sender(), alice.session().player_id());
+    EXPECT_EQ(messages[0].recipient(), bob.session().player_id());
+    EXPECT_EQ(messages[0].body(), "fixture-chat-secret");
+    EXPECT_EQ(
+        messages[1].event_id(),
+        channel->message().chat_send_response().event_id()
+    );
+    EXPECT_EQ(messages[1].room(), 76u);
+    ASSERT_EQ(records.size(), 3u);
+    EXPECT_EQ(records[0].status, ChatStatus::Offline);
+    EXPECT_EQ(records[1].event, messages[0].event_id());
+    EXPECT_EQ(records[2].event, messages[1].event_id());
+}
+
+TEST(
+    LobbyServiceTest,
     CommittedSnapshotsConvergeAfterJoinLeaveAndRejoin
 )
 {

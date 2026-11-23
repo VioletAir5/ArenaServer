@@ -34,7 +34,8 @@ enum class Kind
     Lifecycle,
     Diagnostic,
     ErrorSummary,
-    PublicResult
+    PublicResult,
+    ChatAudit
 };
 enum class Operation
 {
@@ -217,6 +218,20 @@ struct PublicResponse
     std::uint32_t errorCode{0};
 };
 
+struct ChatAuditDetails
+{
+    /// Process-local chat event sequence, paired with the unique
+    /// trace.
+    std::uint64_t eventId{0};
+    /// A channel ID for channel sends and a pseudonym for direct
+    /// sends.
+    std::uint64_t room{0};
+    std::optional<PlayerHash> recipient{};
+    bool direct{false};
+    /// Exact public chat outcome code.
+    std::uint8_t outcome{0};
+};
+
 struct TypedEvent
 {
     /// Fixed diagnostic family, with no free-form payload.
@@ -236,6 +251,8 @@ struct TypedEvent
     std::uint64_t timestampUnixMs{0}, durationNs{0};
     /// Present only on Gateway public results.
     std::optional<PublicResponse> publicResponse{};
+    /// Present only on Lobby chat send attempts.
+    std::optional<ChatAuditDetails> chatAudit{};
 };
 struct CodeCounters
 {

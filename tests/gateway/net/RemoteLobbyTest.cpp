@@ -682,6 +682,37 @@ TEST_F(
     }
 }
 
+TEST_F(RemoteLobbyTest, ChatRoutesUseTheAuthenticatedLobbyBinding)
+{
+    send(command().message());
+    ASSERT_TRUE(until([&] { return replies().size() == 1; }));
+
+    wire::Envelope chat;
+    chat.set_request_id(2);
+    chat.set_msg_id(wire::MSG_CHAT_SEND_REQUEST);
+    chat.mutable_chat_send_request()->set_room(true);
+    chat.mutable_chat_send_request()->set_body("room hello");
+    send(chat);
+    ASSERT_TRUE(until([&] { return replies().size() == 2; }));
+    EXPECT_TRUE(replies().back().has_chat_send_response());
+    ASSERT_EQ(network->received.size(), 2u);
+    EXPECT_EQ(network->received.back().player_id(), 42u);
+    EXPECT_EQ(network->received.back().session_epoch(), 7u);
+    EXPECT_EQ(
+        network->received.back().message().chat_send_request().body(),
+        "room hello"
+    );
+
+    wire::Envelope poll;
+    poll.set_request_id(3);
+    poll.set_msg_id(wire::MSG_CHAT_POLL_REQUEST);
+    poll.mutable_chat_poll_request();
+    send(poll);
+    ASSERT_TRUE(until([&] { return replies().size() == 3; }));
+    EXPECT_TRUE(replies().back().has_chat_poll_response());
+    EXPECT_EQ(network->received.back().player_id(), 42u);
+}
+
 TEST_F(
     RemoteLobbyTest,
     LoginStateRoomAndInputForwardOriginalPayloadWithOwnerProjection
