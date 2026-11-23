@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -60,11 +61,54 @@ def port_map():
             listener.close()
 
 
+class AuditReceiver:
+    def __init__(self):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.count = 0
+        self.failure = None
+        self.worker = None
+
+    def __enter__(self):
+        return self
+
+    def bind(self, path):
+        self.socket.bind(str(path))
+        self.socket.settimeout(.1)
+        self.worker = threading.Thread(target=self.receive, name="v09-audit")
+        self.worker.start()
+
+    def receive(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    record = json.loads(self.socket.recv(8192))
+                except socket.timeout:
+                    continue
+                if record.get("event") == "chat_audit":
+                    with self.lock:
+                        self.count += 1
+        except (OSError, ValueError) as error:
+            with self.lock:
+                self.failure = type(error).__name__
+
+    def chat_count(self):
+        with self.lock:
+            require(self.failure is None, "private audit receiver failed")
+            return self.count
+
+    def __exit__(self, *_):
+        self.stop.set()
+        if self.worker is not None:
+            self.worker.join()
+        self.socket.close()
+
+
 class Fixture(PublicProcessFixture):
     def _write_runtime(self):
         super()._write_runtime()
-        self.audit.bind(str(self.config.root / "socket" / "audit.sock"))
-        self.audit.setblocking(False)
+        self.audit.bind(self.config.root / "socket" / "audit.sock")
 
     def _launcher_environment(self):
         return super()._launcher_environment() | {
@@ -150,13 +194,11 @@ def resource_slopes(samples):
 
 
 class Journey:
-    def __init__(self, fixture, protocol, epoch, audit, redis_pid, samples_path):
+    def __init__(self, fixture, protocol, epoch, redis_pid, samples_path):
         self.fixture = fixture
         self.protocol = protocol
         self.start = epoch
-        self.audit = audit
         self.redis_pid = redis_pid
-        self.events = 0
         self.next_sample = epoch
         self.samples = []
         self.samples_path = samples_path
@@ -178,14 +220,6 @@ class Journey:
         self.samples.append(row)
         with self.samples_path.open("a") as stream:
             stream.write(json.dumps(row, separators=(",", ":")) + "\n")
-        deltas = 0
-        while True:
-            try:
-                record = json.loads(self.audit.recv(8192))
-            except BlockingIOError:
-                break
-            deltas += record.get("event") == "chat_audit"
-        self.events += deltas
 
     def wait(self, predicate, deadline, label):
         while time.monotonic() < deadline:
@@ -279,8 +313,8 @@ class Journey:
             send = self.message("ChatSendRequest")(room=True, body=body)
             receipt = self.message("ChatSendResponse").FromString(alice.rpc(60, send.SerializeToString(), 61))
             inbox = self.message("ChatPollResponse").FromString(bob.rpc(62, b"", 63))
-            require(receipt.outcome == 1 and
-                    [(m.event_id, m.sender, m.room, m.body) for m in inbox.messages]
+            require(receipt.outcome == 1, f"chat rejected with outcome {receipt.outcome}")
+            require([(m.event_id, m.sender, m.room, m.body) for m in inbox.messages]
                     == [(receipt.event_id, first, room, body)], "chat was not delivered exactly once")
 
             alice.close()
@@ -433,7 +467,7 @@ def exercise(args, output, report):
     fixture = Fixture(config)
     fixture.audit_key = secrets.token_hex(32)
     ledger = []
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as audit:
+    with AuditReceiver() as audit:
         fixture.audit = audit
         run_fixture(args, output, report, protocol, fixture, audit, ledger)
     require(fixture.closed and not fixture.attestation_failed and len(fixture.roles) == 6,
@@ -461,7 +495,7 @@ def run_fixture(args, output, report, protocol, fixture, audit, ledger):
                     seed_item(connection)
                     baseline = inventory(connection)
                     start = time.monotonic()
-                    journey = Journey(fixture, protocol, start, audit, redis.pid, output / "samples.jsonl")
+                    journey = Journey(fixture, protocol, start, redis.pid, output / "samples.jsonl")
                     report["samples"] = journey.samples
                     journey.sample(force=True)
                     writer = csv.DictWriter(stream, fieldnames=("match", "room", "player_a", "player_b",
@@ -481,12 +515,12 @@ def run_fixture(args, output, report, protocol, fixture, audit, ledger):
                     report["season"] = run_season(fixture, connection, redis_path, ledger, baseline)
                     idle(journey, start + args.seconds)
                     journey.sample(force=True)
-                    report.update(elapsed_seconds=time.monotonic() - start, audit_events=journey.events,
+                    report.update(elapsed_seconds=time.monotonic() - start, audit_events=audit.chat_count(),
                                   operations=journey.operations, business_errors=journey.errors,
                                   slo=evaluate_slo(journey.samples),
                                   steady_percent_per_hour=resource_slopes(
                                       [row for row in journey.samples if row["seconds"] >= 900]))
-                    require(journey.events == args.matches, "missing or repeated chat audit")
+                    require(report["audit_events"] == args.matches, "missing or repeated chat audit")
             finally:
                 failed = sys.exc_info()[0] is not None
                 if redis.poll() is None:
