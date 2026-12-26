@@ -2917,16 +2917,23 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
                         "invalid new room reservation"
                     );
             }
+            // Borrow only this fully validated candidate's immutable
+            // keys. Repeated linear lookup made retained login
+            // receipts quadratic.
+            const detail::MetadataFirstIndex<
+                arena::lobby_meta::Receipt,
+                std::string_view>
+                receipts(
+                    domain->meta.receipts(),
+                    [](const auto& value) -> std::string_view
+                    { return value.key(); }
+                );
             for (const auto& receipt : old.receipts())
             {
-                const auto found = std::find_if(
-                    domain->meta.receipts().begin(),
-                    domain->meta.receipts().end(),
-                    [&](const auto& value)
-                    { return value.key() == receipt.key(); }
-                );
-                if (found != domain->meta.receipts().end() &&
-                    found->expires_nanos() != receipt.expires_nanos())
+                const auto found = receipts.find(receipt.key());
+                if (found != receipts.end() &&
+                    found->second->expires_nanos() !=
+                        receipt.expires_nanos())
                     throw std::invalid_argument(
                         "receipt retention cannot be renewed"
                     );

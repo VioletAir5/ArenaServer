@@ -13,13 +13,16 @@ namespace service::lobby::detail
 {
 /** @brief Builds one validation-local first-occurrence index.
  * @tparam Value Immutable checkpoint row type.
+ * @tparam Key Borrowed or scalar lookup key, stable for this index
+ * lifetime.
  */
-template <class Value> class MetadataFirstIndex
+template <class Value, class Key = std::uint64_t>
+class MetadataFirstIndex
 {
     struct Row
     {
         /// Lookup key copied from the source row.
-        std::uint64_t first;
+        Key first;
         /// Original position preserves first-match semantics.
         std::size_t ordinal;
         /// Borrowed source row, valid only during validation.
@@ -32,8 +35,8 @@ public:
      * @param[in] values Immutable source rows.
      * @param[in] key Extracts the lookup key.
      */
-    template <class Key>
-    MetadataFirstIndex(const std::vector<Value>& values, Key key)
+    template <class Values, class GetKey>
+    MetadataFirstIndex(const Values& values, GetKey key)
     {
         m_rows.reserve(values.size());
         for (const auto& value : values)
@@ -51,7 +54,7 @@ public:
     /** @brief Finds the first original row for a key.
      * @param[in] key Exact lookup key.
      */
-    Iterator find(std::uint64_t key) const noexcept
+    Iterator find(const Key& key) const noexcept
     {
         const auto found = std::lower_bound(
             m_rows.begin(),
