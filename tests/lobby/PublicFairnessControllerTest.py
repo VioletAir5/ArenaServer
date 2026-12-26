@@ -340,8 +340,10 @@ class Harness:
         h.fixture = Fixture()
         return h.fixture
 
-    def cohort_factory(self, seed, port, *, workers, deadline_monotonic):
+    def cohort_factory(self, seed, port, *, workers, playing_workers, match_join_slots,
+                       deadline_monotonic):
         self.test.assertEqual(workers, 4)
+        self.test.assertEqual((playing_workers, match_join_slots), (32, 2))
         self.test.assertEqual(deadline_monotonic, 302)
         h = self
         class Cohort:

@@ -132,7 +132,7 @@ class PlayingRoom:
 
 
 class PublicCohort:
-    """One setup lifetime, <=32 setup workers and <=8 Ping workers.
+    """One lifetime, <=32 workers per setup stage and <=8 Ping workers.
 
     Idle Pings begin during bootstrap and continue after it, avoiding the
     existing 60s public idle timeout without changing the server lease. A
@@ -140,6 +140,7 @@ class PublicCohort:
     setup stops queued work, joins workers and closes all registered peers.
     """
     def __init__(self, seed, port, *, peer_factory=PublicPeer, workers=32,
+                 playing_workers=None, match_join_slots=None,
                  monotonic=time.monotonic, deadline_monotonic=None):
         accounts = tuple(seed.accounts)
         require(len(accounts) == PLAYERS and len({x.player_id for x in accounts}) == PLAYERS
@@ -150,6 +151,11 @@ class PublicCohort:
                 "invalid seed identity")
         require(isinstance(seed.password, str) and 1 <= len(seed.password.encode()) <= 256,
                 "invalid private seed credential")
+        playing_workers = workers if playing_workers is None else playing_workers
+        match_join_slots = playing_workers if match_join_slots is None else match_join_slots
+        require(type(playing_workers) is int and 1 <= playing_workers <= 32 and
+                type(match_join_slots) is int and 1 <= match_join_slots <= playing_workers,
+                "invalid public Playing or match join bounds")
         require(type(port) is int and 0 < port <= 65535 and type(workers) is int
                 and 1 <= workers <= 32, "invalid public setup bounds")
         require(deadline_monotonic is None or
@@ -158,6 +164,8 @@ class PublicCohort:
         self.deadline = deadline_monotonic
         self.accounts, self.password, self.port = accounts, seed.password, port
         self.factory, self.workers, self.now = peer_factory, workers, monotonic
+        self.playing_workers, self.match_join_slots = playing_workers, match_join_slots
+        self._join_slots = threading.BoundedSemaphore(match_join_slots)
         self.peers, self.players, self.rooms = {}, {}, ()
         self._mutex = threading.Lock()
         self._stop = threading.Event()
@@ -217,10 +225,26 @@ class PublicCohort:
                 "public signed login identity differs from seed")
         return SignedPlayer(player, session, epoch, token, peer)
 
+    def _match_join(self, signed, deadline):
+        # The original match deadline includes admission waiting. This permit
+        # covers only the public join RPC, not assignment, Ready or status IO.
+        while True:
+            self._check()
+            remaining = deadline - self.now()
+            require(remaining > 0, "public ticket assignment exceeded 9s")
+            if self._join_slots.acquire(timeout=min(.05, remaining)):
+                break
+        try:
+            self._check()
+            require(self.now() < deadline, "public ticket assignment exceeded 9s")
+            return signed.peer.match_join(signed.player)
+        finally:
+            self._join_slots.release()
+
     def _playing(self, signed):
         self._check()
         deadline = self.now() + 9
-        ticket = signed.peer.match_join(signed.player)
+        ticket = self._match_join(signed, deadline)
         require(self.now() < deadline, "public ticket assignment exceeded 9s")
         ticket_id = scalar(ticket, 2)
         require(type(ticket_id) is int and ticket_id > 0,
@@ -286,7 +310,7 @@ class PublicCohort:
             descriptors = [p.peer.socket.fileno() for p in signed]
             require(len(set(descriptors)) == PLAYERS and min(descriptors) >= 0,
                     "public cohort reused or closed a transport")
-            with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="d35-ready") as pool:
+            with ThreadPoolExecutor(max_workers=self.playing_workers, thread_name_prefix="d35-ready") as pool:
                 futures = [pool.submit(self._playing, player) for player in signed]
                 try:
                     observations = tuple(future.result() for future in futures)

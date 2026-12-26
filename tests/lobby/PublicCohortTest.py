@@ -165,6 +165,181 @@ class PublicCohortTests(unittest.TestCase):
         cohort.close()
         self.assertEqual(transport.closes, 1)
 
+    def test_staging_defaults_keep_legacy_worker_limits_and_validate_new_bounds(self):
+        for workers in (1, 4, 32):
+            cohort = PublicCohort(seed(), 12345, workers=workers)
+            self.assertEqual((cohort.workers, cohort.playing_workers, cohort.match_join_slots),
+                             (workers, workers, workers))
+            cohort.close()
+        for options in (dict(playing_workers=0), dict(playing_workers=33),
+                        dict(playing_workers=True), dict(match_join_slots=0),
+                        dict(match_join_slots=True), dict(match_join_slots=33),
+                        dict(playing_workers=4, match_join_slots=5)):
+            with self.subTest(options=options), self.assertRaises(CohortError):
+                PublicCohort(seed(), 12345, **options)
+
+    def test_split_pools_limit_join_to_two_while_ready_exceeds_four(self):
+        join_release, ready_release = threading.Event(), threading.Event()
+        two_joins, eight_ready = threading.Event(), threading.Event()
+        counters = dict(join=0, join_peak=0, ready=0, ready_peak=0, joined=0)
+        counter_lock = threading.Lock()
+
+        class StagedFactory(Factory):
+            def __call__(self, port, register):
+                peer = super().__call__(port, register)
+                original_join, original_ready = peer.match_join, peer.ready
+
+                def join(key):
+                    with counter_lock:
+                        counters["join"] += 1
+                        counters["joined"] += 1
+                        counters["join_peak"] = max(counters["join_peak"], counters["join"])
+                        if counters["join"] == 2:
+                            two_joins.set()
+                    try:
+                        require(join_release.wait(3), "pure join gate timed out")
+                        return original_join(key)
+                    finally:
+                        with counter_lock:
+                            counters["join"] -= 1
+
+                def ready(state, player):
+                    with counter_lock:
+                        counters["ready"] += 1
+                        counters["ready_peak"] = max(counters["ready_peak"], counters["ready"])
+                        if counters["ready"] >= 8:
+                            eight_ready.set()
+                    try:
+                        require(ready_release.wait(3), "pure Ready gate timed out")
+                        return original_ready(state, player)
+                    finally:
+                        with counter_lock:
+                            counters["ready"] -= 1
+
+                peer.match_join, peer.ready = join, ready
+                return peer
+
+        factory = StagedFactory()
+        cohort = PublicCohort(seed(), 12345, peer_factory=factory, workers=4,
+                              playing_workers=32, match_join_slots=2)
+        result = {}
+        def start():
+            try:
+                result["rooms"] = cohort.start()
+            except BaseException as error:
+                result["error"] = error
+        owner = threading.Thread(target=start, name="pure-staged-cohort")
+        owner.start()
+        try:
+            self.assertTrue(two_joins.wait(3))
+            with counter_lock:
+                self.assertEqual(counters["join"], 2)
+                self.assertEqual(counters["join_peak"], 2)
+            join_release.set()
+            self.assertTrue(eight_ready.wait(3))
+            with counter_lock:
+                self.assertGreaterEqual(counters["ready_peak"], 8)
+                self.assertLessEqual(counters["join_peak"], 2)
+        finally:
+            join_release.set()
+            ready_release.set()
+            owner.join(timeout=10)
+            if owner.is_alive():
+                cohort._stop.set()
+                owner.join(timeout=2)
+            self.assertFalse(owner.is_alive())
+            cohort.close()
+        self.assertNotIn("error", result)
+        self.assertEqual(len(result["rooms"]), 1001)
+        self.assertEqual(counters["joined"], 2002)
+        self.assertEqual((counters["join"], counters["ready"]), (0, 0))
+        self.assertEqual(len(cohort.players), 2002)
+        self.assertTrue(all(peer.close_count == 1 for peer in factory.created))
+        self.assertFalse(cohort._maintenance.is_alive())
+
+    def test_join_permit_wait_observes_original_stage_global_and_cancel_fences(self):
+        for reason, expected in (("stage", "assignment exceeded 9s"),
+                                 ("global", "original fixture deadline"),
+                                 ("cancel", "cohort stopped")):
+            with self.subTest(reason=reason):
+                now = [0.0]
+                factory = Factory()
+                cohort = PublicCohort(seed(), 12345, peer_factory=factory, workers=4,
+                    playing_workers=32, match_join_slots=2, monotonic=lambda: now[0],
+                    deadline_monotonic=300.0)
+                signed = cohort._login(0)
+                self.assertTrue(cohort._join_slots.acquire(blocking=False))
+                self.assertTrue(cohort._join_slots.acquire(blocking=False))
+                waiting = threading.Event()
+                acquire = cohort._join_slots.acquire
+                outcome = {}
+                def blocked(*args, **kwargs):
+                    waiting.set()
+                    return acquire(*args, **kwargs)
+                def play():
+                    try:
+                        cohort._playing(signed)
+                    except BaseException as error:
+                        outcome["error"] = error
+                with patch.object(signed.peer, "match_join", side_effect=AssertionError("IO after fence")), \
+                     patch.object(cohort._join_slots, "acquire", side_effect=blocked):
+                    owner = threading.Thread(target=play, name="pure-join-waiter")
+                    owner.start()
+                    try:
+                        self.assertTrue(waiting.wait(2))
+                        if reason == "stage":
+                            now[0] = 9.0
+                        elif reason == "global":
+                            now[0] = 300.0
+                        else:
+                            cohort._stop.set()
+                        owner.join(timeout=2)
+                        self.assertFalse(owner.is_alive())
+                    finally:
+                        cohort._stop.set()
+                        owner.join(timeout=2)
+                self.assertIsInstance(outcome.get("error"), CohortError)
+                self.assertIn(expected, str(outcome["error"]))
+                # A waiter never borrowed a permit and must not refund another owner.
+                self.assertFalse(acquire(blocking=False))
+                cohort._join_slots.release()
+                cohort._join_slots.release()
+                self.assertTrue(acquire(blocking=False))
+                self.assertTrue(acquire(blocking=False))
+                self.assertFalse(acquire(blocking=False))
+                cohort._join_slots.release()
+                cohort._join_slots.release()
+                cohort.close()
+
+    def test_join_permit_is_refunded_on_rpc_failure_and_cancel_after_acquire(self):
+        for reason in ("rpc", "cancel-after-acquire"):
+            with self.subTest(reason=reason):
+                factory = Factory()
+                cohort = PublicCohort(seed(), 12345, peer_factory=factory,
+                    workers=4, playing_workers=32, match_join_slots=2,
+                    monotonic=lambda: 0.0)
+                signed = cohort._login(0)
+                acquire = cohort._join_slots.acquire
+                if reason == "rpc":
+                    with patch.object(signed.peer, "match_join", side_effect=OSError("pure RPC failure")):
+                        with self.assertRaises(OSError):
+                            cohort._match_join(signed, 9.0)
+                else:
+                    def cancelled(*args, **kwargs):
+                        accepted = acquire(*args, **kwargs)
+                        cohort._stop.set()
+                        return accepted
+                    with patch.object(cohort._join_slots, "acquire", side_effect=cancelled), \
+                         patch.object(signed.peer, "match_join", side_effect=AssertionError("IO after cancel")):
+                        with self.assertRaisesRegex(CohortError, "cohort stopped"):
+                            cohort._match_join(signed, 9.0)
+                self.assertTrue(acquire(blocking=False))
+                self.assertTrue(acquire(blocking=False))
+                self.assertFalse(acquire(blocking=False))
+                cohort._join_slots.release()
+                cohort._join_slots.release()
+                cohort.close()
+
     def test_original_fixture_deadline_is_absolute_and_checked_before_new_io(self):
         clock = [100.0]
         factory = Factory()
