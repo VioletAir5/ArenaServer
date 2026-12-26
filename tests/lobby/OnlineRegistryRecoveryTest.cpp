@@ -1109,3 +1109,155 @@ TEST_F(
     EXPECT_TRUE(alice.lease->current());
     EXPECT_TRUE(bob.lease->current());
 }
+
+namespace
+{
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    LateInvalidEntriesRoomsAndCohortsNeverInvokeTheFactory
+)
+{
+    auto alice = login(1), bob = login(2), charlie = login(3),
+         dana = login(4);
+    ASSERT_TRUE(online->allocateMatch(
+        201,
+        {{{PlayerId{1}, alice.snapshot.sessionId, 1400},
+          {PlayerId{2}, bob.snapshot.sessionId, 1600}}}
+    ));
+    ASSERT_TRUE(online->allocateMatch(
+        202,
+        {{{PlayerId{3}, charlie.snapshot.sessionId, 1400},
+          {PlayerId{4}, dana.snapshot.sessionId, 1600}}}
+    ));
+    const auto saved = online->checkpoint();
+    const auto before = describe(saved);
+    const auto check = [&](const auto& broken, auto expected)
+    {
+        unsigned factoryCalls = 0, kicks = 0;
+        const auto
+            pure = service::lobby::OnlineRegistry::validateCheckpoint(
+                broken,
+                configuration()
+            );
+        ASSERT_FALSE(pure);
+        EXPECT_EQ(pure.error(), expected);
+        const auto restored = service::lobby::OnlineRegistry::restore(
+            broken,
+            configuration(),
+            wallClock(),
+            [&](auto) -> std::function<void()>
+            {
+                ++factoryCalls;
+                return [&] { ++kicks; };
+            }
+        );
+        ASSERT_FALSE(restored);
+        EXPECT_EQ(restored.error(), expected);
+        EXPECT_EQ(factoryCalls, 0U);
+        EXPECT_EQ(kicks, 0U);
+        EXPECT_EQ(describe(online->checkpoint()), before);
+        EXPECT_TRUE(liveEffects->empty());
+    };
+    using Error = service::lobby::RegistryRecoveryError;
+    auto broken = saved;
+    broken.entries.back().snapshot.playerId = broken.entries.front()
+                                                  .snapshot.playerId;
+    check(broken, Error::Identity);
+    broken = saved;
+    broken.rooms.back() = broken.rooms.front();
+    check(broken, Error::Room);
+    broken = saved;
+    ++broken.rooms.back().managed->members[1].roomEpoch;
+    check(broken, Error::Cohort);
+    broken = saved;
+    broken.rooms.back().players.push_back(
+        broken.rooms.back().players.front()
+    );
+    check(broken, Error::Room);
+    EXPECT_TRUE(alice.lease->current());
+    EXPECT_TRUE(bob.lease->current());
+    EXPECT_TRUE(charlie.lease->current());
+    EXPECT_TRUE(dana.lease->current());
+}
+
+TEST_F(
+    OnlineRegistryRecoveryTest,
+    UnorderedRecoveryPreservesEveryValueAndOriginalFactoryOrder
+)
+{
+    auto alice = login(1), bob = login(2), charlie = login(3),
+         dana = login(4);
+    ASSERT_TRUE(online->allocateMatch(
+        201,
+        {{{PlayerId{1}, alice.snapshot.sessionId, 1400},
+          {PlayerId{2}, bob.snapshot.sessionId, 1600}}}
+    ));
+    ASSERT_TRUE(online->joinRoom(charlie.lease->binding, RoomId{99}));
+    ASSERT_TRUE(online->joinRoom(dana.lease->binding, RoomId{99}));
+    dana.lease->release();
+    auto saved = online->checkpoint();
+    const auto canonical = describe(saved);
+    const auto reverse = [](auto& values)
+    {
+        for (std::size_t index = 0; index < values.size() / 2;
+             ++index)
+            std::swap(
+                values[index],
+                values[values.size() - 1 - index]
+            );
+    };
+    reverse(saved.entries);
+    reverse(saved.rooms);
+    for (auto& room : saved.rooms)
+        reverse(room.players);
+    const auto input = describe(saved);
+    std::vector<service::lobby::SessionBinding> calls;
+    auto effects = std::make_shared<
+        std::vector<service::lobby::SessionBinding>>();
+    // Restoration retains expired values without consulting either
+    // clock.
+    wall = 1300;
+    steady = 500;
+    rejectClock = true;
+    const auto restored = service::lobby::OnlineRegistry::restore(
+        saved,
+        configuration(),
+        wallClock(),
+        [&](auto binding) -> std::function<void()>
+        {
+            calls.push_back(binding);
+            return [effects, binding]
+            { effects->push_back(binding); };
+        }
+    );
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(describe(saved), input);
+    EXPECT_EQ(describe((*restored)->checkpoint()), canonical);
+    EXPECT_EQ(describe(online->checkpoint()), canonical);
+    std::size_t index = 0;
+    for (const auto& entry : saved.entries)
+        if (entry.snapshot.presence ==
+            service::lobby::Presence::Online)
+        {
+            ASSERT_LT(index, calls.size());
+            EXPECT_EQ(calls[index].playerId, entry.binding.playerId);
+            EXPECT_EQ(
+                calls[index].connectionId,
+                entry.binding.connectionId
+            );
+            EXPECT_EQ(calls[index].epoch, entry.binding.epoch);
+            ++index;
+        }
+    EXPECT_EQ(calls.size(), index);
+    EXPECT_TRUE(effects->empty());
+    EXPECT_TRUE(liveEffects->empty());
+    rejectClock = false;
+    wall = 1000;
+    steady = 0;
+    ASSERT_TRUE((*restored)->state(alice.lease->binding));
+    (*restored)->detach(alice.lease->binding);
+    EXPECT_EQ(describe(online->checkpoint()), canonical);
+    EXPECT_TRUE(alice.lease->current());
+    EXPECT_TRUE(effects->empty());
+}
+} // namespace

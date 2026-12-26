@@ -46,13 +46,52 @@ bool sameBinding(
            left.connectionId == right.connectionId &&
            left.epoch == right.epoch;
 }
+/** @brief Retains only borrowed input values for pure validation. */
+struct CheckpointValidationIndex
+{
+    /// Player identity index; no leases or authentication clocks are
+    /// constructed.
+    std::unordered_map<std::uint64_t, const RegistryEntryCheckpoint*>
+        entries;
+    /// Complete room identity uniqueness check.
+    std::unordered_set<std::uint64_t> rooms;
+    /** @brief Borrows one complete input entry. */
+    const RegistryEntryCheckpoint*
+    value(const RegistryEntryCheckpoint& entry) const
+    {
+        return &entry;
+    }
+    /** @brief Borrows the original snapshot from an indexed entry. */
+    const OnlineSnapshot&
+    snapshot(const RegistryEntryCheckpoint* entry) const
+    {
+        return entry->snapshot;
+    }
+    /** @brief Preserves the lightweight validator's original room
+     * allocation. */
+    void prepareRooms(std::size_t) const
+    {
+    }
+    /** @brief Checks duplicate room identities before their other
+     * fields. */
+    bool insertRoom(const RegistryRoomCheckpoint& room)
+    {
+        return rooms.insert(room.roomId.value()).second;
+    }
+    /** @brief Pure validation owns no final room values. */
+    void finishRoom(const RegistryRoomCheckpoint&) const
+    {
+    }
+};
 /** @brief Validates recovery values without constructing leases or
  * invoking hooks. */
+template <class Index>
 std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
     const RegistryCheckpoint& checkpoint,
     const OnlineRegistryConfig& config,
     bool hasWallClock,
-    bool hasKickFactory
+    bool hasKickFactory,
+    Index& index
 )
 {
     using Error = RegistryRecoveryError;
@@ -65,10 +104,9 @@ std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
         (!checkpoint.entries.empty() || !checkpoint.rooms.empty()))
         return std::unexpected(Error::Entry);
 
-    std::unordered_map<std::uint64_t, const RegistryEntryCheckpoint*>
-        entries;
     std::unordered_set<std::uint64_t> epochs, sessions, connections;
     std::unordered_map<std::uint64_t, std::uint64_t> sessionOwners;
+    auto& entries = index.entries;
     entries.reserve(checkpoint.entries.size());
     for (const auto& entry : checkpoint.entries)
     {
@@ -78,7 +116,7 @@ std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
         if (!snapshot.epoch ||
             snapshot.epoch > checkpoint.epochWatermark ||
             session > checkpoint.sessionWatermark ||
-            !entries.emplace(player, &entry).second ||
+            !entries.emplace(player, index.value(entry)).second ||
             !epochs.insert(snapshot.epoch).second ||
             !sessions.insert(session).second)
             return std::unexpected(Error::Identity);
@@ -108,12 +146,12 @@ std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
         }
     }
 
-    std::unordered_set<std::uint64_t> roomIds, indexedPlayers,
-        cohortSessions;
+    std::unordered_set<std::uint64_t> indexedPlayers, cohortSessions;
+    index.prepareRooms(checkpoint.rooms.size());
     for (const auto& room : checkpoint.rooms)
     {
         const auto id = room.roomId.value();
-        if (!roomIds.insert(id).second)
+        if (!index.insertRoom(room))
             return std::unexpected(Error::Room);
         if (room.players.size() > config.maxRoomMembers)
             return std::unexpected(Error::Capacity);
@@ -151,14 +189,14 @@ std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
                 if (!inserted &&
                     owner->second != member.playerId.value())
                     return std::unexpected(Error::Cohort);
-                const auto found = entries.find(
-                    member.playerId.value()
-                );
+                const auto found = entries.find(member.playerId.value(
+                ));
                 if (found != entries.end() &&
-                    found->second->snapshot.sessionId ==
+                    index.snapshot(found->second).sessionId ==
                         member.sessionId)
                 {
-                    const auto& current = found->second->snapshot;
+                    const auto& current = index.snapshot(found->second
+                    );
                     if (current.roomId != room.roomId ||
                         current.roomEpoch != member.roomEpoch ||
                         std::find(
@@ -175,11 +213,11 @@ std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
             const auto found = entries.find(player.value());
             if (!indexedPlayers.insert(player.value()).second ||
                 found == entries.end() ||
-                found->second->snapshot.roomId != room.roomId)
+                index.snapshot(found->second).roomId != room.roomId)
                 return std::unexpected(Error::Room);
             if (room.managed)
             {
-                const auto& current = found->second->snapshot;
+                const auto& current = index.snapshot(found->second);
                 const auto& members = room.managed->members;
                 const auto member = std::find_if(
                     members.begin(),
@@ -193,13 +231,32 @@ std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
                     return std::unexpected(Error::Cohort);
             }
         }
+        index.finishRoom(room);
     }
     for (const auto& [player, entry] : entries)
-        if (entry->snapshot.roomId.has_value() !=
+        if (index.snapshot(entry).roomId.has_value() !=
             indexedPlayers.contains(player))
             return std::unexpected(Error::Room);
 
     return {};
+}
+/** @brief Keeps pure checkpoint validation on its borrowed-value
+ * index. */
+std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
+    const RegistryCheckpoint& checkpoint,
+    const OnlineRegistryConfig& config,
+    bool hasWallClock,
+    bool hasKickFactory
+)
+{
+    CheckpointValidationIndex index;
+    return validateRegistryCheckpoint(
+        checkpoint,
+        config,
+        hasWallClock,
+        hasKickFactory,
+        index
+    );
 }
 } // namespace
 
@@ -222,6 +279,57 @@ struct OnlineRegistry::State
         /// Immutable allocation survives expiry until its owner
         /// retires it.
         std::optional<ManagedRoom> managed;
+    };
+
+    /** @brief Builds final off-directory maps while checking the same
+     * input. */
+    struct RestoreIndex
+    {
+        /// Final retained players, without leases until every check
+        /// succeeds.
+        std::unordered_map<std::uint64_t, Entry> entries;
+        /// Final rosters also provide the room identity uniqueness
+        /// index.
+        std::unordered_map<std::uint64_t, Room> rooms;
+        /** @brief Copies one entry directly into its final map value.
+         */
+        Entry value(const RegistryEntryCheckpoint& entry) const
+        {
+            return {
+                entry.snapshot,
+                entry.binding,
+                entry.expiresAt,
+                {},
+                {}};
+        }
+        /** @brief Observes the same checked snapshot in the final
+         * entry. */
+        const OnlineSnapshot& snapshot(const Entry& entry) const
+        {
+            return entry.snapshot;
+        }
+        /** @brief Reserves final room buckets only after player
+         * checks. */
+        void prepareRooms(std::size_t count)
+        {
+            rooms.reserve(count);
+        }
+        /** @brief Claims a room identity at the original
+         * duplicate-check point. */
+        bool insertRoom(const RegistryRoomCheckpoint& room)
+        {
+            return rooms.try_emplace(room.roomId.value()).second;
+        }
+        /** @brief Fills a final roster after all of that room's
+         * checks. */
+        void finishRoom(const RegistryRoomCheckpoint& room)
+        {
+            auto& prepared = rooms.at(room.roomId.value());
+            prepared.players.reserve(room.players.size());
+            for (const auto player : room.players)
+                prepared.players.insert(player.value());
+            prepared.managed = room.managed;
+        }
     };
 
     // Declare this before the transaction lock. Its destructor runs
@@ -631,11 +739,14 @@ OnlineRegistry::restore(
 try
 {
     using Error = RegistryRecoveryError;
+    std::shared_ptr<OnlineRegistry> candidate;
+    State::RestoreIndex prepared;
     const auto valid = validateRegistryCheckpoint(
         checkpoint,
         config,
         bool(wallNow),
-        bool(kickFactory)
+        bool(kickFactory),
+        prepared
     );
     if (!valid)
         return std::unexpected(valid.error());
@@ -643,13 +754,9 @@ try
     // Prepare leases off-directory: a failed factory/allocation
     // leaves the candidate empty, so its destructor cannot emit
     // partial close effects.
-    auto candidate = std::shared_ptr<OnlineRegistry>(
+    candidate = std::shared_ptr<OnlineRegistry>(
         new OnlineRegistry(std::move(config), RestoreTag{})
     );
-    decltype(State::players) preparedPlayers;
-    decltype(State::rooms) preparedRooms;
-    preparedPlayers.reserve(checkpoint.entries.size());
-    preparedRooms.reserve(checkpoint.rooms.size());
     for (const auto& entry : checkpoint.entries)
     {
         std::shared_ptr<SessionLease> lease;
@@ -678,31 +785,14 @@ try
                 candidate
             ));
         }
-        preparedPlayers.emplace(
-            entry.snapshot.playerId.value(),
-            State::Entry{
-                entry.snapshot,
-                entry.binding,
-                entry.expiresAt,
-                wallNow,
-                std::move(lease)
-            }
+        auto& ready = prepared.entries.at(
+            entry.snapshot.playerId.value()
         );
+        ready.wallNow = wallNow;
+        ready.active = std::move(lease);
     }
-    for (const auto& room : checkpoint.rooms)
-    {
-        State::Room prepared;
-        prepared.players.reserve(room.players.size());
-        for (const auto player : room.players)
-            prepared.players.insert(player.value());
-        prepared.managed = room.managed;
-        preparedRooms.emplace(
-            room.roomId.value(),
-            std::move(prepared)
-        );
-    }
-    candidate->m_state->players.swap(preparedPlayers);
-    candidate->m_state->rooms.swap(preparedRooms);
+    candidate->m_state->players.swap(prepared.entries);
+    candidate->m_state->rooms.swap(prepared.rooms);
     candidate->m_state->epoch = checkpoint.epochWatermark;
     candidate->m_state->sessionId = checkpoint.sessionWatermark;
     candidate->m_state->stopped = checkpoint.stopped;
