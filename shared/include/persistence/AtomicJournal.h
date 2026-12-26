@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -72,6 +73,13 @@ public:
         /// Conservative retained snapshot/proof charge accepted by
         /// the reclamation queue; external reader loans are separate.
         std::size_t maxReclaimBytes{32 * 1024 * 1024};
+        /// Optional exact keys whose unchanged Put bytes may be
+        /// omitted by the writer after original capacity preflight.
+        /// Empty slots disable filtering. Owned keys are bounded to
+        /// 256 bytes, including retained capacity. If every admitted
+        /// mutation would be omitted, keep the first configured key
+        /// present in that batch as its nonempty durable anchor.
+        std::array<std::string, 2> unchangedPutKeys{};
     };
 
     struct Mutation
