@@ -335,6 +335,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Owned replacement worker only for a recovery action.
         std::string target;
     };
+    /** @brief Summarizes only applied receipts over one time
+     * interval. */
+    struct ReceiptMemo
+    {
+        /// Sorted lifetime identity for linear reuse by the next work
+        /// view.
+        RoomIdentity room;
+        /// Control-block identity prevents ABA without retaining old
+        /// payloads.
+        std::weak_ptr<const RoomRouteRecord> record;
+        /// Clock rollback before this point requires a fresh scan.
+        std::int64_t evaluatedAt{0};
+        /// Existing expired receipts still require Control pruning.
+        bool expired{false};
+        /// Strictly future applied expiry; INT64_MAX remains a valid
+        /// value.
+        std::optional<std::int64_t> nextFuture;
+    };
     /** @brief Bounds derived candidates by snapshot, qualification
      * and time. */
     struct WorkView
@@ -352,6 +370,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         /// Sorted semantic candidates; admission and retry remain
         /// live.
         std::vector<WorkItem> items;
+        /// Sorted weak summaries contain no prior directory or
+        /// snapshot owner.
+        std::vector<ReceiptMemo> receipts;
     };
     struct Action
     {
@@ -524,16 +545,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             workView->qualified == qualified &&
             currentWorkView(*workView, now))
             return workView;
+        const auto previous = workView;
         auto next = std::make_shared<WorkView>();
         next->revision = snapshot->revision;
         next->qualified = std::move(qualified);
         next->builtAt = now;
         next->items.reserve(snapshot->roomImages.size());
+        next->receipts.reserve(snapshot->roomImages.size());
+        std::size_t previousReceipt = 0;
         const auto nowNanos = nanos(now);
         for (const auto& [id, image] : snapshot->roomImages)
         {
             (void)image;
-            const auto* route = snapshot->directory->find(id);
+            const auto record = snapshot->directory->weakRecord(id);
+            const auto route = record.lock();
             if (!route ||
                 route->lifecycle == RoomRouteLifecycle::Retired ||
                 manualPending(*snapshot, id))
@@ -578,17 +603,44 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
                 );
                 continue;
             }
-            bool expired = false;
-            for (const auto& [key, receipt] : route->receipts)
+            ReceiptMemo memo{id, record, nowNanos, false, {}};
+            const ReceiptMemo* cached = nullptr;
+            if (previous)
             {
-                (void)key;
-                if (!receipt.applied)
-                    continue;
-                if (receipt.expiresAt <= nowNanos)
-                    expired = true;
-                else if (!next->nextReceipt || receipt.expiresAt < *next->nextReceipt)
-                    next->nextReceipt = receipt.expiresAt;
+                while (previousReceipt < previous->receipts.size() &&
+                       previous->receipts[previousReceipt].room < id)
+                    ++previousReceipt;
+                if (previousReceipt < previous->receipts.size() &&
+                    previous->receipts[previousReceipt].room == id)
+                    cached = &previous->receipts[previousReceipt];
             }
+            const bool reusable = cached &&
+                                  !cached->record.owner_before(record
+                                  ) &&
+                                  !record.owner_before(cached->record
+                                  ) &&
+                                  nowNanos >= cached->evaluatedAt &&
+                                  (!cached->nextFuture ||
+                                   nowNanos < *cached->nextFuture);
+            if (reusable)
+                memo = *cached;
+            else
+                for (const auto& [key, receipt] : route->receipts)
+                {
+                    (void)key;
+                    if (!receipt.applied)
+                        continue;
+                    if (receipt.expiresAt <= nowNanos)
+                        memo.expired = true;
+                    else if (!memo.nextFuture || receipt.expiresAt < *memo.nextFuture)
+                        memo.nextFuture = receipt.expiresAt;
+                }
+            if (memo.nextFuture &&
+                (!next->nextReceipt ||
+                 *memo.nextFuture < *next->nextReceipt))
+                next->nextReceipt = memo.nextFuture;
+            const bool expired = memo.expired;
+            next->receipts.push_back(std::move(memo));
             if (expired)
             {
                 next->items.push_back({id, WorkKind::Prune, {}});

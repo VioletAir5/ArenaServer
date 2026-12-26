@@ -18,14 +18,22 @@ std::size_t RoomDirectory::size() const noexcept
 {
     return m_rooms.size();
 }
-const RoomRouteRecord*
-RoomDirectory::find(RoomIdentity id) const noexcept
+const RoomRouteRecord* RoomDirectory::find(RoomIdentity id
+) const noexcept
 {
     const auto found = m_rooms.find(id);
     return found == m_rooms.end() ? nullptr : found->second.get();
 }
-const RoomArchiveHead*
-RoomDirectory::archive(RoomIdentity id) const noexcept
+std::weak_ptr<const RoomRouteRecord>
+RoomDirectory::weakRecord(RoomIdentity id) const noexcept
+{
+    const auto found = m_rooms.find(id);
+    if (found == m_rooms.end())
+        return {};
+    return found->second;
+}
+const RoomArchiveHead* RoomDirectory::archive(RoomIdentity id
+) const noexcept
 {
     if (!m_archives)
         return nullptr;
@@ -57,8 +65,7 @@ roomImageFingerprint(RoomIdentity id, const RoomWorkerImage& image)
         image.checkpoint
     );
     if (!proof)
-        throw std::runtime_error(
-            "room image fingerprint unavailable"
+        throw std::runtime_error("room image fingerprint unavailable"
         );
     return *proof;
 }

@@ -141,8 +141,7 @@ protected:
             cursor,
             "worker-image/" + std::to_string(tick) + "/" +
                 std::to_string(cursor),
-            tick
-        };
+            tick};
     }
     RoomOperation input(std::string id)
     {
@@ -154,8 +153,7 @@ protected:
             "tick/" + std::to_string(n),
             RoomIngressKind::Tick,
             n,
-            {}
-        };
+            {}};
     }
     RoomMigration::Candidate plan(
         std::vector<RoomDirectoryCommand> commands,
@@ -229,8 +227,7 @@ protected:
             room().ownerEpoch,
             room().migrationWatermark + 1,
             "target",
-            9'000'000'001
-        };
+            9'000'000'001};
     }
     RoomApply apply(
         std::string owner,
@@ -249,9 +246,7 @@ protected:
             RoomReplayExtent{
                 room().image.tick + 1,
                 n,
-                "opaque-ordered-replay/" + std::to_string(n)
-            }
-        };
+                "opaque-ordered-replay/" + std::to_string(n)}};
     }
     std::string roomStorageKey()
     {
@@ -378,8 +373,7 @@ TEST_F(
                 p.migration,
                 "target",
                 oldEpoch + 1,
-                hash
-            }});
+                hash}});
         commit({RoomAbort{key, p.migration}});
         EXPECT_EQ(room().ownerEpoch, oldEpoch + 2);
         EXPECT_EQ(room().owner, "source");
@@ -906,8 +900,7 @@ protected:
              player + 99},
             player + 20,
             player + 1000,
-            true
-        };
+            true};
     }
     runtime::RuntimeCommand command(
         runtime::RuntimeCommandKind kind, std::uint64_t player = 1
@@ -929,8 +922,7 @@ protected:
             static_cast<std::int64_t>(
                 (live->logicalCutoff + 1) * 50'000'000
             ),
-            1'700'000'000'000 + live->logicalCutoff * 50
-        };
+            1'700'000'000'000 + live->logicalCutoff * 50};
     }
     RoomWorkerImage workerImage(
         const runtime::RuntimeImage& source, std::uint64_t cursor
@@ -938,16 +930,14 @@ protected:
     {
         const auto bytes = roomWire::encodeImage(source);
         if (!bytes)
-            throw std::runtime_error(
-                "runtime image encoding rejected"
+            throw std::runtime_error("runtime image encoding rejected"
             );
         return {
             source.actor.tick,
             source.actor.checksum,
             cursor,
             *bytes,
-            source.logicalCutoff
-        };
+            source.logicalCutoff};
     }
     void initialize(std::uint64_t duration = 2)
     {
@@ -961,8 +951,7 @@ protected:
             runtime::RuntimeAllocation{
                 101,
                 {authorization(1).member, authorization(2).member},
-                {1000, 2000}
-            },
+                {1000, 2000}},
             1'700'000'000'000
         );
         if (!created)
@@ -980,8 +969,7 @@ protected:
         std::vector<RoomAppliedReply> replies;
         for (std::size_t i = 0; i < cut.commands.size(); ++i)
         {
-            const auto bytes = roomWire::encodeCommand(
-                cut.commands[i]
+            const auto bytes = roomWire::encodeCommand(cut.commands[i]
             );
             if (!bytes)
                 throw std::runtime_error(
@@ -995,17 +983,14 @@ protected:
                                runtime::RuntimeCommandKind::Ready
                            ? RoomIngressKind::Ready
                            : RoomIngressKind::Settlement;
-            accepted.push_back(
-                RoomAccept{
-                    key,
-                    room().ownerEpoch,
-                    {"command/" + std::to_string(logical) + "/" +
-                         std::to_string(i),
-                     kind,
-                     0,
-                     *bytes}
-                }
-            );
+            accepted.push_back(RoomAccept{
+                key,
+                room().ownerEpoch,
+                {"command/" + std::to_string(logical) + "/" +
+                     std::to_string(i),
+                 kind,
+                 0,
+                 *bytes}});
             replies.push_back({++cursor, {}});
         }
         auto context = cut;
@@ -1015,16 +1000,13 @@ protected:
             throw std::runtime_error(
                 "runtime cutoff encoding rejected"
             );
-        accepted.push_back(
-            RoomAccept{
-                key,
-                room().ownerEpoch,
-                {"tick/" + std::to_string(logical),
-                 RoomIngressKind::Tick,
-                 logical,
-                 *bytes}
-            }
-        );
+        accepted.push_back(RoomAccept{
+            key,
+            room().ownerEpoch,
+            {"tick/" + std::to_string(logical),
+             RoomIngressKind::Tick,
+             logical,
+             *bytes}});
         replies.push_back({++cursor, {}});
         commit(std::move(accepted), cut.nowNanos);
 
@@ -1032,16 +1014,13 @@ protected:
         if (!proposal)
             throw std::runtime_error("real runtime cutoff rejected");
         for (std::size_t i = 0; i < proposal->results.size(); ++i)
-            replies[i].response = proposal->results[i].error
-                                      ? "error/" +
-                                            std::to_string(
-                                                static_cast<int>(
-                                                    *proposal
-                                                         ->results[i]
-                                                         .error
-                                                )
-                                            )
-                                      : "ok";
+            replies[i]
+                .response = proposal->results[i].error
+                                ? "error/" +
+                                      std::to_string(static_cast<int>(
+                                          *proposal->results[i].error
+                                      ))
+                                : "ok";
         std::optional<RoomReplayExtent> extent;
         if (proposal->replay)
         {
@@ -1057,14 +1036,12 @@ protected:
             );
             if (!replayed ||
                 replayed->snapshot != proposal->image.actor)
-                throw std::runtime_error(
-                    "real cutoff replay diverged"
+                throw std::runtime_error("real cutoff replay diverged"
                 );
             extent = RoomReplayExtent{
                 proposal->replay->tick,
                 proposal->replay->tick,
-                *encoded
-            };
+                *encoded};
         }
         commit(
             {RoomApply{
@@ -1073,8 +1050,7 @@ protected:
                 room().ownerEpoch,
                 workerImage(proposal->image, cursor),
                 std::move(replies),
-                std::move(extent)
-            }},
+                std::move(extent)}},
             cut.nowNanos
         );
         live = proposal->image;
@@ -1101,8 +1077,7 @@ protected:
             room().image.checkpoint
         );
         if (!decoded || !runtime::RoomRuntime::validate(*decoded))
-            throw std::runtime_error(
-                "recovered worker image invalid"
+            throw std::runtime_error("recovered worker image invalid"
             );
         EXPECT_EQ(decoded->logicalCutoff, room().image.logicalTick);
         EXPECT_EQ(decoded->actor.tick, room().image.tick);
@@ -1133,8 +1108,7 @@ TEST_F(
     cut = cutoff();
     cut.commands = {
         command(runtime::RuntimeCommandKind::Status),
-        command(runtime::RuntimeCommandKind::Settlement)
-    };
+        command(runtime::RuntimeCommandKind::Settlement)};
     const auto queried = advance(std::move(cut));
     EXPECT_FALSE(queried.replay);
     ASSERT_EQ(queried.results.size(), 2u);
@@ -1232,8 +1206,7 @@ TEST_F(
              migration.migration,
              "target",
              2,
-             proof
-         },
+             proof},
          RoomCommit{key, migration.migration}}
     );
     EXPECT_EQ(room().image, saved);
@@ -1280,8 +1253,7 @@ TEST_F(
             1,
             advanced,
             {{1, {}}},
-            RoomReplayExtent{1, 2, "fake"}
-        }},
+            RoomReplayExtent{1, 2, "fake"}}},
         1
     ));
     advanced.tick = 1;
@@ -1298,8 +1270,7 @@ TEST_F(
             1,
             frozen,
             {{1, {}}},
-            RoomReplayExtent{1, 1, "fake"}
-        }},
+            RoomReplayExtent{1, 1, "fake"}}},
         1
     ));
     commit({RoomApply{key, "source", 1, frozen, {{1, {}}}, {}}});
@@ -1435,8 +1406,7 @@ TEST_F(
         "source",
         1,
         initial.cursor,
-        roomImageFingerprint(key, initial)
-    }});
+        roomImageFingerprint(key, initial)}});
     EXPECT_EQ(room().lifecycle, RoomRouteLifecycle::Closing);
     EXPECT_FALSE(migration->plan(
         *committed,
@@ -1453,8 +1423,7 @@ TEST_F(
         1,
         drained,
         {{1, "closed"}, {2, {}}},
-        {}
-    }});
+        {}}});
     EXPECT_TRUE(room().inbox.empty());
     EXPECT_EQ(room().lifecycle, RoomRouteLifecycle::Closing);
     EXPECT_FALSE(migration->plan(
@@ -1464,8 +1433,7 @@ TEST_F(
             "source",
             1,
             initial.cursor,
-            roomImageFingerprint(key, initial)
-        }},
+            roomImageFingerprint(key, initial)}},
         1
     ));
     const auto proof = roomImageFingerprint(key, drained);
@@ -1481,10 +1449,8 @@ TEST_F(
                  1,
                  drained,
                  {{1, "closed"}, {2, {}}},
-                 {}
-             },
-             prepare()
-         })
+                 {}},
+             prepare()})
     {
         const auto rejected = migration
                                   ->plan(*committed, {command}, 1);
@@ -1519,8 +1485,7 @@ TEST_F(
         "source",
         1,
         0,
-        roomImageFingerprint(key, room().image)
-    }});
+        roomImageFingerprint(key, room().image)}});
     const RoomIdentity replacement{key.room, key.incarnation + 1};
     commit({RoomCreate{replacement, "replacement", image()}});
     EXPECT_EQ(committed->size(), 2u);
@@ -1538,8 +1503,7 @@ TEST_F(
         {RoomCreate{
             {key.room, key.incarnation + 2},
             "third",
-            image()
-        }},
+            image()}},
         1
     );
     ASSERT_FALSE(activeConflict);
@@ -1581,8 +1545,7 @@ TEST_F(
              RoomRetire{key, "other", 1, 0, proof},
              RoomRetire{key, "source", 2, 0, proof},
              RoomRetire{key, "source", 1, 1, proof},
-             RoomRetire{key, "source", 1, 0, "wrong"}
-         })
+             RoomRetire{key, "source", 1, 0, "wrong"}})
     {
         EXPECT_FALSE(migration->plan(*committed, {command}, 1));
         EXPECT_EQ(room(), original);
@@ -1596,8 +1559,7 @@ TEST_F(
     );
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error(), Error::Phase);
-    const auto durable = store->snapshot()->values.at(
-        roomStorageKey()
+    const auto durable = store->snapshot()->values.at(roomStorageKey()
     );
     arena::lobby_state::DirectoryRoom impossible;
     ASSERT_TRUE(impossible.ParseFromString(durable));
@@ -1715,8 +1677,7 @@ TEST_F(
                 std::move(writes),
                 [reply](auto result) { *reply = result; }
             ))
-            throw std::runtime_error(
-                "other journal admission failed"
+            throw std::runtime_error("other journal admission failed"
             );
         wait([&] { return reply->has_value(); });
         if (!**reply)
@@ -1829,8 +1790,7 @@ TEST_F(
         {{seeded + 1, {}}}
     )});
     const auto proof = roomImageFingerprint(key, room().image);
-    commit(
-        {RoomRetire{key, "source", 1, room().image.cursor, proof}}
+    commit({RoomRetire{key, "source", 1, room().image.cursor, proof}}
     );
     const auto retired = key;
     reopen();
@@ -1855,3 +1815,52 @@ TEST_F(
     EXPECT_TRUE(migration->load(*store));
 }
 } // namespace
+
+TEST_F(
+    RoomMigrationTest,
+    WeakRecordsShareUnchangedRoomsWithoutRetainingPayload
+)
+{
+    create();
+    const RoomIdentity other{8, 20};
+    commit({RoomCreate{other, "other", image()}});
+    auto prior = committed;
+    const auto first = committed->weakRecord(key);
+    const auto second = committed->weakRecord(other);
+    const auto sameOwner = [](const auto& left, const auto& right) {
+        return !left.owner_before(right) && !right.owner_before(left);
+    };
+    ASSERT_FALSE(first.expired());
+    ASSERT_FALSE(second.expired());
+    EXPECT_TRUE(committed->weakRecord({9999, 1}).expired());
+    commit({RoomAccept{other, 1, input("other-input")}});
+    EXPECT_TRUE(sameOwner(first, committed->weakRecord(key)));
+    EXPECT_FALSE(sameOwner(second, committed->weakRecord(other)));
+    EXPECT_FALSE(second.expired());
+    prior.reset();
+    EXPECT_TRUE(second.expired());
+    EXPECT_FALSE(first.expired());
+    commit({RoomAccept{key, 1, input("changed")}});
+    EXPECT_TRUE(first.expired());
+    EXPECT_FALSE(committed->weakRecord(key).expired());
+}
+
+TEST_F(RoomMigrationTest, RecoveredWeakRecordHasANewOwnershipIdentity)
+{
+    create();
+    auto prior = committed;
+    const auto old = committed->weakRecord(key);
+    const auto revision = committed->revision();
+    reopen();
+    const auto recovered = committed->weakRecord(key);
+    ASSERT_FALSE(old.expired());
+    ASSERT_FALSE(recovered.expired());
+    EXPECT_TRUE(
+        old.owner_before(recovered) || recovered.owner_before(old)
+    );
+    EXPECT_EQ(committed->revision(), revision);
+    EXPECT_EQ(*prior->find(key), *committed->find(key));
+    prior.reset();
+    EXPECT_TRUE(old.expired());
+    EXPECT_FALSE(recovered.expired());
+}

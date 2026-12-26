@@ -31,14 +31,11 @@ struct RoomIdentity
 struct RoomWorkerImage
 {
     std::uint64_t tick{
-        0
-    }; ///< Last committed physical simulation tick.
+        0}; ///< Last committed physical simulation tick.
     std::uint64_t checksum{
-        0
-    }; ///< Worker-reported canonical checksum.
+        0}; ///< Worker-reported canonical checksum.
     std::uint64_t cursor{
-        0
-    }; ///< Last consumed ordered ingress record.
+        0};                 ///< Last consumed ordered ingress record.
     std::string checkpoint; ///< Opaque canonical worker checkpoint.
     /// Every committed 50ms cutoff, including Settling and Finished.
     std::uint64_t logicalTick{0};
@@ -60,8 +57,7 @@ struct RoomOperation
                     ///< transport pointer.
     RoomIngressKind kind{RoomIngressKind::Input};
     std::uint64_t tick{
-        0
-    }; ///< Nonzero only for a logical Tick operation.
+        0}; ///< Nonzero only for a logical Tick operation.
     std::string payload; ///< Validated public/domain command bytes;
                          ///< no credentials.
     bool operator==(const RoomOperation&) const = default;
@@ -69,8 +65,7 @@ struct RoomOperation
 struct RoomOrderedInput
 {
     std::uint64_t sequence{
-        0
-    }; ///< Contiguous per-room acceptance cursor.
+        0}; ///< Contiguous per-room acceptance cursor.
     RoomOperation operation;
     bool operator==(const RoomOrderedInput&) const = default;
 };
@@ -83,8 +78,7 @@ struct RoomReceipt
         fingerprint; ///< SHA-256 of the full logical operation.
     std::int64_t expiresAt{0}; ///< Same-boot monotonic nanoseconds.
     bool applied{
-        false
-    }; ///< Pending receipts cannot be garbage-collected.
+        false}; ///< Pending receipts cannot be garbage-collected.
     std::string response; ///< Immutable worker result, empty for
                           ///< internal ticks.
     bool operator==(const RoomReceipt&) const = default;
@@ -103,23 +97,18 @@ enum class RoomMigrationPhase : std::uint8_t
 struct RoomHandoff
 {
     std::uint64_t id{
-        0
-    }; ///< Strictly increasing within this room lifetime.
+        0}; ///< Strictly increasing within this room lifetime.
     std::string source;
     std::string target;
     std::uint64_t sourceEpoch{0};
     std::uint64_t targetEpoch{
-        0
-    }; ///< sourceEpoch + 1, checked before Prepare.
+        0}; ///< sourceEpoch + 1, checked before Prepare.
     std::uint64_t abortEpoch{
-        0
-    }; ///< sourceEpoch + 2 fences both old workers.
+        0}; ///< sourceEpoch + 2 fences both old workers.
     std::uint64_t cutoff{
-        0
-    }; ///< Source may consume only through this cursor.
+        0}; ///< Source may consume only through this cursor.
     std::int64_t deadline{
-        0
-    }; ///< Persisted recovery budget, never renewed on load.
+        0}; ///< Persisted recovery budget, never renewed on load.
     RoomMigrationPhase phase{RoomMigrationPhase::Preparing};
     std::string
         frozenFingerprint; ///< Full image and identity digest.
@@ -140,16 +129,13 @@ struct RoomRouteRecord
     std::string owner; ///< Explicit process/worker identity, resolved
                        ///< by the caller.
     std::uint64_t ownerEpoch{
-        1
-    }; ///< Required by ingress and every worker proposal.
+        1}; ///< Required by ingress and every worker proposal.
     RoomWorkerImage image;
     std::uint64_t nextSequence{1};
     std::uint64_t admittedTick{
-        0
-    }; ///< Includes durable logical cutoffs not yet applied.
+        0}; ///< Includes durable logical cutoffs not yet applied.
     std::uint64_t initialTick{
-        0
-    }; ///< First opaque replay-history anchor.
+        0}; ///< First opaque replay-history anchor.
     std::vector<RoomOrderedInput> inbox;
     std::map<std::string, RoomReceipt> receipts;
     std::uint64_t migrationWatermark{0};
@@ -226,6 +212,14 @@ public:
     }
     std::size_t size() const noexcept;
     const RoomRouteRecord* find(RoomIdentity) const noexcept;
+    /** @brief Observes immutable record ownership without retaining
+     * payload. Unchanged records share this control-block identity
+     * across directories. A changed or recovered record has a new
+     * identity. The weak handle owns neither a directory nor its
+     * durable journal snapshot.
+     */
+    std::weak_ptr<const RoomRouteRecord> weakRecord(RoomIdentity
+    ) const noexcept;
     /** @brief Borrows committed archive metadata while this directory
      * is retained. File contents and chain durability are not
      * verified by this observation. */
