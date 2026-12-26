@@ -368,6 +368,8 @@ struct Stack
     std::unique_ptr<boost::asio::io_context> authorityIo;
     bool driveAuthority{true};
     std::chrono::milliseconds coordinatorPoll{2ms};
+    /// Tests may retain Control across the production retry interval.
+    std::chrono::milliseconds coordinatorProbe{20ms};
     std::size_t coordinatorInflight{32};
     std::filesystem::path directory;
     const Authority::Clock::time_point origin = Authority::Clock::now(
@@ -480,7 +482,7 @@ struct Stack
         config.maxInflight = coordinatorInflight;
         config.maxBatch = 32;
         config.poll = coordinatorPoll;
-        config.probe = 20ms;
+        config.probe = coordinatorProbe;
         config.now = [this] { return now(); };
         config.wallNow = [] { return std::int64_t{1700000000}; };
         coordinator = std::make_unique<RoomCoordinator>(
@@ -2926,23 +2928,6 @@ TEST(
     // A real Create reply retains the sole Control job; no fake work
     // or callback substitutes for that physical loan.
     const auto other = s.reserve(9);
-    s.elapsed += 50;
-    s.authority->requestTick();
-    ASSERT_TRUE(s.until(
-        [&]
-        {
-            const auto* route = s.authority->snapshot()
-                                    ->directory->find(id);
-            return std::any_of(
-                route->inbox.begin(),
-                route->inbox.end(),
-                [](const auto& item) {
-                    return item.operation.kind ==
-                           RoomIngressKind::Tick;
-                }
-            );
-        }
-    ));
     ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
     struct StopBeforeProxies
     {
@@ -2988,6 +2973,9 @@ TEST(
     // Roll back before all applied expiries without any intervening
     // WAL publication. The same record must be reclassified as Data.
     s.elapsed = elapsedAt(firstExpiry) - 1;
+    // No Tick was eligible during the expiry observations. Admit a
+    // real cutoff only after rollback, while Control remains held.
+    s.authority->requestTick();
     s.coordinator->wake();
     ASSERT_TRUE(s.until(
         [&]
@@ -3020,5 +3008,142 @@ TEST(
                    nullptr;
         }
     ));
+    s.stopCoordinator();
+}
+
+TEST(RoomCoordinator, PendingTickDoesNotWaitForExpiredReceiptControl)
+{
+    Stack s;
+    const auto id = s.manual();
+    const auto expired = s.input(id, 1);
+    s.tick(id);
+    const auto pending = s.input(id, 2);
+    s.stopCoordinator();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ASSERT_TRUE(before.receipts.at(expired).applied);
+    ASSERT_FALSE(before.receipts.at(pending).applied);
+    const auto pendingExpiry = Authority::Clock::time_point(
+        std::chrono::nanoseconds(before.receipts.at(pending).expiresAt
+        )
+    );
+    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    pendingExpiry - s.origin
+                )
+                    .count() +
+                1;
+    const auto other = s.reserve(9);
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    a.holdMethod = b.holdMethod = "room.create";
+    a.holdNext = b.holdNext = true;
+    s.reload();
+    s.coordinatorInflight = 1;
+    s.coordinatorProbe = 200ms;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until([&] { return bool(a.held) || bool(b.held); })
+    );
+    ASSERT_EQ(
+        s.authority->snapshot()->directory->find(id)->image,
+        before.image
+    );
+    ASSERT_FALSE(s.authority->snapshot()
+                     ->directory->find(id)
+                     ->receipts.at(pending)
+                     .applied);
+    ASSERT_LT(
+        s.authority->snapshot()
+            ->directory->find(id)
+            ->receipts.at(pending)
+            .expiresAt,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            s.now().time_since_epoch()
+        )
+            .count()
+    );
+    const auto rejected = s.coordinator->stats().rejected;
+    const auto started = Authority::Clock::now();
+    s.authority->requestTick();
+    s.coordinator->wake();
+    const bool applied = s.until(
+        [&]
+        {
+            return s.authority->snapshot()
+                       ->directory->find(id)
+                       ->image.logicalTick > before.image.logicalTick;
+        },
+        s.coordinatorProbe / 2
+    );
+    const auto observed = Authority::Clock::now();
+    RecordProperty(
+        "data_applied_while_control_held",
+        applied ? "1" : "0"
+    );
+    RecordProperty(
+        "data_progress_nanos",
+        std::to_string(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                observed - started
+            )
+                .count()
+        )
+    );
+    RecordProperty(
+        "control_retry_nanos",
+        std::to_string(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                s.coordinatorProbe
+            )
+                .count()
+        )
+    );
+    EXPECT_TRUE(applied);
+    EXPECT_LT(observed - started, s.coordinatorProbe);
+    EXPECT_TRUE(bool(a.held) || bool(b.held));
+    EXPECT_EQ(s.coordinator->stats().rejected, rejected)
+        << "Data must progress before a Control transport timeout";
+    EXPECT_EQ(
+        s.authority->snapshot()->directory->find(other),
+        nullptr
+    );
+    const auto progressed = *s.authority->snapshot()->directory->find(
+        id
+    );
+    EXPECT_TRUE(progressed.receipts.contains(expired));
+    EXPECT_TRUE(progressed.receipts.contains(pending));
+    EXPECT_TRUE(progressed.receipts.at(pending).applied);
+    EXPECT_EQ(progressed.owner, before.owner);
+    EXPECT_EQ(progressed.ownerEpoch, before.ownerEpoch);
+    a.release();
+    b.release();
+    ASSERT_TRUE(s.until(
+        [&] {
+            return s.authority->snapshot()->directory->find(other) !=
+                   nullptr;
+        }
+    ));
+    EXPECT_TRUE(s.until(
+        [&]
+        {
+            const auto* route = s.authority->snapshot()
+                                    ->directory->find(id);
+            return !route->receipts.contains(expired) &&
+                   !route->receipts.contains(pending);
+        }
+    ));
+    EXPECT_GT(
+        s.authority->snapshot()
+            ->directory->find(id)
+            ->image.logicalTick,
+        before.image.logicalTick
+    );
     s.stopCoordinator();
 }

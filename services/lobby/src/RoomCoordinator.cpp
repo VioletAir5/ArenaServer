@@ -550,7 +550,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
         next->revision = snapshot->revision;
         next->qualified = std::move(qualified);
         next->builtAt = now;
-        next->items.reserve(snapshot->roomImages.size());
+        if (snapshot->roomImages.size() > next->items.max_size() / 2)
+            throw std::length_error("room work item bound exhausted");
+        next->items.reserve(2 * snapshot->roomImages.size());
         next->receipts.reserve(snapshot->roomImages.size());
         std::size_t previousReceipt = 0;
         const auto nowNanos = nanos(now);
@@ -644,8 +646,10 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
             if (expired)
             {
                 next->items.push_back({id, WorkKind::Prune, {}});
-                continue;
             }
+            // Pruning and Data own independent loans. A busy or
+            // cooling Control job must not hide this room's pending
+            // cutoff.
             if (std::any_of(
                     route->inbox.begin(),
                     route->inbox.end(),
