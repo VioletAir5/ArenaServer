@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "HotOfferOperations.h"
 #include "security/SecureErase.h"
 
 namespace service::lobby::app
@@ -286,13 +287,15 @@ struct NormalAckOperationsServer::Gate
         std::shared_ptr<Gate> gate,
         std::weak_ptr<LobbyService> weak,
         NormalAckBinding binding,
-        NormalAckCommand kind
+        NormalAckCommand kind,
+        bool hot = false
     )
     {
         return [gate = std::move(gate),
                 weak = std::move(weak),
                 binding,
-                kind](
+                kind,
+                hot](
                    rpc::Request request,
                    arena::internal_rpc::Context context,
                    Server::Completion complete
@@ -329,6 +332,56 @@ struct NormalAckOperationsServer::Gate
                 request.payload().data(),
                 request.payload().size()
             ));
+            if (hot)
+            {
+                if (!decodeHotOfferStatusRequest(bytes, binding))
+                {
+                    failReply(complete, rpc::INVALID_ARGUMENT);
+                    return cancellation;
+                }
+                LobbyService::Completion<HotOfferStatus> callback =
+                    [command, binding, complete](
+                        LobbyService::Result<HotOfferStatus> status
+                    ) mutable
+                {
+                    rpc::Response reply;
+                    if (!status)
+                        reply.set_status(status.error());
+                    else
+                    {
+                        const auto encoded = encodeHotOfferStatus(
+                            *status,
+                            binding
+                        );
+                        if (!encoded)
+                            reply.set_status(rpc::INTERNAL);
+                        else
+                        {
+                            try
+                            {
+                                reply.set_payload(
+                                    encoded->data(),
+                                    encoded->size()
+                                );
+                            }
+                            catch (...)
+                            {
+                                reply.clear_payload();
+                                reply.set_status(rpc::INTERNAL);
+                            }
+                        }
+                    }
+                    complete(std::move(reply));
+                };
+                auto admission = service->hotOfferStatus(
+                    std::move(callback)
+                );
+                if (admission)
+                    command->install(std::move(*admission));
+                else
+                    failReply(complete, admission.error());
+                return cancellation;
+            }
             auto decoded = decodeNormalAckHeader(bytes, binding);
             if (!decoded || *decoded != kind)
             {
@@ -486,6 +539,16 @@ NormalAckOperationsServer::NormalAckOperationsServer(
             service,
             m_config.binding,
             NormalAckCommand::Stop
+        )
+    );
+    handlers.emplace(
+        "lobby.hot_offer.status",
+        Gate::handler(
+            m_gate,
+            service,
+            m_config.binding,
+            NormalAckCommand::Status,
+            true
         )
     );
     m_server = std::make_unique<Server>(

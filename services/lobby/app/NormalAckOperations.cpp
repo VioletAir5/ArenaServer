@@ -16,6 +16,8 @@
 #include <cstring>
 #include <limits>
 
+#include "ObservationArtifactFile.h"
+
 namespace service::lobby::app
 {
 namespace
@@ -263,143 +265,6 @@ bool validReport(const NormalAckReport& report) noexcept
     );
 }
 
-class Fd final
-{
-public:
-    explicit Fd(int fd = -1) noexcept
-        : value(fd)
-    {
-    }
-    ~Fd()
-    {
-        if (value >= 0)
-            ::close(value);
-    }
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    bool close() noexcept
-    {
-        const int fd = value;
-        value = -1; // Linux close errors must never retry a possibly
-                    // reused FD.
-        return fd < 0 || ::close(fd) == 0;
-    }
-    int value;
-};
-std::expected<int, NormalAckArtifactError>
-privateDirectory(std::string_view path) noexcept
-{
-    if (path.empty() || path.size() > 4096 || path.front() != '/' ||
-        path.back() == '/')
-        return std::unexpected(NormalAckArtifactError::Path);
-    for (unsigned char c : path)
-        if (c < 32 || c == 127)
-            return std::unexpected(NormalAckArtifactError::Path);
-    Fd current(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (current.value < 0)
-        return std::unexpected(NormalAckArtifactError::Open);
-    for (std::size_t begin = 1; begin < path.size();)
-    {
-        auto end = path.find('/', begin);
-        if (end == std::string_view::npos)
-            end = path.size();
-        const auto component = path.substr(begin, end - begin);
-        if (component.empty() || component == "." ||
-            component == ".." || component.size() > 255)
-            return std::unexpected(NormalAckArtifactError::Path);
-        std::array<char, 256> name{};
-        std::copy(component.begin(), component.end(), name.begin());
-        Fd next(::openat(
-            current.value,
-            name.data(),
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        ));
-        if (next.value < 0)
-            return std::unexpected(NormalAckArtifactError::Path);
-        if (!current.close())
-            return std::unexpected(NormalAckArtifactError::Close);
-        current.value = next.value;
-        next.value = -1;
-        begin = end + 1;
-    }
-    struct stat info
-    {
-    };
-    if (::fstat(current.value, &info) || !S_ISDIR(info.st_mode) ||
-        info.st_uid != ::geteuid() || (info.st_mode & 07777) != 0700)
-        return std::unexpected(NormalAckArtifactError::Path);
-    const int result = current.value;
-    current.value = -1;
-    return result;
-}
-std::uint32_t crcByte(std::uint32_t crc, std::byte value) noexcept
-{
-    crc ^= std::to_integer<std::uint32_t>(value);
-    for (unsigned bit = 0; bit < 8; ++bit)
-        crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
-    return crc;
-}
-class Stream final
-{
-public:
-    explicit Stream(int descriptor) noexcept
-        : fd(descriptor)
-    {
-    }
-    bool append(Bytes input, bool checksum = true) noexcept
-    {
-        for (auto byte : input)
-        {
-            if (checksum)
-                crc = crcByte(crc, byte);
-            buffer[used++] = byte;
-            ++total;
-            if (used == buffer.size() && !flush())
-                return false;
-        }
-        return true;
-    }
-    bool word(std::uint64_t value) noexcept
-    {
-        std::array<std::byte, 8> encoded{};
-        put(encoded, 0, value);
-        return append(encoded);
-    }
-    bool flush() noexcept
-    {
-        std::size_t sent = 0;
-        while (sent < used)
-        {
-            const auto count = ::write(
-                fd,
-                buffer.data() + sent,
-                used - sent
-            );
-            if (count > 0)
-                sent += static_cast<std::size_t>(count);
-            else if (count < 0 && errno == EINTR && interrupts)
-                --interrupts;
-            else
-                return false;
-        }
-        used = 0;
-        return true;
-    }
-    bool sync() noexcept
-    {
-        while (::fsync(fd))
-        {
-            if (errno != EINTR || !interrupts)
-                return false;
-            --interrupts;
-        }
-        return true;
-    }
-    int fd;
-    std::array<std::byte, normalAckWriterBufferBytes> buffer{};
-    std::size_t used{0}, total{0}, interrupts{1024};
-    std::uint32_t crc{0xffffffffU};
-};
 } // namespace
 
 std::expected<NormalAckCommand, NormalAckCodecError>
@@ -502,53 +367,14 @@ writeNormalAckArtifact(
         return std::unexpected(NormalAckArtifactError::Binding);
     if (!report || !validReport(*report))
         return std::unexpected(NormalAckArtifactError::Report);
-    auto directoryFd = privateDirectory(directory);
-    if (!directoryFd)
-        return std::unexpected(directoryFd.error());
-    Fd dir(*directoryFd);
-    NormalAckArtifactReceipt receipt;
-    constexpr std::string_view prefix = "normal-ack-",
-                               suffix = ".bin",
-                               hex = "0123456789abcdef";
-    std::copy(prefix.begin(), prefix.end(), receipt.filename.begin());
-    for (std::size_t index = 0; index < binding.nonce.size(); ++index)
-    {
-        const auto value = std::to_integer<unsigned>(
-            binding.nonce[index]
-        );
-        receipt.filename[prefix.size() + index * 2] = hex[value >> 4];
-        receipt.filename[prefix.size() + index * 2 + 1] = hex
-            [value & 15];
-    }
-    const auto stem = prefix.size() + binding.nonce.size() * 2;
-    std::copy(
-        suffix.begin(),
-        suffix.end(),
-        receipt.filename.begin() + stem
+    detail::ObservationArtifactFile stream;
+    const auto opened = stream.open(
+        directory,
+        binding.nonce,
+        detail::ObservationArtifactKind::NormalAck
     );
-    auto partial = receipt.filename;
-    constexpr std::string_view partialSuffix = ".partial";
-    std::copy(
-        partialSuffix.begin(),
-        partialSuffix.end(),
-        partial.begin() + stem + suffix.size()
-    );
-    Fd file(::openat(
-        dir.value,
-        partial.data(),
-        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-        0600
-    ));
-    if (file.value < 0)
-        return std::unexpected(NormalAckArtifactError::Open);
-    struct stat info
-    {
-    };
-    if (::fstat(file.value, &info) || !S_ISREG(info.st_mode) ||
-        info.st_uid != ::geteuid() ||
-        (info.st_mode & 07777) != 0600 || info.st_nlink != 1)
-        return std::unexpected(NormalAckArtifactError::Open);
-    Stream stream(file.value);
+    if (!opened)
+        return std::unexpected(opened.error());
     const auto& value = *report;
     std::array<std::byte, artifactHeaderBytes> encoded{};
     header(encoded, binding, 0);
@@ -599,32 +425,13 @@ writeNormalAckArtifact(
           histogram.saturationMask})
         if (!stream.word(count))
             return std::unexpected(NormalAckArtifactError::Write);
-    receipt.crc32 = stream.crc ^ 0xffffffffU;
+    const auto crc = stream.checksum();
     std::array<std::byte, footerBytes> footer{};
     magic(footer, "NACKEND1");
     put(footer, 8, normalAckArtifactBytes);
-    put(footer, 16, receipt.crc32, 4);
-    if (!stream.append(footer, false) || !stream.flush() ||
-        stream.total != normalAckArtifactBytes)
+    put(footer, 16, crc, 4);
+    if (!stream.append(footer, false))
         return std::unexpected(NormalAckArtifactError::Write);
-    if (!stream.sync())
-        return std::unexpected(NormalAckArtifactError::Sync);
-    if (!file.close())
-        return std::unexpected(NormalAckArtifactError::Close);
-    if (::renameat2(
-            dir.value,
-            partial.data(),
-            dir.value,
-            receipt.filename.data(),
-            RENAME_NOREPLACE
-        ))
-        return std::unexpected(NormalAckArtifactError::Publish);
-    stream.fd = dir.value;
-    if (!stream.sync())
-        return std::unexpected(NormalAckArtifactError::Sync);
-    if (!dir.close())
-        return std::unexpected(NormalAckArtifactError::Close);
-    receipt.bytes = stream.total;
-    return receipt;
+    return stream.publish(normalAckArtifactBytes);
 }
 } // namespace service::lobby::app
