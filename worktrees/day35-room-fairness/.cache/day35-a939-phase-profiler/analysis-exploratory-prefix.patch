@@ -1,0 +1,121 @@
+--- analysis-strict.py
++++ analysis.py
+@@ -59,7 +59,7 @@
+             "p99_ns": values[(99 * len(values) + 99)//100 - 1], "max_ns": values[-1]}
+ 
+ 
+-def read_trace(path):
++def read_trace(path, exploratory_prefix=False):
+     rows, headers, footers, journals = [], [], [], {}
+     with path.open(errors="strict") as source:
+         for number, line in enumerate(source, 1):
+@@ -96,7 +96,11 @@
+     require(header.get("schema") == footer.get("schema") == 2 and header.get("row_fields") == 15 and header.get("numeric_fields") == 13, "schema mismatch")
+     require(header.get("capacity") == CAPACITY and header.get("memory_bytes", 2**64) < 32*1024*1024, "static trace bound mismatch")
+     require(footer.get("rows") == len(rows), "footer/raw row count mismatch")
+-    require(all(footer.get(k) == 0 for k in ("overflow", "errors", "unready", "unclosed", "link_collision")), "trace footer not complete/clean")
++    require(all(footer.get(k) == 0 for k in ("errors", "unready", "unclosed", "link_collision")), "trace footer has non-overflow validity failure")
++    if exploratory_prefix:
++        require(footer.get("overflow", 0) > 0 and len(rows) == CAPACITY, "exploratory prefix permits only a saturated overflow tail")
++    else:
++        require(footer.get("overflow") == 0, "trace footer not complete/clean: overflow")
+     require(footer.get("helper_barrier_hook") == "UNAVAILABLE" and footer.get("external_barrier_required") == 1, "unexpected helper hook contract")
+     require(journals, "no Journal registrations")
+     return rows, journals, header, footer
+@@ -111,7 +115,7 @@
+     return row["pid"] == outer["pid"] and row["tid"] == outer["tid"] and outer["wallBegin"] <= row["wallBegin"] <= row["wallEnd"] <= outer["wallEnd"]
+ 
+ 
+-def analyze(run):
++def analyze(run, exploratory_prefix=False):
+     evidence_path = run / "evidence.json"
+     evidence = json.loads(evidence_path.read_text())
+     require(evidence.get("source_commit") == SOURCE, "wrong source baseline")
+@@ -120,7 +124,7 @@
+     require(evidence.get("fd_before") == evidence.get("fd_after") and evidence.get("threads_before") == evidence.get("threads_after"), "supervisor FD/thread mismatch")
+     for name in ("native.log", "trace.stderr.log"):
+         require(sha(run / name) == evidence["raw_files"][name]["sha256"], "raw file changed: " + name)
+-    rows, journals, header, footer = read_trace(run / "trace.stderr.log")
++    rows, journals, header, footer = read_trace(run / "trace.stderr.log", exploratory_prefix)
+     native = defaultdict(list)
+     with (run / "native.log").open() as source:
+         for line in source:
+@@ -131,6 +135,8 @@
+     auto = unique(native["AUTOMATIC_INSTANCE"], "original automatic window")
+     t0, t1 = auto["T0_ns"], auto["T1_ns"]
+     require(t1-t0 == 60000000000, "original60s window changed")
++    if exploratory_prefix:
++        require(rows and rows[-1]["wallEnd"] > t1 + 10000000000, "retained emission prefix must extend beyond originalT1+10s")
+     owners = evidence["observed_processes"]
+     pid = unique(owners, "one component process")["pid"]
+     tids = {x["pid"] for x in evidence["observed_threads"]}
+@@ -241,7 +247,43 @@
+             rejected[reason] += 1
+             rejected_rows.append({"tx":tx,"reason":reason})
+     require(cohort, "no complete common intersection; report cannot attribute different cohorts")
+-    return build_report(run,evidence,rows,journals,header,footer,native,t0,t1,cohort,rejected,rejected_rows,journal_issues,journal_jobs)
++    report = build_report(run,evidence,rows,journals,header,footer,native,t0,t1,cohort,rejected,rejected_rows,journal_issues,journal_jobs)
++    natural = {tx:[r for r in items if r["kind"] == 1] for tx,items in bytx.items()}
++    natural = {tx:items for tx,items in natural.items() if items}
++    eligible = {tx for tx,items in natural.items() if len(items) == 1 and t0 <= items[0]["wallBegin"] <= items[0]["wallEnd"] < t1}
++    matched = {x["tx"] for x in cohort}
++    require(matched <= eligible, "matched cohort escaped original-window eligibility")
++    report["cohort_accounting"] = {"retained_natural_whole_transactions":len(natural), "retained_natural_whole_rows":sum(map(len,natural.values())),
++        "eligibleWithinWindow":len(eligible),"completeMatchedSet":len(matched),
++        "eligibleWithinWindow_ids":sorted(eligible), "matched_ids":sorted(matched),
++        "eligibleWithinWindow_excluded":len(eligible-matched),
++        "eligibleWithinWindow_exclusion_counts":dict(Counter(x["reason"] for x in rejected_rows if x["tx"] in eligible)),
++        "all_retained_natural_whole_exclusion_counts":dict(rejected),
++        "no_retained_natural_whole_transaction_count":sum(tx not in natural for tx in bytx),
++        "no_retained_natural_whole_transaction_ids":sorted(tx for tx in bytx if tx not in natural),
++        "retained_rows_by_kind":dict(Counter(r["kind"] for r in rows)),
++        "missing_or_dropped_transaction_count":"UNAVAILABLE: overflow rows cannot reconstruct absent transactions"}
++    require(len(natural) == len(matched) + sum(rejected.values()), "natural transaction accounting mismatch")
++    report["globally_complete"] = not exploratory_prefix
++    report["certified_global_diagnostic"] = not exploratory_prefix
++    report["trace_validity"]["global_overflow_failure"] = footer["overflow"]
++    if exploratory_prefix:
++        report["status"] = "EXPLORATORY_COMPLETE_TRANSACTION_PREFIX"
++        report["prefix_capture"] = {"last_retained_row_end_ns":rows[-1]["wallEnd"],"last_retained_row_end_minus_T1_ns":rows[-1]["wallEnd"]-t1,
++            "required_tail_after_T1_ns":10000000000,"overflow_rows_not_recorded":footer["overflow"],
++            "global_capture_complete":False,"original_evidence_unchanged":True}
++        def remove_p99(value):
++            if isinstance(value,dict):
++                value.pop("p99_ns",None)
++                for item in value.values():
++                    remove_p99(item)
++            elif isinstance(value,list):
++                for item in value:
++                    remove_p99(item)
++        remove_p99(report)
++        report["limitations"].insert(0,"No P99 percentile is reported from this incomplete capture prefix.")
++        report["limitations"].insert(0,"EXPLORATORY ONLY: global capture failed overflow; matched complete transactions in retained prefix cannot certify global capture, missing transactions, P99 or SLO.")
++    return report
+ 
+ 
+ def build_report(run,evidence,rows,journals,header,footer,native,t0,t1,cohort,rejected,rejected_rows,journal_issues,journal_jobs):
+@@ -345,6 +387,7 @@
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--execute",action="store_true",help="Only after explicit Root offline grant")
++    parser.add_argument("--exploratory-prefix",action="store_true",help="Explicit non-certified complete-transaction prefix after overflow-only tail; no P99/SLO inference")
+     parser.add_argument("--run",type=Path)
+     parser.add_argument("--output",type=Path)
+     args = parser.parse_args()
+@@ -361,14 +404,14 @@
+     frozen_paths = [profile/n for n in ("schema.json","trace.h","instrumentation.patch","source-manifest.json","plan.json")]
+     frozen_before = {str(path):sha(path) for path in frozen_paths}
+     evidence_before = sha(run/"evidence.json")
+-    report = analyze(run)
++    report = analyze(run,args.exploratory_prefix)
+     require({str(path):sha(path) for path in frozen_paths} == frozen_before and sha(run/"evidence.json") == evidence_before,"profile/evidence changed during analysis")
+     report["frozen_profile_pins"] = frozen_before
+     args.output.parent.mkdir(parents=True,exist_ok=True)
+     with args.output.open("x") as output:
+         json.dump(report,output,indent=2)
+         output.write("\n")
+-    print(json.dumps({"report":str(args.output.resolve()),"sha256":sha(args.output),"common_count":report["common_cohort_count"]}))
++    print(json.dumps({"report":str(args.output.resolve()),"sha256":sha(args.output),"common_count":report["common_cohort_count"],"status":report["status"],"globally_complete":report["globally_complete"]}))
+ 
+ 
+ if __name__ == "__main__":

@@ -1,0 +1,43 @@
+--- original/native-baseline.cpp
++++ cache/native-release-profile.cpp
+@@ -13,6 +13,7 @@
+ #include <thread>
+ #include <vector>
+ #include <unistd.h>
++#include <sys/prctl.h>
+ #include <boost/asio/io_context.hpp>
+ #include "lobby/RoomCoordinator.h"
+ #include "room/RoomWorker.h"
+@@ -102,16 +103,17 @@
+  std::cout<<"ACTUAL_STATE revision="<<view->revision<<" authority_ready="<<au.ready<<" authority_failed="<<au.failed<<" committed="<<au.committed<<" rejected="<<au.rejected<<" pending="<<au.pending<<" journal_committed="<<au.journal.committed<<" journal_conflicts="<<au.journal.conflicts<<" journal_poisoned="<<au.journal.poisoned<<" coord_applied="<<co.applied<<" coord_rejected="<<co.rejected<<" coord_created="<<co.created<<" inbox="<<inbox<<" cutoff_items="<<cutoffs<<" admitted_ticks="<<admitted<<std::endl;
+  }
+  Metrics measure(){
+- const auto before=authority->snapshot();const auto anchor=Mono::now()+50ms;constexpr std::size_t Ticks=40;
++ std::cout<<"UNSCORED_PROFILE_BEGIN rooms="<<Rooms<<" seconds=12 expected_due=240000 mono_ns="<<monoNanos()<<std::endl;
++ const auto before=authority->snapshot();const auto anchor=Mono::now()+50ms;constexpr std::size_t Ticks=240;
+  std::promise<std::shared_ptr<const Authority::Snapshot>> captured;auto future=captured.get_future();std::atomic<std::int64_t> capturedAt{0};std::atomic<std::size_t> signals{0};std::ofstream dueLog(output/"due-signals.csv");dueLog<<"ordinal,absolute_due_ns,actual_request_ns\n";
+  std::jthread driver([&]{for(std::size_t n=1;n<=Ticks;++n){auto due=anchor+n*50ms;std::this_thread::sleep_until(due);auto actual=monoNanos();authority->requestTick();coordinator->wake();signals.fetch_add(1);dueLog<<n<<','<<std::chrono::duration_cast<std::chrono::nanoseconds>(due.time_since_epoch()).count()<<','<<actual<<'\n';}std::this_thread::sleep_until(anchor+Ticks*50ms+10ms);capturedAt.store(monoNanos());captured.set_value(authority->snapshot());});
+- auto guard=Mono::now()+15s;while(future.wait_for(0ms)!=std::future_status::ready&&Mono::now()<guard){io.restart();io.run_for(5ms);sample("measurement");}
++ auto guard=Mono::now()+15s;while(future.wait_for(0ms)!=std::future_status::ready&&Mono::now()<guard){io.restart();io.run_for(5ms);sample("unscored_profile");}
+  if(future.wait_for(0ms)!=std::future_status::ready)throw std::runtime_error("absolute due observer guard exceeded");
+  const auto after=future.get();driver.join();
+  std::ofstream rows(output/"rooms.csv");rows<<"room,incarnation,base_logical,end_logical,base_physical,end_physical,expected,durable_logical,durable_physical,unacknowledged_due,inbox\n";
+  Metrics m;for(std::size_t i=0;i<Rooms;++i){auto identity=id(i);const auto* old=before->directory->find(identity);const auto* next=after->directory->find(identity);if(!old||!next||next->image.logicalTick<old->image.logicalTick||next->image.tick<old->image.tick)throw std::runtime_error("canonical route missing or rolled back");auto logical=next->image.logicalTick-old->image.logicalTick,physical=next->image.tick-old->image.tick;auto missing=Ticks>logical?Ticks-logical:0;m.logical+=logical;m.physical+=physical;m.missing+=missing;m.min=std::min(m.min,logical);m.max=std::max(m.max,logical);m.advanced+=logical>0;rows<<identity.room<<','<<identity.incarnation<<','<<old->image.logicalTick<<','<<next->image.logicalTick<<','<<old->image.tick<<','<<next->image.tick<<','<<Ticks<<','<<logical<<','<<physical<<','<<missing<<','<<next->inbox.size()<<'\n';}
+  auto expectedEnd=std::chrono::duration_cast<std::chrono::nanoseconds>((anchor+Ticks*50ms+10ms).time_since_epoch()).count();
+- std::cout<<"MEASUREMENT expected_due="<<Rooms*Ticks<<" actual_signals="<<signals.load()<<" durable_logical="<<m.logical<<" durable_physical="<<m.physical<<" missing="<<m.missing<<" advanced_rooms="<<m.advanced<<" min="<<m.min<<" max="<<m.max<<" snapshot_revision="<<after->revision<<" observer_lateness_ns="<<(capturedAt.load()-expectedEnd)<<" p99_ms=unavailable"<<std::endl;
++ std::cout<<"UNSCORED_PROFILE expected_due="<<Rooms*Ticks<<" actual_signals="<<signals.load()<<" durable_logical="<<m.logical<<" durable_physical="<<m.physical<<" missing="<<m.missing<<" advanced_rooms="<<m.advanced<<" min="<<m.min<<" max="<<m.max<<" snapshot_revision="<<after->revision<<" observer_lateness_ns="<<(capturedAt.load()-expectedEnd)<<" p99_ms=unavailable"<<std::endl;
+  debugState();return m;
+  }
+  bool close(){
+@@ -124,9 +126,9 @@
+  ~Harness(){if(!physicallyClosed)close();}
+ };
+ int main(int argc,char** argv){
+- if(argc!=2)return 64;std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
++ if(argc!=2)return 64;if(prctl(PR_SET_PTRACER,PR_SET_PTRACER_ANY,0L,0L,0L)!=0){std::cerr<<"PROFILER_PERMISSION_FAILED"<<std::endl;return 65;}std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
+  std::cout<<"PROCESS pid="<<getpid()<<" fd_before="<<before<<" owner_now_ns="<<ownerNanos()<<" mono_now_ns="<<monoNanos()<<std::endl;
+  {Harness h(output);try{h.open();h.bootstrap();h.warmup();result=h.measure();ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();peakFD=h.peakFD;peakRSS=h.peakRSS;}
+- const auto after=fdCount();std::cout<<"RESULT ran="<<ran<<" missing="<<result.missing<<" durable_logical="<<result.logical<<" durable_physical="<<result.physical<<" expected_due=40000 closed="<<closed<<" fd_before="<<before<<" fd_after="<<after<<" fd_peak="<<peakFD<<" rss_peak_kb="<<peakRSS<<" hwm_kb="<<statusValue("VmHWM:")<<" pid="<<getpid()<<" p99_ms=unavailable"<<std::endl;
++ const auto after=fdCount();std::cout<<"UNSCORED_RESULT ran="<<ran<<" missing="<<result.missing<<" durable_logical="<<result.logical<<" durable_physical="<<result.physical<<" expected_due=240000 closed="<<closed<<" fd_before="<<before<<" fd_after="<<after<<" fd_peak="<<peakFD<<" rss_peak_kb="<<peakRSS<<" hwm_kb="<<statusValue("VmHWM:")<<" pid="<<getpid()<<" p99_ms=unavailable"<<std::endl;
+  return !ran||!closed||before!=after?3:result.missing?2:0;
+ }

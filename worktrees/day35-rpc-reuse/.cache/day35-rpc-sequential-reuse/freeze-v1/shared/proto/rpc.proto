@@ -1,0 +1,44 @@
+syntax = "proto3";
+package arena.rpc;
+// Bounded length-prefixed unary exchanges; sequential reuse requires both opt-ins.
+message Request {
+  uint64 request_id = 1;
+  string correlation_id = 2;
+  uint64 deadline_unix_ms = 3;
+  string method = 4;
+  string idempotency_key = 5;
+  bytes payload = 6;
+  string service_token = 7;
+  // Versioned service profiles authenticate the immediate caller and reject cycles.
+  uint32 protocol_version = 8;
+  string caller_service = 9;
+  repeated string service_path = 10;
+  string target_service = 11;
+  // Opt-in sequential reuse; a response must explicitly acknowledge it.
+  bool keep_alive = 12;
+}
+enum Status {
+  OK = 0;
+  INVALID_ARGUMENT = 1;
+  NOT_FOUND = 2;
+  UNAVAILABLE = 3;
+  OVERLOADED = 4;
+  DEADLINE_EXCEEDED = 5;
+  CANCELLED = 6;
+  CONFLICT = 7;
+  INTERNAL = 8;
+  OUTCOME_UNKNOWN = 9;
+  UNAUTHENTICATED = 10;
+  INCOMPATIBLE_VERSION = 11;
+  CALL_CYCLE = 12;
+}
+message Response {
+  uint64 request_id = 1;
+  string correlation_id = 2;
+  Status status = 3;
+  bool retryable = 4;
+  bytes payload = 5;
+  uint32 protocol_version = 6;
+  // True only when the server will read a fresh request after this complete frame.
+  bool keep_alive = 7;
+}

@@ -1,0 +1,74 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-co-attribution-formal-v7/supervise.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-action-lanes-formal-v8/supervise.py
+@@ -16,11 +16,11 @@
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-formal-v7-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-formal-v8-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+ E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'v7-Co-attribution-TGID-single-component', 'signals_sent': [],
++     'supervisor_version': 'v8-uninstrumented-action-lanes-single-component', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+@@ -168,7 +168,7 @@
+ 
+ try:
+     assert built['status'] == 'BUILT_NOT_RUN' and built['source_commit'] == args.commit
+-    assert built['fresh_TU_count'] == 2 and built['source_stable'] and not built['business_run'] and not built['forced']
++    assert built['fresh_TU_count'] == 1 and built['source_stable'] and not built['business_run'] and not built['forced']
+     assert sha(C / 'plan.json') == built['plan_sha']
+     # Root must bind the real successful build before any business run.
+     assert observer.get('approved_build_dir') and observer.get('approved_build_evidence_sha') and observer.get('approved_ELF_sha'), 'Root build binding required before RUN'
+@@ -271,38 +271,16 @@
+         E['actual_hashes_after'] = hash_snapshot()
+     E['hashes_stable_before_after'] = E.get('actual_hashes_before') == E.get('actual_hashes_after') == tracked
+     E['raw_files_may_still_grow'] = bool(P and P.poll() is None)
+-    # Only private Co attribution remains; there is no AH/Journal stage trace.
+-    trace_path = O / 'trace.stderr.log'
+-    if trace_path.exists():
+-        cold = records(trace_path, ['D35_CO_HEADER ', 'D35_CO_REJECT ', 'D35_CO_EVENT ', 'D35_CO_FOOTER '])
+-        headers, footers = cold['D35_CO_HEADER '], cold['D35_CO_FOOTER ']
+-        line_manifest = json.loads(Path(observer['co_line_mapping_manifest']).read_text())
+-        line_map = {**line_manifest['source_location_line_mapping_new_to_actual_source'], **observer['co_source_location_aliases']}
+-        for row in cold['D35_CO_REJECT '] + cold['D35_CO_EVENT ']:
+-            row['canonical_line'] = line_map.get(str(row.get('line')))
+-            row['canonical_origin_line'] = line_map.get(str(row.get('origin')))
+-        instances = []
+-        for header in headers:
+-            instance = header.get('instance')
+-            rr = [x for x in cold['D35_CO_REJECT '] if x.get('instance') == instance]
+-            ev = [x for x in cold['D35_CO_EVENT '] if x.get('instance') == instance]
+-            ff = [x for x in footers if x.get('instance') == instance]
+-            total = sum(x.get('count', 0) for x in rr)
+-            conservation = bool(len(ff) == 1 and ff[0].get('conservation') == 1 and
+-                header.get('stats_rejected') == header.get('diag_rejected') == total + header.get('reject_overflow', 0) and header.get('row_sum') == total)
+-            qualified = bool(conservation and all(header.get(k) == 0 for k in
+-                ['reject_overflow', 'event_overflow', 'context_collision', 'context_missing', 'bad_key']))
+-            instances.append({'header': header, 'footer': ff, 'rejected_rows': rr, 'events': ev,
+-                              'rejected_total_conserved': conservation, 'tracked_job_causes_qualified': qualified})
+-        E['co_attribution_instances'] = instances
+-        E['co_attribution_conservation'] = bool(len(instances) == 2 and len(footers) == 2 and
+-            len({x.get('instance') for x in headers}) == 2 and all(x['rejected_total_conserved'] for x in instances))
+-        E['trace_diagnostic_complete'] = bool(E['co_attribution_conservation'] and
+-            all(x['tracked_job_causes_qualified'] and x['header'].get('stopped') == 1 for x in instances))
+-        E['unscoped_rpc_note'] = 'Legal token0 health/cleanup RPCs have origin0/laneUnknown and unscoped_lookups; these are not context corruption. Their completion/error events remain counted.'
+-        E['worker_journal_conflicts_available'] = False
+-        E['trace_journals'] = None
+-        E['trace_completeness_is_separate_from_original_native_gates'] = True
++    # Ordinary uninstrumented current Release: cold private diagnostics
++    # are intentionally unavailable, never a false diagnostic failure.
++    E['co_attribution_available'] = False
++    E['co_attribution_instances'] = None
++    E['co_attribution_conservation'] = None
++    E['trace_diagnostic_complete'] = None
++    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V8'
++    E['worker_journal_conflicts_available'] = False
++    E['trace_journals'] = None
++    E['trace_completeness_is_separate_from_original_native_gates'] = True
+     E['raw_files'] = {name: {'bytes': (O / name).stat().st_size, 'sha256': sha(O / name)} for name in ['native.log', 'trace.stderr.log', 'clocks.csv'] if (O / name).exists()}
+     save()
+     print(json.dumps({'status': E['status'], 'out': str(O), 'native_exit': E.get('native_exit'),

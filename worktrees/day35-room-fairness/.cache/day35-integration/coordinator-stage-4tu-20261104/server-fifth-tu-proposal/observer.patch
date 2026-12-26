@@ -1,0 +1,193 @@
+--- a/shared/src/rpc/Server.cpp
++++ b/shared/src/rpc/Server.cpp
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cstdio>
+ #include <mutex>
+ #include <set>
+ #include <stdexcept>
+@@ -28,6 +29,11 @@
+ {
+ using arena::security::eraseSecret;
+ using Clock = std::chrono::steady_clock;
++std::int64_t traceServerNs() noexcept
++{
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
++}
++
+ using Tcp = boost::asio::ip::tcp;
+ using Strand = boost::asio::strand<boost::asio::any_io_executor>;
+ using namespace std::chrono_literals;
+@@ -130,6 +136,8 @@
+     std::mutex mutex;
+     std::shared_ptr<ServerState> owner;
+     std::uint64_t id{0};
++    bool traceSelected{false};
++    std::uint64_t traceRpc{0};
+     void submit(arena::rpc::Response);
+ };
+ 
+@@ -209,6 +217,7 @@
+     boost::asio::steady_timer acceptTimer, stopTimer;
+     std::uint16_t boundPort{0};
+     std::uint64_t sequence{0};
++    std::uint64_t traceAcceptErrors{0};
+     std::map<std::uint64_t, std::shared_ptr<ServerPeer>> peers;
+     std::map<std::uint64_t, std::shared_ptr<ServerJob>> jobs;
+     std::atomic<std::size_t> peerCount{0}, activeCount{0};
+@@ -239,6 +248,7 @@
+ 
+     void read()
+     {
++        traceReadAt = traceServerNs();
+         const auto state = owner.lock();
+         if (!state)
+             return close();
+@@ -255,6 +265,7 @@
+             boost::asio::buffer(header),
+             [self = shared_from_this()](auto error, std::size_t)
+             {
++                self->traceHeaderAt = traceServerNs();
+                 const auto state = self->owner.lock();
+                 if (error || self->closed || !state)
+                     return self->close();
+@@ -272,15 +283,27 @@
+                     boost::asio::buffer(self->input),
+                     [self](auto error, std::size_t)
+                     {
++                        self->traceBodyAt = traceServerNs();
+                         const auto state = self->owner.lock();
+                         if (error || self->closed || !state)
+                             return self->close();
+                         boost::system::error_code ignored;
+                         self->timer.cancel(ignored);
++                        self->traceParseAt = traceServerNs();
++                        self->traceBytes = self->input.size();
+                         arena::rpc::Request request;
+                         const bool parsed = request.ParseFromString(
+                             self->input
+                         );
++                        self->traceParsedAt = traceServerNs();
++                        if (parsed && request.method().starts_with("room.") && (request.request_id() == 1 || request.request_id() % 64 == 0))
++                        {
++                            self->traceSelected = true;
++                            self->traceRpc = request.request_id();
++                            self->traceMethod = request.method();
++                            self->traceWireDeadline = request.deadline_unix_ms();
++                            self->trace("frame_parsed");
++                        }
+                         eraseSecret(self->input);
+                         if (!parsed)
+                         {
+@@ -355,11 +378,12 @@
+                     self->close();
+             }
+         );
++        trace("reply_write");
+         boost::asio::async_write(
+             socket,
+             boost::asio::buffer(output),
+-            [self = shared_from_this()](auto, std::size_t)
+-            { self->close(); }
++            [self = shared_from_this()](auto error, std::size_t)
++            { self->trace("reply_written", error.value()); self->close(); }
+         );
+     }
+ 
+@@ -370,6 +394,19 @@
+         reply(std::move(response));
+     }
+ 
++    void trace(const char* stage, int code = -1) const noexcept
++    {
++        if (!traceSelected) return;
++        std::fprintf(stderr, "[TEST-DIAG] path stage=server.%s rpc=%llu peer=%llu method=%s mono_ns=%lld accept_ns=%lld read_ns=%lld header_ns=%lld body_ns=%lld parse_ns=%lld parsed_ns=%lld bytes=%zu deadline_ns=%lld realtime_ms=%lld wire_deadline_ms=%llu code=%d\n",
++            stage, static_cast<unsigned long long>(traceRpc), static_cast<unsigned long long>(id), traceMethod.c_str(),
++            static_cast<long long>(traceServerNs()), static_cast<long long>(traceAcceptedAt), static_cast<long long>(traceReadAt), static_cast<long long>(traceHeaderAt), static_cast<long long>(traceBodyAt), static_cast<long long>(traceParseAt), static_cast<long long>(traceParsedAt), traceBytes, static_cast<long long>(traceDeadline),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()), static_cast<unsigned long long>(traceWireDeadline), code);
++    }
++    bool traceSelected{false};
++    std::string traceMethod;
++    std::uint64_t traceRpc{0}, traceWireDeadline{0};
++    std::size_t traceBytes{0};
++    std::int64_t traceAcceptedAt{0}, traceReadAt{0}, traceHeaderAt{0}, traceBodyAt{0}, traceParseAt{0}, traceParsedAt{0}, traceDeadline{0};
+     void close();
+ 
+     std::weak_ptr<ServerState> owner;
+@@ -456,6 +493,7 @@
+     OwnedResponse owned(std::move(response));
+     if (claimed.exchange(true))
+         return;
++    if (traceSelected) std::fprintf(stderr, "[TEST-DIAG] path stage=server.gate_submit rpc=%llu peer=%llu mono_ns=%lld code=%d\n", static_cast<unsigned long long>(traceRpc), static_cast<unsigned long long>(id), static_cast<long long>(traceServerNs()), static_cast<int>(owned.value.status()));
+     std::shared_ptr<ServerState> state;
+     {
+         std::lock_guard lock(mutex);
+@@ -476,6 +514,7 @@
+     listener.async_accept(
+         [self = shared_from_this()](auto error, Tcp::socket socket)
+         {
++            const auto traceAcceptedAt = traceServerNs();
+             if (!error)
+             {
+                 // Linux doubles this SO_SNDBUF request; it remains a
+@@ -503,6 +542,7 @@
+                         id,
+                         std::move(socket)
+                     );
++                    peer->traceAcceptedAt = traceAcceptedAt;
+                     self->peers.emplace(id, peer);
+                     ++self->peerCount;
+                     peer->read();
+@@ -514,6 +554,8 @@
+                 self->accept();
+             else
+             {
++                const auto count = ++self->traceAcceptErrors;
++                if (count <= 3 || count % 64 == 0) std::fprintf(stderr, "[TEST-DIAG] server_accept_error mono_ns=%lld code=%d count=%llu\n", static_cast<long long>(traceServerNs()), error.value(), static_cast<unsigned long long>(count));
+                 self->acceptTimer.expires_after(10ms);
+                 self->acceptTimer.async_wait(
+                     [self](auto waitError)
+@@ -532,6 +574,7 @@
+     arena::rpc::Request request
+ )
+ {
++    peer->trace("admit_enter");
+     peer->requestId = request.request_id();
+     peer->correlationId = correlation(request.correlation_id())
+                               ? request.correlation_id()
+@@ -566,6 +609,7 @@
+         !secretEqual(request.service_token(), credential->second))
+         return reject(arena::rpc::UNAUTHENTICATED);
+     eraseSecret(*request.mutable_service_token());
++    peer->trace("authenticated");
+     if (request.service_path_size() < 1)
+         return reject(arena::rpc::INVALID_ARGUMENT);
+     if (request.service_path_size() >=
+@@ -622,6 +666,8 @@
+     auto gate = std::make_shared<CompletionGate>();
+     gate->owner = shared_from_this();
+     gate->id = peer->id;
++    gate->traceSelected = peer->traceSelected;
++    gate->traceRpc = peer->traceRpc;
+     auto job = std::make_shared<ServerJob>(
+         shared_from_this(),
+         peer,
+@@ -646,6 +692,8 @@
+     peer->monitor();
+     try
+     {
++        peer->traceDeadline = std::chrono::duration_cast<std::chrono::nanoseconds>(context.deadline.time_since_epoch()).count();
++        peer->trace("handler_enter");
+         job->cancel = handler->second(
+             std::move(request),
+             std::move(context),
+@@ -680,6 +728,7 @@
+     ++completed;
+     if (const auto peer = job->peer.lock())
+     {
++        peer->trace("completion_owner", static_cast<int>(response.status()));
+         if (Clock::now() >= job->deadline.expiry())
+         {
+             response.set_status(arena::rpc::DEADLINE_EXCEEDED);

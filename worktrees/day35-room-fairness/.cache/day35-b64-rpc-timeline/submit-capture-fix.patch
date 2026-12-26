@@ -1,0 +1,13 @@
+--- private61f/RoomCoordinator.cpp
++++ privateFinal/RoomCoordinator.cpp
+@@ -2452,8 +2452,8 @@
+                     b64_timeline::record(
+                         b64_timeline::Kind::ExecuteSubmit,
+                         currentJob,
+-                        id.room,
+-                        id.incarnation,
++                        request.base().room_id(),
++                        request.base().incarnation(),
+                         -1,
+                         request.base().cursor(),
+                         request

@@ -1,0 +1,245 @@
+diff --git a/services/lobby/src/RoomCapacityPlan.h b/services/lobby/src/RoomCapacityPlan.h
+index 56a8823..2e4a711 100644
+--- a/services/lobby/src/RoomCapacityPlan.h
++++ b/services/lobby/src/RoomCapacityPlan.h
+@@ -381,12 +381,18 @@ public:
+     {
+         if (kind == WorkerRpcClass::Probe)
+             return {};
++        const auto& lane = kind == WorkerRpcClass::Execute
++                               ? m_data
++                               : m_control;
++        // Refuse saturated lanes before allocating any temporary
++        // loan. The following CAS reservations remain authoritative.
++        if (m_joint->used() >= m_joint->limit() ||
++            lane->used() >= lane->limit())
++            return {};
+         auto joint = m_joint->acquire(1);
+         if (!joint)
+             return {};
+-        auto method = (kind == WorkerRpcClass::Execute ? m_data
+-                                                       : m_control)
+-                          ->acquire(1);
++        auto method = lane->acquire(1);
+         if (!method)
+             return {};
+         try
+diff --git a/services/lobby/src/RoomCoordinator.cpp b/services/lobby/src/RoomCoordinator.cpp
+index 2e85b6f..c44ce8f 100644
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -905,12 +905,14 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     {
+         try
+         {
+-            auto tail = rpcTails->acquire(1);
+-            if (!tail)
+-                return {};
+             if (kind == RpcClass::Probe ||
+                 config.client.workerProfiles.empty())
++            {
++                auto tail = rpcTails->acquire(1);
++                if (!tail)
++                    return {};
+                 return {std::move(tail), true, {}};
++            }
+             auto found = workerRpcCredits.find(owner);
+             if (found == workerRpcCredits.end())
+             {
+@@ -933,7 +935,12 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                             .first;
+             }
+             auto permit = found->second->acquire(kind);
+-            return {std::move(tail), bool(permit), std::move(permit)};
++            if (!permit)
++                return {};
++            auto tail = rpcTails->acquire(1);
++            if (!tail)
++                return {};
++            return {std::move(tail), true, std::move(permit)};
+         }
+         catch (...)
+         {
+@@ -2193,13 +2200,11 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     void
+     run(const RoomRouteRecord& route,
+         std::uint64_t revision,
+-        RpcAdmission admission)
++        RpcAdmission admission,
++        bool active)
+     {
+         const auto id = route.identity;
+-        auto found = installed.find(id);
+-        if (found != installed.end() &&
+-            found->second.owner == route.owner &&
+-            found->second.epoch == route.ownerEpoch)
++        if (active)
+         {
+             // Execute carries the current canonical base; advancing
+             // an image does not grant ownership again. UUID/epoch
+@@ -2642,6 +2647,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                 now + migrationBudget}
+         );
+     }
++    /** @brief Checks physical eligibility without acquiring or
++     * copying a key.
++     * @param[in] key Borrow valid only throughout this synchronous
++     * lookup.
++     */
++    bool available(detail::RoomJobKeyView key) const noexcept
++    {
++        if (running.contains(key))
++            return false;
++        if (running.size(key.lane) >= (key.lane == Lane::Data
++                                           ? 2 * config.maxInflight
++                                           : config.maxInflight))
++            return false;
++        const auto found = retry.find(key);
++        if (found != retry.end() && Mono::now() < found->second)
++            return false;
++        return nextToken != UINT64_MAX;
++    }
+     bool eligible(
+         RoomIdentity id,
+         Lane lane = Lane::Control,
+@@ -2662,16 +2685,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+             }
+         }
+         JobKey key{id, std::move(owner), epoch, lane};
+-        if (running.contains(key))
+-            return false;
+-        if (running.size(lane) >= (lane == Lane::Data
+-                                       ? 2 * config.maxInflight
+-                                       : config.maxInflight))
+-            return false;
+-        const auto found = retry.find(key);
+-        if (found != retry.end() && Mono::now() < found->second)
+-            return false;
+-        if (nextToken == UINT64_MAX)
++        if (!available({key.room, key.owner, key.epoch, key.lane}))
+             return false;
+         const auto token = nextToken + 1;
+         if (!running.insert(token, std::move(key)))
+@@ -2817,6 +2831,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                     break;
+                 case WorkKind::Data:
+                 {
++                    if (!available(
++                            {item.room,
++                             route->owner,
++                             route->ownerEpoch,
++                             Lane::Data}
++                        ))
++                        break;
+                     const auto installedOwner = installed.find(
+                         item.room
+                     );
+@@ -2860,7 +2881,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                             routeAfter = item.room;
+                             run(*route,
+                                 snapshot->revision,
+-                                std::move(admission));
++                                std::move(admission),
++                                active);
+                         }
+                         catch (...)
+                         {
+@@ -3279,7 +3301,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     /// Derived semantic work; it owns no route pointer or physical
+     /// loan.
+     std::shared_ptr<const WorkView> workView;
+-    std::map<JobKey, Mono::time_point> retry;
++    std::map<JobKey, Mono::time_point, detail::RoomJobKeyLess> retry;
+     detail::RoomJobIndex running;
+     Token currentJob{0}, nextToken{0};
+     std::optional<RoomIdentity> routeAfter;
+diff --git a/services/lobby/src/RoomJobIndex.h b/services/lobby/src/RoomJobIndex.h
+index 87c5098..1514e08 100644
+--- a/services/lobby/src/RoomJobIndex.h
++++ b/services/lobby/src/RoomJobIndex.h
+@@ -9,6 +9,8 @@
+ #include <optional>
+ #include <set>
+ #include <string>
++#include <string_view>
++#include <tuple>
+ #include <type_traits>
+ #include <utility>
+ 
+@@ -35,6 +37,46 @@ struct RoomJobKey
+     RoomJobLane lane{RoomJobLane::Control};
+     auto operator<=>(const RoomJobKey&) const = default;
+ };
++/** @brief Borrows one exact key only for a synchronous lookup. */
++struct RoomJobKeyView
++{
++    /// Exact durable room lifetime.
++    RoomIdentity room;
++    /// Borrowed process UUID; never retained by an index.
++    std::string_view owner;
++    /// Canonical ownership epoch.
++    std::uint64_t epoch{0};
++    /// Independent Data or Control lane.
++    RoomJobLane lane{RoomJobLane::Control};
++};
++/** @brief Preserves owned-key field order for borrowed lookups. */
++struct RoomJobKeyLess
++{
++    using is_transparent = void;
++    /** @brief Compares full keys without copying the owner string.
++     * @param[in] left Owned or borrowed left key.
++     * @param[in] right Owned or borrowed right key.
++     */
++    template <class Left, class Right>
++    bool
++    operator()(const Left& left, const Right& right) const noexcept
++    {
++        return fields(left) < fields(right);
++    }
++
++private:
++    /** @brief Borrows only the duration of one comparison.
++     * @param[in] key Owned or borrowed key.
++     */
++    template <class Key> static auto fields(const Key& key) noexcept
++    {
++        return std::tuple{
++            key.room,
++            std::string_view(key.owner),
++            key.epoch,
++            key.lane};
++    }
++};
+ /** @brief Keeps token ownership and lane qualification in one owner
+  * value.
+  *
+@@ -66,6 +108,14 @@ public:
+         return key.lane == Lane::Data ? data_.contains(key)
+                                       : controls_.contains(key.room);
+     }
++    /** @brief Tests a transient key without retaining its owner view.
++     * @param[in] key Borrow valid throughout this synchronous lookup.
++     */
++    bool contains(RoomJobKeyView key) const noexcept
++    {
++        return key.lane == Lane::Data ? data_.contains(key)
++                                      : controls_.contains(key.room);
++    }
+     /** @brief Counts exact physical jobs in one independent lane. */
+     std::size_t size(Lane lane) const noexcept
+     {
+@@ -156,6 +206,14 @@ private:
+         {
+             return a < *b;
+         }
++        bool operator()(const Key* a, RoomJobKeyView b) const noexcept
++        {
++            return RoomJobKeyLess{}(*a, b);
++        }
++        bool operator()(RoomJobKeyView a, const Key* b) const noexcept
++        {
++            return RoomJobKeyLess{}(a, *b);
++        }
+     };
+     static_assert(std::is_nothrow_move_constructible_v<Key>);
+     /// Owns every key until its exact physical job is returned.

@@ -1,0 +1,100 @@
+--- 4b/analysis.py
++++ ee1/analyzer.py
+@@ -13,15 +13,15 @@
+ from pathlib import Path
+ import statistics
+ 
+-TAG = "[DEBUG-DAY35-4B]"
+-SOURCE = "4b0901fe5a22f4502147c13145852443c8a3cd3e"
++TAG = "[DEBUG-DAY35-EE1]"
++SOURCE = "ee1ef5b19c94d7eaa0058d1145df98eff12c94db"
+ HELPER = "cccd71ba224a830c5545c46a45d7da0e19b6a280a2701fb1249681863cd1832f"
+ FIELDS = "kind transaction journal job revision wallBegin wallEnd cpuBegin cpuEnd pid tid arg0 arg1".split()
+-KINDS = set(range(1, 26)) | set(range(30, 40)) | {41,42}
++KINDS = set(range(1, 26)) | set(range(30, 40)) | {41,42,43,44,45}
+ TOP = (5, 6, 7, 8, 9, 10)
+ CAPACITY = 524288
+-SCHEMA_SHA = "2029efaf8bb299593c404e82a2d816c825b78730505369c9026499dc798840fb"
+-TRACE_HEADER_SHA = "c70b1eaaeaf14f709f579024dc4c03fbbb95abb60b048163e087533323a7a834"
++SCHEMA_SHA = "33971a9c90548aa073910f5429ed969d5b2375183b49cfe7b4ff01efa73c5a59"
++TRACE_HEADER_SHA = "793763b8ccadafb957db2f84346286c6ea3d9495661356cb119b1260ba23dc6f"
+ 
+ 
+ def require(value, reason):
+@@ -248,6 +248,13 @@
+             require(all(parent is not None and parent["cpuBegin"] <= r["cpuBegin"] <= r["cpuEnd"] <= parent["cpuEnd"] for r,parent in nested_pairs), "nested_same_TID_CPU_outside_parent")
+             require(sum(duration(r) for n in (22,23) for r in k[n] if inside(r,phase[9])) <= duration(phase[9]), "nested_serialization_cpu_exceeds9")
+             if parent41:require(sum(duration(r) for r in k[22] if inside(r,parent41)) <= duration(parent41), "nested_CoreEncode_cpu_exceeds41")
++            freeze_children = {n:unique(k[n],"stage8_child_missing_or_duplicate_"+str(n)) for n in (43,44,45)}
++            require(all(r["revision"] == base and inside(r,phase[8]) for r in freeze_children.values()), "stage8_child_TX_TID_base_MONO_parent_mismatch")
++            require(all(phase[8]["cpuBegin"] <= r["cpuBegin"] <= r["cpuEnd"] <= phase[8]["cpuEnd"] for r in freeze_children.values()), "stage8_child_CPU_outside_parent")
++            ordered_children = sorted(freeze_children.values(),key=lambda r:r["wallBegin"])
++            require(all(a["wallEnd"] <= b["wallBegin"] and a["cpuEnd"] <= b["cpuBegin"] for a,b in zip(ordered_children,ordered_children[1:])), "stage8_children_overlap")
++            require(sum(duration(r) for r in freeze_children.values()) <= duration(phase[8]), "stage8_children_CPU_sum_exceeds_parent")
++            require(sum(duration(r,"wall") for r in freeze_children.values()) <= duration(phase[8],"wall"), "stage8_children_MONO_sum_exceeds_parent")
+             store = points[14]
+             require(not store["arg1"] & 2, "bootstrap_generation")
+             linked = [(key,value) for key,value in jobs_by_tx[tx] if journals[key[0]]["api"] == store["arg0"] and value["enqueue"]["revision"] == base]
+@@ -269,7 +276,7 @@
+             require(inside(callback,deliver) and inside(upper,callback), "AH_callback_canonical_containment")
+             mode_name = "queueLocalMaintenance" if queue_local else "ingressOnly" if mode["arg0"] & 2 else "buildersOnly" if mode["arg0"] & 4 else "full"
+             subgroup = "maintenance" if mode["arg0"] & 8 else "fast_attempt_fallback" if (attempt or k[24] or k[41]) and mode_name == "full" else "generic_mix" if jobs["arg1"] else "other"
+-            cohort.append(dict(tx=tx,whole=whole,phase=phase,extra=k[24],queue_maintenance=k[41],eligibility_calls=k[42],nested={n:k[n] for n in (22,23)},mode=mode_name,subgroup=subgroup,flags=mode["arg0"],builder_jobs=mode["arg1"],jobs=jobs,shape=shape,scheduled=scheduled,maintenance=maintenance,eligibility=eligibility,points=points,journal_key=key,journal=journal,callback=callback,upper=upper))
++            cohort.append(dict(tx=tx,whole=whole,phase=phase,extra=k[24],queue_maintenance=k[41],eligibility_calls=k[42],freeze_children=freeze_children,nested={n:k[n] for n in (22,23)},mode=mode_name,subgroup=subgroup,flags=mode["arg0"],builder_jobs=mode["arg1"],jobs=jobs,shape=shape,scheduled=scheduled,maintenance=maintenance,eligibility=eligibility,points=points,journal_key=key,journal=journal,callback=callback,upper=upper))
+         except ValueError as error:
+             reason = str(error)
+         if reason:
+@@ -302,6 +309,9 @@
+             phases[str(n)]["share_of_same_cohort_whole_cpu"] = sum(values)/whole_cpu if whole_cpu else None
+         phases_sum = sum(v["sum_ns"] for v in phases.values())
+         nested = {"9/Core22":summary([duration(r) for x in members for r in x["nested"][22] if inside(r,x["phase"][9])]),"9/Meta23":summary([duration(r) for x in members for r in x["nested"][23]]),"41/Core22":summary([duration(r) for x in members for r in x["nested"][22] if x["queue_maintenance"] and inside(r,x["queue_maintenance"][0])])}
++        parent8_cpu = sum(duration(x["phase"][8]) for x in members)
++        nested8 = {str(n):{"thread_cpu":summary([duration(x["freeze_children"][n]) for x in members]),"MONO":summary([duration(x["freeze_children"][n],"wall") for x in members]),"share_of_same_cohort_stage8_CPU":sum(duration(x["freeze_children"][n]) for x in members)/parent8_cpu if parent8_cpu else None} for n in (43,44,45)}
++        nested8_sum = sum(value["thread_cpu"]["sum_ns"] for value in nested8.values())
+         sizes = {name:sum(x["points"][kind][arg] for x in members) for name,kind,arg in (
+             ("retained_core_bytes",20,"arg0"),("current_meta_bytes",20,"arg1"),
+             ("mutation_count",21,"arg0"),("frame_payload_bytes",21,"arg1"),
+@@ -311,7 +321,7 @@
+                 "whole_mono":summary([duration(x["whole"],"wall") for x in members]),
+                 "top_disjoint_thread_cpu":phases,"top_disjoint_MONO_independent":mono_phases,"top_cpu_sum_ns":phases_sum,
+                 "whole_unattributed_cpu_ns":whole_cpu-phases_sum,
+-                "nested_in9_or41_only_not_added":nested,"byte_totals":sizes,
++                "nested_in9_or41_only_not_added":nested,"nested_in8_only_not_added":nested8,"stage8_children_CPU_sum_ns":nested8_sum,"stage8_CPU_residual_ns":parent8_cpu-nested8_sum,"byte_totals":sizes,
+                 "eligibility_reasons":dict(Counter(x["eligibility"]["arg0"] for x in members)),
+                 "actual_eligibility_call_allow_reason_counts":dict(Counter(str((r["arg0"],r["arg1"])) for x in members for r in x["eligibility_calls"])),
+                 "structural_bitmasks":dict(Counter(x["eligibility"]["arg1"] for x in members)),
+@@ -355,7 +365,7 @@
+         transactions.append({"tx":x["tx"],"base_revision":x["whole"]["revision"],
+             "final_revision":x["points"][14]["revision"],"journal":x["journal_key"][0],"job":x["journal_key"][1],
+             "directory":journals[x["journal_key"][0]]["directory"],"api":x["points"][14]["arg0"],
+-            "mode":x["mode"],"mode_flags":x["flags"],"subgroup":x["subgroup"],
++            "mode":x["mode"],"mode_flags":x["flags"],"subgroup":x["subgroup"],"stage8_children":{str(n):{"base_revision":row["revision"],"pid":row["pid"],"tid":row["tid"],"MONO_begin_end":[row["wallBegin"],row["wallEnd"]],"CPU_begin_end":[row["cpuBegin"],row["cpuEnd"]]} for n,row in x["freeze_children"].items()},
+             "nested_context_count_in_whole":x["whole"]["arg1"],"actual_eligibility_calls":[{"allowPendingMaintenance":r["arg0"],"reason":r["arg1"],"wall_ns":r["wallBegin"]} for r in x["eligibility_calls"]],"actual_draft24_count":len(x["extra"]),"actual_queue41_count":len(x["queue_maintenance"]),"ingress_jobs":x["jobs"]["arg0"],"generic_jobs":x["jobs"]["arg1"],"builder_jobs":x["builder_jobs"],
+             "actual_jobs":x["shape"]["arg0"],"directory_commands":x["shape"]["arg1"],
+             "scheduled":x["scheduled"]["arg0"],"blocked":x["scheduled"]["arg1"],
+@@ -387,6 +397,7 @@
+         "original_native_gates_met":evidence.get("native_original_gates_met"),
+         "limitations":["Private instrumentation overhead unmeasured; this report is not SLO acceptance.",
+             "Whole is natural transact scope, including cleanup and same-tx admit; no arbitrary arg1==0 filter.",
++            "Nested43/44/45 are disjoint details inside stage8; never add them again to Whole or top totals. Stage8 residual retains map assignment, lifecycle, retirement, proofs, validateFrozen and unclassified cleanup.",
+             "Top5..10 and actual24/41 are disjoint CPU components;Core22 is nested in9 or41, Meta23 only9, and none are added twice.",
+             "31/36 are MONO waiting, not CPU.37 includes AH callback and successor pump and is not added to AH Whole/11/15 CPU.",
+             "Kind16 is after canonical scheduling upper point, not a redefinition of the original final durable ACK metric.",
+@@ -402,7 +413,7 @@
+     args = parser.parse_args()
+     if not args.execute:
+         print(json.dumps({"state":"SOURCE_ONLY_NOT_RUN","schema":3,"rows_bound":CAPACITY,
+-            "future_argv":"python3 analysis.py --execute --run TERMINAL_RUN --output UNIQUE/common-cohort-report.json"}))
++            "future_argv":"python3 analyzer.py --execute --run TERMINAL_RUN --output UNIQUE/common-cohort-report.json"}))
+         return
+     require(args.run is not None and args.output is not None,"--run and --output required")
+     run = args.run.resolve()
+@@ -410,7 +421,7 @@
+     profile = Path(__file__).resolve().parent
+     require(sha(profile/"schema.json") == SCHEMA_SHA and sha(profile/"trace.h") == TRACE_HEADER_SHA,"frozen_schema3_header_contract_changed")
+     schema = json.loads((profile/"schema.json").read_text())
+-    require(schema["schema"] == 3 and schema["tag"] == TAG and schema["row_fields"] == 15 and schema["numeric_fields"] == 13 and schema["row_capacity"] == CAPACITY and schema["static_memory_bound_bytes"] == 67108864,"frozen_schema3_contract_mismatch")
++    require(schema["schema"] == 3 and schema["tag"] == TAG and schema["row_fields"] == 15 and schema["numeric_fields"] == 13 and schema["row_capacity"] == CAPACITY and schema["static_memory_bound_bytes"] == 67108864 and schema["freeze_subphase_contract"]["parent_kind"] == 8 and schema["freeze_subphase_contract"]["children"] == [43,44,45],"frozen_schema3_contract_mismatch")
+     plan = json.loads((profile/"plan.json").read_text())
+     require(plan["source_commit"] == SOURCE and plan["helper_source_sha256"] == HELPER,"profile/helper provenance mismatch")
+     frozen_paths = [profile/n for n in ("schema.json","trace.h","instrumentation.patch","source-manifest.json","plan.json")]

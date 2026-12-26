@@ -1,0 +1,116 @@
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -42,8 +42,27 @@
+         arena::protocol::Envelope,
+         arena::protocol::ErrorCode>;
+     using Capture = std::function<void(Reply)>;
+     using Cancellation = std::function<void()>;
++
++    /** @brief Borrows one current-instance automatic canonical ACK.
++     * Values are valid only during the observer call. firstDue identifies the
++     * schedule generation only after this room has a real warmup ACK; it does
++     * not distinguish every cell reconstruction before its first ACK.
++     */
++    struct AutoAckObservation
++    {
++        /// Exact durable business room incarnation.
++        RoomIdentity room;
++        /// Original automatic ordinal, not the image logical tick.
++        std::uint64_t ordinal;
++        /// Existing room schedule origin; unchanged within the measured cohort.
++        Clock::time_point firstDue;
++        /// Original absolute steady due of this canonical cutoff.
++        Clock::time_point due;
++        /// Real steady time observed after canonical proof and publication.
++        Clock::time_point acknowledged;
++    };
+ 
+     struct Config
+     {
+         /// Exclusive local journal; opening/recovery precedes
+@@ -91,8 +110,13 @@
+         std::function<std::int64_t()> wallNow;
+         /// Post-commit nonblocking revocation notification;
+         /// exceptions are isolated.
+         std::function<void(SessionBinding)> onRevoked;
++        /// Optional nonblocking, allocation-free ACK observer, empty by default.
++        /// Runs on the Authority owner outside the Stats mutex. The published
++        /// snapshot is current, while same-batch aggregate Stats may still be
++        /// old. Exceptions invalidate observation only and never undo an ACK.
++        std::function<void(const AutoAckObservation&)> onAutoAck;
+     };
+     struct Snapshot
+     {
+     private:
+@@ -218,8 +242,11 @@
+         bool writeInFlight{false};
+         std::size_t pending{0}, roomPending{0};
+         std::uint64_t committed{0}, rejected{0}, cancelled{0},
+             callbackFailures{0};
++        /// Observer exceptions or missing origin; saturates without wrapping.
++        /// Any nonzero value invalidates a benchmark using onAutoAck.
++        std::uint64_t autoAckObservationFailures{0};
+         /// Automatic steady-clock due in this process generation.
+         /// Admitted counts ingress WAL ACK; applied counts canonical
+         /// RoomApply WAL ACK. Unapplied due remains debt on shutdown.
+         std::uint64_t autoDue{0}, autoAdmitted{0}, autoApplied{0},
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -1665,8 +1665,9 @@
+             found->second.admitted = admitted.ordinal;
+             found->second.pending = admitted;
+         }
+         std::uint64_t applied = 0, maximumLag = 0, lastDue = 0;
++        std::uint64_t observationFailures = 0;
+         for (auto& [id, cell] : schedules)
+         {
+             const auto* route = batch.snapshot->directory->find(id);
+             if (!route)
+@@ -1693,9 +1694,32 @@
+                 )
+                     .count()
+             );
+             ++applied;
+-            cell.pending.reset();
++            if (config.onAutoAck && cell.firstDue)
++            {
++                const AutoAckObservation observation{
++                    id,
++                    cell.pending->ordinal,
++                    *cell.firstDue,
++                    cell.pending->due,
++                    acknowledged};
++                cell.pending.reset();
++                try
++                {
++                    config.onAutoAck(observation);
++                }
++                catch (...)
++                {
++                    ++observationFailures;
++                }
++            }
++            else
++            {
++                if (config.onAutoAck)
++                    ++observationFailures;
++                cell.pending.reset();
++            }
+         }
+         if (batch.cutoffAfter)
+             cutoffAfter = batch.cutoffAfter;
+         maintenanceCommitted = std::max(
+@@ -1708,8 +1732,13 @@
+             applied > UINT64_MAX - counts.autoApplied)
+             return false;
+         counts.autoAdmitted += batch.scheduled.size();
+         counts.autoApplied += applied;
++        // Observation cannot throw across real ACK accounting or wrap to zero.
++        const auto observationRoom =
++            UINT64_MAX - counts.autoAckObservationFailures;
++        counts.autoAckObservationFailures +=
++            std::min(observationRoom, observationFailures);
+         counts.pendingAutoDebt = counts.autoDue - counts.autoApplied;
+         counts.maxAutoAckLagNanos = std::max(
+             counts.maxAutoAckLagNanos,
+             maximumLag

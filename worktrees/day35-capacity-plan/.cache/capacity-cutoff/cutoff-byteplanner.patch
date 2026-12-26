@@ -1,0 +1,616 @@
+diff --git a/services/lobby/include/lobby/RoomMigration.h b/services/lobby/include/lobby/RoomMigration.h
+index 938bd8c..f6a010a 100644
+--- a/services/lobby/include/lobby/RoomMigration.h
++++ b/services/lobby/include/lobby/RoomMigration.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <expected>
++#include <utility>
+ #include <variant>
+ 
+ #include "lobby/RoomDirectory.h"
+@@ -222,6 +223,30 @@ public:
+         ArchiveBudget,
+         std::optional<RoomIdentity> after = {}
+     ) const;
++    /** @brief Exact final room-write costs from one locally copied
++     * record. */
++    struct AcceptCost
++    {
++        /// False for duplicate Accepts; preserve every seeded overlay
++        /// charge.
++        bool changesRoom{false};
++        /// Canonical room key, present even for an idempotent Accept.
++        std::string roomKey;
++        /// Final put bytes relative to durable state; absent
++        /// withdraws this key.
++        std::optional<std::size_t> roomValueBytes;
++        /// Canonical directory metadata put, when not yet durable.
++        std::optional<std::pair<std::string, std::size_t>>
++            metadataWrite;
++    };
++    /** @brief Measures an Accept using the planner's interpreter and
++     * encoder. The supplied candidate and its durable base remain
++     * unchanged. A no-op does not replace or erase any pre-existing
++     * candidate mutation.
++     */
++    std::expected<AcceptCost, Error> acceptCost(
++        const RoomDirectory&, const RoomAccept&, std::int64_t nowNanos
++    ) const;
+     /** @brief Produces a disposable bounded candidate without
+      * publishing side effects. */
+     std::expected<Candidate, Error> plan(
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index 0791cd6..3c99333 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -26,6 +26,7 @@
+ #include <google/protobuf/unknown_field_set.h>
+ #include <spdlog/spdlog.h>
+ 
++#include "CutoffBudget.h"
+ #include "IngressQos.h"
+ #include "MetadataFirstIndex.h"
+ #include "RoomIngress.h"
+@@ -2120,7 +2121,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         std::vector<RoomDirectoryCommand>& roomChanges,
+         std::vector<ScheduledAdmission>& scheduled,
+         std::vector<RoomIdentity>& blocked,
+-        std::optional<RoomIdentity>& after
++        std::optional<RoomIdentity>& after,
++        const RoomDirectory& seeded,
++        detail::CutoffBudget& budget
+     )
+     {
+         if (!base || base->roomImages.empty() ||
+@@ -2293,13 +2296,32 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 config.directoryLimits.maxOperationBytes)
+                 continue;
+             const auto logical = route->admittedTick + 1;
+-            roomChanges.push_back(RoomAccept{
++            RoomAccept accepted{
+                 id,
+                 route->ownerEpoch,
+                 {"tick/" + std::to_string(logical),
+                  RoomIngressKind::Tick,
+                  logical,
+-                 *encoded}});
++                 *encoded}};
++            const auto cost = migration.acceptCost(
++                seeded,
++                accepted,
++                nanos(now)
++            );
++            if (!cost)
++            {
++                if (cost.error() == RoomMigration::Error::Capacity)
++                    continue;
++                throw std::invalid_argument(
++                    "room cutoff cost rejected"
++                );
++            }
++            // No ordinal, pending admission or cursor is consumed
++            // until this exact room-local replacement fits both final
++            // encoders.
++            if (!budget.tryAccept(*cost))
++                continue;
++            roomChanges.push_back(std::move(accepted));
+             if (cell.observedDue > cell.admitted)
+                 scheduled.push_back(
+                     {id,
+@@ -3232,32 +3254,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                                        : (roomOnly
+                                               ? source->core.registry
+                                               : *capturedRegistry);
+-            if (tick)
+-            {
+-                appendRoomCutoffs(
+-                    source,
+-                    registry,
+-                    (ingressOnly || queueLocalMaintenance)
+-                        ? ingressDomain->meta
+-                        : (roomOnly ? source->meta : candidate->meta),
+-                    frozen.now,
+-                    frozen.wall,
+-                    changes,
+-                    scheduled,
+-                    blocked,
+-                    after
+-                );
+-                if (!maintenance && jobs.empty() && changes.empty())
+-                {
+-                    for (const auto id : blocked)
+-                        if (auto found = schedules.find(id);
+-                            found != schedules.end())
+-                            found->second
+-                                .blockedRevision = source->revision;
+-                    resume();
+-                    return;
+-                }
+-            }
+             if (!roomOnly)
+                 reconcileTransports(*candidate, registry);
+             for (const auto& slot : slots)
+@@ -3320,11 +3316,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         roomWrites.end()
+                     );
+                 }
+-                if (mutations.empty())
+-                    mutations.push_back(
+-                        {std::string(coreKey),
+-                         source->m_domain->core->encodedCore}
+-                    );
+             }
+             else
+             {
+@@ -3337,6 +3328,89 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 mutations = encode(frozenView, candidate.get());
+                 next = std::move(frozenView.snapshot);
+             }
++            if (tick)
++            {
++                // Freeze and encode the existing overlay exactly
++                // once. Tick Accepts alter only directory
++                // inbox/receipt facts, so the prepared Core/Meta and
++                // image projections remain reusable.
++                auto& preparedDirectory =
++                    roomOnly ? roomDirectoryCandidate
++                             : candidate->m_aux->directoryCandidate;
++                detail::CutoffBudget budget(
++                    mutations,
++                    config.journal.maxRecordBytes
++                );
++                const auto priorChanges = changes.size();
++                appendRoomCutoffs(
++                    source,
++                    next->core.registry,
++                    next->meta,
++                    frozen.now,
++                    frozen.wall,
++                    changes,
++                    scheduled,
++                    blocked,
++                    after,
++                    preparedDirectory->planned(),
++                    budget
++                );
++                if (!maintenance && jobs.empty() && changes.empty())
++                {
++                    for (const auto id : blocked)
++                        if (auto found = schedules.find(id);
++                            found != schedules.end())
++                            found->second
++                                .blockedRevision = source->revision;
++                    resume();
++                    return;
++                }
++                if (changes.size() != priorChanges)
++                {
++                    // One final directory plan retains every original
++                    // guard and validates the measured replacements
++                    // together.
++                    auto finalDirectory = migration.plan(
++                        *source->directory,
++                        changes,
++                        nanos(frozen.now)
++                    );
++                    if (!finalDirectory ||
++                        !validMetadata(
++                            *next,
++                            config,
++                            &finalDirectory->planned()
++                        ))
++                        throw std::invalid_argument(
++                            "final cutoff directory rejected"
++                        );
++                    std::erase_if(
++                        mutations,
++                        [](const auto& mutation)
++                        {
++                            return std::string_view(mutation.key)
++                                .starts_with("room-directory/");
++                        }
++                    );
++                    const auto& roomWrites = finalDirectory
++                                                 ->mutations();
++                    mutations.insert(
++                        roomOnly && !queueLocalMaintenance
++                            ? mutations.begin()
++                            : mutations.end(),
++                        roomWrites.begin(),
++                        roomWrites.end()
++                    );
++                    preparedDirectory.emplace(
++                        std::move(*finalDirectory)
++                    );
++                }
++            }
++            if (mutations.empty())
++                mutations.push_back(
++                    {std::string(coreKey),
++                     source->m_domain->core->encodedCore}
++                );
+             auto batch = std::make_shared<Batch>();
+             batch->snapshot = next;
+             batch->scheduled = std::move(scheduled);
+diff --git a/services/lobby/src/RoomMigration.cpp b/services/lobby/src/RoomMigration.cpp
+index ef3190e..bfd9a47 100644
+--- a/services/lobby/src/RoomMigration.cpp
++++ b/services/lobby/src/RoomMigration.cpp
+@@ -539,6 +539,58 @@ bool terminal(RoomMigrationPhase phase)
+     return phase == RoomMigrationPhase::Committed ||
+            phase == RoomMigrationPhase::Aborted;
+ }
++/** @brief Applies the shared ordered Accept validation to one private
++ * record. */
++std::expected<void, Error> applyAccept(
++    RoomRouteRecord& room,
++    const RoomAccept& c,
++    const RoomDirectoryLimits& limits,
++    std::int64_t now
++)
++{
++    if (c.epoch != room.ownerEpoch)
++        return std::unexpected(Error::StaleEpoch);
++    if (room.lifecycle == RoomRouteLifecycle::Retired ||
++        (room.lifecycle == RoomRouteLifecycle::Closing &&
++         c.operation.kind != RoomIngressKind::Tick))
++        return std::unexpected(Error::Phase);
++    if (!validOperation(c.operation, limits))
++        return std::unexpected(Error::Invalid);
++    const auto fingerprint = operationFingerprint(c.operation);
++    if (const auto receipt = room.receipts.find(c.operation.id);
++        receipt != room.receipts.end())
++        return receipt->second.fingerprint == fingerprint
++                   ? std::expected<void, Error>{}
++                   : std::unexpected(Error::Conflict);
++    if (room.inbox.size() >= limits.maxInbox ||
++        room.receipts.size() >= limits.maxReceipts)
++        return std::unexpected(Error::Capacity);
++    if (room.nextSequence == maximum)
++        return std::unexpected(Error::Exhausted);
++    if (now > std::numeric_limits<std::int64_t>::max() -
++                  limits.receiptRetentionNanos)
++        return std::unexpected(Error::Exhausted);
++    if (c.operation.kind == RoomIngressKind::Tick)
++    {
++        if (room.admittedTick == maximum ||
++            c.operation.tick != room.admittedTick + 1)
++            return std::unexpected(Error::Invalid);
++        room.admittedTick = c.operation.tick;
++    }
++    const auto sequence = room.nextSequence++;
++    room.inbox.push_back({sequence, c.operation});
++    room.receipts.emplace(
++        c.operation.id,
++        RoomReceipt{
++            sequence,
++            fingerprint,
++            now + limits.receiptRetentionNanos,
++            false,
++            {}}
++    );
++    return {};
++}
++
+ bool validRoom(
+     const RoomRouteRecord& room,
+     const RoomDirectoryLimits& limits,
+@@ -1067,6 +1119,72 @@ RoomMigration::selectArchives(
+     }
+ }
+ 
++std::expected<RoomMigration::AcceptCost, RoomMigration::Error>
++RoomMigration::acceptCost(
++    const RoomDirectory& seeded,
++    const RoomAccept& command,
++    std::int64_t now
++) const
++{
++    if (seeded.m_boot != m_boot || seeded.m_limits != m_limits ||
++        !seeded.m_durable || now < 0 || !identity(command.room))
++        return std::unexpected(Error::Invalid);
++    try
++    {
++        const auto* original = seeded.find(command.room);
++        if (!original)
++            return std::unexpected(Error::NotFound);
++        auto room = *original;
++        const auto
++            applied = applyAccept(room, command, m_limits, now);
++        if (!applied)
++            return std::unexpected(applied.error());
++        AcceptCost result;
++        result.roomKey = roomKey(command.room);
++        result.changesRoom = room.nextSequence !=
++                             original->nextSequence;
++        if (!result.changesRoom)
++            return result;
++        if (!validRoom(room, m_limits))
++            return std::unexpected(Error::Invalid);
++        if (roomWireSize(room) > wireLimit)
++            return std::unexpected(Error::Capacity);
++        const auto bytes = encodeRoom(room);
++        if (bytes.size() > wireLimit)
++            return std::unexpected(Error::Capacity);
++        if (bytes.size() != roomWireSize(room))
++            return std::unexpected(Error::Invalid);
++        const auto old = seeded.m_durable->values.find(result.roomKey
++        );
++        if (old == seeded.m_durable->values.end() ||
++            old->second != bytes)
++            result.roomValueBytes = bytes.size();
++        if (result.roomValueBytes)
++        {
++            const auto oldMeta = seeded.m_durable->values.find(
++                std::string(metaKey)
++            );
++            const auto meta = metadata(m_boot);
++            if (oldMeta == seeded.m_durable->values.end())
++                result.metadataWrite.emplace(
++                    std::string(metaKey),
++                    meta.size()
++                );
++            else if (oldMeta->second != meta)
++                return std::unexpected(Error::BootMismatch);
++        }
++        return result;
++    }
++    catch (const std::bad_alloc&)
++    {
++        return std::unexpected(Error::Capacity);
++    }
++    catch (...)
++    {
++        return std::unexpected(Error::Invalid);
++    }
++}
++
+ std::expected<RoomMigration::Candidate, RoomMigration::Error>
+ RoomMigration::plan(
+     const RoomDirectory& base,
+@@ -1335,72 +1453,12 @@ RoomMigration::plan(
+                             return reject(Error::NotFound);
+                         if constexpr (std::is_same_v<T, RoomAccept>)
+                         {
+-                            if (c.epoch != room->ownerEpoch)
+-                                return reject(Error::StaleEpoch);
+-                            if (room->lifecycle ==
+-                                    RoomRouteLifecycle::Retired ||
+-                                (room->lifecycle ==
+-                                     RoomRouteLifecycle::Closing &&
+-                                 c.operation.kind !=
+-                                     RoomIngressKind::Tick))
+-                                return reject(Error::Phase);
+-                            if (!validOperation(
+-                                    c.operation,
+-                                    m_limits
+-                                ))
+-                                return reject(Error::Invalid);
+-                            const auto
+-                                fingerprint = operationFingerprint(
+-                                    c.operation
+-                                );
+-                            if (const auto
+-                                    receipt = room->receipts.find(
+-                                        c.operation.id
+-                                    );
+-                                receipt != room->receipts.end())
+-                                return receipt->second.fingerprint ==
+-                                               fingerprint
+-                                           ? std::expected<
+-                                                 void,
+-                                                 Error>{}
+-                                           : reject(Error::Conflict);
+-                            if (room->inbox.size() >=
+-                                    m_limits.maxInbox ||
+-                                room->receipts.size() >=
+-                                    m_limits.maxReceipts)
+-                                return reject(Error::Capacity);
+-                            if (room->nextSequence == maximum)
+-                                return reject(Error::Exhausted);
+-                            if (now >
+-                                std::numeric_limits<
+-                                    std::int64_t>::max() -
+-                                    m_limits.receiptRetentionNanos)
+-                                return reject(Error::Exhausted);
+-                            if (c.operation.kind ==
+-                                RoomIngressKind::Tick)
+-                            {
+-                                if (room->admittedTick == maximum ||
+-                                    c.operation.tick !=
+-                                        room->admittedTick + 1)
+-                                    return reject(Error::Invalid);
+-                                room->admittedTick = c.operation.tick;
+-                            }
+-                            const auto
+-                                sequence = room->nextSequence++;
+-                            room->inbox.push_back(
+-                                {sequence, c.operation}
+-                            );
+-                            room->receipts.emplace(
+-                                c.operation.id,
+-                                RoomReceipt{
+-                                    sequence,
+-                                    fingerprint,
+-                                    now + m_limits
+-                                              .receiptRetentionNanos,
+-                                    false,
+-                                    {}}
++                            return applyAccept(
++                                *room,
++                                c,
++                                m_limits,
++                                now
+                             );
+-                            return {};
+                         }
+                         else if constexpr (std::is_same_v<
+                                                T,
+diff --git a/services/lobby/src/CutoffBudget.h b/services/lobby/src/CutoffBudget.h
+new file mode 100644
+index 0000000..63480c0
+--- /dev/null
++++ b/services/lobby/src/CutoffBudget.h
+@@ -0,0 +1,160 @@
++/** @file CutoffBudget.h
++ * @brief Tracks exact candidate mutation charges before automatic
++ * admission.
++ */
++#pragma once
++
++#include <limits>
++#include <map>
++#include <new>
++#include <stdexcept>
++#include <string_view>
++
++#include "lobby/RoomMigration.h"
++
++namespace service::lobby::detail
++{
++/** @brief Reserves room-local replacements against both actual WAL
++ * bounds. */
++class CutoffBudget final
++{
++public:
++    /** @brief Seeds once from the complete encoded, uncommitted
++     * overlay. */
++    CutoffBudget(
++        const std::vector<AtomicJournal::Mutation>& seed,
++        std::size_t journalLimit,
++        std::size_t directoryLimit = 4 * 1024 * 1024
++    )
++        : m_journalLimit(journalLimit)
++        , m_directoryLimit(directoryLimit)
++    {
++        // Do not reject an oversized existing overlay here: the
++        // original final admission guard runs after cancellation
++        // checks. Only new automatic admissions are constrained
++        // during this private preview.
++        for (const auto& mutation : seed)
++        {
++            if (!m_values
++                     .emplace(
++                         mutation.key,
++                         mutation.value ? mutation.value->size() : 0
++                     )
++                     .second)
++                throw std::invalid_argument(
++                    "duplicate cutoff budget seed key"
++                );
++            if (!add(
++                    m_journalBytes,
++                    mutation.key,
++                    mutation.value ? mutation.value->size() : 0,
++                    9,
++                    std::numeric_limits<std::size_t>::max()
++                ) ||
++                (directory(mutation.key) &&
++                 !add(
++                     m_directoryBytes,
++                     mutation.key,
++                     mutation.value ? mutation.value->size() : 0,
++                     32,
++                     std::numeric_limits<std::size_t>::max()
++                 )))
++                throw std::bad_alloc();
++        }
++    }
++    /** @brief Commits a measured replacement only when both bounds
++     * fit. Duplicate Accepts leave the seed untouched. A missing
++     * final room put explicitly withdraws that key's existing
++     * mutation, not a durable value.
++     */
++    bool tryAccept(const RoomMigration::AcceptCost& cost)
++    {
++        if (!cost.changesRoom)
++            return true;
++        auto journal = m_journalBytes;
++        auto rooms = m_directoryBytes;
++        const auto replace = [&](const std::string& key,
++                                 std::optional<std::size_t> bytes)
++        {
++            if (const auto old = m_values.find(key);
++                old != m_values.end())
++            {
++                journal -= key.size() + old->second + 9;
++                if (directory(key))
++                    rooms -= key.size() + old->second + 32;
++            }
++            return !bytes ||
++                   (add(journal, key, *bytes, 9, m_journalLimit) &&
++                    (!directory(key) ||
++                     add(rooms, key, *bytes, 32, m_directoryLimit)));
++        };
++        if (!replace(cost.roomKey, cost.roomValueBytes) ||
++            (cost.metadataWrite && !replace(
++                                       cost.metadataWrite->first,
++                                       cost.metadataWrite->second
++                                   )) ||
++            journal > m_journalLimit || rooms > m_directoryLimit)
++            return false;
++        if (cost.roomValueBytes)
++            m_values.insert_or_assign(
++                cost.roomKey,
++                *cost.roomValueBytes
++            );
++        else
++            m_values.erase(cost.roomKey);
++        if (cost.metadataWrite)
++            m_values.insert_or_assign(
++                cost.metadataWrite->first,
++                cost.metadataWrite->second
++            );
++        m_journalBytes = journal;
++        m_directoryBytes = rooms;
++        return true;
++    }
++    /** @brief Returns payload bytes, excluding the 24-byte journal
++     * header. */
++    std::size_t journalBytes() const noexcept
++    {
++        return m_journalBytes;
++    }
++    /** @brief Returns the migration planner's independent mutation
++     * charge. */
++    std::size_t directoryBytes() const noexcept
++    {
++        return m_directoryBytes;
++    }
++
++private:
++    /** @brief Tests the exact directory namespace, including its
++     * separator. */
++    static bool directory(std::string_view key) noexcept
++    {
++        return key.starts_with("room-directory/");
++    }
++    /** @brief Adds a bounded charge without overflowing native
++     * size_t. */
++    static bool
++    add(std::size_t& total,
++        std::string_view key,
++        std::size_t bytes,
++        std::size_t overhead,
++        std::size_t limit) noexcept
++    {
++        if (total > limit || overhead > limit - total)
++            return false;
++        auto remaining = limit - total - overhead;
++        if (key.size() > remaining || bytes > remaining - key.size())
++            return false;
++        total += overhead + key.size() + bytes;
++        return true;
++    }
++    /// Exact final mutation values; an erased value has zero payload
++    /// bytes.
++    std::map<std::string, std::size_t> m_values;
++    /// Independent authoritative encoder limits.
++    std::size_t m_journalLimit, m_directoryLimit;
++    /// Journal count prefix plus entries; migration has no count
++    /// prefix.
++    std::size_t m_journalBytes{4}, m_directoryBytes{0};
++};
++} // namespace service::lobby::detail

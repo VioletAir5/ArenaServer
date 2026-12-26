@@ -1,0 +1,39 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-ingress-business-errors/.cache/ingress-business-errors/LobbyAuthorityTest.before-fixture-fix.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-ingress-business-errors/tests/lobby/LobbyAuthorityTest.cpp
+@@ -5554,17 +5554,23 @@
+     open();
+     const auto id = match();
+     milliseconds += 1;
++    syncHeld = false;
++    // A failed assertion destroys this owner before fixture teardown
++    // pumps callbacks.
++    const auto armLifetime = std::make_shared<int>(0);
+     PendingIngress warm{
+         std::make_shared<std::optional<IngressResult>>(),
+         {}};
+     const auto accepted = authority->submitIngress(
+         ingress(id),
+         Authority::Clock::now() + 3s,
+-        [this, result = warm.result](IngressResult value)
++        [this,
++         result = warm.result,
++         arm = std::weak_ptr<int>(armLifetime)](IngressResult value)
+         {
+             const bool committed = bool(value);
+             result->emplace(std::move(value));
+-            if (committed)
++            if (committed && !arm.expired())
+                 holdWal();
+         }
+     );
+@@ -5576,7 +5582,9 @@
+     malformed.transportLease = 20s;
+     auto pending = enqueue(malformed);
+     authority->requestTick();
+-    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    ASSERT_TRUE(until(
++        [&] { return warm.result->has_value() && syncHeld.load(); }
++    ));
+     ASSERT_TRUE(warm.result->has_value());
+     ASSERT_TRUE(**warm.result);
+     const auto before = (**warm.result)->commit.committed;

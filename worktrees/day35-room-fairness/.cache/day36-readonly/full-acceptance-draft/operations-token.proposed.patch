@@ -1,0 +1,20 @@
+--- a/tools/runtime/RunServices.py
++++ b/tools/runtime/RunServices.py
+@@ -269,6 +269,8 @@
+     workers = bounded_int(args.storage_workers, 16, "storage workers")
+     credentials = {name: secret(environment, name) for name in TOKENS}
+     credentials["ARENA_JWT_KEY"] = secret(environment, "ARENA_JWT_KEY", 4096)
++    if "ARENA_OPERATIONS_TOKEN" in environment:
++        credentials["ARENA_OPERATIONS_TOKEN"] = secret(environment, "ARENA_OPERATIONS_TOKEN")
+     if len(set(credentials.values())) != len(credentials):
+         raise ConfigurationError("role credentials and signer key must differ")
+     pg = {}
+@@ -341,6 +343,8 @@
+                          ARENA_ROOM_NODES=json.dumps([
+                              {"nodeId": node, "host": "127.0.0.1", "port": port}
+                              for node, port in nodes.items()], separators=(",", ":")))
++            if "ARENA_OPERATIONS_TOKEN" in credentials:
++                child["ARENA_OPERATIONS_TOKEN"] = credentials["ARENA_OPERATIONS_TOKEN"]
+             command = (str(binaries[role]),)
+         else:
+             child.update(ARENA_TCP_PORT=str(ports[role]),

@@ -1,0 +1,283 @@
+diff --git a/services/lobby/app/main.cpp b/services/lobby/app/main.cpp
+index d654942..8035699 100644
+--- a/services/lobby/app/main.cpp
++++ b/services/lobby/app/main.cpp
+@@ -118,6 +118,91 @@ std::vector<service::lobby::RoomClient::Node> roomNodes()
+     return result;
+ }
+ 
++/** @brief Parses an explicit same-deployment Worker resource profile.
++ * Profiles are operator assertions, not inferred from utilization or
++ * Health.
++ */
++std::vector<service::lobby::RoomClient::WorkerProfile>
++workerProfiles()
++{
++    const auto* configured = std::getenv("ARENA_ROOM_WORKER_PROFILES"
++    );
++    if (!configured)
++        return {};
++    const std::string_view text(configured);
++    google::protobuf::ListValue values;
++    if (text.empty() || text.size() > 65536 ||
++        !google::protobuf::util::JsonStringToMessage(
++             std::string(text),
++             &values
++        )
++             .ok() ||
++        values.values_size() < 1 || values.values_size() > 128)
++        throw std::invalid_argument("invalid Worker capacity profiles"
++        );
++    std::vector<service::lobby::RoomClient::WorkerProfile> result;
++    result.reserve(static_cast<std::size_t>(values.values_size()));
++    for (const auto& value : values.values())
++    {
++        if (value.kind_case() !=
++            google::protobuf::Value::kStructValue)
++            throw std::invalid_argument("invalid Worker capacity row"
++            );
++        const auto& fields = value.struct_value().fields();
++        if (fields.size() != 9 || !fields.contains("nodeId") ||
++            fields.at("nodeId").kind_case() !=
++                google::protobuf::Value::kStringValue)
++            throw std::invalid_argument(
++                "invalid Worker capacity fields"
++            );
++        service::lobby::RoomClient::WorkerProfile profile;
++        profile.nodeId = fields.at("nodeId").string_value();
++        const auto number = [&](const char* key, std::size_t limit)
++        {
++            const auto found = fields.find(key);
++            if (found == fields.end() ||
++                found->second.kind_case() !=
++                    google::protobuf::Value::kNumberValue)
++                throw std::invalid_argument(
++                    "invalid Worker capacity value"
++                );
++            const auto value = found->second.number_value();
++            if (!(value >= 1 && value <= static_cast<double>(limit)))
++                throw std::invalid_argument(
++                    "invalid Worker capacity bound"
++                );
++            const auto integer = static_cast<std::size_t>(value);
++            if (value != static_cast<double>(integer))
++                throw std::invalid_argument(
++                    "fractional Worker capacity"
++                );
++            return integer;
++        };
++        profile.maxInflight = number("maxInflight", 256);
++        profile.computeThreads = number("computeThreads", 32);
++        profile.maxPendingBytes = number(
++            "maxPendingBytes",
++            16 * 1024 * 1024
++        );
++        profile.maxPendingOperations = number(
++            "maxPendingOperations",
++            65536
++        );
++        profile.maxRoomJobs = number("maxRoomJobs", 256);
++        profile.maxRoomPendingBytes = number(
++            "maxRoomPendingBytes",
++            16 * 1024 * 1024
++        );
++        profile.maxRoomPendingOperations = number(
++            "maxRoomPendingOperations",
++            65536
++        );
++        profile.messageBudget = number("messageBudget", 257);
++        result.push_back(std::move(profile));
++    }
++    return result;
++}
++
+ /** @brief Fences absolute steady deadlines to the Linux boot that
+  * created them. */
+ std::string bootIdentity()
+@@ -236,6 +321,17 @@ try
+     );
+     config.storage.runtime = store;
+     config.rooms.nodes = roomNodes();
++    config.rooms.workerProfiles = workerProfiles();
++    config.coordinatorDataBytes = setting(
++        "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
++        512 * 1024 * 1024,
++        1024 * 1024 * 1024
++    );
++    config.authority.directoryLimits.maxCommands = setting(
++        "ARENA_LOBBY_ROOM_COMMANDS",
++        128,
++        65536
++    );
+     config.rooms.token = required("ARENA_ROOM_TOKEN", true);
+     config.rooms.runtime = store;
+     auto gatewayToken = required("ARENA_LOBBY_TOKEN", true);
+diff --git a/services/lobby/src/LobbyService.cpp b/services/lobby/src/LobbyService.cpp
+index 31498a1..99314ca 100644
+--- a/services/lobby/src/LobbyService.cpp
++++ b/services/lobby/src/LobbyService.cpp
+@@ -20,6 +20,7 @@
+ #include <boost/asio/steady_timer.hpp>
+ #include <boost/asio/strand.hpp>
+ 
++#include "RoomCapacityPlan.h"
+ #include "RoomIngress.h"
+ #include "lobby/Protocol.h"
+ #include "lobby/RoomCoordinator.h"
+@@ -223,8 +224,24 @@ bool executeShape(const arena::lobby::ExecuteRequest& request)
+ 
+ LobbyService::Config validated(LobbyService::Config config)
+ {
+-    if (config.authority.archiveStore || !config.maxJobs ||
+-        config.maxJobs > 4096 || config.transportLease < 100ms ||
++    const bool profileValid = config.rooms.workerProfiles.empty() ||
++                              (detail::CapacityPlan::derive(
++                                   config.rooms.workerProfiles,
++                                   config.authority.directoryLimits
++                                       .maxCommands,
++                                   config.coordinatorDataBytes
++                               )
++                                   .has_value() &&
++                               detail::CapacityPlan::matches(
++                                   config.rooms.workerProfiles,
++                                   config.rooms.nodes
++                               ));
++    if (!profileValid || config.authority.archiveStore ||
++        !config.coordinatorDataBytes ||
++        config.coordinatorDataBytes >
++            detail::CapacityPlan::maxDataBytes ||
++        !config.maxJobs || config.maxJobs > 4096 ||
++        config.transportLease < 100ms ||
+         config.transportLease > 30s || config.receiptRetention < 1s ||
+         config.receiptRetention > 1h ||
+         !config.settlementMaxAttempts ||
+@@ -331,6 +348,7 @@ coordinatorConfig(const LobbyService::Config& config)
+ {
+     RoomCoordinator::Config result;
+     result.client = config.rooms;
++    result.maxDataBytes = config.coordinatorDataBytes;
+     result.policy.actor = config.authority.rooms.actor;
+     result.policy.maxCommands = config.authority.rooms
+                                     .maxPendingPerRoom;
+@@ -345,7 +363,10 @@ coordinatorConfig(const LobbyService::Config& config)
+             .count();
+     result.maxBatch = std::max<std::size_t>(
+         1,
+-        config.authority.directoryLimits.maxCommands / 2
++        std::min(
++            detail::CapacityPlan::maxBatch,
++            config.authority.directoryLimits.maxCommands / 2
++        )
+     );
+     result.now = config.authority.now;
+     result.wallNow = config.authority.wallNow;
+diff --git a/services/lobby/src/RoomClient.cpp b/services/lobby/src/RoomClient.cpp
+index 767649c..bd695b0 100644
+--- a/services/lobby/src/RoomClient.cpp
++++ b/services/lobby/src/RoomClient.cpp
+@@ -10,6 +10,7 @@
+ #include <stdexcept>
+ #include <utility>
+ 
++#include "RoomCapacityPlan.h"
+ #include "room/RoomWire.h"
+ #include "security/SecureErase.h"
+ 
+@@ -41,12 +42,27 @@ RoomClient::Config validated(RoomClient::Config c)
+     std::set<std::string> names;
+     bool valid = !c.nodes.empty() && c.nodes.size() <= 128 &&
+                  c.token.size() >= 32 && c.token.size() <= 256 &&
+-                 c.maxInflight && c.maxInflight <= 4096 &&
+                  c.timeout >= 1ms && c.timeout <= 1000ms;
+     for (const auto& n : c.nodes)
+         valid = valid && nodeName(n.id) &&
+                 names.insert(n.id).second && n.endpoint.port() &&
+                 n.endpoint.address().is_loopback();
++    if (!c.workerProfiles.empty())
++    {
++        const auto plan = detail::CapacityPlan::derive(
++            c.workerProfiles,
++            1,
++            detail::CapacityPlan::maxDataBytes
++        );
++        valid = valid && bool(plan) &&
++                detail::CapacityPlan::matches(
++                    c.workerProfiles,
++                    c.nodes
++                );
++        if (plan)
++            c.maxInflight = plan->transports;
++    }
++    valid = valid && c.maxInflight && c.maxInflight <= 4096;
+     if (!valid)
+     {
+         arena::security::eraseSecret(c.token);
+@@ -56,6 +72,7 @@ RoomClient::Config validated(RoomClient::Config c)
+     }
+     return c;
+ }
++
+ bool image(const proto::Image& x)
+ {
+     return static_cast<bool>(wire::unpackImage(x));
+diff --git a/services/room/worker/src/RoomWorker.cpp b/services/room/worker/src/RoomWorker.cpp
+index 0710b96..1137bfa 100644
+--- a/services/room/worker/src/RoomWorker.cpp
++++ b/services/room/worker/src/RoomWorker.cpp
+@@ -163,6 +163,28 @@ std::size_t descriptorCount()
+     }
+     return count;
+ }
++/** @brief Rejects direct capacity settings before State and OS
++ * resources.
++ * @param[in] config Caller settings, with the same ceilings as Worker
++ * app.
++ */
++RoomWorker::Config checkedCapacity(RoomWorker::Config config)
++{
++    if (!config.maxInflight || config.maxInflight > 256 ||
++        config.computeThreads < 2 || config.computeThreads > 32 ||
++        !config.maxRoomJobs || config.maxRoomJobs > 256 ||
++        !config.maxPendingBytes ||
++        config.maxPendingBytes > 16 * 1024 * 1024 ||
++        !config.maxRoomPendingBytes ||
++        config.maxRoomPendingBytes > 16 * 1024 * 1024 ||
++        !config.maxPendingOperations ||
++        config.maxPendingOperations > 65536 ||
++        !config.maxRoomPendingOperations ||
++        config.maxRoomPendingOperations > 65536 ||
++        !config.messageBudget || config.messageBudget > 257)
++        throw std::invalid_argument("invalid Room worker capacity");
++    return config;
++}
+ } // namespace
+ 
+ struct RoomWorker::State : std::enable_shared_from_this<State>
+@@ -223,10 +245,15 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
+             config.maxRooms > 16384 || !config.maxStages ||
+             config.maxStages > 16384 || config.maxCacheBytes < 1024 ||
+             config.maxCacheBytes > 16 * 1024 * 1024 ||
+-            !config.maxRoomJobs || !config.maxPendingBytes ||
++            !config.maxRoomJobs || config.maxRoomJobs > 256 ||
++            !config.maxPendingBytes ||
++            config.maxPendingBytes > 16 * 1024 * 1024 ||
+             !config.maxRoomPendingBytes ||
++            config.maxRoomPendingBytes > 16 * 1024 * 1024 ||
+             !config.maxPendingOperations ||
++            config.maxPendingOperations > 65536 ||
+             !config.maxRoomPendingOperations ||
++            config.maxRoomPendingOperations > 65536 ||
+             !config.messageBudget || config.messageBudget > 257 ||
+             config.computeThreads < 2 || config.computeThreads > 32)
+             throw std::invalid_argument(
+@@ -1778,7 +1805,9 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
+ RoomWorker::RoomWorker(
+     boost::asio::any_io_executor executor, Config config
+ )
+-    : m_state(std::make_shared<State>(executor, std::move(config)))
++    : m_state(std::make_shared<State>(
++          executor, checkedCapacity(std::move(config))
++      ))
+ {
+     m_state->listen(std::move(executor));
+ }

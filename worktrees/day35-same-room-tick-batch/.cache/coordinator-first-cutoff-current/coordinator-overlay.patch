@@ -1,0 +1,818 @@
+--- services/lobby/src/RoomCoordinator.cpp
++++ .cache/coordinator-first-cutoff-current/sources/RoomCoordinator.cpp
+@@ -1,9 +1,9 @@
++#include "MatchStageDiagnostic.h"
++namespace trace = arena_day35_match_trace;
+ /** @file
+  * @brief Joins exact Room worker proposals to the single Lobby
+  * transaction owner.
+  */
+-#include "lobby/RoomCoordinator.h"
+-
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -27,6 +27,7 @@
+ #include "RoomJobIndex.h"
+ #include "lobby/LegacyRoomImport.h"
+ #include "lobby/Protocol.h"
++#include "lobby/RoomCoordinator.h"
+ #include "room/RoomWire.h"
+ 
+ namespace service::lobby
+@@ -300,6 +301,122 @@
+     using Lane = detail::RoomJobLane;
+     using JobKey = detail::RoomJobKey;
+     using Token = detail::RoomJobIndex::Token;
++    struct DiagnosticSlot
++    {
++        RoomIdentity room;
++        std::uint64_t epoch{0}, seen{0};
++    };
++    // Owner-only finite deduplication; never retains a route or
++    // callback.
++    static_assert(sizeof(DiagnosticSlot) == 32);
++    std::array<DiagnosticSlot, 4096> diagnosticSlots{};
++    static bool diagnosticFirst(const RoomRouteRecord& route) noexcept
++    {
++        return route.lifecycle == RoomRouteLifecycle::Active &&
++               !route.image.logicalTick &&
++               std::any_of(
++                   route.inbox.begin(),
++                   route.inbox.end(),
++                   [](const auto& input)
++                   {
++                       return input.operation.kind ==
++                                  RoomIngressKind::Tick &&
++                              input.operation.tick == 1;
++                   }
++               );
++    }
++    DiagnosticSlot*
++    diagnosticSlot(RoomIdentity room, std::uint64_t epoch) noexcept
++    {
++        if (!trace::enabled.load(std::memory_order_relaxed))
++            return nullptr;
++        auto index = static_cast<std::size_t>(
++                         room.room ^
++                         (room.incarnation * 0x9e3779b97f4a7c15ULL) ^
++                         epoch
++                     ) &
++                     4095;
++        for (unsigned probe = 0; probe != 32;
++             ++probe, index = (index + 1) & 4095)
++        {
++            auto& slot = diagnosticSlots[index];
++            if (!slot.room.room)
++            {
++                slot.room = room;
++                slot.epoch = epoch;
++                trace::coSlotsUsed.fetch_add(
++                    1,
++                    std::memory_order_relaxed
++                );
++                return &slot;
++            }
++            if (slot.room == room && slot.epoch == epoch)
++                return &slot;
++        }
++        trace::coCoverageDrops.fetch_add(
++            1,
++            std::memory_order_relaxed
++        );
++        return nullptr;
++    }
++    void diagnosticEligible(
++        const RoomRouteRecord& route, std::uint64_t revision
++    ) noexcept
++    {
++        if (!diagnosticFirst(route))
++            return;
++        auto* slot = diagnosticSlot(route.identity, route.ownerEpoch);
++        if (!slot || (slot->seen & 1))
++            return;
++        slot->seen |= 1;
++        trace::record(
++            trace::Phase::CoIdentity,
++            route.identity.room,
++            route.identity.incarnation,
++            route.ownerEpoch
++        );
++        trace::record(
++            trace::Phase::CoEligible,
++            route.identity.room,
++            revision,
++            1
++        );
++    }
++    void diagnosticBlock(
++        RoomIdentity room, std::uint64_t epoch, unsigned reason
++    ) noexcept
++    {
++        auto* slot = diagnosticSlot(room, epoch);
++        if (!slot || reason >= 63)
++            return;
++        const auto bit = std::uint64_t{1} << (reason + 1);
++        if (slot->seen & bit)
++        {
++            trace::coSuppressedBlocks.fetch_add(
++                1,
++                std::memory_order_relaxed
++            );
++            return;
++        }
++        slot->seen |= bit;
++        trace::record(
++            trace::Phase::CoBlock,
++            room.room,
++            epoch,
++            reason
++        );
++    }
++    void diagnosticBlock(
++        const RoomRouteRecord* route, unsigned reason
++    ) noexcept
++    {
++        if (route && diagnosticFirst(*route))
++            diagnosticBlock(
++                route->identity,
++                route->ownerEpoch,
++                reason
++            );
++    }
+     /** @brief Restores the exact physical loan across nested
+      * continuations. */
+     struct JobScope
+@@ -469,6 +586,8 @@
+         bool parallelSafe{false};
+         std::size_t cost{1};
+         Clock::time_point deadline;
++        std::uint64_t diagnosticToken{0}, diagnosticIncarnation{0},
++            diagnosticEpoch{0};
+         std::function<bool(Work&)> mutate;
+         Authority::RoomBudget roomBudget;
+         std::function<
+@@ -731,8 +850,10 @@
+                 route->lifecycle == RoomRouteLifecycle::Retired ||
+                 manualPending(*snapshot, id))
+                 continue;
++            diagnosticEligible(*route, snapshot->revision);
+             if (route->handoff && !terminal(route->handoff->phase))
+             {
++                diagnosticBlock(route.get(), 10);
+                 next->items.push_back(
+                     {id, WorkKind::Progress, {}, record}
+                 );
+@@ -747,7 +868,11 @@
+                 // Ready discovery with no current probe is unknown,
+                 // not dead.
+                 if (observed && observed->unknown)
++                {
++                    diagnosticBlock(route.get(), 11);
+                     continue;
++                }
++                diagnosticBlock(route.get(), 12);
+                 std::optional<std::string> target;
+                 std::uint64_t best = 0;
+                 for (const auto& candidate : next->qualified.nodes)
+@@ -775,6 +900,7 @@
+             }
+             if (*observed->worker != route->owner)
+             {
++                diagnosticBlock(route.get(), 12);
+                 next->items.push_back(
+                     {id, WorkKind::Recover, *observed->worker, record}
+                 );
+@@ -1051,9 +1177,14 @@
+      * @param[in] view Exact source and installation-qualified method
+      * choices.
+      */
+-    bool dataRpcAvailable(const WorkView& view) const
+-    {
+-        if (!dataClientAvailable())
++    bool dataRpcAvailable(
++        const WorkView& view, bool* nativeAvailable = nullptr
++    ) const
++    {
++        const bool native = dataClientAvailable();
++        if (nativeAvailable)
++            *nativeAvailable = native;
++        if (!native)
+             return false;
+         if (config.client.workerProfiles.empty() ||
+             view.qualified.nodes.size() > view.dataMethods.size())
+@@ -1182,7 +1313,8 @@
+     rpc(RoomIdentity id,
+         RpcAdmission admission,
+         Start start,
+-        Completion completion)
++        Completion completion,
++        bool diagnosticFirst = false)
+     {
+         const auto token = currentJob;
+         const auto foundLoan = dataLoans.find(token);
+@@ -1211,6 +1343,7 @@
+             /// returned.
+             Completion handler;
+             std::optional<RoomClient::Result<Reply>> result;
++            bool diagnosticFirst;
+             /** @brief Builds one explicit credit-last callback owner.
+              * @param[in] tail Lifetime reservation for every actual
+              * RPC class.
+@@ -1229,7 +1362,8 @@
+                 std::shared_ptr<State> state,
+                 RoomIdentity id,
+                 Token job,
+-                Completion fn
++                Completion fn,
++                bool first
+             )
+                 : tailLoan(std::move(tail))
+                 , dataLoan(std::move(bytes))
+@@ -1238,6 +1372,7 @@
+                 , room(id)
+                 , token(job)
+                 , handler(std::move(fn))
++                , diagnosticFirst(first)
+             {
+             }
+         };
+@@ -1254,7 +1389,8 @@
+             shared_from_this(),
+             id,
+             token,
+-            std::move(completion)
++            std::move(completion),
++            diagnosticFirst
+         );
+         if (nextRpcDelivery == UINT64_MAX)
+         {
+@@ -1277,6 +1413,21 @@
+             auto self = capture->owner;
+             JobScope scope(*self, capture->token);
+             --self->transports;
++            if (capture->diagnosticFirst)
++                trace::record(
++                    trace::Phase::CoRpcOwnerDelivery,
++                    capture->room.room,
++                    capture->token,
++                    (std::uint64_t{
++                         std::is_same_v<Reply, pb::ExecuteReply> ? 2u
++                                                                 : 1u}
++                     << 32) |
++                        (capture->result->has_value()
++                             ? 0u
++                             : static_cast<unsigned>(
++                                   capture->result->error()
++                               ))
++                );
+             try
+             {
+                 capture->handler(std::move(*capture->result));
+@@ -1307,6 +1458,19 @@
+                     std::memory_order_acq_rel
+                 ))
+                 return;
++            if (capture->diagnosticFirst)
++                trace::record(
++                    trace::Phase::CoRpcReceived,
++                    capture->room.room,
++                    capture->token,
++                    (std::uint64_t{
++                         std::is_same_v<Reply, pb::ExecuteReply> ? 2u
++                                                                 : 1u}
++                     << 32) |
++                        (result
++                             ? 0u
++                             : static_cast<unsigned>(result.error()))
++                );
+             try
+             {
+                 capture->result.emplace(std::move(result));
+@@ -1328,6 +1492,13 @@
+         RoomClient::Admission admitted = std::unexpected(
+             arena::rpc::INTERNAL
+         );
++        if (diagnosticFirst)
++            trace::record(
++                trace::Phase::CoRpcCall,
++                id.room,
++                token,
++                std::is_same_v<Reply, pb::ExecuteReply> ? 2u : 1u
++            );
+         try
+         {
+             admitted = start(received);
+@@ -1336,6 +1507,19 @@
+         {
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
++        if (diagnosticFirst)
++            trace::record(
++                trace::Phase::CoRpcAdmission,
++                id.room,
++                token,
++                (std::uint64_t{
++                     std::is_same_v<Reply, pb::ExecuteReply> ? 2u
++                                                             : 1u}
++                 << 32) |
++                    (admitted
++                         ? 0u
++                         : static_cast<unsigned>(admitted.error()))
++            );
+         if (!admitted)
+         {
+             // Synthetic and real results use the same
+@@ -1427,6 +1611,14 @@
+             return;
+         }
+         actions.push_back(std::move(action));
++        const auto& queued = actions.back();
++        if (queued->diagnosticToken)
++            trace::record(
++                trace::Phase::CoActionQueued,
++                queued->room.room,
++                queued->diagnosticToken,
++                actions.size()
++            );
+         refreshQueuedActions();
+     }
+     /** @brief Charges immutable source capacities before its first
+@@ -1600,6 +1792,16 @@
+      * any FIFO item. */
+     void flush()
+     {
++        const auto diagnosticQueuedBlock = [&](unsigned reason)
++        {
++            for (const auto& action : dataActions)
++                if (action->diagnosticToken)
++                    diagnosticBlock(
++                        action->room,
++                        action->diagnosticEpoch,
++                        reason
++                    );
++        };
+         auto* control = nextControlCreates ? &createActions
+                                            : &controlActions;
+         if (control->empty())
+@@ -1607,7 +1809,11 @@
+                                          : &createActions;
+         if (submissionCount == submissionLimit ||
+             (dataActions.empty() && control->empty()))
+-            return;
++        {
++            if (submissionCount == submissionLimit)
++                diagnosticQueuedBlock(13);
++            return;
++        }
+         auto* selected = nextActionLane == Lane::Data ? &dataActions
+                                                       : control;
+         if (selected->empty())
+@@ -1637,7 +1843,10 @@
+             // drain even when Data arrives continuously.
+             if (selected == &dataActions || !controlMayYield ||
+                 dataActions.empty() || !maySubmit(&dataActions))
++            {
++                diagnosticQueuedBlock(14);
+                 return;
++            }
+             selected = &dataActions;
+             bypassedControl = true;
+         }
+@@ -1653,7 +1862,10 @@
+             {
+                 ++first;
+                 if (first == actions.end() || !safe(*first))
++                {
++                    diagnosticQueuedBlock(16);
+                     return;
++                }
+             } while (submittedRoom((*first)->room));
+         }
+         if (!blockedHead && data && mayAdvanceApply &&
+@@ -1783,6 +1995,35 @@
+             // This may run on the Authority strand. Publish only
+             // scalars; the armed owner poll also observes them if
+             // posting a wake fails.
++            for (std::size_t index = 0; index < batch->actions.size();
++                 ++index)
++            {
++                const auto& action = batch->actions[index];
++                if (action->diagnosticToken)
++                {
++                    trace::record(
++                        trace::Phase::CoAuthorityResult,
++                        action->room.room,
++                        action->diagnosticToken,
++                        result ? result->committed->revision : 0
++                    );
++                    trace::record(
++                        trace::Phase::CoAuthorityAccepted,
++                        action->room.room,
++                        action->diagnosticToken,
++                        bool(result) && batch->accepted[index]
++                    );
++                    trace::record(
++                        trace::Phase::CoAuthorityStatus,
++                        action->room.room,
++                        action->diagnosticToken,
++                        result ? 0u
++                               : static_cast<unsigned>(
++                                     authorityStatus(result.error())
++                                 )
++                    );
++                }
++            }
+             batch->receive(
+                 bool(result),
+                 result ? arena::rpc::OK
+@@ -1808,11 +2049,28 @@
+                 for (std::size_t index = 0;
+                      index < batch->actions.size();
+                      ++index)
+-                    batch->accepted[index] = batch->actions[index]
+-                                                 ->build(
+-                                                     snapshot,
+-                                                     delta.commands
+-                                                 );
++                {
++                    const auto& action = batch->actions[index];
++                    batch->accepted[index] = action->build(
++                        snapshot,
++                        delta.commands
++                    );
++                    if (action->diagnosticToken)
++                    {
++                        trace::record(
++                            trace::Phase::CoActionBuild,
++                            action->room.room,
++                            action->diagnosticToken,
++                            batch->accepted[index]
++                        );
++                        trace::record(
++                            trace::Phase::CoActionBuildRevision,
++                            action->room.room,
++                            action->diagnosticToken,
++                            snapshot.revision
++                        );
++                    }
++                }
+                 arena::protocol::Envelope reply;
+                 reply.set_msg_id(arena::protocol::MSG_PONG);
+                 reply.mutable_pong();
+@@ -1830,8 +2088,25 @@
+                 for (std::size_t index = 0;
+                      index < batch->actions.size();
+                      ++index)
+-                    batch->accepted[index] = batch->actions[index]
+-                                                 ->mutate(work);
++                {
++                    const auto& action = batch->actions[index];
++                    batch->accepted[index] = action->mutate(work);
++                    if (action->diagnosticToken)
++                    {
++                        trace::record(
++                            trace::Phase::CoActionBuild,
++                            action->room.room,
++                            action->diagnosticToken,
++                            batch->accepted[index]
++                        );
++                        trace::record(
++                            trace::Phase::CoActionBuildRevision,
++                            action->room.room,
++                            action->diagnosticToken,
++                            work.base->revision
++                        );
++                    }
++                }
+                 arena::protocol::Envelope reply;
+                 reply.set_msg_id(arena::protocol::MSG_PONG);
+                 reply.mutable_pong();
+@@ -1868,6 +2143,14 @@
+         bool admissionFailed = false;
+         try
+         {
++            for (const auto& action : batch->actions)
++                if (action->diagnosticToken)
++                    trace::record(
++                        trace::Phase::CoActionSubmit,
++                        action->room.room,
++                        action->diagnosticToken,
++                        static_cast<std::uint64_t>(nanos(deadline))
++                    );
+             auto submitted = roomOnly ? authority.submitRooms(
+                                             {roomCommands, roomBytes},
+                                             std::move(builder),
+@@ -1879,6 +2162,18 @@
+                                             deadline,
+                                             std::move(completion)
+                                         );
++            for (const auto& action : batch->actions)
++                if (action->diagnosticToken)
++                    trace::record(
++                        trace::Phase::CoActionAdmission,
++                        action->room.room,
++                        action->diagnosticToken,
++                        submitted
++                            ? 0u
++                            : static_cast<unsigned>(
++                                  authorityStatus(submitted.error())
++                              )
++                    );
+             if (!submitted)
+             {
+                 admissionFailed = true;
+@@ -2549,6 +2844,14 @@
+                         route
+                     ))
+                 {
++                    self->diagnosticBlock(&route, 15);
++                    if (self->diagnosticFirst(route))
++                        trace::record(
++                            trace::Phase::CoActivateBaseRejected,
++                            route.identity.room,
++                            self->currentJob,
++                            snapshot ? snapshot->revision : 0
++                        );
+                     self->done(route.identity, true);
+                     return;
+                 }
+@@ -2564,11 +2867,13 @@
+                 );
+                 if (!next.allowed)
+                 {
++                    self->diagnosticBlock(&route, 7);
+                     self->deferRpc(route.identity);
+                     return;
+                 }
+                 self->execute(std::move(route), std::move(next));
+-            }
++            },
++            diagnosticFirst(route)
+         );
+     }
+     void execute(RoomRouteRecord route, RpcAdmission admission)
+@@ -2630,6 +2935,7 @@
+                 commands.push_back(std::move(*command));
+             }
+         }
++        const bool diagnostic = diagnosticFirst(route);
+         rpc<pb::ExecuteReply>(
+             id,
+             std::move(admission),
+@@ -2653,7 +2959,8 @@
+                     count,
+                     std::move(*result)
+                 );
+-            }
++            },
++            diagnostic
+         );
+     }
+     void proposal(
+@@ -2665,6 +2972,22 @@
+     {
+         const auto id = before.identity;
+         auto image = rw::unpackImage(reply.image());
++        if (diagnosticFirst(before))
++        {
++            trace::record(
++                trace::Phase::CoProposalImage,
++                id.room,
++                currentJob,
++                reply.image().logical_tick()
++            );
++            trace::record(
++                trace::Phase::CoProposalShape,
++                id.room,
++                currentJob,
++                bool(image) && reply.results_size() ==
++                                   static_cast<int>(commands.size())
++            );
++        }
+         if (!image ||
+             reply.results_size() != static_cast<int>(commands.size()))
+         {
+@@ -2718,6 +3041,21 @@
+         action->cost = retire ? 2 : 1;
+         action->room = id;
+         action->deadline = config.now() + std::chrono::seconds(1);
++        const bool diagnostic = diagnosticFirst(before) &&
++                                apply.image.logicalTick == 1;
++        if (diagnostic)
++        {
++            action->diagnosticToken = currentJob;
++            action->diagnosticIncarnation = before.identity
++                                                .incarnation;
++            action->diagnosticEpoch = before.ownerEpoch;
++            trace::record(
++                trace::Phase::CoActionDeadline,
++                id.room,
++                currentJob,
++                static_cast<std::uint64_t>(nanos(action->deadline))
++            );
++        }
+         const bool
+             localApply = !release && !retire &&
+                          (!image->managed ||
+@@ -2727,12 +3065,20 @@
+                          (image->managed ||
+                           apply.image.tick > before.image.tick);
+         const auto captureBytes = applyBudget(before, apply);
++        if (diagnostic)
++            trace::record(
++                trace::Phase::CoProposalCaptureBytes,
++                id.room,
++                currentJob,
++                captureBytes
++            );
+         if (const auto loan = dataLoans.find(currentJob);
+             loan != dataLoans.end() &&
+             captureBytes > loan->second->amount)
+         {
+             // Decode expansion is separate. No oversized retained
+             // Action escapes this pre-copy application reservation.
++            diagnosticBlock(&before, 18);
+             dataCredits->reject();
+             done(id);
+             return;
+@@ -2831,9 +3177,25 @@
+                 return true;
+             };
+         }
+-        action->complete =
+-            [self = shared_from_this(), id](bool ok, Status)
+-        {
++        action->complete = [self = shared_from_this(),
++                            id,
++                            diagnostic](bool ok, Status status)
++        {
++            if (diagnostic)
++            {
++                trace::record(
++                    trace::Phase::CoOwnerComplete,
++                    id.room,
++                    self->currentJob,
++                    ok
++                );
++                trace::record(
++                    trace::Phase::CoOwnerStatus,
++                    id.room,
++                    self->currentJob,
++                    static_cast<unsigned>(status)
++                );
++            }
+             self->done(id, ok);
+             if (ok)
+             {
+@@ -3090,7 +3452,19 @@
+             requestPass();
+         };
+         const auto& items = view->items;
+-        const bool dataAvailable = dataRpcAvailable(*view);
++        bool diagnosticNativeAvailable = false;
++        const bool dataAvailable = dataRpcAvailable(
++            *view,
++            &diagnosticNativeAvailable
++        );
++        if (!dataAvailable && !view->hasControlWork)
++            for (const auto& item : items)
++                if (item.kind == WorkKind::Activate ||
++                    item.kind == WorkKind::Execute)
++                    diagnosticBlock(
++                        snapshot->directory->find(item.room),
++                        diagnosticNativeAvailable ? 5 : 1
++                    );
+         if (!items.empty() && (dataAvailable || view->hasControlWork))
+         {
+             auto start = routeAfter ? std::upper_bound(
+@@ -3112,19 +3486,35 @@
+                     current = items.begin();
+                 const bool data = item.kind == WorkKind::Activate ||
+                                   item.kind == WorkKind::Execute;
++                const auto*
++                    diagnosticRoute = data
++                                          ? snapshot->directory->find(
++                                                item.room
++                                            )
++                                          : nullptr;
+                 if (data && !dataAvailable)
++                {
++                    diagnosticBlock(
++                        diagnosticRoute,
++                        diagnosticNativeAvailable ? 5 : 1
++                    );
+                     continue;
++                }
+                 const auto lane = data ? Lane::Data : Lane::Control;
+                 const auto limit = lane == Lane::Data
+                                        ? 2 * config.maxInflight
+                                        : config.maxInflight;
+                 if (running.size(lane) >= limit)
++                {
++                    diagnosticBlock(diagnosticRoute, 2);
+                     continue;
++                }
+                 // An expiry or runtime change can invalidate a long
+                 // pass. Admission still uses this pass's coherent
+                 // Authority view.
+                 if (!currentWorkView(*view, snapshot, config.now()))
+                 {
++                    diagnosticBlock(diagnosticRoute, 3);
+                     invalidate();
+                     return;
+                 }
+@@ -3154,22 +3544,37 @@
+                     // A preceding item may have filled the native
+                     // client after this pass's total-demand peek.
+                     if (!dataClientAvailable())
++                    {
++                        diagnosticBlock(route.get(), 4);
+                         break;
++                    }
+                     const bool active = item.kind ==
+                                         WorkKind::Execute;
+                     const auto method = active ? RpcClass::Execute
+                                                : RpcClass::Control;
+-                    if (!rpcAvailable(route->owner, method) ||
+-                        !available(
+-                            {item.room,
+-                             route->owner,
+-                             route->ownerEpoch,
+-                             Lane::Data}
+-                        ))
++                    if (const bool methodAvailable = rpcAvailable(
++                            route->owner,
++                            method
++                        );
++                        !methodAvailable || !available(
++                                                {item.room,
++                                                 route->owner,
++                                                 route->ownerEpoch,
++                                                 Lane::Data}
++                                            ))
++                    {
++                        diagnosticBlock(
++                            route.get(),
++                            methodAvailable ? 6 : 5
++                        );
+                         break;
++                    }
+                     auto admission = reserveRpc(route->owner, method);
+                     if (!admission.allowed)
++                    {
++                        diagnosticBlock(route.get(), 7);
+                         break;
++                    }
+                     if (eligible(
+                             item.room,
+                             Lane::Data,
+@@ -3186,6 +3591,7 @@
+                             dataCredits->reject();
+                         if (!loan)
+                         {
++                            diagnosticBlock(route.get(), 9);
+                             done(item.room);
+                             break;
+                         }
+@@ -3196,6 +3602,27 @@
+                                 std::move(loan)
+                             );
+                             routeAfter = item.room;
++                            if (diagnosticFirst(*route))
++                            {
++                                trace::record(
++                                    trace::Phase::CoPick,
++                                    item.room.room,
++                                    currentJob,
++                                    snapshot->revision
++                                );
++                                trace::record(
++                                    trace::Phase::CoPickIncarnation,
++                                    item.room.room,
++                                    currentJob,
++                                    item.room.incarnation
++                                );
++                                trace::record(
++                                    trace::Phase::CoPickEpoch,
++                                    item.room.room,
++                                    currentJob,
++                                    route->ownerEpoch
++                                );
++                            }
+                             run(*route,
+                                 snapshot->revision,
+                                 std::move(admission),
+@@ -3203,9 +3630,12 @@
+                         }
+                         catch (...)
+                         {
++                            diagnosticBlock(route.get(), 17);
+                             done(item.room);
+                         }
+                     }
++                    else
++                        diagnosticBlock(route.get(), 8);
+                     break;
+                 }
+                 }

@@ -1,0 +1,145 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ingress-business-errors-formal-v10/supervise.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-a939-phase-profiler/supervise.py
+@@ -16,11 +16,11 @@
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-formal-v10-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-diagnostic-a939-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+ E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'v10-uninstrumented-ingress-business-errors-single-component', 'signals_sent': [],
++     'supervisor_version': 'a939-private-AH-Journal-schema2-DIAGNOSTIC-not-SLO', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+@@ -156,6 +156,65 @@
+ def one(rows, prefix):
+     return rows[prefix][0] if len(rows[prefix]) == 1 else None
+ 
++def diagnostic_trace():
++    tag = '[DEBUG-DAY35-A939] '
++    rows, headers, footers, journals, issues = 0, [], [], [], []
++    tids = {x['pid'] for x in threads.values()}
++    with (O / 'trace.stderr.log').open('r', errors='replace') as source:
++        for line in source:
++            if not line.startswith(tag):
++                continue
++            raw = line.rstrip('\r\n')
++            body = raw[len(tag):]
++            if body.startswith('D35_ROW '):
++                parts = raw.split()
++                if len(parts) != 15 or not all(v.isdigit() for v in parts[2:]):
++                    issues.append('row_schema_or_numeric')
++                    continue
++                values = list(map(int, parts[2:]))
++                rows += 1
++                if not identity or values[9] != identity['pid'] or values[10] not in tids:
++                    issues.append('row_owner_pid_or_observed_tid')
++                if values[6] < values[5] or values[8] < values[7]:
++                    issues.append('row_reversed_interval')
++            elif body.startswith('D35_TRACE_HEADER '):
++                headers.append(parse_fields(body))
++            elif body.startswith('D35_TRACE_FOOTER '):
++                footers.append(parse_fields(body))
++            elif body.startswith('D35_JOURNAL '):
++                parts = raw.split(maxsplit=9)
++                if len(parts) != 10 or not all(v.isdigit() for v in parts[2:9]):
++                    issues.append('journal_schema')
++                    continue
++                item = dict(zip(['journal_id', 'api_address', 'state_address', 'closed',
++                                 'conflicts', 'rejected', 'io_failures'], map(int, parts[2:9])))
++                item['directory'] = parts[9]
++                journals.append(item)
++            else:
++                issues.append('unknown_tagged_marker')
++    header = headers[0] if len(headers) == 1 else None
++    footer = footers[0] if len(footers) == 1 else None
++    if not header or header.get('schema') != 2 or header.get('row_fields') != 15 or header.get('numeric_fields') != 13:
++        issues.append('header_missing_or_schema')
++    if not footer or footer.get('schema') != 2 or footer.get('rows') != rows:
++        issues.append('footer_missing_or_row_count')
++    elif not (all(footer.get(k) == 0 for k in ['overflow', 'errors', 'unready', 'unclosed', 'link_collision']) and
++              footer.get('helper_barrier_hook') == 'UNAVAILABLE' and footer.get('external_barrier_required') == 1 and
++              identity and footer.get('pid') == identity['pid'] and footer.get('tid') == identity['pid']):
++        issues.append('footer_validity')
++    if not journals or any(v['closed'] != 1 for v in journals) or len({v['journal_id'] for v in journals}) != len(journals):
++        issues.append('journal_instances_not_all_closed_unique')
++    barriers = records(O / 'native.log', ['OWNERS_BARRIER ', 'PHYSICAL_BARRIER '])
++    external = (bool(barriers['OWNERS_BARRIER ']) and len(barriers['PHYSICAL_BARRIER ']) == 1 and
++                all(v.get('proven') == 1 for values in barriers.values() for v in values))
++    if not external:
++        issues.append('external_original_barriers')
++    if E.get('raw_files_may_still_grow') or not E.get('all_processes_gone') or not E.get('all_threads_gone') or not E.get('group_gone'):
++        issues.append('owned_process_thread_or_group_not_closed')
++    return {'complete': not issues, 'issues': sorted(set(issues)), 'row_count': rows,
++            'header': header, 'footer': footer, 'journals': journals,
++            'external_original_barriers': barriers, 'external_original_barriers_proven': external}
++
+ def collect_identity_end():
+     E['observed_processes'] = list(leaders.values())
+     E['observed_threads'] = list(threads.values())
+@@ -168,7 +227,7 @@
+ 
+ try:
+     assert built['status'] == 'BUILT_NOT_RUN' and built['source_commit'] == args.commit
+-    assert built['fresh_TU_count'] == 1 and built['source_stable'] and not built['business_run'] and not built['forced']
++    assert built['fresh_TU_count'] == 3 and built['source_stable'] and not built['business_run'] and not built['forced']
+     assert sha(C / 'plan.json') == built['plan_sha']
+     # Root must bind the real successful build before any business run.
+     assert observer.get('approved_build_dir') and observer.get('approved_build_evidence_sha') and observer.get('approved_ELF_sha'), 'Root build binding required before RUN'
+@@ -271,16 +330,24 @@
+         E['actual_hashes_after'] = hash_snapshot()
+     E['hashes_stable_before_after'] = E.get('actual_hashes_before') == E.get('actual_hashes_after') == tracked
+     E['raw_files_may_still_grow'] = bool(P and P.poll() is None)
+-    # Ordinary uninstrumented current Release: cold private diagnostics
+-    # are intentionally unavailable, never a false diagnostic failure.
++    # Cold diagnostic validity is independent of every original native gate above.
+     E['co_attribution_available'] = False
+     E['co_attribution_instances'] = None
+     E['co_attribution_conservation'] = None
+-    E['trace_diagnostic_complete'] = None
+-    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V10'
+-    E['worker_journal_conflicts_available'] = False
+-    E['trace_journals'] = None
++    E['worker_public_journal_stats_available'] = False
++    E['helper_barrier_hook'] = 'UNAVAILABLE'
+     E['trace_completeness_is_separate_from_original_native_gates'] = True
++    try:
++        diagnostic = diagnostic_trace() if P and not E['raw_files_may_still_grow'] else None
++        E['trace_diagnostic_complete'] = bool(diagnostic and diagnostic['complete'])
++        E['trace_diagnostic'] = diagnostic
++        E['trace_journals'] = diagnostic['journals'] if diagnostic else None
++        E['private_journal_rows_available'] = bool(diagnostic and diagnostic['row_count'])
++        E['cold_diagnostics_status'] = 'SCHEMA2_COMPLETE' if E['trace_diagnostic_complete'] else 'SCHEMA2_INCOMPLETE_PRESERVED'
++    except Exception as error:
++        E['trace_diagnostic_complete'] = False
++        E['trace_diagnostic_error'] = repr(error)
++        E['cold_diagnostics_status'] = 'SCHEMA2_PARSE_GAP_PRESERVED'
+     E['raw_files'] = {name: {'bytes': (O / name).stat().st_size, 'sha256': sha(O / name)} for name in ['native.log', 'trace.stderr.log', 'clocks.csv'] if (O / name).exists()}
+     save()
+     print(json.dumps({'status': E['status'], 'out': str(O), 'native_exit': E.get('native_exit'),
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ingress-business-errors-formal-v10/run-with-clock.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-a939-phase-profiler/run-with-clock.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Optional read-only mode0 clock observer around the unchanged-guard v10 component supervisor."""
++"""Optional read-only mode0 clock observer around the unchanged-guard a939 private stage-diagnostic supervisor."""
+ from pathlib import Path
+ import argparse, datetime, hashlib, json, os, subprocess, sys
+ C = Path(__file__).resolve().parent
+@@ -41,11 +41,11 @@
+ assert sha(build / 'evidence.json') == observer['approved_build_evidence_sha']
+ assert e['ELF_sha'] == observer['approved_ELF_sha']
+ assert e['plan_sha'] == sha(C / 'plan.json')
+-assert e['status'] == 'BUILT_NOT_RUN' and e['fresh_TU_count'] == 1 and e['source_stable']
++assert e['status'] == 'BUILT_NOT_RUN' and e['fresh_TU_count'] == 3 and e['source_stable']
+ for path, expected in observer['prepared_files'].items():
+     assert sha(path) == expected, path
+ assert sha(C / 'clock-sidecar.py') == '43aaf10e8f10e3864d5e6fc35c7768dc9f8d6ec36f70dcaabcd8029ae76ddc80'
+-run = C / ('clock-launch-v10-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++run = C / ('clock-launch-a939-diagnostic-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ run.mkdir()
+ record = {'status': 'OBSERVER_PREFLIGHT', 'source_commit': args.commit, 'build': str(build),
+           'formal_slo': False, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,

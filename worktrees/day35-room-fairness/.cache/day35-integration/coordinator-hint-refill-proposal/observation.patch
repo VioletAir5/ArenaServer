@@ -1,0 +1,74 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdio>
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -1762,6 +1763,9 @@
+             }
+         } while (current != start);
+     }
++    // Cache-only trace state; never changes admission or scheduling.
++    std::uint64_t traceHintSent{0}, traceHintCompleted{0};
++    std::optional<std::pair<std::uint64_t, Mono::time_point>> traceHintRefill;
+     using HintKey = std::pair<RoomIdentity, std::string>;
+     struct Hint
+     {
+@@ -1876,6 +1880,26 @@
+             ++hint.attempts;
+             ++hintTransports;
+             const auto expected = std::pair{hint.epoch, hint.retire};
++            // Cache-only tracing, sampled by real dispatch/completion count.
++            const auto traceOrdinal = ++traceHintSent;
++            const auto traceStarted = Mono::now();
++            if (traceHintRefill)
++            {
++                std::fprintf(stderr,
++                    "[TEST-DIAG] hint_refill completed=%llu next=%llu delay_ns=%lld inflight=%zu pending=%zu\n",
++                    static_cast<unsigned long long>(traceHintRefill->first),
++                    static_cast<unsigned long long>(traceOrdinal),
++                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceStarted - traceHintRefill->second).count()),
++                    hintTransports, pendingHints.size());
++                traceHintRefill.reset();
++            }
++            if (traceOrdinal == 1 || traceOrdinal % 64 == 0)
++                std::fprintf(stderr,
++                    "[TEST-DIAG] hint_dispatch sent=%llu mono_ns=%lld room=%llu inflight=%zu pending=%zu\n",
++                    static_cast<unsigned long long>(traceOrdinal),
++                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceStarted.time_since_epoch()).count()),
++                    static_cast<unsigned long long>(key.first.room),
++                    hintTransports, pendingHints.size());
+             rpc<pb::CacheReceipt>(
+                 {},
+                 [&](auto cb)
+@@ -1891,10 +1915,24 @@
+                                              std::move(cb)
+                                          );
+                 },
+-                [self = shared_from_this(), key, expected](auto result
+-                )
++                [self = shared_from_this(), key, expected,
++                 traceOrdinal, traceStarted](auto result)
+                 {
+                     --self->hintTransports;
++                    const auto traceCompleted = ++self->traceHintCompleted;
++                    if (traceCompleted == 1 || traceCompleted % 64 == 0)
++                    {
++                        const auto traceNow = Mono::now();
++                        self->traceHintRefill = std::pair{traceCompleted, traceNow};
++                        std::fprintf(stderr,
++                            "[TEST-DIAG] hint_complete completed=%llu sent=%llu mono_ns=%lld rpc_owner_ns=%lld status=%d inflight=%zu pending=%zu\n",
++                            static_cast<unsigned long long>(traceCompleted),
++                            static_cast<unsigned long long>(traceOrdinal),
++                            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceNow.time_since_epoch()).count()),
++                            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceNow - traceStarted).count()),
++                            static_cast<int>(result ? arena::rpc::OK : result.error()),
++                            self->hintTransports, self->pendingHints.size());
++                    }
+                     const auto found = self->hints.find(key);
+                     if (found == self->hints.end())
+                         return;

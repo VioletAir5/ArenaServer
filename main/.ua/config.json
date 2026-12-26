@@ -1,0 +1,25 @@
+{
+  "outputLanguage": "zh",
+  "autoUpdate": false,
+  "excludePatterns": [
+    "build*/",
+    "Build/",
+    "node_modules/",
+    "_deps/",
+    "third_party/",
+    "third-party/",
+    "vendor/",
+    "vcpkg_installed/",
+    ".cache/",
+    "__pycache__/",
+    ".pytest_cache/",
+    "Testing/",
+    "docs/",
+    "local-notes/",
+    "reports/",
+    "tmp/",
+    "temp/",
+    ".ua/",
+    ".understand-anything/"
+  ]
+}

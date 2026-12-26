@@ -1,0 +1,447 @@
+bool validMetadata(
+    const LobbyAuthority::Snapshot& saved,
+    const LobbyAuthority::Config& config,
+    const RoomDirectory* prepared = nullptr
+)
+{
+    const auto& meta = saved.meta;
+    if (!known(meta) || meta.version() != 1 ||
+        meta.boot_id() != config.bootId ||
+        meta.reserved_epoch() < saved.core.registry.epochWatermark ||
+        meta.incarnation_high_water() <
+            saved.core.rooms.incarnationHighWater ||
+        meta.transports_size() >
+            static_cast<std::int64_t>(config.registry.maxPlayers) ||
+        meta.receipts_size() >
+            static_cast<std::int64_t>(config.maxReceipts) ||
+        static_cast<std::size_t>(meta.transports_size()) +
+                meta.receipts_size() + meta.settlements_size() +
+                meta.pending_rooms_size() >
+            authorityCodecMaxItems ||
+        static_cast<std::size_t>(meta.settlements_size()) >
+            std::min(
+                config.rooms.maxRooms,
+                authorityCodecMaxItems / 2
+            ) * 2 ||
+        meta.ByteSizeLong() > authorityCodecMaxBytes)
+        return false;
+    const auto next = meta.ticket_next(), last = meta.ticket_last();
+    if ((next == 0) != (last == 0) || last >= idCeiling ||
+        (next && (next > last + 1 ||
+                  next <= saved.core.queue.lastDurableId)) ||
+        saved.core.queue.lastDurableId > last ||
+        !saved.core.queue.externalIds)
+        return false;
+    const detail::MetadataFirstIndex<RegistryEntryCheckpoint> entries(
+        saved.core.registry.entries,
+        [](const auto& entry)
+        { return entry.snapshot.playerId.value(); }
+    );
+    const detail::MetadataFirstIndex<RegistryRoomCheckpoint>
+        allocations(
+            saved.core.registry.rooms,
+            [](const auto& room) { return room.roomId.value(); }
+        );
+    if (saved.core.distributedRooms &&
+        (!saved.core.rooms.actors.empty() ||
+         !saved.core.rooms.matches.empty() ||
+         !saved.core.rooms.roomCounters.empty()))
+        return false;
+    std::set<std::uint64_t> roomIds, incarnations, matchIds;
+    for (const auto& actor : saved.core.rooms.actors)
+        if (!roomIds.insert(actor.roomId.value()).second ||
+            !actor.incarnation ||
+            actor.incarnation > meta.incarnation_high_water() ||
+            !incarnations.insert(actor.incarnation).second)
+            return false;
+    for (const auto& match : saved.core.rooms.matches)
+    {
+        if (!matchIds.insert(match.allocation.matchId).second)
+            return false;
+        const auto found = allocations.find(
+            match.allocation.roomId.value()
+        );
+        const auto* allocation = found == allocations.end()
+                                     ? nullptr
+                                     : found->second;
+        if (match.phase == RoomPhase::Finished)
+        {
+            if (allocation != nullptr)
+                return false;
+        }
+        else if (
+            allocation == nullptr ||
+            !allocation->managed ||
+            allocation->managed->matchId !=
+                match.allocation.matchId ||
+            allocation->managed->members != match.allocation.members
+        )
+            return false;
+    }
+    const auto* directory = prepared ? prepared
+                                     : saved.directory.get();
+    if (!directory)
+        return false;
+    for (const auto id : directory->ids())
+    {
+        if (roomIds.contains(id.room) || !id.incarnation ||
+            id.incarnation > meta.incarnation_high_water() ||
+            !incarnations.insert(id.incarnation).second)
+            return false;
+        const auto* route = directory->find(id);
+        if (!route)
+            return false;
+        const auto view = saved.roomImages.find(id);
+        if ((route->lifecycle != RoomRouteLifecycle::Retired) !=
+            (view != saved.roomImages.end()))
+            return false;
+    }
+    for (const auto& [id, image] : saved.roomImages)
+    {
+        if (!image || image->actor.roomId.value() != id.room ||
+            image->actor.incarnation != id.incarnation ||
+            !roomIds.insert(id.room).second)
+            return false;
+        if (!image->managed)
+            continue;
+        const auto& managed = *image->managed;
+        if (!matchIds.insert(managed.allocation.matchId).second)
+            return false;
+        const auto found = allocations.find(id.room);
+        const auto* allocation = found == allocations.end()
+                                     ? nullptr
+                                     : found->second;
+        if (managed.phase == service::room::RuntimePhase::Finished)
+        {
+            if (allocation != nullptr)
+                return false;
+        }
+        else
+        {
+            if (allocation == nullptr || !allocation->managed ||
+                allocation->managed->matchId !=
+                    managed.allocation.matchId)
+                return false;
+            for (std::size_t i = 0; i != 2; ++i)
+            {
+                const auto& member = allocation->managed->members[i];
+                if (service::room::Member{
+                        member.playerId,
+                        member.sessionId,
+                        member.roomEpoch} !=
+                        managed.allocation.members[i] ||
+                    member.initialMmr !=
+                        managed.allocation.initialMmr[i])
+                    return false;
+            }
+        }
+    }
+    std::set<std::uint64_t> pendingRooms;
+    std::size_t pendingWithoutImage = 0;
+    for (const auto& pending : meta.pending_rooms())
+    {
+        const RoomIdentity id{
+            pending.room_id(),
+            pending.incarnation()};
+        const auto live = saved.roomImages.find(id);
+        const bool stagedManual = !pending.match_id() &&
+                                  live != saved.roomImages.end() &&
+                                  !live->second->managed;
+        if (stagedManual &&
+            std::any_of(
+                saved.core.registry.entries.begin(),
+                saved.core.registry.entries.end(),
+                [&](const auto& entry)
+                {
+                    return entry.snapshot.roomId &&
+                           entry.snapshot.roomId->value() == id.room;
+                }
+            ))
+            return false;
+        if (!known(pending) || !pending.room_id() ||
+            !pending.incarnation() || !pending.created_unix_ms() ||
+            pending.deadline_nanos() <= 0 ||
+            pending.incarnation() > meta.incarnation_high_water() ||
+            !pendingRooms.insert(pending.room_id()).second ||
+            (roomIds.contains(pending.room_id()) && !stagedManual) ||
+            (!stagedManual &&
+             !incarnations.insert(pending.incarnation()).second))
+            return false;
+        pendingWithoutImage += !stagedManual;
+        if (pending.match_id())
+        {
+            if (pending.match_id() >= idCeiling ||
+                pending.room_id() !=
+                    (idCeiling | pending.match_id()) ||
+                !matchIds.insert(pending.match_id()).second)
+                return false;
+            const auto found = allocations.find(pending.room_id());
+            const auto* allocation = found == allocations.end()
+                                         ? nullptr
+                                         : found->second;
+            if (allocation == nullptr || !allocation->managed ||
+                allocation->managed->matchId != pending.match_id())
+                return false;
+            const auto pins = std::count_if(
+                saved.core.queue.entries.begin(),
+                saved.core.queue.entries.end(),
+                [&](const auto& ticket)
+                {
+                    return ticket.matchId == pending.match_id() &&
+                           ticket.active && !ticket.reclaimFrom &&
+                           !ticket.roomId;
+                }
+            );
+            if (pins != 2)
+                return false;
+        }
+        else if (pending.room_id() >= idCeiling)
+            return false;
+    }
+    if (roomIds.size() + pendingWithoutImage > config.rooms.maxRooms)
+        return false;
+    for (const auto& allocation : saved.core.registry.rooms)
+        if (allocation.managed &&
+            !matchIds.contains(allocation.managed->matchId))
+            return false;
+    std::set<std::uint64_t> handles, players;
+    std::set<std::pair<std::string, std::uint64_t>> external;
+    for (const auto& transport : meta.transports())
+    {
+        const auto entry = entries.find(transport.player_id());
+        if (!known(transport) ||
+            transport.gateway_instance().empty() ||
+            transport.gateway_instance().size() > 128 ||
+            !transport.connection_id() || !transport.handle() ||
+            transport.handle() > meta.transport_high_water() ||
+            !transport.player_id() || !transport.epoch() ||
+            transport.epoch() > meta.reserved_epoch() ||
+            transport.token_expires_at_unix() <= 0 ||
+            !handles.insert(transport.handle()).second ||
+            !players.insert(transport.player_id()).second ||
+            !external
+                 .emplace(
+                     transport.gateway_instance(),
+                     transport.connection_id()
+                 )
+                 .second ||
+            entry == entries.end())
+            return false;
+        const auto& current = *entry->second;
+        if (current.snapshot.presence != Presence::Online ||
+            current.snapshot.connectionId != transport.handle() ||
+            current.snapshot.epoch != transport.epoch() ||
+            current.expiresAt != transport.token_expires_at_unix())
+            return false;
+    }
+    for (const auto& entry : saved.core.registry.entries)
+        if (entry.snapshot.presence == Presence::Online &&
+            !players.contains(entry.snapshot.playerId.value()))
+            return false;
+    std::set<std::string> receipts;
+    for (const auto& receipt : meta.receipts())
+    {
+        arena::protocol::Envelope reply;
+        if (!known(receipt) || receipt.key().empty() ||
+            receipt.key().size() > 256 ||
+            !receipts.insert(receipt.key()).second ||
+            !receipt.method() ||
+            receipt.request_fingerprint().empty() ||
+            receipt.request_fingerprint().size() > 64 ||
+            !receipt.player_id() || !receipt.session_id() ||
+            receipt.session_id() >
+                saved.core.registry.sessionWatermark ||
+            !receipt.epoch() ||
+            receipt.epoch() > meta.reserved_epoch() ||
+            receipt.account().size() > 128 ||
+            receipt.credential_kind() > 1 ||
+            receipt.reply().empty() ||
+            receipt.reply().size() > authorityCodecMaxBytes ||
+            !reply.ParseFromString(receipt.reply()) ||
+            reply.payload_case() ==
+                arena::protocol::Envelope::PAYLOAD_NOT_SET ||
+            reply.has_login_request())
+            return false;
+        if ((!receipt.prior_epoch()) !=
+                (!receipt.prior_expires_at_unix()) ||
+            receipt.prior_expires_at_unix() < 0 ||
+            receipt.prior_epoch() > meta.reserved_epoch())
+            return false;
+    }
+    std::set<std::uint64_t> settlements;
+    for (const auto& delivery : meta.settlements())
+    {
+        arena::storage::SaveResultRequest request;
+        if (!known(delivery) || !delivery.match_id() ||
+            !settlements.insert(delivery.match_id()).second ||
+            delivery.stable_idempotency_key().empty() ||
+            delivery.stable_idempotency_key().size() > 256 ||
+            delivery.max_attempts() == 0 ||
+            delivery.max_attempts() > 64 ||
+            delivery.attempts() > delivery.max_attempts() ||
+            delivery.phase() <
+                arena::lobby_meta::SettlementDelivery::PENDING ||
+            delivery.phase() >
+                arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED ||
+            delivery.retry_base_ms() == 0 ||
+            delivery.retry_base_ms() > delivery.retry_max_ms() ||
+            delivery.retry_max_ms() > 30000 ||
+            delivery.deadline_nanos() <=
+                delivery.first_attempt_nanos() ||
+            static_cast<std::uint64_t>(delivery.deadline_nanos()) -
+                    static_cast<std::uint64_t>(
+                        delivery.first_attempt_nanos()
+                    ) >
+                3600000000000ULL ||
+            delivery.next_attempt_nanos() <
+                delivery.first_attempt_nanos() ||
+            delivery.next_attempt_nanos() >
+                delivery.deadline_nanos() ||
+            ((delivery.phase() ==
+                  arena::lobby_meta::SettlementDelivery::IN_FLIGHT ||
+              delivery.phase() ==
+                  arena::lobby_meta::SettlementDelivery::
+                      OUTCOME_UNKNOWN ||
+              delivery.phase() ==
+                  arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+             ) &&
+             !delivery.attempts()) ||
+            delivery.request().empty() ||
+            delivery.request().size() > authorityCodecMaxBytes ||
+            !request.ParseFromString(delivery.request()) ||
+            !known(request) || !request.has_match() ||
+            !known(request.match()) ||
+            request.match().match_id() != delivery.match_id() ||
+            !request.match().room_id() ||
+            request.match().participants_size() != 2 ||
+            request.match().result_version() != 1 ||
+            (request.match().state() != "completed" &&
+             request.match().state() != "aborted"))
+            return false;
+        const auto& record = request.match();
+        if (record.room_id() !=
+                ((std::uint64_t{1} << 63) | record.match_id()) ||
+            record.match_id() >= idCeiling)
+            return false;
+        for (int index = 0; index < record.participants_size();
+             ++index)
+        {
+            const auto& member = record.participants(index);
+            if (!known(member) || !member.player_id() ||
+                !member.session_id() || !member.membership_epoch() ||
+                member.session_id() >
+                    saved.core.registry.sessionWatermark ||
+                member.slot() != static_cast<unsigned>(index + 1) ||
+                member.initial_mmr() > 10000 ||
+                member.last_dx() < -1 || member.last_dx() > 1 ||
+                member.last_dy() < -1 || member.last_dy() > 1 ||
+                member.final_x() <
+                    -config.rooms.actor.positionLimit ||
+                member.final_x() > config.rooms.actor.positionLimit ||
+                member.final_y() <
+                    -config.rooms.actor.positionLimit ||
+                member.final_y() > config.rooms.actor.positionLimit ||
+                (index && record.participants(index - 1).player_id(
+                          ) >= member.player_id()))
+                return false;
+        }
+        const auto match = std::find_if(
+            saved.core.rooms.matches.begin(),
+            saved.core.rooms.matches.end(),
+            [&](const auto& value) {
+                return value.allocation.matchId ==
+                       delivery.match_id();
+            }
+        );
+        if (match == saved.core.rooms.matches.end())
+        {
+            const service::room::RuntimeManaged* managed = nullptr;
+            RoomIdentity managedId;
+            for (const auto& [id, image] : saved.roomImages)
+            {
+                if (image->managed &&
+                    image->managed->allocation.matchId ==
+                        delivery.match_id())
+                {
+                    managed = &*image->managed;
+                    managedId = id;
+                }
+            }
+            if (!managed)
+            {
+                if (delivery.phase() !=
+                    arena::lobby_meta::SettlementDelivery::
+                        ACKNOWLEDGED)
+                    return false;
+            }
+            else
+            {
+                if (!managed->result ||
+                    managed->result->finalTick !=
+                        record.final_tick() ||
+                    managed->result->finalChecksum !=
+                        record.final_checksum() ||
+                    managed->result->roomId.value() !=
+                        record.room_id() ||
+                    (delivery.phase() ==
+                         arena::lobby_meta::SettlementDelivery::
+                             ACKNOWLEDGED &&
+                     managed->phase !=
+                         service::room::RuntimePhase::Finished &&
+                     !(managed->phase ==
+                           service::room::RuntimePhase::Settling &&
+                       pendingSettlementAck(
+                           *directory,
+                           managedId,
+                           delivery.match_id()
+                       ))))
+                    return false;
+                for (std::size_t i = 0; i != 2; ++i)
+                {
+                    const auto& member = managed->allocation
+                                             .members[i];
+                    const auto& stored = record.participants(
+                        static_cast<int>(i)
+                    );
+                    if (member.playerId.value() !=
+                            stored.player_id() ||
+                        member.sessionId.value() !=
+                            stored.session_id() ||
+                        member.epoch != stored.membership_epoch() ||
+                        managed->allocation.initialMmr[i] !=
+                            stored.initial_mmr())
+                        return false;
+                }
+            }
+        }
+        else
+        {
+            if (!match->result ||
+                match->result->finalTick != record.final_tick() ||
+                match->result->finalChecksum !=
+                    record.final_checksum() ||
+                match->allocation.roomId.value() !=
+                    record.room_id() ||
+                (delivery.phase() ==
+                     arena::lobby_meta::SettlementDelivery::
+                         ACKNOWLEDGED &&
+                 match->phase != RoomPhase::Finished))
+                return false;
+            for (std::size_t index = 0;
+                 index < match->allocation.members.size();
+                 ++index)
+            {
+                const auto& member = match->allocation.members[index];
+                const auto& stored = record.participants(
+                    static_cast<int>(index)
+                );
+                if (member.playerId.value() != stored.player_id() ||
+                    member.sessionId.value() != stored.session_id() ||
+                    member.roomEpoch != stored.membership_epoch() ||
+                    member.initialMmr != stored.initial_mmr())
+                    return false;
+            }
+        }
+    }
+    return true;
+}

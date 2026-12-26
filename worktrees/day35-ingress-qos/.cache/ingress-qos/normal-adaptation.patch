@@ -1,0 +1,152 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-coordinator-submit-window/.cache/coordinator-submit-window/quota-normal.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-ingress-qos/.cache/ingress-qos/normal.py
+@@ -1,10 +1,10 @@
+ #!/usr/bin/env python3
+ """Prepare a pinned plan; native work requires an explicit --execute --plan PATH."""
+ import pathlib,subprocess,json,hashlib,shlex,os,time,datetime,signal,traceback,re,argparse,xml.etree.ElementTree as ET
+-ROOT=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-coordinator-submit-window')
++ROOT=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-ingress-qos')
+ CAN=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+-CACHE=ROOT/'.cache/coordinator-submit-window'
+-HEAD='ee1ef5b19c94d7eaa0058d1145df98eff12c94db'
++CACHE=ROOT/'.cache/ingress-qos'
++HEAD='0e7eed9cc69af4e72fd6d485d6dc35d5cd61507f'
+ REF=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-registry-restore-index-reuse/.cache/registry-restore-validation/continuation-20261106-182959/evidence.json')
+ PROD={'authority':['LobbyAuthority.cpp','RoomIngress.cpp'],'service':['LobbyService.cpp'],'coordinator':['RoomCoordinator.cpp'],'archiver':['ReplayArchiver.cpp']}
+ SUITES=[('AH','arena_lobby_authority_tests','LobbyAuthorityTest.cpp'),('Service','arena_lobby_service_tests','LobbyServiceTest.cpp'),('Co','arena_lobby_room_coordinator_tests','RoomCoordinatorTest.cpp')]
+@@ -12,7 +12,7 @@
+ def stamp():return datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid())
+ def read(cmd,cwd=ROOT):return subprocess.check_output(cmd,cwd=cwd,text=True).strip()
+ def sources():
+- names=read(['git','ls-files','-z']).split('\0');names+=['services/lobby/src/RoomIngress.h','services/lobby/src/RoomIngress.cpp']
++ names=read(['git','ls-files','-z']).split('\0');names+=['services/lobby/src/RoomIngress.h','services/lobby/src/RoomIngress.cpp','services/lobby/src/IngressQos.h']
+  return {n:sha(ROOT/n) for n in sorted(set(names)) if n and (ROOT/n).is_file()}
+ def members(path):
+  # GNU/BSD archive metadata is read without launching ar during plan preparation.
+@@ -39,43 +39,33 @@
+  return [m.group() for m in re.finditer(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\w+|[^\s]',text) if not m.group().startswith(('//','/*'))]
+ def prepare():
+  assert read(['git','rev-parse','HEAD'])==HEAD
+- freeze_path=CACHE/'quota-source-freeze.json';freeze=json.loads(freeze_path.read_text());previous=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-ingress-batch-lookup/.cache/ingress-batch-lookup/normal-20261107-011211-935070-71703/evidence.json');prior=json.loads(previous.read_text());old=json.loads(pathlib.Path(prior['plan']).read_text());oldroot=pathlib.Path(old['root']);oldout=pathlib.Path(prior['outdir'])
+- assert sha(previous)=='1ad46d26cf7dabb9a57ba7af38fe2aca52caad838b0019fa919cb223fbf3c2ce' and prior['state']=='ORDINARY_AND_OLD_SOURCE_DIFFERENTIAL_PASS' and prior['all_children_gone']
+- current=sources();assert sorted(n for n,h in current.items() if prior['sources_before'].get(n)!=h)==sorted(freeze['source_sha256'])
++ freeze_path=CACHE/'source-freeze.json';freeze=json.loads(freeze_path.read_text());ref=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-coordinator-submit-window/.cache/coordinator-submit-window');good=ref/'quota-reopen-20261107-033700-012397-85600';ge=json.loads((good/'evidence.json').read_text());ga=good/'post-audit.json';assert sha(good/'evidence.json')=='f9a09aacc9b847ebcc5d408a74f26d9f8d2728d243e8264f1757ed28c76ee898' and sha(ga)=='5699e610dcfe86d893db3ee1c980756972b3b56e9aa431a531a54b3b2cb36704';assert ge['state']=='QUOTA_FOCUSED_REOPEN_PASS_OLD_AH_RED_CONFIRMED' and json.loads(ga.read_text())['candidate_unique_pass_including_retained']==162
++ current=sources();assert sorted(n for n,h in current.items() if ge['sources_before'].get(n)!=h)==sorted(freeze['source_sha256'])
+  for rel,h in freeze['source_sha256'].items():assert current[rel]==h
+- oldheader=CACHE/'quota-baseline-ee1-LobbyAuthority.h';oldsource=CACHE/'quota-baseline-ee1-LobbyAuthority.cpp';assert sha(oldheader)==prior['sources_before']['services/lobby/include/lobby/LobbyAuthority.h'] and sha(oldsource)==prior['sources_before']['services/lobby/src/LobbyAuthority.cpp']
+- for oh,nh in [(oldheader,ROOT/'services/lobby/include/lobby/LobbyAuthority.h'),(CACHE/'baseline-ee1-RoomCoordinator.h',ROOT/'services/lobby/include/lobby/RoomCoordinator.h')]:assert cpp_tokens(oh.read_text())==cpp_tokens(nh.read_text())
+- plan=json.loads(json.dumps(old));plan.update(state='SOURCE_ONLY_QUOTA_PLAN_NOT_RUN',base=HEAD,root=str(ROOT),runner=str(pathlib.Path(__file__).resolve()),runner_sha256=sha(__file__),sources=current,freeze=freeze,freeze_sha256=sha(freeze_path))
++ oldheader=CACHE/'baseline-0e7-source/services/lobby/include/lobby/LobbyAuthority.h';newheader=ROOT/'services/lobby/include/lobby/LobbyAuthority.h';normalized=newheader.read_text()
++ for name in ['ingressQosRejected','ingressQosActivated']:
++  declaration='std::uint64_t '+name+'{0};';assert normalized.count(declaration)==1;normalized=normalized.replace(declaration,'',1)
++ assert cpp_tokens(oldheader.read_text())==cpp_tokens(normalized),'other public declarations/layout changed'
++ baseline=CACHE/'baseline-current-stats-abi/BaselineLobbyAuthority.cpp';assert sha(baseline)==ge['sources_before']['services/lobby/src/LobbyAuthority.cpp']=='f112fe4c5109120581d7369e0e2d6ce8340c28020bc58bf3e73eb165625158f3';assert not (baseline.parent/'RoomIngress.h').exists();assert sha(ROOT/'services/lobby/src/RoomIngress.h')==ge['sources_before']['services/lobby/src/RoomIngress.h']
++ full=ref/'quota-normal-20261107-031735-871872-83119';fe=json.loads((full/'evidence.json').read_text());assert sha(full/'evidence.json')=='25f707f0ea08945e35d79f1e6f2f2b488ce3e8f170e15e7b914d4dad27460278';old=json.loads(pathlib.Path(fe['plan']).read_text());oldroot=pathlib.Path(old['root'])
++ plan=json.loads(json.dumps(old));plan.update(state='SOURCE_ONLY_QOS_PLAN_NOT_RUN',base=HEAD,root=str(ROOT),runner=str(pathlib.Path(__file__).resolve()),runner_sha256=sha(__file__),sources=current,freeze=freeze,freeze_sha256=sha(freeze_path))
+  for label,_,name in SUITES:
+   names=[m.group(1)+'.'+m.group(2) for m in re.finditer(r'TEST(?:_F)?\(\s*(\w+)\s*,\s*(\w+)\s*\)',(ROOT/'tests/lobby'/name).read_text())];assert len(names)==len(set(names));plan['inventories'][label]=names
+- assert [len(plan['inventories'][k]) for k,_,_ in SUITES]==[88,32,42];assert set(plan['inventories']['AH'])-set(old['inventories']['AH'])==set(freeze['baseline_cases']) and len(freeze['baseline_cases'])==1
+- plan['union_unique']=162;assert len(set(n for ns in plan['inventories'].values() for n in ns))==162
+- deps={};objects={};ds={};mapped={};users={}
+- for name in ['LobbyAuthority.cpp.o','RoomIngress.cpp.o']:
+-  obj=str(oldout/name);objects[obj]=prior['objects'][obj];assert sha(obj)==objects[obj];dp=pathlib.Path(obj+'.d');ds[str(dp)]=sha(dp);names=shlex.split(dp.read_text().replace('\\\n',' ').split(':',1)[1]);users[obj]=[p for p in names if p.endswith(('/lobby/LobbyAuthority.h','/RoomIngress.h'))]
+-  for dep in names:
+-   expected=prior['dependency_hashes'][dep];assert sha(dep)==expected;deps[dep]=expected;path=pathlib.Path(dep)
+-   if path.is_relative_to(oldroot):
+-    rel=str(path.relative_to(oldroot));target=ROOT/rel
+-    if rel=='services/lobby/src/LobbyAuthority.cpp':assert expected==sha(oldsource);continue
+-    if rel=='services/lobby/include/lobby/LobbyAuthority.h':assert expected==sha(oldheader) and cpp_tokens(path.read_text())==cpp_tokens(target.read_text())
+-    else:assert sha(target)==expected,(obj,rel)
+-    mapped[str(target)]=sha(target)
+- inherited=json.loads(json.dumps(old['inherited']));baseline_AR=str(oldout/'libauthority.a');value=prior['archives'][baseline_AR];assert sha(baseline_AR)==value['sha256'] and members(baseline_AR)==value['members'];assert {v['member']:v['sha256'] for v in value['members']}=={pathlib.Path(p).name:h for p,h in objects.items()};inherited[baseline_AR]=value
+- for p,v in old['inherited'].items():assert sha(p)==v['sha256'] and (not p.endswith('.a') or members(p)==v['members'])
+- plan['inherited']=inherited;plan['compiles']=[v for v in old['compiles'] if not v['source'].startswith('.cache/')];assert len(plan['compiles'])==8;actualusers=[]
+- for comp in plan['compiles']:
+-  obj=oldout/pathlib.Path(comp['object']).name;names=shlex.split(pathlib.Path(str(obj)+'.d').read_text().replace('\\\n',' ').split(':',1)[1]);assert str(oldroot/'services/lobby/include/lobby/LobbyAuthority.h') in names;actualusers.append(comp['source']);comp['argv']=[v.replace(str(oldroot),str(ROOT)) for v in comp['argv']]
+- plan['archives']=[v for v in old['archives'] if 'baseline' not in v['path']];assert len(plan['archives'])==4 and sum(len(v['members']) for v in plan['archives'])==5
+- plan['links']=[v for v in old['links'] if v['label']!='AHBaseline'];bl=json.loads(json.dumps(next(v for v in plan['links'] if v['label']=='AH')));bl['label']='AHQuotaBaseline';bl['binary']='{OUT}/AHQuotaBaseline';bl['argv']=[{'{OUT}/AH':'{OUT}/AHQuotaBaseline','{OUT}/libauthority.a':baseline_AR}.get(v,v.replace('-Wl,-Map={OUT}/AH.map','-Wl,-Map={OUT}/AHQuotaBaseline.map')) for v in bl['argv']];plan['links'].insert(0,bl)
+- proof=CACHE/'continuation5-20261107-030342-971750-82307';assert sha(proof/'evidence.json')=='505019f2d106db1c9bbbe1c5c11b5e473a0f8d491ead1b0bee464fd7a56d012b' and sha(proof/'post-audit.json')=='e1837074045165641867559fc15faab89853be90ce0658ef11312eec2affb39d';pe=json.loads((proof/'evidence.json').read_text());assert pe['state']=='CONTINUATION5_ORDINARY_PASS_RETAINED_OLD_EE1_RED'
+- assert all(current[p]==pe['sources_before'][p] for p in ['services/lobby/src/RoomCoordinator.cpp','services/lobby/include/lobby/RoomCoordinator.h','tests/lobby/RoomCoordinatorTest.cpp'])
+- first=CACHE/'normal-20261107-020710-068913-77187';assert sha(first/'evidence.json')=='b215433ea6758c6cd88b8950e97381ad01bd561df55908c76dcc0dd5b5d3e01d';pins={str(previous):sha(previous),str(pathlib.Path(prior['plan'])):sha(prior['plan']),str(oldheader):sha(oldheader),str(oldsource):sha(oldsource),str(CACHE/'baseline-ee1-RoomCoordinator.h'):sha(CACHE/'baseline-ee1-RoomCoordinator.h')}
+- for path in [proof/'evidence.json',proof/'post-audit.json',proof/'Co.xml',first/'evidence.json',first/'CoBaseline.xml',first/'run-CoBaseline.log']:pins[str(path)]=sha(path)
+- plan.update(reused_objects=objects,reused_dependency_pins=deps,reused_current_view_pins=mapped,reused_d_files=ds,reused_header_users=users,baseline_pins=pins)
+- plan['scope']='Fresh8TU/4candidateAR5members/3candidateELF; real old-ee1 AH2member quota red1 extra. Current162 unique/163 actual executions; oldCo red historical only. No performance or services.'
+- plan['closure']={'fresh_TUs':8,'actual_AH_header_users_all_fresh':actualusers,'fresh_AR':4,'fresh_AR_members':5,'fresh_links':4,'old_AH_baseline_reused_objects':2,'old_AH_baseline_AR_members':2,'inherited_other_AR':19,'inherited_other_members':49,'candidate_AR_union':23,'candidate_member_union':54,'physical_AR_union_with_oldAH':24,'physical_member_union_with_oldAH':56,'candidate_unique':162,'oldAH_red_extra':1,'actual_planned_executions':163,'oldCo_red':'Retained unchanged Co source/header/test proof; not rerun.'}
+- path=CACHE/('quota-plan-'+stamp()+'.json');path.write_text(json.dumps(plan,indent=2)+'\n');print(json.dumps({'plan':str(path),'sha256':sha(path),'runner_sha256':sha(__file__),'closure':plan['closure']}));return path
++ assert [len(plan['inventories'][k]) for k,_,_ in SUITES]==[95,32,42];gp=json.loads(pathlib.Path(ge['plan']).read_text());assert set(plan['inventories']['AH'])-set(gp['inventories']['AH'])==set(freeze['new_AH_cases']) and len(freeze['new_AH_cases'])==7;assert len(freeze['baseline_cases'])==1 and set(freeze['baseline_cases'])<=set(freeze['new_AH_cases']);plan['union_unique']=169;assert len(set(n for ns in plan['inventories'].values() for n in ns))==169
++ inherited={path:value for path,value in old['inherited'].items() if pathlib.Path(path).name!='libauthority.a'};assert sum(path.endswith('.a') for path in inherited)==19 and sum(len(v.get('members',[])) for path,v in inherited.items() if path.endswith('.a'))==49
++ for path,value in inherited.items():assert sha(path)==value['sha256'] and (not path.endswith('.a') or members(path)==value['members'])
++ plan['inherited']=inherited;plan['compiles']=json.loads(json.dumps(old['compiles']));assert len(plan['compiles'])==8;old_users=[]
++ for unit in plan['compiles']:
++  obj=full/pathlib.Path(unit['object']).name;ds=shlex.split(pathlib.Path(str(obj)+'.d').read_text().replace('\\\n',' ').split(':',1)[1]);assert str(oldroot/'services/lobby/include/lobby/LobbyAuthority.h') in ds;old_users.append(unit['source']);unit['argv']=[arg.replace(str(oldroot),str(ROOT)) for arg in unit['argv']]
++ old_unit=json.loads(json.dumps(next(v for v in plan['compiles'] if v['source']=='services/lobby/src/LobbyAuthority.cpp')));old_unit['source']=str(baseline.relative_to(ROOT));old_unit['object']='{OUT}/BaselineLobbyAuthority.cpp.o';old_unit['baseline_current_Stats_ABI']=True;old_unit['argv']=[arg.replace(str(ROOT/'services/lobby/src/LobbyAuthority.cpp'),str(baseline)).replace('{OUT}/LobbyAuthority.cpp.o','{OUT}/BaselineLobbyAuthority.cpp.o') for arg in old_unit['argv']];plan['compiles'].append(old_unit)
++ plan['archives']=json.loads(json.dumps(old['archives']));assert len(plan['archives'])==4;plan['archives'].append({'path':'{OUT}/libbaseline-authority.a','members':['BaselineLobbyAuthority.cpp.o','RoomIngress.cpp.o']});assert len(plan['archives'])==5 and sum(len(v['members']) for v in plan['archives'])==7
++ plan['links']=[v for v in old['links'] if v['label']!='AHQuotaBaseline'];assert len(plan['links'])==3;link=json.loads(json.dumps(next(v for v in plan['links'] if v['label']=='AH')));link['label']='AHSourceBaseline';link['binary']='{OUT}/AHSourceBaseline';link['argv']=[{'{OUT}/AH':'{OUT}/AHSourceBaseline','{OUT}/libauthority.a':'{OUT}/libbaseline-authority.a'}.get(arg,arg.replace('-Wl,-Map={OUT}/AH.map','-Wl,-Map={OUT}/AHSourceBaseline.map')) for arg in link['argv']];plan['links'].insert(0,link)
++ pins={str(good/'evidence.json'):sha(good/'evidence.json'),str(ga):sha(ga),str(pathlib.Path(ge['plan'])):sha(pathlib.Path(ge['plan'])),str(full/'evidence.json'):sha(full/'evidence.json'),str(pathlib.Path(fe['plan'])):sha(pathlib.Path(fe['plan'])),str(baseline):sha(baseline),str(oldheader):sha(oldheader)}
++ for label in ['AH','Service','Co']:path=good/(label+'.xml');pins[str(path)]=sha(path)
++ plan.update(reused_objects={},reused_dependency_pins={},reused_current_view_pins={},reused_d_files={},reused_header_users={},baseline_pins=pins)
++ plan['scope']='All candidate169 ordinary fresh-header run plus exactly1 public red from BASELINE_0E7_SOURCE_REBUILT_CURRENT_STATS_ABI. No old95/162 pass reuse; private policy cases in newTest are not claimed old-policy baseline. No perf/new sanitizer/business.'
++ plan['baseline_mode']='BASELINE_0E7_SOURCE_REBUILT_CURRENT_STATS_ABI';plan['closure']={'candidate_fresh_TUs':8,'baseline_fresh_old_source_current_ABI_TUs':1,'fresh_TUs':9,'actual_old_AH_header_users_all_fresh':old_users,'fresh_AR':5,'fresh_AR_members':7,'candidate_private_AR':4,'candidate_private_AR_members':5,'fresh_links':4,'inherited_AR':19,'inherited_members':49,'candidate_AR_union':23,'candidate_member_union':54,'physical_AR_union_with_baseline':24,'physical_member_union_with_baseline':56,'candidate_unique':169,'baseline_public_red_extra':1,'actual_planned_executions':170,'public_header_delta':'Exactly two uint64 Stats defaultzero fields; all other tokens equal old0e7.','baseline_private_Ingress_header':'Must resolve newtree currentRoomIngress.h and currentAH.h; no oldquotedheader allowed.','private_Admission_header_users':'CandidateAH.cpp and AHTest only; no new TU/CMake.'}
++ path=CACHE/('plan-'+stamp()+'.json');path.write_text(json.dumps(plan,indent=2)+'\n');print(json.dumps({'plan':str(path),'sha256':sha(path),'runner_sha256':sha(__file__),'inventories':{k:len(v) for k,v in plan['inventories'].items()},'closure':plan['closure']}));return path
+ 
+ def proc(pid):
+  try:s=pathlib.Path('/proc',str(pid),'stat').read_text();a=s[s.rfind(')')+2:].split();return {'pid':pid,'state':a[0],'ppid':int(a[1]),'pgid':int(a[2]),'starttoken':a[19]}
+@@ -92,9 +82,9 @@
+  plan=json.loads(path.read_text());assert plan['runner_sha256']==sha(__file__);assert read(['git','rev-parse','HEAD'])==plan['base'];assert sources()==plan['sources']
+  for key in ['baseline_pins','reused_objects','reused_dependency_pins','reused_current_view_pins','reused_d_files']:
+   for p,h in plan[key].items():assert sha(p)==h,(key,p)
+- assert sha(CACHE/'quota-source-freeze.json')==plan['freeze_sha256']
++ assert sha(CACHE/'source-freeze.json')==plan['freeze_sha256']
+  for p,v in plan['inherited'].items():assert sha(p)==v['sha256'],p
+- out=CACHE/('quota-normal-'+stamp());out.mkdir();e={'state':'STARTING','plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'outdir':str(out),'commands':[],'sources_before':sources(),'parent_before':resources()};end=time.monotonic()+plan['timeouts']['global_seconds']
++ out=CACHE/('normal-'+stamp());out.mkdir();e={'state':'STARTING','plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'outdir':str(out),'commands':[],'sources_before':sources(),'parent_before':resources()};end=time.monotonic()+plan['timeouts']['global_seconds']
+  def save():(out/'evidence.json').write_text(json.dumps(e,indent=2)+'\n')
+  def render(v):return str(v).replace('{OUT}',str(out))
+  def run(label,args,cwd,timeout,allow_failure=False):
+@@ -132,8 +122,13 @@
+    coordinator_header=str(ROOT/'services/lobby/include/lobby/RoomCoordinator.h')
+    if c['source'] in ['services/lobby/src/LobbyService.cpp','services/lobby/src/RoomCoordinator.cpp','tests/lobby/RoomCoordinatorTest.cpp']:
+     assert coordinator_header in names;e['fresh_Co_header_users_from_actual_d'][c['source']]=coordinator_header
+-   if c['source'] in ['services/lobby/src/LobbyAuthority.cpp','services/lobby/src/RoomIngress.cpp','services/lobby/src/LobbyService.cpp']:
++   if c['source'] in ['services/lobby/src/LobbyAuthority.cpp','services/lobby/src/RoomIngress.cpp','services/lobby/src/LobbyService.cpp'] or c.get('baseline_current_Stats_ABI'):
+     private_header=str(ROOT/'services/lobby/src/RoomIngress.h');assert private_header in names;e['private_header_users_from_actual_d'][c['source']]=private_header
++   assert all(path==header for path in names if path.endswith('/lobby/LobbyAuthority.h')),'old public AH header mixed into new ABI'
++   assert all(path==str(ROOT/'services/lobby/src/RoomIngress.h') for path in names if path.endswith('/RoomIngress.h')),'old quoted private Ingress header mixed'
++   qos_header=str(ROOT/'services/lobby/src/IngressQos.h')
++   if c['source'] in ['services/lobby/src/LobbyAuthority.cpp','tests/lobby/LobbyAuthorityTest.cpp']:assert qos_header in names;e.setdefault('qos_private_header_users_from_actual_d',{})[c['source']]=qos_header
++   if c.get('baseline_current_Stats_ABI'):assert qos_header not in names;e['baseline_actual_header_proof']={'publicAH':header,'privateIngress':str(ROOT/'services/lobby/src/RoomIngress.h'),'privateQoS_not_in_old_production':True,'mode':'BASELINE_0E7_SOURCE_REBUILT_CURRENT_STATS_ABI'}
+   e['archives']={}
+   for a in plan['archives']:
+    target=render(a['path']);objects=[str(out/name) for name in a['members']];run('archive-'+pathlib.Path(target).stem,['ar','qc',target,*objects],out,15);run('index-'+pathlib.Path(target).stem,['ranlib',target],out,15);actual=members(target);assert [x['member'] for x in actual]==a['members'];e['archives'][target]={'sha256':sha(target),'members':actual}
+@@ -146,22 +141,22 @@
+    for line in (out/('inventory-'+label+'.log')).read_text().splitlines():
+     if line and not line.startswith(' ') and line.endswith('.'):suite=line.strip()
+     elif line.startswith('  ') and suite:names.append(suite+line.strip().split(' #')[0])
+-   assert sorted(names)==sorted(plan['inventories']['AH' if label=='AHQuotaBaseline' else label])
+-   if label=='AHQuotaBaseline':names=plan['freeze']['baseline_cases']
+-   xml=out/(label+'.xml');rc=run('run-'+label,[binary,'--gtest_output=xml:'+str(xml)]+(['--gtest_filter='+':'.join(names)] if label=='AHQuotaBaseline' else []),out,plan['timeouts']['suite_seconds'],allow_failure=True);r=ET.parse(xml).getroot();cases=r.findall('.//testcase');result={'tests':int(r.attrib['tests']),'failures':int(r.attrib['failures']),'errors':int(r.attrib.get('errors',0)),'disabled':int(r.attrib.get('disabled',0)),'skipped':sum(c.find('skipped') is not None for c in cases),'names':[c.attrib['classname']+'.'+c.attrib['name'] for c in cases]};e['test_results'][label]=result;assert result['tests']==len(names) and sorted(result['names'])==sorted(names) and result['errors']==result['disabled']==result['skipped']==0
+-   if label=='AHQuotaBaseline':
+-    text='\n'.join(node.attrib.get('message','')+' '+(node.text or '') for node in r.findall('.//failure'));assert rc==1 and result['failures']==1 and all(needle in text for needle in plan['freeze']['baseline_failure_needles']),('oldAH quota case failed at unexpected boundary',rc,text);props={p.attrib['name']:p.attrib.get('value') for p in r.findall('.//property')};assert props.get('generic_admitted_at_capacity')=='2' and props.get('two_real_apply_publications_admitted')=='1' and props.get('real_archive_publisher_admitted_after_two_apply')=='0',props;e['old_AH_quota_red_confirmed']=True;e['old_expected_failure_text']=text;e['old_quota_properties']=props
++   assert sorted(names)==sorted(plan['inventories']['AH' if label=='AHSourceBaseline' else label])
++   if label=='AHSourceBaseline':names=plan['freeze']['baseline_cases']
++   xml=out/(label+'.xml');rc=run('run-'+label,[binary,'--gtest_output=xml:'+str(xml)]+(['--gtest_filter='+':'.join(names)] if label=='AHSourceBaseline' else []),out,plan['timeouts']['suite_seconds'],allow_failure=True);r=ET.parse(xml).getroot();cases=r.findall('.//testcase');result={'tests':int(r.attrib['tests']),'failures':int(r.attrib['failures']),'errors':int(r.attrib.get('errors',0)),'disabled':int(r.attrib.get('disabled',0)),'skipped':sum(c.find('skipped') is not None for c in cases),'names':[c.attrib['classname']+'.'+c.attrib['name'] for c in cases]};e['test_results'][label]=result;assert result['tests']==len(names) and sorted(result['names'])==sorted(names) and result['errors']==result['disabled']==result['skipped']==0
++   if label=='AHSourceBaseline':
++    text='\n'.join(node.attrib.get('message','')+' '+(node.text or '') for node in r.findall('.//failure'));assert rc==1 and result['failures']==1 and all(needle in text for needle in plan['freeze']['baseline_failure_needles']),('old-source public QoS case failed at unexpected boundary',rc,text);props={p.attrib['name']:p.attrib.get('value') for p in r.findall('.//property')};assert props.get('global_pressure_hot_qos_activated')=='0' and props.get('global_pressure_hot_qos_rejected')=='0',props;e['old_source_qos_red_confirmed']=True;e['old_expected_failure_text']=text;e['old_source_qos_properties']=props
+    else:
+     assert rc==0 and result['failures']==0
+     if label=='AH':
+-     target=[c for c in cases if c.attrib['classname']+'.'+c.attrib['name'] in plan['freeze']['baseline_cases']];assert len(target)==1;props={p.attrib['name']:p.attrib.get('value') for p in target[0].findall('.//property')};assert props.get('generic_admitted_at_capacity')=='1' and props.get('two_real_apply_publications_admitted')=='1' and props.get('real_archive_publisher_admitted_after_two_apply')=='1',props;e['candidate_quota_properties']=props
++     target=[c for c in cases if c.attrib['classname']+'.'+c.attrib['name'] in plan['freeze']['baseline_cases']];assert len(target)==1;props={p.attrib['name']:p.attrib.get('value') for p in target[0].findall('.//property')};assert props.get('global_pressure_hot_qos_activated')=='1' and props.get('global_pressure_hot_qos_rejected')=='1',props;e['candidate_qos_properties']=props
+     if label=='Co':
+      target=[c for c in cases if c.attrib['classname']+'.'+c.attrib['name']==plan['freeze']['co_window_case']];assert len(target)==1;props={p.attrib['name']:p.attrib.get('value') for p in target[0].findall('.//property')};assert props.get('two_submissions_before_first_wal_ack')=='1';packed=[c for c in cases if c.attrib['name']=='TwoFullB64SubmissionsShareOneAuthorityTransaction'];assert len(packed)==1;w={p.attrib['name']:p.attrib.get('value') for p in packed[0].findall('.//property')};expected={'packed_apply_actions':'128','coordinator_batch_limit':'64','authority_revision_delta_for_128_apply':'1','warmup_apply_callbacks':'128','measured_rejected_delta':'0','measured_apply_callback_delta':'128','measured_image_logical_delta':'1','measured_owner_activation_delta':'0','measured_proxy_execute_OK_replies_delta':'128','measured_proxy_stage_parsed_requests_delta':'0','measured_proxy_activate_parsed_requests_delta':'0'};assert all(w.get(k)==v for k,v in expected.items()),w;assert int(w['warmup_rejected_unknown_origin'])==int(w['measured_rejected']);e['B64_warm_measurement_witness']=w
+-  union=[n for k,v in e['test_results'].items() if k!='AHQuotaBaseline' for n in v['names']];assert len(union)==len(set(union))==plan['union_unique'];e['union_unique']=len(union);assert e['old_AH_quota_red_confirmed'];e['state']='QUOTA_FULL_ORDINARY_PASS_OLD_AH_RED_CONFIRMED'
++  union=[n for k,v in e['test_results'].items() if k!='AHSourceBaseline' for n in v['names']];assert len(union)==len(set(union))==plan['union_unique'];e['union_unique']=len(union);assert e['old_source_qos_red_confirmed'];e['state']='QOS_ORDINARY169_PASS_REBUILT_OLD_SOURCE_PUBLIC_RED_CONFIRMED'
+  except BaseException:e['state']='FAILED_PRESERVED';e['traceback']=traceback.format_exc()
+  finally:
+-  e['reuse_pins_stable']=all(sha(p)==h for key in ['reused_objects','reused_dependency_pins','reused_current_view_pins','reused_d_files'] for p,h in plan[key].items());e['baseline_and_freeze_stable']=all(sha(p)==h for p,h in plan['baseline_pins'].items()) and sha(CACHE/'quota-source-freeze.json')==plan['freeze_sha256'];e['sources_after']=sources();e['sources_stable']=e['sources_before']==e['sources_after'];e['head_after']=read(['git','rev-parse','HEAD']);e['dependencies_stable']=all(sha(p)==h for p,h in e.get('dependency_hashes',{}).items());e['inherited_stable']=all(sha(p)==v['sha256'] for p,v in plan['inherited'].items());e['objects_stable']=all(sha(p)==h for p,h in e.get('objects',{}).items());e['archives_stable']=all(sha(p)==v['sha256'] for p,v in e.get('archives',{}).items());e['binaries_stable']=all(sha(p)==h for p,h in e.get('binaries',{}).items());e['parent_after']=resources();e['parent_fds_stable']=e['parent_before']['fds']==e['parent_after']['fds'];e['parent_threads_stable']=e['parent_before']['threads']==e['parent_after']['threads'];e['all_children_gone']=all(x.get('pid_gone') and not x.get('remaining_group') for x in e['commands']);save();print(json.dumps({'state':e['state'],'evidence':str(out/'evidence.json'),'all_children_gone':e['all_children_gone']}),flush=True)
+- assert e['state']=='QUOTA_FULL_ORDINARY_PASS_OLD_AH_RED_CONFIRMED'
++  e['reuse_pins_stable']=all(sha(p)==h for key in ['reused_objects','reused_dependency_pins','reused_current_view_pins','reused_d_files'] for p,h in plan[key].items());e['baseline_and_freeze_stable']=all(sha(p)==h for p,h in plan['baseline_pins'].items()) and sha(CACHE/'source-freeze.json')==plan['freeze_sha256'];e['sources_after']=sources();e['sources_stable']=e['sources_before']==e['sources_after'];e['head_after']=read(['git','rev-parse','HEAD']);e['dependencies_stable']=all(sha(p)==h for p,h in e.get('dependency_hashes',{}).items());e['inherited_stable']=all(sha(p)==v['sha256'] for p,v in plan['inherited'].items());e['objects_stable']=all(sha(p)==h for p,h in e.get('objects',{}).items());e['archives_stable']=all(sha(p)==v['sha256'] for p,v in e.get('archives',{}).items());e['binaries_stable']=all(sha(p)==h for p,h in e.get('binaries',{}).items());e['parent_after']=resources();e['parent_fds_stable']=e['parent_before']['fds']==e['parent_after']['fds'];e['parent_threads_stable']=e['parent_before']['threads']==e['parent_after']['threads'];e['all_children_gone']=all(x.get('pid_gone') and not x.get('remaining_group') for x in e['commands']);save();print(json.dumps({'state':e['state'],'evidence':str(out/'evidence.json'),'all_children_gone':e['all_children_gone']}),flush=True)
++ assert e['state']=='QOS_ORDINARY169_PASS_REBUILT_OLD_SOURCE_PUBLIC_RED_CONFIRMED'
+  assert all(e[k] for k in ['reuse_pins_stable','baseline_and_freeze_stable','sources_stable','dependencies_stable','inherited_stable','objects_stable','archives_stable','binaries_stable','parent_fds_stable','parent_threads_stable','all_children_gone']);assert e['head_after']==plan['base']
+ if __name__=='__main__':
+  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--prepare',action='store_true');parser.add_argument('--execute',action='store_true');parser.add_argument('--plan',type=pathlib.Path);args=parser.parse_args();assert args.prepare != args.execute,'choose only --prepare or --execute --plan PATH'

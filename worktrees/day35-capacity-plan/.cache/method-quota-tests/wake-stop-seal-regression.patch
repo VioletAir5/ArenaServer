@@ -1,0 +1,307 @@
+--- RoomCoordinatorTest.before-wake-stop-seal-regression.cpp
++++ RoomCoordinatorTest.cpp
+@@ -11,7 +11,9 @@
+ #include <cstdlib>
+ #include <ctime>
+ #include <filesystem>
++#include <functional>
+ #include <iostream>
++#include <latch>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -20,8 +22,10 @@
+ #include <stdexcept>
+ #include <thread>
+ #include <type_traits>
++#include <utility>
+ #include <vector>
+ 
++#include <boost/asio/executor_work_guard.hpp>
+ #include <boost/asio/io_context.hpp>
+ #include <boost/asio/read.hpp>
+ #include <boost/asio/write.hpp>
+@@ -5480,3 +5484,283 @@
+     EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+     s.stopCoordinator();
+ }
++
++TEST(
++    RoomCoordinator,
++    ConcurrentPublicWakeAndStopSealBeforeAuthorityRelease
++)
++{
++    std::string pattern = "/tmp/arena-co-wake-stop-XXXXXX";
++    std::vector<char> text(pattern.begin(), pattern.end());
++    text.push_back(0);
++    auto* created = ::mkdtemp(text.data());
++    ASSERT_NE(created, nullptr);
++    const std::filesystem::path directory(created);
++    bool removable = true;
++    struct DirectoryCleanup
++    {
++        const std::filesystem::path& path;
++        bool& removable;
++        ~DirectoryCleanup()
++        {
++            if (!removable)
++            {
++                ADD_FAILURE() << "owned wake-stop directory retained "
++                                 "after incomplete drain: "
++                              << path;
++                return;
++            }
++            std::error_code error;
++            std::filesystem::remove_all(path, error);
++            EXPECT_FALSE(error);
++        }
++    } directoryCleanup{directory, removable};
++    boost::asio::io_context io;
++    auto work = boost::asio::make_work_guard(io);
++    std::unique_ptr<service::room::RoomWorker> worker;
++    std::unique_ptr<Authority> authority;
++    std::unique_ptr<RoomCoordinator> coordinator;
++    const auto drive = [&](const std::function<bool()>& ready)
++    {
++        const auto end = Authority::Clock::now() + 4s;
++        while (!ready() && Authority::Clock::now() < end)
++        {
++            // Only this main thread ever runs or restarts this
++            // executor.
++            io.restart();
++            io.run_for(1ms);
++        }
++        return ready();
++    };
++    struct DrainOwners
++    {
++        boost::asio::io_context& io;
++        const decltype(drive)& runUntil;
++        std::unique_ptr<service::room::RoomWorker>& worker;
++        std::unique_ptr<Authority>& authority;
++        std::unique_ptr<RoomCoordinator>& coordinator;
++        bool& removable;
++        ~DrainOwners() noexcept
++        {
++            bool drained = false;
++            try
++            {
++                if (coordinator)
++                    coordinator->stop();
++                const bool coDone = runUntil(
++                    [&] {
++                        return !coordinator ||
++                               coordinator->stats().stopped;
++                    }
++                );
++                if (worker)
++                    worker->stop();
++                if (authority)
++                    authority->stop();
++                const bool ownedDone = runUntil(
++                    [&]
++                    {
++                        return (!worker ||
++                                (worker->stats().stopped &&
++                                 worker->stats().journalClosed)) &&
++                               (!authority ||
++                                (authority->stats().stopped &&
++                                 authority->stats().journal.closed));
++                    }
++                );
++                drained = coDone && ownedDone;
++                EXPECT_TRUE(drained);
++            }
++            catch (...)
++            {
++                ADD_FAILURE() << "owned wake-stop cleanup raised";
++            }
++            if (!drained)
++                io.stop();
++            coordinator.reset();
++            authority.reset();
++            worker.reset();
++            removable = drained;
++        }
++    } cleanup{io, drive, worker, authority, coordinator, removable};
++    removable = false;
++    service::room::RoomWorker::Config workerConfig;
++    workerConfig.nodeId = "wake-room";
++    workerConfig.token = std::string(48, 'R');
++    workerConfig.directory = directory / "worker";
++    workerConfig.computeThreads = 2;
++    worker = std::make_unique<service::room::RoomWorker>(
++        io.get_executor(),
++        workerConfig
++    );
++    Authority::Config authorityConfig;
++    authorityConfig.bootId = "wake-stop-fixture";
++    authorityConfig.autoTicks = false;
++    authorityConfig.journal.directory = directory / "authority";
++    authority = std::make_unique<Authority>(
++        io.get_executor(),
++        authorityConfig
++    );
++    ASSERT_TRUE(drive(
++        [&]
++        { return authority->stats().ready && worker->stats().ready; }
++    ));
++    std::atomic<std::size_t> wakeCalls{0}, stopCalls{0};
++    for (unsigned round = 0; round < 4; ++round)
++    {
++        RoomCoordinator::Config config;
++        config.client.token = workerConfig.token;
++        config.client.nodes = {
++            {workerConfig.nodeId,
++             {boost::asio::ip::address_v4::loopback(),
++              worker->port()}}};
++        coordinator = std::make_unique<RoomCoordinator>(
++            io.get_executor(),
++            *authority,
++            config
++        );
++        ASSERT_TRUE(drive([&] { return coordinator->stats().ready; })
++        );
++        std::latch begin{1};
++        std::atomic<bool> callerFailed{false};
++        std::vector<std::thread> callers;
++        bool released = false;
++        struct JoinCallers
++        {
++            std::latch& begin;
++            std::vector<std::thread>& callers;
++            bool& released;
++            void release()
++            {
++                if (!std::exchange(released, true))
++                    begin.count_down();
++            }
++            void join()
++            {
++                release();
++                for (auto& caller : callers)
++                    if (caller.joinable())
++                        caller.join();
++            }
++            ~JoinCallers()
++            {
++                join();
++            }
++        } join{begin, callers, released};
++        auto* current = coordinator.get();
++        callers.emplace_back(
++            [&, current]
++            {
++                begin.wait();
++                try
++                {
++                    for (unsigned index = 0; index < 256; ++index)
++                    {
++                        current->wake();
++                        wakeCalls.fetch_add(
++                            1,
++                            std::memory_order_relaxed
++                        );
++                        if (index % 8 == 0)
++                            std::this_thread::yield();
++                    }
++                }
++                catch (...)
++                {
++                    callerFailed.store(true);
++                }
++            }
++        );
++        callers.emplace_back(
++            [&, current]
++            {
++                begin.wait();
++                try
++                {
++                    for (unsigned index = 0; index < 32; ++index)
++                    {
++                        current->stop();
++                        stopCalls.fetch_add(
++                            1,
++                            std::memory_order_relaxed
++                        );
++                        std::this_thread::yield();
++                    }
++                }
++                catch (...)
++                {
++                    callerFailed.store(true);
++                }
++            }
++        );
++        join.release();
++        const bool stopped = drive(
++            [&] { return coordinator->stats().stopped; }
++        );
++        join.join();
++        ASSERT_FALSE(callerFailed.load());
++        ASSERT_TRUE(stopped);
++        const auto stats = coordinator->stats();
++        EXPECT_TRUE(stats.stopped);
++        EXPECT_EQ(stats.rpcInflight, 0u);
++        EXPECT_EQ(stats.walInflight, 0u);
++        EXPECT_EQ(stats.inflight, 0u);
++        EXPECT_EQ(stats.dataBytes, 0u);
++        if (round != 3)
++            coordinator.reset();
++    }
++    EXPECT_EQ(wakeCalls.load(), 1024u);
++    EXPECT_EQ(stopCalls.load(), 128u);
++    worker->stop();
++    authority->stop();
++    ASSERT_TRUE(drive(
++        [&]
++        {
++            return worker->stats().stopped &&
++                   worker->stats().journalClosed &&
++                   authority->stats().stopped &&
++                   authority->stats().journal.closed;
++        }
++    ));
++    // The public contract permits releasing Authority after Co
++    // stopped. Keep the Co wrapper alive to exercise the
++    // late-public-call boundary.
++    worker.reset();
++    authority.reset();
++    bool quiet = false;
++    io.restart();
++    for (unsigned count = 0; count < 512; ++count)
++        if (io.poll_one() == 0)
++        {
++            quiet = true;
++            break;
++        }
++    ASSERT_TRUE(quiet);
++    for (unsigned index = 0; index < 256; ++index)
++    {
++        coordinator->wake();
++        if (index % 8 == 0)
++            coordinator->stop();
++    }
++    // All other owners are gone: these public calls must add no ready
++    // handler.
++    io.restart();
++    EXPECT_EQ(io.poll_one(), 0u);
++    EXPECT_TRUE(coordinator->stats().stopped);
++    EXPECT_EQ(coordinator->stats().rpcInflight, 0u);
++    EXPECT_EQ(coordinator->stats().walInflight, 0u);
++    EXPECT_EQ(coordinator->stats().inflight, 0u);
++    RecordProperty("wake_stop_rounds", 4);
++    RecordProperty(
++        "foreign_wake_calls",
++        std::to_string(wakeCalls.load())
++    );
++    RecordProperty(
++        "foreign_stop_calls",
++        std::to_string(stopCalls.load())
++    );
++    RecordProperty("io_threads", 1);
++    RecordProperty("foreign_caller_threads", 2);
++    RecordProperty("exact_gap_injection", "not performed");
++    coordinator.reset();
++}

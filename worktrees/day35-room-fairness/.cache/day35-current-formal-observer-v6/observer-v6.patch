@@ -1,0 +1,172 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-formal-v5-entry-template/managed-hot-entry.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-current-formal-observer-v6/managed-hot-entry.cpp
+@@ -1,3 +1,4 @@
++#include "trace.h"
+ #include <unistd.h>
+ 
+ #include <algorithm>
+@@ -30,6 +31,12 @@
+ using namespace service::lobby;
+ using Authority = LobbyAuthority;
+ using Mono = std::chrono::steady_clock;
++// Same default maxBatch formula as LobbyService::coordinatorConfig.
++std::size_t productionCoordinatorMaxBatch()
++{
++    const Authority::Config defaults;
++    return std::max<std::size_t>(1, defaults.directoryLimits.maxCommands / 2);
++}
+ // Compile the explicit smoke or formal profile; neither changes the
+ // collector.
+ #ifndef ARENA_FORMAL_ENTRY
+@@ -230,6 +237,9 @@
+     std::size_t peakFD = 0, peakRSS = 0;
+     bool physicallyClosed = false;
+     Authority::Stats finalAuthority;
++    RoomCoordinator::Stats finalCoordinator;
++    bool finalCoordinatorObserved = false, finalAuthorityObserved = false;
++    std::size_t ownerGeneration = 0;
+     bool bootstrapOwnersDrained = false,
+          workerIdentityPreserved = false;
+     explicit Harness(std::filesystem::path p)
+@@ -245,7 +255,10 @@
+                "controller_bytes,archive_published_groups,archive_"
+                "controller_failed,archive_store_pending,archive_"
+                "store_bytes,archive_files,archive_file_bytes,archive_"
+-               "poisoned,archive_closed\n";
++               "poisoned,archive_closed,owner_generation,coordinator_counter_available,"
++               "authority_journal_counter_available,coordinator_rejected,"
++               "worker_a_dropped,worker_b_dropped,authority_journal_conflicts,"
++               "authority_journal_rejected,authority_journal_io_failures\n";
+     }
+     void sample(const char* phase)
+     {
+@@ -264,6 +277,10 @@
+                                  : ReplayArchiver::Stats{};
+         const auto st = archive ? archive->stats()
+                                 : ReplayArchiveStore::Stats{};
++        const auto observedAuthority = authority ? au :
++            (finalAuthorityObserved ? finalAuthority : Authority::Stats{});
++        const auto observedCoordinator = coordinator ? co :
++            (finalCoordinatorObserved ? finalCoordinator : RoomCoordinator::Stats{});
+         samples << phase << ',' << monoNanos() << ',' << fd << ','
+                 << rss << ',' << statusValue("VmHWM:") << ','
+                 << au.pending << ',' << au.roomPending << ','
+@@ -276,7 +293,15 @@
+                 << ar.publishedGroups << ',' << ar.failed << ','
+                 << st.pending << ',' << st.pendingBytes << ','
+                 << st.files << ',' << st.fileBytes << ','
+-                << st.poisoned << ',' << st.closed << '\n';
++                << st.poisoned << ',' << st.closed << ','
++                << ownerGeneration << ','
++                << (bool(coordinator) || finalCoordinatorObserved) << ','
++                << (bool(authority) || finalAuthorityObserved) << ','
++                << observedCoordinator.rejected << ','
++                << wa.dropped << ',' << wb.dropped << ','
++                << observedAuthority.journal.conflicts << ','
++                << observedAuthority.journal.rejected << ','
++                << observedAuthority.journal.ioFailures << '\n';
+         samples.flush();
+     }
+     template <class P>
+@@ -295,6 +320,9 @@
+     void
+     openOwners(bool automatic, BridgeObserver* observer = nullptr)
+     {
++        ++ownerGeneration;
++        finalCoordinatorObserved = false;
++        finalAuthorityObserved = false;
+         Authority::Config c;
+         std::ifstream boot("/proc/sys/kernel/random/boot_id");
+         std::getline(boot, c.bootId);
+@@ -321,6 +349,7 @@
+         if (observer)
+             c.onAutoAck = [observer](const auto& event) noexcept
+             { observer->observe(event); };
++        const auto productionMaxBatch = productionCoordinatorMaxBatch();
+         authority = std::make_unique<Authority>(
+             io.get_executor(),
+             std::move(c)
+@@ -346,6 +375,9 @@
+             {"room-b",
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+         co.maxInflight = 128;
++        // Match LobbyService::coordinatorConfig maxBatch only. The
++        // historical v5 helper inherited the Config default of 128.
++        co.maxBatch = productionMaxBatch;
+         co.policy.battleDurationTicks = BattleTicks;
+         co.now = Authority::Clock::now;
+         co.wallNow = wallNow;
+@@ -1253,8 +1285,26 @@
+         if (!drained)
+             return false;
+         if (authority)
++        {
+             finalAuthority = au;
++            finalAuthorityObserved = true;
++        }
++        if (coordinator)
++        {
++            finalCoordinator = co;
++            finalCoordinatorObserved = true;
++        }
+         sample("owners_closed");
++        std::cout << "COMPONENT_OWNER_FINAL mono_ns=" << monoNanos()
++                  << " owner_generation=" << ownerGeneration
++                  << " coordinator_present=" << bool(coordinator)
++                  << " coordinator_rejected=" << co.rejected
++                  << " authority_present=" << bool(authority)
++                  << " authority_journal_conflicts=" << au.journal.conflicts
++                  << " authority_journal_rejected=" << au.journal.rejected
++                  << " authority_journal_io_failures=" << au.journal.ioFailures
++                  << " counters_are_hot_business_classifications=0"
++                  << std::endl;
+         std::cout << "OWNERS_BARRIER proven=1 authority_wal_closed="
+                   << au.journal.closed
+                   << " archive_closed=" << st.closed
+@@ -1472,6 +1522,24 @@
+         if (!physical)
+             return false;
+         sample("physical_closed");
++        std::cout << "COMPONENT_WORKER_FINAL mono_ns=" << monoNanos()
++                  << " owner_generation=" << ownerGeneration
++                  << " coordinator_observed=" << finalCoordinatorObserved
++                  << " coordinator_rejected="
++                  << (finalCoordinatorObserved ? finalCoordinator.rejected : 0)
++                  << " worker_a_present=" << bool(a)
++                  << " worker_b_present=" << bool(b)
++                  << " worker_a_dropped=" << wa.dropped
++                  << " worker_b_dropped=" << wb.dropped
++                  << " authority_journal_observed=" << finalAuthorityObserved
++                  << " authority_journal_conflicts="
++                  << (finalAuthorityObserved ? finalAuthority.journal.conflicts : 0)
++                  << " authority_journal_rejected="
++                  << (finalAuthorityObserved ? finalAuthority.journal.rejected : 0)
++                  << " authority_journal_io_failures="
++                  << (finalAuthorityObserved ? finalAuthority.journal.ioFailures : 0)
++                  << " counters_are_hot_business_classifications=0"
++                  << std::endl;
+         a.reset();
+         b.reset();
+         io.restart();
+@@ -1503,6 +1571,13 @@
+               << " hot_rooms=" << HotRooms
+               << " trusted_component_entry=1 public_gateway_auth=0 "
+                  "room_ingress_at_tick=1 generic_control_flood=0 "
++                 "coordinator_max_batch="
++              << productionCoordinatorMaxBatch()
++              << " historical_v5_max_batch=128 "
++                 "production_max_batch_equivalent=1 "
++                 "component_counters_are_hot_business_classifications=0 "
++                 "worker_journal_conflicts_public_stats_available=0 "
++                 "private_journal_instance_trace=1 "
+                  "formal_profile="
+               << Formal << " measure_seconds=" << MeasureSeconds
+               << " formal_slo=0" << std::endl;
+@@ -1524,6 +1599,7 @@
+             std::cout << "BRIDGE_ERROR " << ex.what() << std::endl;
+         }
+         closed = h.close();
++        day35trace::markPhysicalClosed(closed);
+         finalAuthority = h.finalAuthority;
+         peakFD = h.peakFD;
+         peakRSS = h.peakRSS;

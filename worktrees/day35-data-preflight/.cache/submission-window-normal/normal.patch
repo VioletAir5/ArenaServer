@@ -1,0 +1,74 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/method-peek-weak-normal/normal.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/submission-window-normal/normal.py
+@@ -10,8 +10,8 @@
+ PYTHON='/home/wzt/ArenaServer/.cache/storage-venv/bin/python';GTEST=Path('/home/wzt/ArenaServer/build/_deps/googletest-src')
+ BUILD=ROOT/'.cache/capacity-normal/normal-20261107-081030-292921-115519/build'
+ SOURCE=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight')
+-PRIOR=SOURCE/'.cache/data-preflight/normal-20261107-112310-997720-136798/evidence.json'
+-PRIOR_QA=SOURCE/'.cache/data-preflight-tests/qa-audit-current275.json'
++PRIOR=SOURCE/'.cache/method-peek-weak-normal/normal-20261107-131644-703483-144978/evidence.json'
++PRIOR_QA=SOURCE/'.cache/method-peek-weak-normal/normal-20261107-131644-703483-144978/root-qa279-audit.json'
+ QA=Path(SPEC['qa_manifest']) if SPEC['qa_manifest'] else None
+ PROD=Path(SPEC['production_review']) if SPEC['production_review'] else None
+ CHANGED=SPEC['changed_paths'] or []
+@@ -47,7 +47,12 @@
+     assert SPEC['status']=='FROZEN_SOURCE_SCOPE_ROOT_REVIEWED' and QA and PROD and SPEC['independent_production_review'] and CHANGED and CPP and SPEC['expected_compile_sources'] and SPEC['archive_targets'],'UNBOUND: final Co/AH source, inventory and dependency scope must be explicitly reviewed first'
+     assert git('rev-parse','HEAD')==BASE and not git('status','--porcelain','--untracked-files=no')
+     assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=SOURCE,text=True).strip()==BASE
+-    inv=inventories();prior=json.loads(PRIOR.read_text());a=tracked(ROOT);b=tracked(SOURCE);assert a.keys()==b.keys();different=[p for p in a if a[p]!=b[p]];assert sorted(different)==sorted(CHANGED)
++    inv=inventories();prior=json.loads(PRIOR.read_text())
++    assert set(CPP)==set(ALL_CPP),'All seven suites must run now; no retained-case substitution'
++    assert sum(len(v) for v in prior['actual_cases'].values())==279
++    assert all(set(prior['actual_cases'][k]).issubset(inv[k]) for k in ALL_CPP),'Original279 case names must be retained'
++    assert all(sha(SOURCE/p)==h for p,h in SPEC['candidate_source_pins'].items()),'Final source freeze differs'
++    a=tracked(ROOT);b=tracked(SOURCE);assert a.keys()==b.keys();different=[p for p in a if a[p]!=b[p]];assert sorted(different)==sorted(CHANGED)
+     frozen={**prior['source_after'],**{p:b[p] for p in CHANGED}};assert all(sha(SOURCE/p)==h for p,h in frozen.items())
+     artifacts=dict(prior['artifacts']);artifacts={p:h for p,h in artifacts.items() if Path(p).is_relative_to(BUILD)};assert all(sha(p)==h for p,h in artifacts.items())
+     source_units=SPEC['expected_compile_sources'];objects={};affected={}
+@@ -62,7 +67,7 @@
+     newly_pinned_preexisting_artifacts=[p for p in sorted(backups) if p not in artifacts]
+     for p in newly_pinned_preexisting_artifacts:artifacts[p]=sha(p)
+     retained={k:v for k,v in prior['retained_cases'].items() if k not in CPP}
+-    assert set(retained)==set(inv)-set(CPP),'Every suite must be either current-run or explicitly previously qualified'
++    assert not retained and set(inv)==set(CPP),'This production qualification reruns all original suites'
+     current_count=sum(len(inv[k]) for k in CPP);retained_count=sum(len(x['names']) for x in retained.values());matrix_count=current_count+retained_count
+     for label,row in retained.items():
+         assert sha(row['xml'])==row['sha256'];t=ET.parse(row['xml']);assert not t.findall('.//failure') and not t.findall('.//error') and not t.findall('.//skipped') and sorted(row['names'])==sorted(inv[label])
+@@ -70,7 +75,7 @@
+     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid());out=CACHE/('normal-'+stamp)
+     commands=[{'name':'incremental_build','kind':'metadata','timeout_s':600,'argv':['/usr/local/bin/cmake','--build',str(BUILD),'--target',*[x[1] for x in CPP.values()],'ArenaLobby','--parallel','2','--verbose']}]
+     for k,(_,target,folder,timeout) in CPP.items():commands.append({'name':'cpp_'+k,'kind':'cpp','suite':k,'timeout_s':timeout,'xml':str(out/(k+'.xml')),'argv':[str(BUILD/folder/target),'--gtest_output=xml:'+str(out/(k+'.xml'))]})
+-    v={'status':'PREPARED_AWAITING_ROOT_MIRROR_AND_NATIVE_GRANT','base':BASE,'root':str(ROOT),'source_root':str(SOURCE),'out':str(out),'build':str(BUILD),'runner_sha256':sha(__file__),'source_freeze':frozen,'pins':pins,'inventories':inv,'retained':retained,'commands':commands,'artifacts_before':artifacts,'backups':{p:artifacts[p] for p in sorted(backups)},'newly_pinned_preexisting_artifacts':newly_pinned_preexisting_artifacts,'current_count':current_count,'retained_count':retained_count,'matrix_count':matrix_count,'source_binding_sha256':sha(BINDING),'expected_compile_units':objects,'actual_dependency_proof':affected,'mirror_expected_tracked':b,'mirror_before_tracked':a,'changed_paths':CHANGED,'worktree_diff_sha256':hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=SOURCE)).hexdigest(),'worktree_status':subprocess.check_output(['git','status','--short'],cwd=SOURCE,text=True).strip(),'scope':'Root mirrors only final bound frozen paths before execute; runner NEVER mirrors. Same Debug/inheritedUBSan CMake; no configure/newSan. Actual.d intersection selects compile units. Current/byte-identical qualified retained suites listed separately. Full Co executable includes RoomJobIndex.*. ArenaLobby compileonly; no performance or fullfresh matrix claim.'}
++    v={'status':'PREPARED_AWAITING_ROOT_MIRROR_AND_NATIVE_GRANT','base':BASE,'root':str(ROOT),'source_root':str(SOURCE),'out':str(out),'build':str(BUILD),'runner_sha256':sha(__file__),'source_freeze':frozen,'pins':pins,'inventories':inv,'retained':retained,'commands':commands,'artifacts_before':artifacts,'backups':{p:artifacts[p] for p in sorted(backups)},'newly_pinned_preexisting_artifacts':newly_pinned_preexisting_artifacts,'current_count':current_count,'retained_count':retained_count,'matrix_count':matrix_count,'source_binding_sha256':sha(BINDING),'expected_compile_units':objects,'actual_dependency_proof':affected,'mirror_expected_tracked':b,'mirror_before_tracked':a,'changed_paths':CHANGED,'worktree_diff_sha256':hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=SOURCE)).hexdigest(),'worktree_status':subprocess.check_output(['git','status','--short'],cwd=SOURCE,text=True).strip(),'scope':'Root mirrors only final bound frozen paths before execute; runner NEVER mirrors. Same Debug/inheritedUBSan CMake; no configure/newSan. Actual.d intersection selects compile units. Current/byte-identical qualified retained suites listed separately. Full Co executable includes RoomJobIndex.*. All seven suites execute anew with original279 names preserved; zero retained cases. ArenaLobby Debug compileonly; no Release or performance products touched.'}
+     path=CACHE/('plan-'+stamp+'.json');save(path,v);print(json.dumps({'plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'backup_files':len(backups),'actual_dependency_TUs':len(affected),'planned_current':current_count,'retained':retained_count,'matrix_unique':matrix_count,'requires_Root_mirror':CHANGED},indent=2))
+ 
+ def execute(path):
+@@ -100,6 +105,19 @@
+                     t=ET.parse(xml);cs=t.findall('.//testcase');e['actual_cases'][command['suite']]=[x.attrib['classname']+'.'+x.attrib['name'] for x in cs if x.attrib.get('status','run')=='run'];e['test_reports'][command['suite']]={'xml_sha256':sha(xml),'failures':len(t.findall('.//failure')),'errors':len(t.findall('.//error')),'skipped':len(t.findall('.//skipped'))}
+                     assert not t.findall('.//failure') and not t.findall('.//error') and not t.findall('.//skipped')
+             assert row.get('rc')==0 and not row.get('timed_out') and not row['remaining_group'],row['name']
++            if command['name']=='incremental_build':
++                compiled=[line.split('Building CXX object',1)[1].strip() for line in Path(row['log']).read_text().splitlines() if 'Building CXX object' in line]
++                paths=[str((BUILD/p).resolve()) for p in compiled]
++                assert len(paths)==len(set(paths))==len(plan['expected_compile_units']) and set(paths)==set(plan['expected_compile_units']),('Unexpected compile scope',compiled)
++                e['actual_current_compile_objects']=paths
++                e['actual_current_compile_executions']=len(paths)
++                e['fresh_dependency_proof']={}
++                for obj,unit in plan['expected_compile_units'].items():
++                    assert Path(obj).stat().st_mtime_ns!=(backup/Path(obj).relative_to(BUILD)).stat().st_mtime_ns
++                    deps=dep_paths(unit,obj)
++                    assert unit['file'] in deps
++                    for changed in plan['actual_dependency_proof'][obj]['hits']:assert str(ROOT/changed) in deps
++                    e['fresh_dependency_proof'][obj]={'raw_d_sha256':sha(obj+'.d'),'resolved_dependencies':deps}
+             if command['kind']!='metadata':assert sorted(e['actual_cases'][command['suite']])==sorted(plan['inventories'][command['suite']])
+         union=sum(e['actual_cases'].values(),[]);assert len(union)==len(set(union))==plan['current_count'];e['status']='FROZEN_SCOPE_CURRENT_PLUS_QUALIFIED_RETAINED_PASS'
+     except BaseException:e['status']='FAILED_PRESERVED';e['traceback']=traceback.format_exc()
+@@ -130,7 +148,7 @@
+         if not(e['other_artifacts_unchanged'] and e['retained_stable'] and e['backup_hashes']==plan['backups']):e['status']='FAILED_PRESERVED'
+         e['actual_unique_cases']=len(set(sum(e['actual_cases'].values(),[])))
+         if not(e['mirror_sources_stable'] and e['source_stable'] and e['pins_stable'] and e['runner_stable'] and e['worktree_stable'] and e['head_after']==BASE and e['resource_stable'] and not e['live_owned_groups']):e['status']='FAILED_PRESERVED'
+-        save(out/'evidence.json',e);print(json.dumps({'status':e['status'],'out':str(out),'evidence_sha256':sha(out/'evidence.json'),'actual_unique':e['actual_unique_cases'],'source_stable':e['source_stable'],'resource_stable':e['resource_stable'],'all_groups_gone':not e['live_owned_groups'],'retained_cases':plan['retained_count'],'matrix_unique':e['actual_unique_cases']+plan['retained_count']},indent=2),flush=True)
++        save(out/'evidence.json',e);print(json.dumps({'status':e['status'],'out':str(out),'evidence_sha256':sha(out/'evidence.json'),'actual_unique':e['actual_unique_cases'],'actual_current_compile_executions':e.get('actual_current_compile_executions'),'source_stable':e['source_stable'],'resource_stable':e['resource_stable'],'all_groups_gone':not e['live_owned_groups'],'retained_cases':plan['retained_count'],'matrix_unique':e['actual_unique_cases']+plan['retained_count']},indent=2),flush=True)
+     raise SystemExit(0 if e['status']=='FROZEN_SCOPE_CURRENT_PLUS_QUALIFIED_RETAINED_PASS' else 1)
+ if __name__=='__main__':
+     ap=argparse.ArgumentParser();ap.add_argument('--prepare',action='store_true');ap.add_argument('--execute',action='store_true');ap.add_argument('--plan',type=Path);a=ap.parse_args();assert a.prepare!=a.execute

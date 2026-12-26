@@ -1,0 +1,11 @@
+--- before
++++ after
+@@ -623,7 +623,7 @@
+                     previous->receipts[previousReceipt].room == id)
+                     cached = &previous->receipts[previousReceipt];
+             }
+-            const bool reusable = cached &&
++            const bool reusable = false && cached &&
+                                   !cached->record.owner_before(record
+                                   ) &&
+                                   !record.owner_before(cached->record

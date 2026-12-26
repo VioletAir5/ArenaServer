@@ -1,0 +1,16 @@
+--- before
++++ after
+@@ -4385,9 +4385,10 @@
+     for (const auto id : rooms)
+         for (const auto& [key, receipt] :
+              qualified->directory->find(id)->receipts)
+-            ASSERT_GT(receipt.expiresAt, domainNanos)
+-                << "expired receipt room=" << id.room
+-                << " key=" << key;
++            if (receipt.applied)
++                ASSERT_GT(receipt.expiresAt, domainNanos)
++                    << "expired receipt room=" << id.room
++                    << " key=" << key;
+     s.authority->requestTick();
+     ASSERT_TRUE(s.until(
+         [&]

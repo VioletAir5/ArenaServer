@@ -1,0 +1,757 @@
+--- services/lobby/src/LobbyAuthority.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-4b-phase-profiler/LobbyAuthority.trace.cpp
+@@ -31,6 +31,7 @@
+ #include "lobby/ReplayArchive.h"
+ #include "room/RoomWire.h"
+ #include "storage.pb.h"
++#include "trace.h"
+ 
+ namespace service::lobby
+ {
+@@ -1123,6 +1124,7 @@
+     }
+     struct Batch
+     {
++        std::uint64_t traceTransaction{};
+         std::shared_ptr<Snapshot> snapshot;
+         std::optional<RoomMigration::Candidate> directoryCandidate;
+         std::vector<std::shared_ptr<Job>> jobs;
+@@ -1261,6 +1263,12 @@
+         bool allowPendingMaintenance = false
+     ) const
+     {
++        traceEligibilityReason = 0;
++        day35trace::EligibilityCall traceEligibilityCall{
++            day35trace::thread.transaction,
++            current.revision,
++            std::uint64_t(allowPendingMaintenance),
++            traceEligibilityReason};
+         if ((!allowPendingMaintenance &&
+              maintenanceRequested != maintenanceCommitted) ||
+             !current.m_domain || !current.core.distributedRooms ||
+@@ -1269,36 +1277,59 @@
+             current.core.queue.metrics.queued ||
+             (current.core.queue.lastNow &&
+              now < *current.core.queue.lastNow))
++        {
++            traceEligibilityReason = 1;
+             return false;
++        }
+         for (const auto& entry : current.core.registry.entries)
+             if (entry.expiresAt <= wall ||
+                 (entry.snapshot.graceDeadline &&
+                  now >= *entry.snapshot.graceDeadline))
++            {
++                traceEligibilityReason = 2;
+                 return false;
++            }
+         for (const auto& entry : current.core.queue.entries)
+             if (entry.reclaimFrom && elapsed(
+                                          now,
+                                          *entry.reclaimFrom,
+                                          config.queue.retention
+                                      ))
++            {
++                traceEligibilityReason = 3;
+                 return false;
++            }
+         for (const auto& transport : current.meta.transports())
+             if (transport.lease_deadline_nanos() <= nanos(now))
++            {
++                traceEligibilityReason = 4;
+                 return false;
++            }
+         for (const auto& receipt : current.meta.receipts())
+             if (receipt.expires_nanos() <= nanos(now))
++            {
++                traceEligibilityReason = 5;
+                 return false;
++            }
+         for (const auto& pending : current.meta.pending_rooms())
+             if (pending.deadline_nanos() <= nanos(now))
++            {
++                traceEligibilityReason = 6;
+                 return false;
++            }
+         for (const auto& delivery : current.meta.settlements())
+             if (delivery.phase() ==
+                     arena::lobby_meta::SettlementDelivery::
+                         ACKNOWLEDGED &&
+                 delivery.retention_deadline_nanos() <= nanos(now))
++            {
++                traceEligibilityReason = 7;
+                 return false;
++            }
++        traceEligibilityReason = 8;
+         return true;
+     }
++    mutable std::uint64_t traceEligibilityReason{0};
+     std::shared_ptr<Snapshot> freezeRooms(
+         const std::shared_ptr<const Snapshot>& source,
+         const std::vector<RoomDirectoryCommand>& changes,
+@@ -1411,6 +1442,11 @@
+         std::int64_t wall
+     )
+     {
++        day35trace::Span traceQueueMaintenance(
++            day35trace::AhQueueMaintenance,
++            day35trace::thread.transaction,
++            source.revision
++        );
+         auto auxiliary = std::make_shared<WorkingState::Auxiliary>();
+         auxiliary->now = now;
+         auxiliary->wall = wall;
+@@ -1480,7 +1516,13 @@
+             throw std::invalid_argument(
+                 "invalid maintained queue checkpoint"
+             );
++        day35trace::Span traceQueueCoreEncode(
++            day35trace::AhCoreEncode,
++            day35trace::thread.transaction,
++            source.revision + 1
++        );
+         auto encoded = encodeCoreCheckpoint(core->core);
++        traceQueueCoreEncode.finish();
+         if (!encoded)
+             throw std::invalid_argument(
+                 "maintained core encoding failed"
+@@ -2713,9 +2755,24 @@
+     encode(FrozenSnapshot& frozen, WorkingState* candidate)
+     {
+         const auto& next = *frozen.snapshot;
++        day35trace::Span traceCoreEncode(
++            day35trace::AhCoreEncode,
++            day35trace::thread.transaction,
++            next.revision
++        );
+         auto core = encodeCoreCheckpoint(next.core);
++        traceCoreEncode.finish();
+         std::string metadata;
+-        if (!core || !next.meta.SerializeToString(&metadata) ||
++        if (!core ||
++            ![&]()
++            {
++                day35trace::Span traceMetaEncode(
++                    day35trace::AhMetaEncode,
++                    day35trace::thread.transaction,
++                    next.revision
++                );
++                return next.meta.SerializeToString(&metadata);
++            }() ||
+             metadata.size() > authorityCodecMaxBytes)
+             throw std::invalid_argument("authority encoding failed");
+         frozen.core->encodedCore = *core;
+@@ -2741,6 +2798,22 @@
+     )
+     try
+     {
++        if (!batch->traceTransaction)
++            batch->traceTransaction = day35trace::newTransaction();
++        day35trace::Context traceContext(batch->traceTransaction);
++        day35trace::Span traceAdmit(
++            day35trace::AhAdmit,
++            batch->traceTransaction,
++            batch->snapshot->revision
++        );
++        day35trace::point(
++            day35trace::AhStore,
++            batch->traceTransaction,
++            batch->snapshot->revision,
++            reinterpret_cast<std::uintptr_t>(store.get()),
++            (std::uint64_t(batch->bootstrap) << 1) |
++                std::uint64_t(batch->roomTurn)
++        );
+         writing = true;
+         {
+             std::lock_guard lock(mutex);
+@@ -2787,6 +2860,24 @@
+             [self = shared_from_this(),
+              batch](AtomicJournal::Result result)
+             {
++                day35trace::Context traceContext(
++                    batch->traceTransaction
++                );
++                day35trace::Span traceCallback(
++                    day35trace::AhCallback,
++                    batch->traceTransaction,
++                    batch->snapshot->revision
++                );
++                day35trace::point(
++                    day35trace::AhOutcome,
++                    batch->traceTransaction,
++                    batch->snapshot->revision,
++                    result ? 0
++                           : 1 + static_cast<std::uint64_t>(
++                                     result.error()
++                                 ),
++                    result ? *result : 0
++                );
+                 self->writing = false;
+                 {
+                     std::lock_guard lock(self->mutex);
+@@ -2851,6 +2942,12 @@
+                         self->fail();
+                         return;
+                     }
++                    day35trace::point(
++                        day35trace::AhAfterCanonicalSchedule,
++                        batch->traceTransaction,
++                        batch->snapshot->revision,
++                        batch->scheduled.size()
++                    );
+                     self->notifyPublication();
+                     logRoomPublications(batch->roomEvents);
+                     for (const auto binding : batch->revoked)
+@@ -2886,8 +2983,21 @@
+                         error == Error::InvalidState)
+                         self->fail();
+                 }
++                traceCallback.finish();
++                day35trace::Span traceTail(
++                    day35trace::AhCallbackTail,
++                    batch->traceTransaction,
++                    batch->snapshot->revision
++                );
+                 self->pump();
+             }
++        );
++        traceAdmit.finish();
++        day35trace::point(
++            day35trace::AhOutcome,
++            batch->traceTransaction,
++            batch->snapshot->revision,
++            accepted ? 100 : 101
+         );
+         if (!accepted)
+         {
+@@ -2928,6 +3038,45 @@
+     }
+     void transact(std::vector<std::shared_ptr<Job>> jobs, bool tick)
+     {
++        const auto traceTransaction = day35trace::newTransaction();
++        day35trace::Context traceContext(traceTransaction);
++        day35trace::Span traceWhole(
++            day35trace::AhWhole,
++            traceTransaction
++        );
++        day35trace::Span tracePhase;
++        traceEligibilityReason = 0;
++        const auto traceIngressJobs = std::count_if(
++            jobs.begin(),
++            jobs.end(),
++            [](const auto& job) { return bool(job->ingress); }
++        );
++        const auto traceBuilderJobs = std::count_if(
++            jobs.begin(),
++            jobs.end(),
++            [](const auto& job) { return bool(job->roomBuilder); }
++        );
++        day35trace::point(
++            day35trace::AhJobKinds,
++            traceTransaction,
++            0,
++            traceIngressJobs,
++            jobs.size() - traceIngressJobs - traceBuilderJobs
++        );
++        day35trace::point(
++            day35trace::AhMaintenance,
++            traceTransaction,
++            0,
++            maintenanceRequested,
++            maintenanceCommitted
++        );
++        day35trace::point(
++            day35trace::AhShape,
++            traceTransaction,
++            0,
++            jobs.size(),
++            0
++        );
+         const auto maintenanceThrough = tick ? maintenanceRequested
+                                              : 0;
+         const bool maintenance = tick && maintenanceThrough >
+@@ -3003,11 +3152,19 @@
+                                     frozen.now,
+                                     frozen.wall
+                                 ));
++            traceWhole.revision = source->revision;
++            const bool traceIngressAttempted = ingressOnly;
++            day35trace::Span traceIngressPlan;
+             std::shared_ptr<Snapshot::DomainBacking> ingressDomain;
+             std::vector<detail::RoomIngressOutcome> ingressOutcomes;
+             std::vector<RoomDirectoryCommand> roomChanges;
+             if (ingressOnly || queueLocalMaintenance)
+             {
++                traceIngressPlan.start(
++                    day35trace::AhIngressPlan,
++                    traceTransaction,
++                    source->revision
++                );
+                 try
+                 {
+                     ingressDomain = std::make_shared<
+@@ -3048,12 +3205,15 @@
+                         ingressOutcomes.push_back(std::move(outcome));
+                     }
+                     if (queueLocalMaintenance)
++                    {
++                        traceIngressPlan.finish();
+                         prepareQueueMaintenance(
+                             *source,
+                             *ingressDomain,
+                             frozen.now,
+                             frozen.wall
+                         );
++                    }
+                 }
+                 catch (...)
+                 {
+@@ -3072,15 +3232,67 @@
+                     ingressDomain.reset();
+                 }
+             }
++            traceIngressPlan.finish();
+             const bool roomOnly = roomBuildersOnly || ingressOnly ||
+                                   queueLocalMaintenance;
++            const auto
++                traceMode = std::uint64_t(roomOnly) |
++                            (std::uint64_t(ingressOnly) << 1) |
++                            (std::uint64_t(roomBuildersOnly) << 2) |
++                            (std::uint64_t(maintenance) << 3) |
++                            (std::uint64_t(tick) << 4) |
++                            (std::uint64_t(ingressBatch) << 5) |
++                            (std::uint64_t(traceIngressAttempted)
++                             << 6) |
++                            (std::uint64_t(queueLocalMaintenance)
++                             << 7);
++            day35trace::point(
++                day35trace::AhMode,
++                traceTransaction,
++                source->revision,
++                traceMode,
++                traceBuilderJobs
++            );
++            const auto traceStructuralFacts =
++                std::uint64_t(!source->m_domain) |
++                (std::uint64_t(!source->core.distributedRooms) << 1) |
++                (std::uint64_t(!source->core.rooms.actors.empty())
++                 << 2) |
++                (std::uint64_t(!source->core.rooms.matches.empty())
++                 << 3) |
++                (std::uint64_t(bool(source->core.queue.metrics.queued)
++                 )
++                 << 4) |
++                (std::uint64_t(
++                     source->core.queue.lastNow &&
++                     frozen.now < *source->core.queue.lastNow
++                 )
++                 << 5);
++            day35trace::point(
++                day35trace::AhEligibility,
++                traceTransaction,
++                source->revision,
++                traceEligibilityReason,
++                traceStructuralFacts
++            );
+             std::unique_ptr<WorkingState> candidate;
++            tracePhase.start(
++                day35trace::AhWorking,
++                traceTransaction,
++                source->revision
++            );
+             if (!roomOnly)
+                 candidate = working(source, &frozen);
++            tracePhase.finish();
+             auto& changes = roomOnly ? roomChanges
+                                      : candidate->roomChanges;
+             std::set<RoomIdentity> selectedRooms;
+             slots.reserve(jobs.size());
++            tracePhase.start(
++                day35trace::AhBuilders,
++                traceTransaction,
++                source->revision
++            );
+             for (std::size_t index = 0; index < jobs.size(); ++index)
+             {
+                 const auto& job = jobs[index];
+@@ -3177,6 +3389,12 @@
+                         }
+                     );
+             }
++            tracePhase.finish();
++            tracePhase.start(
++                day35trace::AhAdvanceCutoffs,
++                traceTransaction,
++                source->revision
++            );
+             std::vector<ScheduledAdmission> scheduled;
+             std::vector<RoomIdentity> blocked;
+             std::optional<RoomIdentity> after;
+@@ -3222,6 +3440,21 @@
+                     return;
+                 }
+             }
++            tracePhase.finish();
++            day35trace::point(
++                day35trace::AhShape,
++                traceTransaction,
++                source->revision,
++                jobs.size(),
++                changes.size()
++            );
++            day35trace::point(
++                day35trace::AhScheduled,
++                traceTransaction,
++                source->revision,
++                scheduled.size(),
++                blocked.size()
++            );
+             if (!roomOnly)
+                 reconcileTransports(*candidate, registry);
+             for (const auto& slot : slots)
+@@ -3237,6 +3470,11 @@
+                 roomDirectoryCandidate;
+             std::shared_ptr<Snapshot> next;
+             std::vector<AtomicJournal::Mutation> mutations;
++            tracePhase.start(
++                day35trace::AhFreeze,
++                traceTransaction,
++                source->revision
++            );
+             if (roomOnly)
+             {
+                 next = freezeRooms(
+@@ -3245,6 +3483,12 @@
+                     frozen.now,
+                     roomDirectoryCandidate,
+                     ingressDomain
++                );
++                tracePhase.finish();
++                tracePhase.start(
++                    day35trace::AhEncode,
++                    traceTransaction,
++                    source->revision
+                 );
+                 if (queueLocalMaintenance)
+                 {
+@@ -3260,9 +3504,18 @@
+                     mutations = roomDirectoryCandidate->mutations();
+                 if (ingressOnly || queueLocalMaintenance)
+                 {
+-                    if (!ingressDomain->meta.SerializeToString(
+-                            &ingressDomain->encodedMeta
+-                        ) ||
++                    if (![&]()
++                        {
++                            day35trace::Span traceMetaEncode(
++                                day35trace::AhMetaEncode,
++                                traceTransaction,
++                                source->revision + 1
++                            );
++                            return ingressDomain->meta
++                                .SerializeToString(
++                                    &ingressDomain->encodedMeta
++                                );
++                        }() ||
+                         ingressDomain->encodedMeta.size() >
+                             authorityCodecMaxBytes)
+                         throw std::invalid_argument(
+@@ -3298,10 +3551,25 @@
+                     source->revision + 1,
+                     source.get()
+                 );
++                tracePhase.finish();
++                tracePhase.start(
++                    day35trace::AhEncode,
++                    traceTransaction,
++                    source->revision
++                );
+                 mutations = encode(frozenView, candidate.get());
+                 next = std::move(frozenView.snapshot);
+             }
++            tracePhase.finish();
++            day35trace::candidateBytes(
++                traceTransaction,
++                next->revision,
++                next->m_domain->core->encodedCore.size(),
++                next->m_domain->encodedMeta.size(),
++                mutations
++            );
+             auto batch = std::make_shared<Batch>();
++            batch->traceTransaction = traceTransaction;
+             batch->snapshot = next;
+             batch->scheduled = std::move(scheduled);
+             batch->cutoffAfter = after;
+@@ -3356,16 +3624,21 @@
+                 resume();
+                 return;
+             }
++            traceWhole.arg = 1;
+             admit(std::move(batch), std::move(mutations));
+         }
+         catch (const std::overflow_error&)
+         {
++            tracePhase.finish();
++            traceWhole.arg = 2;
+             closeSlots(slots);
+             failJobs(jobs, Error::InvalidState);
+             fail();
+         }
+         catch (const std::bad_alloc&)
+         {
++            tracePhase.finish();
++            traceWhole.arg = 3;
+             closeSlots(slots);
+             failJobs(jobs, Error::Capacity);
+             if (tick)
+@@ -3375,6 +3648,8 @@
+         }
+         catch (...)
+         {
++            tracePhase.finish();
++            traceWhole.arg = 4;
+             closeSlots(slots);
+             failJobs(jobs, Error::InvalidState);
+             if (tick && jobs.empty())
+--- shared/src/persistence/AtomicJournal.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-4b-phase-profiler/AtomicJournal.trace.cpp
+@@ -31,6 +31,8 @@
+ #include <boost/crc.hpp>
+ 
+ #include "os/FileDescriptor.h"
++
++#include "trace.h"
+ 
+ namespace arena::persistence
+ {
+@@ -747,6 +749,7 @@
+     {
+         std::lock_guard gate(mutex);
+         ++counts.ioFailures;
++        day35trace::journalIncrement(traceJournal, 2);
+         counts.poisoned = true;
+         counts.accepting = false;
+         stopping = true;
+@@ -754,8 +757,15 @@
+         return std::unexpected(Error::OutcomeUnknown);
+     }
+ 
+-    Result process(Job& job)
+-    {
++    Result process(Job& job, const day35trace::JobInfo& traceJob)
++    {
++        day35trace::Span tracePrepare(
++            day35trace::JournalPrepare,
++            traceJob.transaction,
++            traceJob.revision,
++            traceJob.journal,
++            traceJob.job
++        );
+         {
+             std::lock_guard gate(mutex);
+             if (counts.poisoned)
+@@ -767,6 +777,7 @@
+         {
+             std::lock_guard gate(mutex);
+             ++counts.conflicts;
++            day35trace::journalIncrement(traceJournal, 0);
+             return std::unexpected(Error::Conflict);
+         }
+         if (current->revision ==
+@@ -790,6 +801,7 @@
+         next->m_reclaimCharge = reclaimCharge(*next, stateBytes);
+         if (!next->m_reclaimCharge)
+             return std::unexpected(Error::Capacity);
++        tracePrepare.finish();
+         std::size_t offset;
+         {
+             std::lock_guard gate(mutex);
+@@ -797,6 +809,13 @@
+         }
+         if (bytes.size() > config.maxBytes - offset)
+         {
++            day35trace::Span traceCompact(
++                day35trace::JournalCompact,
++                traceJob.transaction,
++                traceJob.revision,
++                traceJob.journal,
++                traceJob.job
++            );
+             const auto image = checkpoint(
+                 *current,
+                 config,
+@@ -808,9 +827,24 @@
+                 return uncertain();
+             offset = image->size();
+         }
+-        if (!writeAll(journal.get(), bytes, offset) ||
+-            !syncFile(journal.get()))
++        if (![&]() {
++                day35trace::Span traceWrite(day35trace::JournalWrite,
++                    traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
++                return writeAll(journal.get(), bytes, offset);
++            }() ||
++            ![&]() {
++                day35trace::Span traceSync(day35trace::JournalSync,
++                    traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
++                return syncFile(journal.get());
++            }())
+             return uncertain();
++        day35trace::Span tracePublish(
++            day35trace::JournalPublish,
++            traceJob.transaction,
++            traceJob.revision,
++            traceJob.journal,
++            traceJob.job
++        );
+         published.store(std::move(next), std::memory_order_release);
+         {
+             std::lock_guard gate(mutex);
+@@ -822,8 +856,17 @@
+ 
+     /** @brief Pending accounting survives disk completion until owner
+      * delivery. */
+-    void deliver(Job job, Result result) noexcept
+-    {
++    void deliver(
++        Job job, Result result, day35trace::JobInfo traceJob
++    ) noexcept
++    {
++        day35trace::jobOutcome(
++            traceJob,
++            result ? 0
++                   : 1 + static_cast<std::uint64_t>(result.error())
++        );
++        const auto tracePosted = day35trace::stamp().wall;
++        const auto traceIndex = traceJob.index;
+         const auto charge = job.charge;
+         try
+         {
+@@ -832,8 +875,29 @@
+                 [self = shared_from_this(),
+                  completion = std::move(job.completion),
+                  result,
+-                 charge]() mutable
++                 charge,
++                 traceIndex,
++                 tracePosted]() mutable
+                 {
++                    const auto traceJob = day35trace::jobInfo(
++                        traceIndex
++                    );
++                    day35trace::waitRow(
++                        day35trace::JournalDeliveryQueue,
++                        traceJob,
++                        tracePosted
++                    );
++                    day35trace::Span traceDeliver(
++                        day35trace::JournalDeliver,
++                        traceJob.transaction,
++                        traceJob.revision,
++                        traceJob.journal,
++                        traceJob.job,
++                        result ? 0
++                               : 1 + static_cast<std::uint64_t>(
++                                         result.error()
++                                     )
++                    );
+                     try
+                     {
+                         completion(result);
+@@ -880,6 +944,7 @@
+         for (;;)
+         {
+             Job job;
++            day35trace::JobInfo traceJob;
+             Snapshot* retired = nullptr;
+             {
+                 std::unique_lock gate(mutex);
+@@ -905,6 +970,7 @@
+                 {
+                     job = std::move(queue.front());
+                     queue.pop_front();
++                    traceJob = traceLinks.pop();
+                     preferReclaim = true;
+                 }
+                 else
+@@ -922,17 +988,22 @@
+                 }
+                 continue;
+             }
++            day35trace::waitRow(
++                day35trace::JournalQueue,
++                traceJob,
++                traceJob.enqueue
++            );
+             Result result = std::unexpected(Error::Capacity);
+             try
+             {
+-                result = process(job);
++                result = process(job, traceJob);
+             }
+             catch (...)
+             {
+                 // All potentially allocating preparation precedes
+                 // write admission.
+             }
+-            deliver(std::move(job), result);
++            deliver(std::move(job), result, traceJob);
+         }
+         journal = FileDescriptor{};
+         lock = FileDescriptor{};
+@@ -943,6 +1014,12 @@
+             // always off-writer releases, including after close.
+             reclamation->writer = {};
+             counts.writerStopped = true;
++            day35trace::journalClosed(
++                traceJournal,
++                counts.conflicts,
++                counts.rejected,
++                counts.ioFailures
++            );
+         }
+         work.reset();
+     }
+@@ -970,6 +1047,10 @@
+     /// Pending counts additionally include active and undelivered
+     /// jobs.
+     std::deque<Job> queue;
++    // Private diagnostic linkage only; Job layout/admission charge is
++    // unchanged.
++    std::uint64_t traceJournal{};
++    day35trace::QueueLinks traceLinks;
+     /// All counters are protected by mutex.
+     Stats counts;
+     /// Disk failure and explicit shutdown both retire admission
+@@ -1093,6 +1174,12 @@
+           std::move(executor), std::move(config)
+       ))
+ {
++    m_state->traceJournal = day35trace::registerJournal(
++        this,
++        m_state.get(),
++        m_state->config.directory.native(),
++        m_state->config.maxPending
++    );
+     m_state->writer = std::thread([state = m_state] { state->run(); }
+     );
+ }
+@@ -1183,6 +1270,7 @@
+                      state->counts.pendingBytes)
+     {
+         ++state->counts.rejected;
++        day35trace::journalIncrement(state->traceJournal, 1);
+         return false;
+     }
+     try
+@@ -1192,8 +1280,10 @@
+     catch (...)
+     {
+         ++state->counts.rejected;
++        day35trace::journalIncrement(state->traceJournal, 1);
+         return false;
+     }
++    state->traceLinks.push(state->traceJournal, expectedRevision);
+     ++state->counts.pending;
+     state->counts.pendingBytes += charge;
+     state->wake.notify_one();

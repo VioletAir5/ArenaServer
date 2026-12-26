@@ -1,0 +1,826 @@
+diff --git a/services/gateway/app/StartupLimits.h b/services/gateway/app/StartupLimits.h
+index a8b9e43..0443ce9 100644
+--- a/services/gateway/app/StartupLimits.h
++++ b/services/gateway/app/StartupLimits.h
+@@ -84,6 +84,125 @@ std::size_t pendingRequestLimit(Getenv lookup = std::getenv)
+     );
+ }
+ 
++/** @brief Parses finite decimal settings, including explicit opt-out
++ * zero. */
++template <class Getenv = decltype(&std::getenv)>
++std::size_t unsignedLimit(
++    const char* name,
++    std::size_t fallback,
++    std::size_t minimum,
++    std::size_t maximum,
++    Getenv lookup = std::getenv
++)
++{
++    const auto* raw = lookup(name);
++    if (!raw)
++        return fallback;
++    const std::string_view text(raw);
++    std::size_t result = 0;
++    const auto parsed = std::from_chars(
++        text.data(),
++        text.data() + text.size(),
++        result
++    );
++    if (text.empty() || parsed.ec != std::errc{} ||
++        parsed.ptr != text.data() + text.size() || result < minimum ||
++        result > maximum)
++        throw std::invalid_argument(std::string("invalid ") + name);
++    return result;
++}
++
++/** @brief Owns validated independent business/control/probe startup
++ * budgets. */
++struct LobbyRpcLimits
++{
++    std::size_t maxInflight{64}, businessIdle{0}, heartbeatIdle{0},
++        probeIdle{0};
++    std::size_t idleTimeoutMs{100}, heartbeatMaxInflight{1},
++        heartbeatIntervalMs{250}, heartbeatTimeoutMs{1000};
++};
++
++/** @brief Freezes all RPC limits before clients, threads or listeners
++ * exist. */
++template <class Getenv = decltype(&std::getenv)>
++LobbyRpcLimits lobbyRpcLimits(Getenv lookup = std::getenv)
++{
++    LobbyRpcLimits result;
++    result.maxInflight = lookup("ARENA_GATEWAY_LOBBY_MAX_INFLIGHT")
++                             ? unsignedLimit(
++                                   "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT",
++                                   64,
++                                   1,
++                                   1024,
++                                   lookup
++                               )
++                             : unsignedLimit(
++                                   "ARENA_LOBBY_MAX_INFLIGHT",
++                                   64,
++                                   1,
++                                   1024,
++                                   lookup
++                               );
++    result.businessIdle = unsignedLimit(
++        "ARENA_LOBBY_RPC_IDLE_CONNECTIONS",
++        0,
++        0,
++        1024,
++        lookup
++    );
++    result.heartbeatIdle = unsignedLimit(
++        "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS",
++        0,
++        0,
++        64,
++        lookup
++    );
++    result.probeIdle = unsignedLimit(
++        "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS",
++        0,
++        0,
++        1,
++        lookup
++    );
++    result.idleTimeoutMs = unsignedLimit(
++        "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS",
++        100,
++        1,
++        1000,
++        lookup
++    );
++    result.heartbeatMaxInflight = unsignedLimit(
++        "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT",
++        1,
++        1,
++        64,
++        lookup
++    );
++    result.heartbeatIntervalMs = unsignedLimit(
++        "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS",
++        250,
++        1,
++        1000,
++        lookup
++    );
++    result.heartbeatTimeoutMs = unsignedLimit(
++        "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS",
++        1000,
++        1,
++        1000,
++        lookup
++    );
++    if (result.businessIdle > result.maxInflight)
++        throw std::invalid_argument(
++            "invalid ARENA_LOBBY_RPC_IDLE_CONNECTIONS"
++        );
++    if (result.heartbeatIdle > result.heartbeatMaxInflight)
++        throw std::invalid_argument(
++            "invalid ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"
++        );
++    return result;
++}
++
+ /** @brief Owns the finite per-connection packet budget selected at
+  * startup. */
+ struct PacketRateLimits
+diff --git a/services/gateway/app/main.cpp b/services/gateway/app/main.cpp
+index f699657..ddf347e 100644
+--- a/services/gateway/app/main.cpp
++++ b/services/gateway/app/main.cpp
+@@ -358,12 +358,14 @@ try
+         return 2;
+     }
+     app::PacketRateLimits packetRateLimits;
++    app::LobbyRpcLimits lobbyRpcLimits;
+     std::size_t
+         maxPendingRequests = RequestDispatcher::kMaxPendingRequests;
+     try
+     {
+         packetRateLimits = app::packetRateLimits();
+         maxPendingRequests = app::pendingRequestLimit();
++        lobbyRpcLimits = app::lobbyRpcLimits();
+     }
+     catch (const std::exception& error)
+     {
+@@ -441,10 +443,24 @@ try
+         config.serviceToken = token;
+         config.runtime = runtimeConfig;
+         config.gatewayInstance = gatewayInstance();
+-        config.maxInflight = boundedLimit(
+-            "ARENA_LOBBY_MAX_INFLIGHT",
+-            64,
+-            1024
++        config.maxInflight = lobbyRpcLimits.maxInflight;
++        const auto idleTimeout = std::chrono::milliseconds(
++            lobbyRpcLimits.idleTimeoutMs
++        );
++        config.businessCache = {
++            lobbyRpcLimits.businessIdle,
++            idleTimeout};
++        config.heartbeatCache = {
++            lobbyRpcLimits.heartbeatIdle,
++            idleTimeout};
++        config.probeCache = {lobbyRpcLimits.probeIdle, idleTimeout};
++        config.heartbeatMaxInflight = lobbyRpcLimits
++                                          .heartbeatMaxInflight;
++        config.heartbeatInterval = std::chrono::milliseconds(
++            lobbyRpcLimits.heartbeatIntervalMs
++        );
++        config.heartbeatTimeout = std::chrono::milliseconds(
++            lobbyRpcLimits.heartbeatTimeoutMs
+         );
+         config.maxConnections = boundedLimit(
+             "ARENA_MAX_CONNECTIONS",
+diff --git a/services/lobby/app/main.cpp b/services/lobby/app/main.cpp
+index 5a87c4a..a7f04f0 100644
+--- a/services/lobby/app/main.cpp
++++ b/services/lobby/app/main.cpp
+@@ -23,6 +23,7 @@
+ #include <google/protobuf/struct.pb.h>
+ #include <google/protobuf/util/json_util.h>
+ 
++#include "../src/RoomCapacityPlan.h"
+ #include "lobby/LobbyService.h"
+ #include "room/RoomWire.h"
+ #include "rpc/Server.h"
+@@ -56,6 +57,29 @@ setting(const char* name, unsigned fallback, unsigned maximum)
+     return value;
+ }
+ 
++/** @brief Validates startup bounds without echoing configured values.
++ */
++unsigned startupSetting(
++    const char* name,
++    unsigned fallback,
++    unsigned maximum,
++    unsigned minimum = 1
++)
++{
++    try
++    {
++        const auto value = setting(name, fallback, maximum);
++        if (value < minimum)
++            throw std::invalid_argument("numeric range");
++        return value;
++    }
++    catch (const std::invalid_argument&)
++    {
++        std::cerr << "Invalid " << name << '\n';
++        throw std::invalid_argument(std::string("invalid ") + name);
++    }
++}
++
+ /** @brief Requires explicit credentials and state paths without
+  * generated fallbacks. */
+ std::string required(const char* name, bool secret = false)
+@@ -258,6 +282,59 @@ try
+             throw;
+         }
+     }();
++    const auto rpcReuse = startupSetting(
++                              "ARENA_LOBBY_RPC_CONNECTION_REUSE",
++                              0,
++                              1,
++                              0
++                          ) != 0;
++    const auto maxJobs = startupSetting(
++        "ARENA_LOBBY_MAX_INFLIGHT",
++        128,
++        1024
++    );
++    service::lobby::RoomClient::Config roomStartup;
++    roomStartup.cache.maxIdleConnections = startupSetting(
++        "ARENA_ROOM_RPC_IDLE_CONNECTIONS",
++        0,
++        4096,
++        0
++    );
++    roomStartup.cache.idleTimeout = std::chrono::milliseconds(
++        startupSetting("ARENA_ROOM_RPC_IDLE_TIMEOUT_MS", 100, 1000)
++    );
++    roomStartup.nodes = roomNodes();
++    roomStartup.workerProfiles = workerProfiles();
++    for (const auto& node : roomStartup.nodes)
++        if (!service::lobby::RoomClient::nodeOf(
++                node.id + ":" + std::string(32, 'a')
++            ))
++            throw std::invalid_argument("invalid ARENA_ROOM_NODES");
++    auto transports = roomStartup.maxInflight;
++    if (!roomStartup.workerProfiles.empty())
++    {
++        using Capacity = service::lobby::detail::CapacityPlan;
++        const auto capacity = Capacity::derive(
++            roomStartup.workerProfiles,
++            1,
++            Capacity::maxDataBytes
++        );
++        if (!capacity || !Capacity::matches(
++                             roomStartup.workerProfiles,
++                             roomStartup.nodes
++                         ))
++            throw std::invalid_argument(
++                "invalid ARENA_ROOM_WORKER_PROFILES"
++            );
++        transports = capacity->transports;
++    }
++    if (roomStartup.cache.maxIdleConnections > transports)
++    {
++        std::cerr << "Invalid ARENA_ROOM_RPC_IDLE_CONNECTIONS\n";
++        throw std::invalid_argument(
++            "invalid ARENA_ROOM_RPC_IDLE_CONNECTIONS"
++        );
++    }
+     boost::asio::io_context io;
+     const auto port = setting("ARENA_LOBBY_PORT", 7102, 65535);
+     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
+@@ -324,7 +401,7 @@ try
+         600,
+         1000000
+     );
+-    config.maxJobs = setting("ARENA_LOBBY_MAX_INFLIGHT", 128, 1024);
++    config.maxJobs = maxJobs;
+     config.transportLease = std::chrono::milliseconds(
+         setting("ARENA_TRANSPORT_LEASE_MS", 1000, 30000)
+     );
+@@ -341,8 +418,7 @@ try
+         true
+     );
+     config.storage.runtime = store;
+-    config.rooms.nodes = roomNodes();
+-    config.rooms.workerProfiles = workerProfiles();
++    config.rooms = std::move(roomStartup);
+     config.coordinatorDataBytes = setting(
+         "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
+         512 * 1024 * 1024,
+@@ -415,6 +491,7 @@ try
+         throw std::invalid_argument("Lobby listeners overlap");
+     Server::Config rpcConfig;
+     rpcConfig.service = "lobby";
++    rpcConfig.allowConnectionReuse = rpcReuse;
+     rpcConfig.maxPeers = rpcMaxPeers;
+     rpcConfig.endpoint = {
+         boost::asio::ip::address_v4::loopback(),
+@@ -428,9 +505,7 @@ try
+             "operations",
+             std::move(operationsToken)
+         );
+-    rpcConfig
+-        .maxActive = setting("ARENA_LOBBY_MAX_INFLIGHT", 128, 1024) +
+-                     1;
++    rpcConfig.maxActive = maxJobs + 1;
+     rpcConfig.admission =
+         [weakControl, weakService](const auto& request)
+     {
+diff --git a/services/room/worker/app/main.cpp b/services/room/worker/app/main.cpp
+index bc15e2c..8f196fb 100644
+--- a/services/room/worker/app/main.cpp
++++ b/services/room/worker/app/main.cpp
+@@ -74,6 +74,21 @@ int main()
+ try
+ {
+     using service::room::RoomWorker;
++    const auto allowRpcConnectionReuse = []
++    {
++        try
++        {
++            return setting("ARENA_ROOM_RPC_CONNECTION_REUSE", 0, 1) !=
++                   0;
++        }
++        catch (const std::invalid_argument&)
++        {
++            std::cerr << "Invalid ARENA_ROOM_RPC_CONNECTION_REUSE\n";
++            throw std::invalid_argument(
++                "invalid ARENA_ROOM_RPC_CONNECTION_REUSE"
++            );
++        }
++    }();
+     boost::asio::io_context io;
+     const auto port = setting("ARENA_ROOM_PORT", 7103, 65535);
+     const auto healthPort = setting("ARENA_HEALTH_PORT", 0, 65535);
+@@ -125,6 +140,7 @@ try
+         std::move(controlConfig)
+     );
+     RoomWorker::Config config;
++    config.allowRpcConnectionReuse = allowRpcConnectionReuse;
+     config.nodeId = nodeId;
+     config.token = std::move(token);
+     config.directory = directory;
+@@ -272,4 +288,4 @@ catch (const std::exception&)
+ {
+     std::cerr << "Room startup/runtime failure\n";
+     return 2;
+-}
+\ No newline at end of file
++}
+diff --git a/services/room/worker/include/room/RoomWorker.h b/services/room/worker/include/room/RoomWorker.h
+index bd90a35..05a40a6 100644
+--- a/services/room/worker/include/room/RoomWorker.h
++++ b/services/room/worker/include/room/RoomWorker.h
+@@ -74,6 +74,8 @@ public:
+         /// Short thread-safe operator intent predicate, without RPC
+         /// or SQL.
+         std::function<bool()> configuredReady;
++        /// Sequential RPC reuse requires both peers to opt in.
++        bool allowRpcConnectionReuse{false};
+     };
+     /** @brief Measures physical Execute loans for one exact room
+      * lifetime. */
+@@ -168,4 +170,4 @@ private:
+     /// completion.
+     std::shared_ptr<State> m_state;
+ };
+-} // namespace service::room
+\ No newline at end of file
++} // namespace service::room
+diff --git a/services/room/worker/src/RoomWorker.cpp b/services/room/worker/src/RoomWorker.cpp
+index 948af16..4e86d47 100644
+--- a/services/room/worker/src/RoomWorker.cpp
++++ b/services/room/worker/src/RoomWorker.cpp
+@@ -1774,6 +1774,7 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
+         c.endpoint = config.endpoint;
+         c.callerTokens.emplace("lobby", config.token);
+         c.maxActive = config.maxInflight + 1;
++        c.allowConnectionReuse = config.allowRpcConnectionReuse;
+         c.maxPeers = 2 * config.maxInflight + 16;
+         server = std::make_unique<Server>(
+             executor,
+@@ -1903,4 +1904,4 @@ void RoomWorker::stop(std::chrono::milliseconds grace)
+     state->server->stop(grace);
+     boost::asio::post(state->strand, [state] { state->pump(); });
+ }
+-} // namespace service::room
+\ No newline at end of file
++} // namespace service::room
+diff --git a/tests/gateway/net/ApplicationLifecycleIntegrationTest.py b/tests/gateway/net/ApplicationLifecycleIntegrationTest.py
+index c440f51..9591ccc 100644
+--- a/tests/gateway/net/ApplicationLifecycleIntegrationTest.py
++++ b/tests/gateway/net/ApplicationLifecycleIntegrationTest.py
+@@ -117,6 +117,14 @@ def invalid_configuration(binary):
+             "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
+         "ARENA_PACKET_RATE_PER_SECOND": (
+             "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
++        "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": ("", "0", "-1", "+1", "1025", " 1", "18446744073709551616"),
++        "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": ("", "-1", "+1", "65", "1025"),
++        "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": ("", "-1", "+1", "2", "65"),
++        "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": ("", "-1", "+1", "2"),
++        "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": ("", "0", "-1", "1001"),
++        "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": ("", "0", "-1", "65"),
++        "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": ("", "0", "-1", "1001"),
++        "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": ("", "0", "-1", "1001"),
+     }
+     for key, values in invalid.items():
+         for value in values:
+@@ -384,6 +392,47 @@ def authenticated_shutdown(args):
+                                                       remote_inflight_after_join=0)
+ 
+ 
++def invalid_rpc_server_configuration(binary, role):
++    """No credentials or PG: startup knobs must fail before child resources."""
++    cases = {"ARENA_ROOM_RPC_CONNECTION_REUSE": ("", "-1", "+1", "2", "true", " 1")}
++    if role == "lobby":
++        cases = {
++            "ARENA_LOBBY_RPC_CONNECTION_REUSE": ("", "-1", "+1", "2", "true", " 1"),
++            "ARENA_ROOM_RPC_IDLE_CONNECTIONS": ("", "-1", "+1", "257", "4097"),
++            "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": ("", "0", "-1", "1001"),
++        }
++    with tempfile.TemporaryDirectory(prefix="arena-rpc-startup-") as root:
++        state = Path(root) / "uncreated-state"
++        base = environment(0, 0, ARENA_HEALTH_PORT="0")
++        if role == "lobby":
++            base.update(ARENA_LOBBY_PORT="0", ARENA_LOBBY_STATE_DIR=str(state),
++                ARENA_ROOM_NODES=json.dumps([
++                    dict(nodeId="room-a", host="127.0.0.1", port=7103),
++                    dict(nodeId="room-b", host="127.0.0.1", port=7104)]))
++        else:
++            base.update(ARENA_ROOM_PORT="0", ARENA_ROOM_STATE_DIR=str(state))
++        for name, values in cases.items():
++            for value in values:
++                result = subprocess.run([binary], env=dict(base, **{name: value}),
++                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
++                output = result.stdout + result.stderr
++                assert result.returncode == 2 and name in output, (name, output)
++                assert "listening" not in output and "READY" not in output, output
++                assert not re.search(r"AddressSanitizer|runtime error:", output), output
++                assert not state.exists(), "invalid RPC startup created persistent state"
++        if role == "lobby":
++            rows = [dict(nodeId=node, maxInflight=1, computeThreads=2,
++                maxPendingBytes=4194304, maxPendingOperations=8192, maxRoomJobs=4,
++                maxRoomPendingBytes=262144, maxRoomPendingOperations=1028,
++                messageBudget=257) for node in ("room-a", "room-b")]
++            configured = dict(base, ARENA_ROOM_WORKER_PROFILES=json.dumps(rows),
++                ARENA_ROOM_RPC_IDLE_CONNECTIONS="3")
++            result = subprocess.run([binary], env=configured, stdin=subprocess.DEVNULL,
++                capture_output=True, text=True, timeout=5)
++            assert result.returncode == 2 and "ARENA_ROOM_RPC_IDLE_CONNECTIONS" in result.stderr
++            assert not state.exists()
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("binary", type=Path)
+@@ -404,6 +453,9 @@ def main():
+         startup_port_collisions(str(args.binary))
+         if args.lobby is not None:
+             invalid_lobby_peer_configuration(str(args.lobby))
++            invalid_rpc_server_configuration(str(args.lobby), "lobby")
++        if args.room is not None:
++            invalid_rpc_server_configuration(str(args.room), "room")
+     else:
+         for name in ("auth", "lobby", "descriptor", "pg_bin", "report"):
+             if getattr(args, name) is None:
+diff --git a/tests/gateway/net/PacketPolicyTest.cpp b/tests/gateway/net/PacketPolicyTest.cpp
+index aed0f92..b15f9d8 100644
+--- a/tests/gateway/net/PacketPolicyTest.cpp
++++ b/tests/gateway/net/PacketPolicyTest.cpp
+@@ -382,4 +382,119 @@ TEST(PacketPolicyChainTest, SealedChainRejectsReconfiguration)
+         std::logic_error
+     );
+ }
++
++TEST(
++    GatewayRpcStartupTest,
++    DefaultsOptOutAndNewBusinessLimitOverridesLegacy
++)
++{
++    std::map<std::string, std::string> values;
++    const auto lookup = [&](const char* name) -> const char*
++    {
++        const auto it = values.find(name);
++        return it == values.end() ? nullptr : it->second.c_str();
++    };
++    const auto defaults = app::lobbyRpcLimits(lookup);
++    EXPECT_EQ(defaults.maxInflight, 64u);
++    EXPECT_EQ(
++        defaults.businessIdle + defaults.heartbeatIdle +
++            defaults.probeIdle,
++        0u
++    );
++    EXPECT_EQ(defaults.idleTimeoutMs, 100u);
++    EXPECT_EQ(defaults.heartbeatMaxInflight, 1u);
++    EXPECT_EQ(defaults.heartbeatIntervalMs, 250u);
++    EXPECT_EQ(defaults.heartbeatTimeoutMs, 1000u);
++    values["ARENA_LOBBY_MAX_INFLIGHT"] = "17";
++    EXPECT_EQ(app::lobbyRpcLimits(lookup).maxInflight, 17u);
++    values["ARENA_GATEWAY_LOBBY_MAX_INFLIGHT"] = "0016";
++    values["ARENA_LOBBY_MAX_INFLIGHT"] = "ignored-invalid";
++    EXPECT_EQ(app::lobbyRpcLimits(lookup).maxInflight, 16u);
++    values["ARENA_LOBBY_RPC_IDLE_CONNECTIONS"] = "16";
++    values["ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT"] = "64";
++    values["ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"] = "64";
++    values["ARENA_LOBBY_PROBE_IDLE_CONNECTIONS"] = "1";
++    values["ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS"] = "1000";
++    const auto configured = app::lobbyRpcLimits(lookup);
++    EXPECT_EQ(configured.businessIdle, 16u);
++    EXPECT_EQ(configured.heartbeatIdle, 64u);
++    EXPECT_EQ(configured.probeIdle, 1u);
++    EXPECT_EQ(configured.idleTimeoutMs, 1000u);
++}
++
++TEST(
++    GatewayRpcStartupTest,
++    RejectsBadGrammarRangesAndRelativeBoundsByNameOnly
++)
++{
++    const std::map<std::string, std::size_t> maxima{
++        {"ARENA_GATEWAY_LOBBY_MAX_INFLIGHT", 1024},
++        {"ARENA_LOBBY_RPC_IDLE_CONNECTIONS", 1024},
++        {"ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS", 64},
++        {"ARENA_LOBBY_PROBE_IDLE_CONNECTIONS", 1},
++        {"ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS", 1000},
++        {"ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT", 64},
++        {"ARENA_LOBBY_HEARTBEAT_INTERVAL_MS", 1000},
++        {"ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS", 1000}};
++    for (const auto& [name, maximum] : maxima)
++        for (const std::string bad :
++             {std::string{},
++              std::string("-1"),
++              std::string("+1"),
++              std::string("1.5"),
++              std::string(" 1"),
++              std::string("1 "),
++              std::string("private-sentinel"),
++              std::string("18446744073709551616"),
++              std::to_string(maximum + 1)})
++        {
++            try
++            {
++                (void)app::lobbyRpcLimits(
++                    [&](const char* key) -> const char*
++                    { return key == name ? bad.c_str() : nullptr; }
++                );
++                ADD_FAILURE() << name;
++            }
++            catch (const std::invalid_argument& error)
++            {
++                EXPECT_NE(
++                    std::string(error.what()).find(name),
++                    std::string::npos
++                );
++                EXPECT_EQ(
++                    std::string(error.what())
++                        .find("private-sentinel"),
++                    std::string::npos
++                );
++            }
++        }
++    for (const auto name :
++         {"ARENA_GATEWAY_LOBBY_MAX_INFLIGHT",
++          "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS",
++          "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT",
++          "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS",
++          "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS"})
++        EXPECT_THROW(
++            app::lobbyRpcLimits(
++                [&](const char* key) -> const char* {
++                    return std::string_view(key) == name ? "0"
++                                                         : nullptr;
++                }
++            ),
++            std::invalid_argument
++        );
++    for (const auto name :
++         {"ARENA_LOBBY_RPC_IDLE_CONNECTIONS",
++          "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"})
++        EXPECT_THROW(
++            app::lobbyRpcLimits(
++                [&](const char* key) -> const char* {
++                    return std::string_view(key) == name ? "65"
++                                                         : nullptr;
++                }
++            ),
++            std::invalid_argument
++        );
++}
+ } // namespace
+diff --git a/tests/lobby/ServiceSupervisorTest.py b/tests/lobby/ServiceSupervisorTest.py
+index 8a41639..472a37e 100644
+--- a/tests/lobby/ServiceSupervisorTest.py
++++ b/tests/lobby/ServiceSupervisorTest.py
+@@ -655,6 +655,85 @@ class ServiceSupervisorTest(unittest.TestCase):
+         self.assertEqual(configured.ports, original.ports)
+         self.assertFalse(self.launchers)
+ 
++    def test_rpc_startup_environment_has_literal_role_owners_and_no_defaults(self):
++        module = self.operations_module()
++        args = module.arguments(self.command()[2:])
++        values = {
++            "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": ("32", "gateway"),
++            "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": ("32", "gateway"),
++            "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": ("4", "gateway"),
++            "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": ("1", "gateway"),
++            "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": ("100", "gateway"),
++            "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": ("4", "gateway"),
++            "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": ("100", "gateway"),
++            "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": ("200", "gateway"),
++            "ARENA_LOBBY_RPC_CONNECTION_REUSE": ("1", "lobby"),
++            "ARENA_ROOM_RPC_IDLE_CONNECTIONS": ("256", "lobby"),
++            "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": ("100", "lobby"),
++            "ARENA_ROOM_RPC_CONNECTION_REUSE": ("1", "room"),
++        }
++        with patch.object(module.subprocess, "Popen") as spawn:
++            original = module.configuration(args, self.environment)
++            configured = module.configuration(args, dict(self.environment,
++                **{name: value for name, (value, _) in values.items()}))
++            spawn.assert_not_called()
++        before = {child.role: child for child in original.specs}
++        for child in configured.specs:
++            expected = dict(before[child.role].environment)
++            for name, (value, owner) in values.items():
++                self.assertNotIn(name, before[child.role].environment)
++                if child.service == owner:
++                    expected[name] = value
++            self.assertEqual(child.environment, expected)
++            self.assertEqual(child.command, before[child.role].command)
++        self.assertEqual(configured.ports, original.ports)
++        self.assertFalse(self.launchers)
++
++    def test_rpc_startup_ranges_and_relative_bounds_reject_before_spawn(self):
++        module = self.operations_module()
++        args = module.arguments(self.command()[2:])
++        bounds = {
++            "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": (1, 1024),
++            "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": (0, 1024),
++            "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": (0, 64),
++            "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": (0, 1),
++            "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": (1, 1000),
++            "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": (1, 64),
++            "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": (1, 1000),
++            "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": (1, 1000),
++            "ARENA_LOBBY_RPC_CONNECTION_REUSE": (0, 1),
++            "ARENA_ROOM_RPC_IDLE_CONNECTIONS": (0, 4096),
++            "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": (1, 1000),
++            "ARENA_ROOM_RPC_CONNECTION_REUSE": (0, 1),
++        }
++        for name, (minimum, maximum) in bounds.items():
++            invalid = (None, True, "", "-1", "+1", " 1", "1 ", "1.5", "١", str(maximum + 1), self.secret_values[0])
++            if minimum:
++                invalid += ("0",)
++            for value in invalid:
++                with self.subTest(name=name, kind=type(value).__name__), patch.object(module.subprocess, "Popen") as spawn:
++                    with self.assertRaises(module.ConfigurationError) as caught:
++                        module.configuration(args, dict(self.environment, **{name: value}))
++                    self.assertEqual(str(caught.exception), "invalid " + name)
++                    self.assertNotIn(self.secret_values[0], str(caught.exception))
++                    spawn.assert_not_called()
++            if minimum == 0:
++                with patch.object(module.subprocess, "Popen") as spawn:
++                    configured = module.configuration(args, dict(self.environment, **{name: "0"}))
++                    self.assertTrue(any(child.environment.get(name) == "0" for child in configured.specs))
++                    spawn.assert_not_called()
++        for invalid, name in (
++                ({"ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": "16", "ARENA_LOBBY_MAX_INFLIGHT": "128", "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": "17"}, "ARENA_LOBBY_RPC_IDLE_CONNECTIONS"),
++                ({"ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": "2", "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": "3"}, "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS"),
++                ({"ARENA_ROOM_RPC_IDLE_CONNECTIONS": "257"}, "ARENA_ROOM_RPC_IDLE_CONNECTIONS"),
++                ({"ARENA_ROOM_RPC_IDLE_CONNECTIONS": "3", "ARENA_ROOM_WORKER_PROFILES": json.dumps(self.capacity_profiles(inflight=1))}, "ARENA_ROOM_RPC_IDLE_CONNECTIONS")):
++            with patch.object(module.subprocess, "Popen") as spawn:
++                with self.assertRaises(module.ConfigurationError) as caught:
++                    module.configuration(args, dict(self.environment, **invalid))
++                self.assertEqual(str(caught.exception), "invalid " + name)
++                spawn.assert_not_called()
++        self.assertFalse(self.launchers)
++
+     def test_capacity_numeric_bounds_fail_before_spawn_and_do_not_echo_values(self):
+         module = self.operations_module()
+         args = module.arguments(self.command()[2:])
+diff --git a/tests/room/RoomWorkerTest.cpp b/tests/room/RoomWorkerTest.cpp
+index 1c03b45..4b1181f 100644
+--- a/tests/room/RoomWorkerTest.cpp
++++ b/tests/room/RoomWorkerTest.cpp
+@@ -2593,3 +2593,61 @@ TEST(
+     // establishes that direct capacity validation occurs before State
+     // resources exist.
+ }
++
++TEST(
++    RoomWorker,
++    SequentialRpcReuseRequiresExplicitWorkerOptInAndDrainsIdleOwners
++)
++{
++    EXPECT_FALSE(RoomWorker::Config{}.allowRpcConnectionReuse);
++    for (const bool enabled : {false, true})
++    {
++        Harness h;
++        h.close();
++        h.start(
++            8,
++            16,
++            true,
++            [enabled](auto& config)
++            { config.allowRpcConnectionReuse = enabled; }
++        );
++        h.client->stop();
++        ASSERT_TRUE(h.until([&] { return h.client->stats().stopped; })
++        );
++        h.client = std::make_unique<Client>(
++            h.io.get_executor(),
++            boost::asio::ip::tcp::endpoint{
++                boost::asio::ip::address_v4::loopback(),
++                h.worker->port()},
++            8,
++            nullptr,
++            Client::Config{1, 100ms}
++        );
++        for (unsigned index = 0; index != 2; ++index)
++        {
++            const auto response = h.call(
++                "health.ready",
++                std::string{}
++            );
++            ASSERT_EQ(response.status(), arena::rpc::OK);
++            EXPECT_EQ(response.keep_alive(), enabled);
++            arena::room::HealthReply health;
++            ASSERT_TRUE(health.ParseFromString(response.payload()));
++            EXPECT_EQ(health.worker_id(), h.worker->stats().workerId);
++            ASSERT_TRUE(h.until(
++                [&] { return h.client->stats().physicalCalls == 0; }
++            ));
++        }
++        const auto used = h.client->stats();
++        EXPECT_EQ(used.opened, enabled ? 1u : 2u);
++        EXPECT_EQ(used.reused, enabled ? 1u : 0u);
++        EXPECT_EQ(used.idleConnections, enabled ? 1u : 0u);
++        h.client->stop();
++        ASSERT_TRUE(h.until([&] { return h.client->stats().stopped; })
++        );
++        EXPECT_EQ(h.client->stats().physicalCalls, 0u);
++        EXPECT_EQ(h.client->stats().physicalConnections, 0u);
++        EXPECT_EQ(h.client->stats().pendingIdleHandlers, 0u);
++        h.close();
++    }
++}
+diff --git a/tools/runtime/RunServices.py b/tools/runtime/RunServices.py
+index 188ee85..0495675 100644
+--- a/tools/runtime/RunServices.py
++++ b/tools/runtime/RunServices.py
+@@ -38,12 +38,23 @@ NUMERIC_ENV = {
+                 "ARENA_MAX_CONNECTIONS_PER_IP": 65536,
+                 "ARENA_LOBBY_MAX_INFLIGHT": 1024,
+                 "ARENA_LOBBY_TIMEOUT_MS": 1000,
++                "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT": 1024,
++                "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 1024,
++                "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 64,
++                "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 1,
++                "ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS": 1000,
++                "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT": 64,
++                "ARENA_LOBBY_HEARTBEAT_INTERVAL_MS": 1000,
++                "ARENA_LOBBY_HEARTBEAT_TIMEOUT_MS": 1000,
+                 "ARENA_PACKET_RATE_CAPACITY": 1000000,
+                 "ARENA_PACKET_RATE_PER_SECOND": 1000000},
+     "auth": {"ARENA_AUTH_WORKERS": 16, "ARENA_AUTH_MAX_QUEUED": 4096,
+              "ARENA_AUTH_MAX_INFLIGHT": 1024},
+     "lobby": {"ARENA_LOBBY_MAX_PLAYERS": 100000, "ARENA_MAX_ROOMS": 10000,
+               "ARENA_LOBBY_MAX_PEERS": 4096,
++               "ARENA_LOBBY_RPC_CONNECTION_REUSE": 1,
++               "ARENA_ROOM_RPC_IDLE_CONNECTIONS": 4096,
++               "ARENA_ROOM_RPC_IDLE_TIMEOUT_MS": 1000,
+               "ARENA_DISCONNECT_GRACE_MS": 3600000,
+               "ARENA_BATTLE_TICKS": 1000000,
+               "ARENA_READY_TIMEOUT_TICKS": 1000000,
+@@ -53,6 +64,7 @@ NUMERIC_ENV = {
+               "ARENA_LOBBY_COORDINATOR_DATA_BYTES": 1024 * 1024 * 1024},
+     "storage": {},
+     "room": {"ARENA_ROOM_MAX_INFLIGHT": 256, "ARENA_ROOM_MAX_ROOMS": 16384,
++              "ARENA_ROOM_RPC_CONNECTION_REUSE": 1,
+              "ARENA_ROOM_MAX_STAGES": 16384, "ARENA_ROOM_MAX_CACHE_BYTES": 16 * 1024 * 1024,
+              "ARENA_ROOM_COMPUTE_THREADS": 32, "ARENA_ROOM_MAX_ROOM_JOBS": 256,
+              "ARENA_ROOM_MAX_PENDING_BYTES": 16 * 1024 * 1024,
+@@ -61,7 +73,13 @@ NUMERIC_ENV = {
+              "ARENA_ROOM_MAX_ROOM_PENDING_OPERATIONS": 65536,
+              "ARENA_ROOM_MESSAGE_BUDGET": 257},
+ }
+-NUMERIC_MINIMUMS = {"ARENA_ROOM_COMPUTE_THREADS": 2}
++NUMERIC_MINIMUMS = {"ARENA_ROOM_COMPUTE_THREADS": 2,
++                    "ARENA_LOBBY_RPC_IDLE_CONNECTIONS": 0,
++                    "ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS": 0,
++                    "ARENA_LOBBY_PROBE_IDLE_CONNECTIONS": 0,
++                    "ARENA_LOBBY_RPC_CONNECTION_REUSE": 0,
++                    "ARENA_ROOM_RPC_IDLE_CONNECTIONS": 0,
++                    "ARENA_ROOM_RPC_CONNECTION_REUSE": 0}
+ WORKER_PROFILE_FIELDS = {
+     "maxInflight": "ARENA_ROOM_MAX_INFLIGHT",
+     "computeThreads": "ARENA_ROOM_COMPUTE_THREADS",
+@@ -355,6 +373,19 @@ def configuration(args, environment):
+         pg["PGSSLMODE"] = value
+     profiles = worker_profiles(environment["ARENA_ROOM_WORKER_PROFILES"], nodes) \
+         if "ARENA_ROOM_WORKER_PROFILES" in environment else None
++    # These are relative capacity checks, not injected child defaults.
++    outbound_name = "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT" if \
++        "ARENA_GATEWAY_LOBBY_MAX_INFLIGHT" in environment else "ARENA_LOBBY_MAX_INFLIGHT"
++    outbound = bounded_int(environment.get(outbound_name, "64"), 1024, outbound_name)
++    heartbeat = bounded_int(environment.get("ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT", "1"),
++                            64, "ARENA_LOBBY_HEARTBEAT_MAX_INFLIGHT")
++    for name, maximum, capacity in (
++            ("ARENA_LOBBY_RPC_IDLE_CONNECTIONS", 1024, outbound),
++            ("ARENA_LOBBY_HEARTBEAT_IDLE_CONNECTIONS", 64, heartbeat),
++            ("ARENA_ROOM_RPC_IDLE_CONNECTIONS", 4096,
++             sum(row["maxInflight"] for row in json.loads(profiles)) if profiles else 256)):
++        if bounded_int(environment.get(name, "0"), maximum, name, minimum=0) > capacity:
++            raise ConfigurationError("invalid " + name)
+     # Deliberately exclude HOME, LD_PRELOAD, PYTHONPATH, PGSERVICE, PGOPTIONS,
+     # legacy account credentials, clock injection, and all ambient ARENA_*.
+     base = {name: environment[name] for name in ("PATH", "LANG", "LC_ALL", "TZ")

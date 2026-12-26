@@ -1,0 +1,66 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/services/room/worker/src/RoomWorker.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-hot-service-wiring/.cache/day35-hot-service-wiring/co-worker-flow-diagnostic/RoomWorkerDiagnostic.cpp
+@@ -3,6 +3,7 @@
+  * non-authoritative cache loans.
+  */
+ #include "room/RoomWorker.h"
++#include "Day35FlowDiagnostic.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -551,6 +552,7 @@
+     {
+         if (job->finished)
+             return;
++        day35_flow_diag::record({static_cast<std::uint8_t>(day35_flow_diag::method(job->request.method())),static_cast<std::uint8_t>(day35_flow_diag::node(config.nodeId)),day35_flow_diag::selected(job->room.first,job->room.second),false},day35_flow_diag::WorkerFinish,static_cast<unsigned>(result.status()));
+         job->finished = true;
+         {
+             std::lock_guard lock(mutex);
+@@ -748,6 +750,7 @@
+         const auto image = decoded(wire::unpackImage(request.image())
+         );
+         validated(image);
++        day35_flow_diag::hot(day35_flow_diag::WorkerStage,image.actor.roomId.value(),image.actor.incarnation,request.owner_epoch());
+         if (request.has_legacy_replay())
+         {
+             const auto log = decoded(
+@@ -844,6 +847,7 @@
+         const auto image = decoded(wire::unpackImage(request.image())
+         );
+         validated(image);
++        day35_flow_diag::hot(day35_flow_diag::WorkerActivate,image.actor.roomId.value(),image.actor.incarnation,request.owner_epoch(),request.directory_revision());
+         const auto room = image.actor.roomId.value();
+         const auto
+             route = record(false, room, image.actor.incarnation),
+@@ -991,6 +995,7 @@
+         const std::shared_ptr<Job>& job, const std::string& workerId
+     )
+     {
++        day35_flow_diag::hot(day35_flow_diag::WorkerCompute,job->room.first,job->room.second);
+         pb::ExecuteRequest request;
+         check(bool(wire::parseMessage(job->request.payload(), request)
+         ));
+@@ -1594,6 +1599,7 @@
+             if (rejected == arena::rpc::OVERLOADED)
+                 ++dropped;
+         }
++        day35_flow_diag::record({static_cast<std::uint8_t>(day35_flow_diag::method(job->request.method())),static_cast<std::uint8_t>(day35_flow_diag::node(config.nodeId)),day35_flow_diag::selected(job->room.first,job->room.second),false},day35_flow_diag::WorkerAdmit,static_cast<unsigned>(rejected));
+         if (rejected != arena::rpc::OK)
+         {
+             arena::rpc::Response r;
+@@ -1686,6 +1692,7 @@
+     {
+         check(request.payload().empty());
+         const auto state = observe();
++        if(day35_flow_diag::enabled.load()&&day35_flow_diag::node(config.nodeId)<2)day35_flow_diag::workers[day35_flow_diag::node(config.nodeId)][3].fetch_add(1);
+         pb::HealthReply p;
+         p.set_version(1);
+         p.set_worker_id(workerId);
+@@ -1804,6 +1811,7 @@
+     {
+         const auto disk = journal->stats();
+         const auto rpc = server ? server->stats() : Server::Stats{};
++        day35_flow_diag::worker(day35_flow_diag::node(config.nodeId),rpc.physicalJobs,rpc.physicalPeers,config.maxInflight+1);
+         Stats s;
+         s.workerId = workerId;
+         s.nodeId = config.nodeId;

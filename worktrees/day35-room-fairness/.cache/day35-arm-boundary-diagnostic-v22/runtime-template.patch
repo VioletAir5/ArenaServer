@@ -1,0 +1,66 @@
+--- V22/supervise.py
++++ diagnostic/supervise.py
+@@ -16,11 +16,11 @@
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-formal-v22-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-diagnostic-arm-boundary-v22-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+-E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
++E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False, 'diagnostic_not_SLO': True,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'v22-uninstrumented-capacity-profile-single-component', 'signals_sent': [],
++     'supervisor_version': 'arm-boundary-v22-private-boundary-diagnostic-single-component', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+@@ -167,8 +167,8 @@
+     E['identity_scope_limit'] = 'Observed TGID/TID birth identities plus dedicated group absence. This is not a whole-machine leak proof; same-TGID worker threads are not extra worker processes.'
+ 
+ try:
+-    assert built['status'] == 'BUILT_NOT_RUN' and built['source_commit'] == args.commit
+-    assert built['fresh_TU_count'] > 1 and built['all_repo_objects_from_fresh_build'] and built['source_stable'] and not built['business_run'] and not built['forced']
++    assert built['status'] == 'BUILT_DIAGNOSTIC_NOT_RUN' and built['source_commit'] == args.commit
++    assert built['actual_current_compile_executions'] == 1 and built['complete_linked_TUs'] == 53 and built['retained_compatible_TU_count'] == 52 and built['verified_complete_closure'] and built['source_stable'] and not built['business_run'] and not built['forced']
+     assert sha(C / 'plan.json') == built['plan_sha']
+     # Root must bind the real successful build before any business run.
+     assert observer.get('approved_build_dir') and observer.get('approved_build_evidence_sha') and observer.get('approved_ELF_sha'), 'Root build binding required before RUN'
+@@ -253,7 +253,7 @@
+         E['all_processes_gone'] and E['all_threads_gone'] and E['group_gone'] and
+         E['fd_before'] == E['fd_after'] and E['threads_before'] == E['threads_after'])
+     E['native_original_gates_met'] = bool(success)
+-    E['status'] = 'FORMAL_CANDIDATE_REQUIRES_AUDIT' if success else 'HOT_WORKLOAD_GAP_PRESERVED'
++    E['status'] = 'DIAGNOSTIC_ORIGINAL_GATES_MET_REQUIRES_AUDIT' if success else 'HOT_WORKLOAD_GAP_PRESERVED'
+     E['formal_remaining'] = observer['formal_remaining']
+ except Exception as error:
+     E.update(status='SUPERVISOR_OR_NATIVE_GAP_PRESERVED', error=repr(error))
+@@ -285,4 +285,4 @@
+     save()
+     print(json.dumps({'status': E['status'], 'out': str(O), 'native_exit': E.get('native_exit'),
+                       'forced': E['forced'], 'residual': E.get('residual_processes', []), 'error': E.get('error')}), flush=True)
+-raise SystemExit(0 if E['status'] == 'FORMAL_CANDIDATE_REQUIRES_AUDIT' else 1)
++raise SystemExit(0 if E['status'] == 'DIAGNOSTIC_ORIGINAL_GATES_MET_REQUIRES_AUDIT' else 1)
+--- V22/run-with-clock.py
++++ diagnostic/run-with-clock.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Optional read-only mode0 clock observer around the unchanged-guard v22 component supervisor."""
++"""Optional read-only mode0 clock observer around the unchanged-guard arm-boundary-v22 component supervisor."""
+ from pathlib import Path
+ import argparse, datetime, hashlib, json, os, subprocess, sys
+ C = Path(__file__).resolve().parent
+@@ -41,11 +41,11 @@
+ assert sha(build / 'evidence.json') == observer['approved_build_evidence_sha']
+ assert e['ELF_sha'] == observer['approved_ELF_sha']
+ assert e['plan_sha'] == sha(C / 'plan.json')
+-assert e['status'] == 'BUILT_NOT_RUN' and e['fresh_TU_count'] > 1 and e['all_repo_objects_from_fresh_build'] and e['source_stable']
++assert e['status'] == 'BUILT_DIAGNOSTIC_NOT_RUN' and e['actual_current_compile_executions'] == 1 and e['complete_linked_TUs'] == 53 and e['retained_compatible_TU_count'] == 52 and e['verified_complete_closure'] and e['source_stable']
+ for path, expected in observer['prepared_files'].items():
+     assert sha(path) == expected, path
+ assert sha(C / 'clock-sidecar.py') == '43aaf10e8f10e3864d5e6fc35c7768dc9f8d6ec36f70dcaabcd8029ae76ddc80'
+-run = C / ('clock-launch-v22-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++run = C / ('clock-launch-arm-boundary-v22-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ run.mkdir()
+ record = {'status': 'OBSERVER_PREFLIGHT', 'source_commit': args.commit, 'build': str(build),
+           'formal_slo': False, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,

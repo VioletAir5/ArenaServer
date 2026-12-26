@@ -1,0 +1,3 @@
+from pathlib import Path
+import json,hashlib
+r=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness');c=r/'.cache/day35-observability/bridge-sync-trace-f0ba';e=c/'trace-20261105-224610/evidence.json';print(e.read_text());print((e.parent/'error.log').read_text());p=json.loads((c/'plan.json').read_text());parent=json.loads(Path(p['parent_evidence']).read_text());built=json.loads(Path(p['build_evidence']).read_text());print('NEW_ARCHIVE_HASHES',json.dumps(parent['new_archive_hashes'],indent=2));print('BUILT_MAP_7',json.dumps(built['current_f0ba_map_proof']['seven_correct_ABI_archive_extractions'],indent=2));print('CLAIM_EXISTS',(c/'one-shot.claim').exists());print('RUNNER_SHA',hashlib.sha256((c/'trace-once.py').read_bytes()).hexdigest())

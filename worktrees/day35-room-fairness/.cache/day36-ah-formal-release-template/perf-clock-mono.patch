@@ -1,0 +1,43 @@
+--- reviewed/run-perf-clock.py
++++ new/run-perf-clock-mono.py
+@@ -7,16 +7,16 @@
+ C=Path(__file__).resolve().parent
+ sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+ a=argparse.ArgumentParser();a.add_argument('--commit',required=True);a.add_argument('--build-dir',required=True,type=Path);args=a.parse_args()
+-plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text());observer=json.loads((C/'perf-observer-plan.json').read_text())
++plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text());observer=json.loads((C/'observerplan-mono.json').read_text())
+ assert args.commit==plan['target_commit']==built['source_commit']
+ assert built['status']=='BUILT_NOT_RUN' and built['profile']=='formal' and built['plan_sha']==sha(C/'plan.json')
+ assert sha(built['ELF'])==built['ELF_sha']
+ for p,v in plan['prepared_files'].items():assert sha(C/p)==v,p
+ assert sha(observer['perf_path'])==observer['perf_sha']
+ assert sha(C/'clock-sidecar.py')==observer['clock_sidecar_sha']
+-assert sha(C/'run-perf-clock.py')==observer['wrapper_sha']
+-O=C/('perf-clock-launch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
+-E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False}
++assert sha(C/'run-perf-clock-mono.py')==observer['wrapper_sha']
++O=C/('perf-clock-mono-launch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
++E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False}
+ perf=clock=supervisor=None;native=None;perf_id=clock_id=None;perf_log=clock_log=None
+ 
+ def save():(O/'evidence.json').write_text(json.dumps(E,indent=2)+'\n')
+@@ -40,7 +40,7 @@
+  # The only attach PID comes from THIS Popen supervisor's newly-created native.
+  native={**n,'role':'native_owned_by_this_supervisor'};E['owned_children'].append(native)
+  E['native_RUNNING_message']=message;E['native_identity_verified_mono_ns']=time.monotonic_ns()
+- argv=[observer['perf_path'],'record','-e','cpu-clock:u','-F','99','--call-graph','dwarf,8192','-m','64','--max-size=256M','-o',str(O/'perf.data'),'-p',str(n['pid'])]
++ argv=[observer['perf_path'],'record','--clockid','mono','-e','cpu-clock:u','-F','99','--call-graph','dwarf,8192','-m','64','--max-size=256M','-o',str(O/'perf.data'),'-p',str(n['pid'])]
+  assert same(native)
+  perf_log=(O/'perf-record.log').open('w');before=time.monotonic_ns()
+  perf=subprocess.Popen(argv,stdout=perf_log,stderr=subprocess.STDOUT,start_new_session=True)
+@@ -102,6 +102,10 @@
+  if 'supervised_out' in E:
+   se=json.loads((Path(E['supervised_out'])/'evidence.json').read_text());E['original_supervisor_status']=se.get('status');E['original_result']=se.get('result');E['original_hot_final']=se.get('hot_final');E['original_forced']=se.get('forced')
+   E['automatic_instance']=se.get('automatic_instance')
++  E['original_cohort_capture']=se.get('capture');E['original_hot_capture']=se.get('hot_capture')
++  if E['automatic_instance']:
++   E['declared_measurement_MONO_ns']={k:E['automatic_instance'][k] for k in ['warm_start_ns','T0_ns','T1_ns']}
++   E['measurement_clock_source']='native AUTOMATIC_INSTANCE; capture records retained separately; perf mapping pending actualclock verification'
+  E['owned_identities_gone']={x['role']:not same(x) for x in E['owned_children']}
+  if not all(E['owned_identities_gone'].values()):E['observer_gaps'].append('owned_identity_still_alive')
+  E['status']='PROFILE_DIAGNOSTIC_TERMINAL_ORIGINAL_GATES_PRESERVED'

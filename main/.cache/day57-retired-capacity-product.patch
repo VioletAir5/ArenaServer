@@ -1,0 +1,17 @@
+--- a/services/lobby/src/RoomMigration.cpp
++++ b/services/lobby/src/RoomMigration.cpp
+@@ -2048,6 +2048,14 @@
+                                 }
+                             );
+                             receipts.erase(remaining, receipts.end());
++                            if (room->lifecycle ==
++                                    RoomRouteLifecycle::Retired &&
++                                receipts.empty())
++                            {
++                                // A retired route cannot acquire any
++                                // more receipts.
++                                decltype(room->receipts){}.swap(receipts);
++                            }
+                             return {};
+                         }
+                         else

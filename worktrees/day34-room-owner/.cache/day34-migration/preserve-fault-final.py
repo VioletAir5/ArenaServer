@@ -1,0 +1,11 @@
+from pathlib import Path
+import json,hashlib,time
+root=Path.cwd();out=root/'.cache/day34-migration/real-fault-matrix-20261104-115100';d=json.loads((out/'report.json').read_text());dest=out/'preserved';dest.mkdir(exist_ok=True);files=[]
+for key in ['logs','replay_directory']:
+ source=Path(d[key])
+ for path in sorted(source.rglob('*')):
+  if path.is_file():copy=dest/key/path.relative_to(source);copy.parent.mkdir(parents=True,exist_ok=True);data=path.read_bytes();copy.write_bytes(data);files.append(dict(copy=str(copy.relative_to(out)),source=str(path),sha256=hashlib.sha256(data).hexdigest()))
+for e in d['replay_verified']:
+ for name,sha_key in [('file','sha256'),('verification','verification_sha256')]:assert hashlib.sha256((dest/'replay_directory'/e[name]).read_bytes()).hexdigest()==e[sha_key]
+max_recovery=max(c['recovery_ms'] for c in d['phase_crash']['cases']);audit=dict(passed=True,files=len(files),histories=len(d['replay_verified']),max_recovery_ms=max_recovery,phase_crash=d['phase_crash'],late_reply=d['late_reply'],manifest=files);(out/'preservation-audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(dict(max_recovery_ms=max_recovery,histories=len(d['replay_verified']),files=len(files),late_reply=d['late_reply'],lost_controls=d.get('lost_controls'),duplicated_applications=d.get('duplicated_applications')),indent=2))
+p=Path('/home/wzt/ArenaServer/.cache/64day-progress.json');state=json.loads(p.read_text());a=state['active_work'];a['current_fault_matrix']=dict(status='passed',evidence=str(out/'evidence.json'),preservation=str(out/'preservation-audit.json'),phase_pairs=12,max_recovery_ms=max_recovery,histories=13,source_and_binary_stable=True,scope='central canonical fencing;oldisolated worker calculation intentionally allowed,heal rejects oldexecute');a['current_restart']=dict(status='running',session_id=62766,output=str(root/'.cache/day34-real/restart-normal-20261104-115515'),fixed_restarts=90,fixed_windows=75,planned_logical=1666,battle_ticks=6000,total_seconds=540);a['source_freeze']='all product/tests/readme/binaries frozen during ordinary90restart;nootherload';state['updated_unix_ns']=time.time_ns();p.write_text(json.dumps(state,ensure_ascii=False,indent=2)+'\n')

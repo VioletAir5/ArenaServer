@@ -1,0 +1,928 @@
+diff --git a/services/lobby/include/lobby/RoomDirectory.h b/services/lobby/include/lobby/RoomDirectory.h
+index 9a238c2..a5f0f54 100644
+--- a/services/lobby/include/lobby/RoomDirectory.h
++++ b/services/lobby/include/lobby/RoomDirectory.h
+@@ -31,14 +31,11 @@ struct RoomIdentity
+ struct RoomWorkerImage
+ {
+     std::uint64_t tick{
+-        0
+-    }; ///< Last committed physical simulation tick.
++        0}; ///< Last committed physical simulation tick.
+     std::uint64_t checksum{
+-        0
+-    }; ///< Worker-reported canonical checksum.
++        0}; ///< Worker-reported canonical checksum.
+     std::uint64_t cursor{
+-        0
+-    }; ///< Last consumed ordered ingress record.
++        0};                 ///< Last consumed ordered ingress record.
+     std::string checkpoint; ///< Opaque canonical worker checkpoint.
+     /// Every committed 50ms cutoff, including Settling and Finished.
+     std::uint64_t logicalTick{0};
+@@ -60,8 +57,7 @@ struct RoomOperation
+                     ///< transport pointer.
+     RoomIngressKind kind{RoomIngressKind::Input};
+     std::uint64_t tick{
+-        0
+-    }; ///< Nonzero only for a logical Tick operation.
++        0}; ///< Nonzero only for a logical Tick operation.
+     std::string payload; ///< Validated public/domain command bytes;
+                          ///< no credentials.
+     bool operator==(const RoomOperation&) const = default;
+@@ -69,8 +65,7 @@ struct RoomOperation
+ struct RoomOrderedInput
+ {
+     std::uint64_t sequence{
+-        0
+-    }; ///< Contiguous per-room acceptance cursor.
++        0}; ///< Contiguous per-room acceptance cursor.
+     RoomOperation operation;
+     bool operator==(const RoomOrderedInput&) const = default;
+ };
+@@ -83,8 +78,7 @@ struct RoomReceipt
+         fingerprint; ///< SHA-256 of the full logical operation.
+     std::int64_t expiresAt{0}; ///< Same-boot monotonic nanoseconds.
+     bool applied{
+-        false
+-    }; ///< Pending receipts cannot be garbage-collected.
++        false}; ///< Pending receipts cannot be garbage-collected.
+     std::string response; ///< Immutable worker result, empty for
+                           ///< internal ticks.
+     bool operator==(const RoomReceipt&) const = default;
+@@ -103,23 +97,18 @@ enum class RoomMigrationPhase : std::uint8_t
+ struct RoomHandoff
+ {
+     std::uint64_t id{
+-        0
+-    }; ///< Strictly increasing within this room lifetime.
++        0}; ///< Strictly increasing within this room lifetime.
+     std::string source;
+     std::string target;
+     std::uint64_t sourceEpoch{0};
+     std::uint64_t targetEpoch{
+-        0
+-    }; ///< sourceEpoch + 1, checked before Prepare.
++        0}; ///< sourceEpoch + 1, checked before Prepare.
+     std::uint64_t abortEpoch{
+-        0
+-    }; ///< sourceEpoch + 2 fences both old workers.
++        0}; ///< sourceEpoch + 2 fences both old workers.
+     std::uint64_t cutoff{
+-        0
+-    }; ///< Source may consume only through this cursor.
++        0}; ///< Source may consume only through this cursor.
+     std::int64_t deadline{
+-        0
+-    }; ///< Persisted recovery budget, never renewed on load.
++        0}; ///< Persisted recovery budget, never renewed on load.
+     RoomMigrationPhase phase{RoomMigrationPhase::Preparing};
+     std::string
+         frozenFingerprint; ///< Full image and identity digest.
+@@ -140,16 +129,13 @@ struct RoomRouteRecord
+     std::string owner; ///< Explicit process/worker identity, resolved
+                        ///< by the caller.
+     std::uint64_t ownerEpoch{
+-        1
+-    }; ///< Required by ingress and every worker proposal.
++        1}; ///< Required by ingress and every worker proposal.
+     RoomWorkerImage image;
+     std::uint64_t nextSequence{1};
+     std::uint64_t admittedTick{
+-        0
+-    }; ///< Includes durable logical cutoffs not yet applied.
++        0}; ///< Includes durable logical cutoffs not yet applied.
+     std::uint64_t initialTick{
+-        0
+-    }; ///< First opaque replay-history anchor.
++        0}; ///< First opaque replay-history anchor.
+     std::vector<RoomOrderedInput> inbox;
+     std::map<std::string, RoomReceipt> receipts;
+     std::uint64_t migrationWatermark{0};
+@@ -226,6 +212,14 @@ public:
+     }
+     std::size_t size() const noexcept;
+     const RoomRouteRecord* find(RoomIdentity) const noexcept;
++    /** @brief Observes immutable record ownership without retaining
++     * payload. Unchanged records share this control-block identity
++     * across directories. A changed or recovered record has a new
++     * identity. The weak handle owns neither a directory nor its
++     * durable journal snapshot.
++     */
++    std::weak_ptr<const RoomRouteRecord> weakRecord(RoomIdentity
++    ) const noexcept;
+     /** @brief Borrows committed archive metadata while this directory
+      * is retained. File contents and chain durability are not
+      * verified by this observation. */
+diff --git a/services/lobby/src/RoomCoordinator.cpp b/services/lobby/src/RoomCoordinator.cpp
+index 7b81562..ee83ca2 100644
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -335,6 +335,24 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         /// Owned replacement worker only for a recovery action.
+         std::string target;
+     };
++    /** @brief Summarizes only applied receipts over one time
++     * interval. */
++    struct ReceiptMemo
++    {
++        /// Sorted lifetime identity for linear reuse by the next work
++        /// view.
++        RoomIdentity room;
++        /// Control-block identity prevents ABA without retaining old
++        /// payloads.
++        std::weak_ptr<const RoomRouteRecord> record;
++        /// Clock rollback before this point requires a fresh scan.
++        std::int64_t evaluatedAt{0};
++        /// Existing expired receipts still require Control pruning.
++        bool expired{false};
++        /// Strictly future applied expiry; INT64_MAX remains a valid
++        /// value.
++        std::optional<std::int64_t> nextFuture;
++    };
+     /** @brief Bounds derived candidates by snapshot, qualification
+      * and time. */
+     struct WorkView
+@@ -352,6 +370,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         /// Sorted semantic candidates; admission and retry remain
+         /// live.
+         std::vector<WorkItem> items;
++        /// Sorted weak summaries contain no prior directory or
++        /// snapshot owner.
++        std::vector<ReceiptMemo> receipts;
+     };
+     struct Action
+     {
+@@ -524,16 +545,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+             workView->qualified == qualified &&
+             currentWorkView(*workView, now))
+             return workView;
++        const auto previous = workView;
+         auto next = std::make_shared<WorkView>();
+         next->revision = snapshot->revision;
+         next->qualified = std::move(qualified);
+         next->builtAt = now;
+         next->items.reserve(snapshot->roomImages.size());
++        next->receipts.reserve(snapshot->roomImages.size());
++        std::size_t previousReceipt = 0;
+         const auto nowNanos = nanos(now);
+         for (const auto& [id, image] : snapshot->roomImages)
+         {
+             (void)image;
+-            const auto* route = snapshot->directory->find(id);
++            const auto record = snapshot->directory->weakRecord(id);
++            const auto route = record.lock();
+             if (!route ||
+                 route->lifecycle == RoomRouteLifecycle::Retired ||
+                 manualPending(*snapshot, id))
+@@ -578,17 +603,44 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                 );
+                 continue;
+             }
+-            bool expired = false;
+-            for (const auto& [key, receipt] : route->receipts)
++            ReceiptMemo memo{id, record, nowNanos, false, {}};
++            const ReceiptMemo* cached = nullptr;
++            if (previous)
+             {
+-                (void)key;
+-                if (!receipt.applied)
+-                    continue;
+-                if (receipt.expiresAt <= nowNanos)
+-                    expired = true;
+-                else if (!next->nextReceipt || receipt.expiresAt < *next->nextReceipt)
+-                    next->nextReceipt = receipt.expiresAt;
++                while (previousReceipt < previous->receipts.size() &&
++                       previous->receipts[previousReceipt].room < id)
++                    ++previousReceipt;
++                if (previousReceipt < previous->receipts.size() &&
++                    previous->receipts[previousReceipt].room == id)
++                    cached = &previous->receipts[previousReceipt];
+             }
++            const bool reusable = cached &&
++                                  !cached->record.owner_before(record
++                                  ) &&
++                                  !record.owner_before(cached->record
++                                  ) &&
++                                  nowNanos >= cached->evaluatedAt &&
++                                  (!cached->nextFuture ||
++                                   nowNanos < *cached->nextFuture);
++            if (reusable)
++                memo = *cached;
++            else
++                for (const auto& [key, receipt] : route->receipts)
++                {
++                    (void)key;
++                    if (!receipt.applied)
++                        continue;
++                    if (receipt.expiresAt <= nowNanos)
++                        memo.expired = true;
++                    else if (!memo.nextFuture || receipt.expiresAt < *memo.nextFuture)
++                        memo.nextFuture = receipt.expiresAt;
++                }
++            if (memo.nextFuture &&
++                (!next->nextReceipt ||
++                 *memo.nextFuture < *next->nextReceipt))
++                next->nextReceipt = memo.nextFuture;
++            const bool expired = memo.expired;
++            next->receipts.push_back(std::move(memo));
+             if (expired)
+             {
+                 next->items.push_back({id, WorkKind::Prune, {}});
+diff --git a/services/lobby/src/RoomDirectory.cpp b/services/lobby/src/RoomDirectory.cpp
+index 61b59db..ffc2b78 100644
+--- a/services/lobby/src/RoomDirectory.cpp
++++ b/services/lobby/src/RoomDirectory.cpp
+@@ -18,14 +18,22 @@ std::size_t RoomDirectory::size() const noexcept
+ {
+     return m_rooms.size();
+ }
+-const RoomRouteRecord*
+-RoomDirectory::find(RoomIdentity id) const noexcept
++const RoomRouteRecord* RoomDirectory::find(RoomIdentity id
++) const noexcept
+ {
+     const auto found = m_rooms.find(id);
+     return found == m_rooms.end() ? nullptr : found->second.get();
+ }
+-const RoomArchiveHead*
+-RoomDirectory::archive(RoomIdentity id) const noexcept
++std::weak_ptr<const RoomRouteRecord>
++RoomDirectory::weakRecord(RoomIdentity id) const noexcept
++{
++    const auto found = m_rooms.find(id);
++    if (found == m_rooms.end())
++        return {};
++    return found->second;
++}
++const RoomArchiveHead* RoomDirectory::archive(RoomIdentity id
++) const noexcept
+ {
+     if (!m_archives)
+         return nullptr;
+@@ -57,8 +65,7 @@ roomImageFingerprint(RoomIdentity id, const RoomWorkerImage& image)
+         image.checkpoint
+     );
+     if (!proof)
+-        throw std::runtime_error(
+-            "room image fingerprint unavailable"
++        throw std::runtime_error("room image fingerprint unavailable"
+         );
+     return *proof;
+ }
+diff --git a/tests/lobby/RoomCoordinatorTest.cpp b/tests/lobby/RoomCoordinatorTest.cpp
+index 95cb1ea..4c8781a 100644
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -10,6 +10,7 @@
+ #include <ctime>
+ #include <filesystem>
+ #include <iostream>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <set>
+@@ -367,6 +368,7 @@ struct Stack
+     std::unique_ptr<boost::asio::io_context> authorityIo;
+     bool driveAuthority{true};
+     std::chrono::milliseconds coordinatorPoll{2ms};
++    std::size_t coordinatorInflight{32};
+     std::filesystem::path directory;
+     const Authority::Clock::time_point origin = Authority::Clock::now(
+     );
+@@ -475,7 +477,7 @@ struct Stack
+             {"room-b",
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+         config.client.maxInflight = 64;
+-        config.maxInflight = 32;
++        config.maxInflight = coordinatorInflight;
+         config.maxBatch = 32;
+         config.poll = coordinatorPoll;
+         config.probe = 20ms;
+@@ -2818,3 +2820,205 @@ TEST(
+     EXPECT_EQ(stopped->stats().walInflight, 0);
+     s.stopCoordinator();
+ }
++
++TEST(
++    RoomCoordinator,
++    UnrelatedWalKeepsReceiptIdentityAndWeakMemoDoesNotRetainIt
++)
++{
++    Stack s;
++    const auto id = s.manual();
++    const auto key = s.input(id, 1);
++    s.tick(id);
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return !stats.inflight && !stats.rpcInflight &&
++                   !stats.walInflight;
++        }
++    ));
++    const auto old = s.authority->snapshot()->directory->weakRecord(id
++    );
++    const auto receipt = s.authority->snapshot()
++                             ->directory->find(id)
++                             ->receipts.at(key);
++    ASSERT_TRUE(receipt.applied);
++    const auto revision = s.authority->snapshot()->revision;
++    for (unsigned i = 0; i != 3; ++i)
++        s.transact([](auto&, auto complete)
++                   { Stack::capture(complete); });
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return !stats.inflight && !stats.rpcInflight &&
++                   !stats.walInflight;
++        }
++    ));
++    const auto current = s.authority->snapshot()
++                             ->directory->weakRecord(id);
++    EXPECT_FALSE(old.owner_before(current));
++    EXPECT_FALSE(current.owner_before(old));
++    EXPECT_GT(s.authority->snapshot()->revision, revision);
++    const auto expires = Authority::Clock::time_point(
++        std::chrono::nanoseconds(receipt.expiresAt)
++    );
++    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
++                    expires - s.origin
++                )
++                    .count() +
++                1;
++    s.coordinator->wake();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return !s.authority->snapshot()
++                        ->directory->find(id)
++                        ->receipts.contains(key);
++        }
++    ));
++    EXPECT_TRUE(s.until([&] { return old.expired(); }));
++    s.stopCoordinator();
++}
++
++TEST(
++    RoomCoordinator,
++    ReceiptMemoRechecksMixedExpiryAndRollbackBeforeData
++)
++{
++    Stack s;
++    const auto id = s.manual();
++    const auto first = s.input(id, 1);
++    s.tick(id);
++    s.elapsed += 100;
++    const auto second = s.input(id, 2);
++    s.tick(id);
++    const auto pending = s.input(id, 3);
++    s.stopCoordinator();
++    const auto before = *s.authority->snapshot()->directory->find(id);
++    ASSERT_TRUE(before.receipts.at(first).applied);
++    ASSERT_TRUE(before.receipts.at(second).applied);
++    ASSERT_FALSE(before.receipts.at(pending).applied);
++    std::int64_t firstExpiry = std::numeric_limits<std::int64_t>::max(
++                 ),
++                 lastExpiry = 0;
++    for (const auto& [key, receipt] : before.receipts)
++    {
++        (void)key;
++        if (receipt.applied)
++        {
++            firstExpiry = std::min(firstExpiry, receipt.expiresAt);
++            lastExpiry = std::max(lastExpiry, receipt.expiresAt);
++        }
++    }
++    ASSERT_LT(firstExpiry, lastExpiry);
++    const auto elapsedAt = [&](std::int64_t nanos)
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(
++                   Authority::Clock::time_point(
++                       std::chrono::nanoseconds(nanos)
++                   ) -
++                   s.origin
++        )
++            .count();
++    };
++    // A real Create reply retains the sole Control job; no fake work
++    // or callback substitutes for that physical loan.
++    const auto other = s.reserve(9);
++    s.elapsed += 50;
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto* route = s.authority->snapshot()
++                                    ->directory->find(id);
++            return std::any_of(
++                route->inbox.begin(),
++                route->inbox.end(),
++                [](const auto& item) {
++                    return item.operation.kind ==
++                           RoomIngressKind::Tick;
++                }
++            );
++        }
++    ));
++    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
++    struct StopBeforeProxies
++    {
++        Stack& stack;
++        ~StopBeforeProxies()
++        {
++            stack.stopCoordinator();
++        }
++    } stop{s};
++    s.proxyA = a.port();
++    s.proxyB = b.port();
++    a.holdMethod = b.holdMethod = "room.create";
++    a.holdNext = b.holdNext = true;
++    s.reload();
++    s.coordinatorInflight = 1;
++    s.elapsed = elapsedAt(firstExpiry) + 1;
++    s.openCoordinator();
++    ASSERT_TRUE(s.until([&] { return bool(a.held) || bool(b.held); })
++    );
++    const auto revision = s.authority->snapshot()->revision;
++    const auto rejections = s.coordinator->stats().rejected;
++    s.coordinator->wake();
++    s.until([] { return false; }, 10ms);
++    EXPECT_EQ(s.authority->snapshot()->revision, revision);
++    EXPECT_TRUE(s.authority->snapshot()
++                    ->directory->find(id)
++                    ->receipts.contains(first));
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(id)->image,
++        before.image
++    );
++    // Expired entries remain pending Prune while later applied
++    // receipts cross their own deadline; pending receipts never
++    // trigger pruning.
++    s.elapsed = elapsedAt(lastExpiry) + 1;
++    s.coordinator->wake();
++    s.until([] { return false; }, 10ms);
++    EXPECT_EQ(s.authority->snapshot()->revision, revision);
++    EXPECT_FALSE(s.authority->snapshot()
++                     ->directory->find(id)
++                     ->receipts.at(pending)
++                     .applied);
++    // Roll back before all applied expiries without any intervening
++    // WAL publication. The same record must be reclassified as Data.
++    s.elapsed = elapsedAt(firstExpiry) - 1;
++    s.coordinator->wake();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return s.authority->snapshot()
++                       ->directory->find(id)
++                       ->image.logicalTick > before.image.logicalTick;
++        }
++    ));
++    EXPECT_TRUE(bool(a.held) || bool(b.held));
++    EXPECT_EQ(
++        s.coordinator->stats().rejected,
++        rejections
++    ) << "Data must advance without timing out the held Control loan";
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(other),
++        nullptr
++    );
++    const auto after = *s.authority->snapshot()->directory->find(id);
++    EXPECT_TRUE(after.receipts.contains(first));
++    EXPECT_TRUE(after.receipts.contains(second));
++    EXPECT_TRUE(after.receipts.at(pending).applied);
++    EXPECT_EQ(after.owner, before.owner);
++    EXPECT_EQ(after.ownerEpoch, before.ownerEpoch);
++    a.release();
++    b.release();
++    EXPECT_TRUE(s.until(
++        [&] {
++            return s.authority->snapshot()->directory->find(other) !=
++                   nullptr;
++        }
++    ));
++    s.stopCoordinator();
++}
+diff --git a/tests/lobby/RoomMigrationTest.cpp b/tests/lobby/RoomMigrationTest.cpp
+index 9fe47b4..fdee724 100644
+--- a/tests/lobby/RoomMigrationTest.cpp
++++ b/tests/lobby/RoomMigrationTest.cpp
+@@ -141,8 +141,7 @@ protected:
+             cursor,
+             "worker-image/" + std::to_string(tick) + "/" +
+                 std::to_string(cursor),
+-            tick
+-        };
++            tick};
+     }
+     RoomOperation input(std::string id)
+     {
+@@ -154,8 +153,7 @@ protected:
+             "tick/" + std::to_string(n),
+             RoomIngressKind::Tick,
+             n,
+-            {}
+-        };
++            {}};
+     }
+     RoomMigration::Candidate plan(
+         std::vector<RoomDirectoryCommand> commands,
+@@ -229,8 +227,7 @@ protected:
+             room().ownerEpoch,
+             room().migrationWatermark + 1,
+             "target",
+-            9'000'000'001
+-        };
++            9'000'000'001};
+     }
+     RoomApply apply(
+         std::string owner,
+@@ -249,9 +246,7 @@ protected:
+             RoomReplayExtent{
+                 room().image.tick + 1,
+                 n,
+-                "opaque-ordered-replay/" + std::to_string(n)
+-            }
+-        };
++                "opaque-ordered-replay/" + std::to_string(n)}};
+     }
+     std::string roomStorageKey()
+     {
+@@ -378,8 +373,7 @@ TEST_F(
+                 p.migration,
+                 "target",
+                 oldEpoch + 1,
+-                hash
+-            }});
++                hash}});
+         commit({RoomAbort{key, p.migration}});
+         EXPECT_EQ(room().ownerEpoch, oldEpoch + 2);
+         EXPECT_EQ(room().owner, "source");
+@@ -906,8 +900,7 @@ protected:
+              player + 99},
+             player + 20,
+             player + 1000,
+-            true
+-        };
++            true};
+     }
+     runtime::RuntimeCommand command(
+         runtime::RuntimeCommandKind kind, std::uint64_t player = 1
+@@ -929,8 +922,7 @@ protected:
+             static_cast<std::int64_t>(
+                 (live->logicalCutoff + 1) * 50'000'000
+             ),
+-            1'700'000'000'000 + live->logicalCutoff * 50
+-        };
++            1'700'000'000'000 + live->logicalCutoff * 50};
+     }
+     RoomWorkerImage workerImage(
+         const runtime::RuntimeImage& source, std::uint64_t cursor
+@@ -938,16 +930,14 @@ protected:
+     {
+         const auto bytes = roomWire::encodeImage(source);
+         if (!bytes)
+-            throw std::runtime_error(
+-                "runtime image encoding rejected"
++            throw std::runtime_error("runtime image encoding rejected"
+             );
+         return {
+             source.actor.tick,
+             source.actor.checksum,
+             cursor,
+             *bytes,
+-            source.logicalCutoff
+-        };
++            source.logicalCutoff};
+     }
+     void initialize(std::uint64_t duration = 2)
+     {
+@@ -961,8 +951,7 @@ protected:
+             runtime::RuntimeAllocation{
+                 101,
+                 {authorization(1).member, authorization(2).member},
+-                {1000, 2000}
+-            },
++                {1000, 2000}},
+             1'700'000'000'000
+         );
+         if (!created)
+@@ -980,8 +969,7 @@ protected:
+         std::vector<RoomAppliedReply> replies;
+         for (std::size_t i = 0; i < cut.commands.size(); ++i)
+         {
+-            const auto bytes = roomWire::encodeCommand(
+-                cut.commands[i]
++            const auto bytes = roomWire::encodeCommand(cut.commands[i]
+             );
+             if (!bytes)
+                 throw std::runtime_error(
+@@ -995,17 +983,14 @@ protected:
+                                runtime::RuntimeCommandKind::Ready
+                            ? RoomIngressKind::Ready
+                            : RoomIngressKind::Settlement;
+-            accepted.push_back(
+-                RoomAccept{
+-                    key,
+-                    room().ownerEpoch,
+-                    {"command/" + std::to_string(logical) + "/" +
+-                         std::to_string(i),
+-                     kind,
+-                     0,
+-                     *bytes}
+-                }
+-            );
++            accepted.push_back(RoomAccept{
++                key,
++                room().ownerEpoch,
++                {"command/" + std::to_string(logical) + "/" +
++                     std::to_string(i),
++                 kind,
++                 0,
++                 *bytes}});
+             replies.push_back({++cursor, {}});
+         }
+         auto context = cut;
+@@ -1015,16 +1000,13 @@ protected:
+             throw std::runtime_error(
+                 "runtime cutoff encoding rejected"
+             );
+-        accepted.push_back(
+-            RoomAccept{
+-                key,
+-                room().ownerEpoch,
+-                {"tick/" + std::to_string(logical),
+-                 RoomIngressKind::Tick,
+-                 logical,
+-                 *bytes}
+-            }
+-        );
++        accepted.push_back(RoomAccept{
++            key,
++            room().ownerEpoch,
++            {"tick/" + std::to_string(logical),
++             RoomIngressKind::Tick,
++             logical,
++             *bytes}});
+         replies.push_back({++cursor, {}});
+         commit(std::move(accepted), cut.nowNanos);
+ 
+@@ -1032,16 +1014,13 @@ protected:
+         if (!proposal)
+             throw std::runtime_error("real runtime cutoff rejected");
+         for (std::size_t i = 0; i < proposal->results.size(); ++i)
+-            replies[i].response = proposal->results[i].error
+-                                      ? "error/" +
+-                                            std::to_string(
+-                                                static_cast<int>(
+-                                                    *proposal
+-                                                         ->results[i]
+-                                                         .error
+-                                                )
+-                                            )
+-                                      : "ok";
++            replies[i]
++                .response = proposal->results[i].error
++                                ? "error/" +
++                                      std::to_string(static_cast<int>(
++                                          *proposal->results[i].error
++                                      ))
++                                : "ok";
+         std::optional<RoomReplayExtent> extent;
+         if (proposal->replay)
+         {
+@@ -1057,14 +1036,12 @@ protected:
+             );
+             if (!replayed ||
+                 replayed->snapshot != proposal->image.actor)
+-                throw std::runtime_error(
+-                    "real cutoff replay diverged"
++                throw std::runtime_error("real cutoff replay diverged"
+                 );
+             extent = RoomReplayExtent{
+                 proposal->replay->tick,
+                 proposal->replay->tick,
+-                *encoded
+-            };
++                *encoded};
+         }
+         commit(
+             {RoomApply{
+@@ -1073,8 +1050,7 @@ protected:
+                 room().ownerEpoch,
+                 workerImage(proposal->image, cursor),
+                 std::move(replies),
+-                std::move(extent)
+-            }},
++                std::move(extent)}},
+             cut.nowNanos
+         );
+         live = proposal->image;
+@@ -1101,8 +1077,7 @@ protected:
+             room().image.checkpoint
+         );
+         if (!decoded || !runtime::RoomRuntime::validate(*decoded))
+-            throw std::runtime_error(
+-                "recovered worker image invalid"
++            throw std::runtime_error("recovered worker image invalid"
+             );
+         EXPECT_EQ(decoded->logicalCutoff, room().image.logicalTick);
+         EXPECT_EQ(decoded->actor.tick, room().image.tick);
+@@ -1133,8 +1108,7 @@ TEST_F(
+     cut = cutoff();
+     cut.commands = {
+         command(runtime::RuntimeCommandKind::Status),
+-        command(runtime::RuntimeCommandKind::Settlement)
+-    };
++        command(runtime::RuntimeCommandKind::Settlement)};
+     const auto queried = advance(std::move(cut));
+     EXPECT_FALSE(queried.replay);
+     ASSERT_EQ(queried.results.size(), 2u);
+@@ -1232,8 +1206,7 @@ TEST_F(
+              migration.migration,
+              "target",
+              2,
+-             proof
+-         },
++             proof},
+          RoomCommit{key, migration.migration}}
+     );
+     EXPECT_EQ(room().image, saved);
+@@ -1280,8 +1253,7 @@ TEST_F(
+             1,
+             advanced,
+             {{1, {}}},
+-            RoomReplayExtent{1, 2, "fake"}
+-        }},
++            RoomReplayExtent{1, 2, "fake"}}},
+         1
+     ));
+     advanced.tick = 1;
+@@ -1298,8 +1270,7 @@ TEST_F(
+             1,
+             frozen,
+             {{1, {}}},
+-            RoomReplayExtent{1, 1, "fake"}
+-        }},
++            RoomReplayExtent{1, 1, "fake"}}},
+         1
+     ));
+     commit({RoomApply{key, "source", 1, frozen, {{1, {}}}, {}}});
+@@ -1435,8 +1406,7 @@ TEST_F(
+         "source",
+         1,
+         initial.cursor,
+-        roomImageFingerprint(key, initial)
+-    }});
++        roomImageFingerprint(key, initial)}});
+     EXPECT_EQ(room().lifecycle, RoomRouteLifecycle::Closing);
+     EXPECT_FALSE(migration->plan(
+         *committed,
+@@ -1453,8 +1423,7 @@ TEST_F(
+         1,
+         drained,
+         {{1, "closed"}, {2, {}}},
+-        {}
+-    }});
++        {}}});
+     EXPECT_TRUE(room().inbox.empty());
+     EXPECT_EQ(room().lifecycle, RoomRouteLifecycle::Closing);
+     EXPECT_FALSE(migration->plan(
+@@ -1464,8 +1433,7 @@ TEST_F(
+             "source",
+             1,
+             initial.cursor,
+-            roomImageFingerprint(key, initial)
+-        }},
++            roomImageFingerprint(key, initial)}},
+         1
+     ));
+     const auto proof = roomImageFingerprint(key, drained);
+@@ -1481,10 +1449,8 @@ TEST_F(
+                  1,
+                  drained,
+                  {{1, "closed"}, {2, {}}},
+-                 {}
+-             },
+-             prepare()
+-         })
++                 {}},
++             prepare()})
+     {
+         const auto rejected = migration
+                                   ->plan(*committed, {command}, 1);
+@@ -1519,8 +1485,7 @@ TEST_F(
+         "source",
+         1,
+         0,
+-        roomImageFingerprint(key, room().image)
+-    }});
++        roomImageFingerprint(key, room().image)}});
+     const RoomIdentity replacement{key.room, key.incarnation + 1};
+     commit({RoomCreate{replacement, "replacement", image()}});
+     EXPECT_EQ(committed->size(), 2u);
+@@ -1538,8 +1503,7 @@ TEST_F(
+         {RoomCreate{
+             {key.room, key.incarnation + 2},
+             "third",
+-            image()
+-        }},
++            image()}},
+         1
+     );
+     ASSERT_FALSE(activeConflict);
+@@ -1581,8 +1545,7 @@ TEST_F(
+              RoomRetire{key, "other", 1, 0, proof},
+              RoomRetire{key, "source", 2, 0, proof},
+              RoomRetire{key, "source", 1, 1, proof},
+-             RoomRetire{key, "source", 1, 0, "wrong"}
+-         })
++             RoomRetire{key, "source", 1, 0, "wrong"}})
+     {
+         EXPECT_FALSE(migration->plan(*committed, {command}, 1));
+         EXPECT_EQ(room(), original);
+@@ -1596,8 +1559,7 @@ TEST_F(
+     );
+     ASSERT_FALSE(rejected);
+     EXPECT_EQ(rejected.error(), Error::Phase);
+-    const auto durable = store->snapshot()->values.at(
+-        roomStorageKey()
++    const auto durable = store->snapshot()->values.at(roomStorageKey()
+     );
+     arena::lobby_state::DirectoryRoom impossible;
+     ASSERT_TRUE(impossible.ParseFromString(durable));
+@@ -1715,8 +1677,7 @@ TEST_F(
+                 std::move(writes),
+                 [reply](auto result) { *reply = result; }
+             ))
+-            throw std::runtime_error(
+-                "other journal admission failed"
++            throw std::runtime_error("other journal admission failed"
+             );
+         wait([&] { return reply->has_value(); });
+         if (!**reply)
+@@ -1829,8 +1790,7 @@ TEST_F(
+         {{seeded + 1, {}}}
+     )});
+     const auto proof = roomImageFingerprint(key, room().image);
+-    commit(
+-        {RoomRetire{key, "source", 1, room().image.cursor, proof}}
++    commit({RoomRetire{key, "source", 1, room().image.cursor, proof}}
+     );
+     const auto retired = key;
+     reopen();
+@@ -1855,3 +1815,52 @@ TEST_F(
+     EXPECT_TRUE(migration->load(*store));
+ }
+ } // namespace
++
++TEST_F(
++    RoomMigrationTest,
++    WeakRecordsShareUnchangedRoomsWithoutRetainingPayload
++)
++{
++    create();
++    const RoomIdentity other{8, 20};
++    commit({RoomCreate{other, "other", image()}});
++    auto prior = committed;
++    const auto first = committed->weakRecord(key);
++    const auto second = committed->weakRecord(other);
++    const auto sameOwner = [](const auto& left, const auto& right) {
++        return !left.owner_before(right) && !right.owner_before(left);
++    };
++    ASSERT_FALSE(first.expired());
++    ASSERT_FALSE(second.expired());
++    EXPECT_TRUE(committed->weakRecord({9999, 1}).expired());
++    commit({RoomAccept{other, 1, input("other-input")}});
++    EXPECT_TRUE(sameOwner(first, committed->weakRecord(key)));
++    EXPECT_FALSE(sameOwner(second, committed->weakRecord(other)));
++    EXPECT_FALSE(second.expired());
++    prior.reset();
++    EXPECT_TRUE(second.expired());
++    EXPECT_FALSE(first.expired());
++    commit({RoomAccept{key, 1, input("changed")}});
++    EXPECT_TRUE(first.expired());
++    EXPECT_FALSE(committed->weakRecord(key).expired());
++}
++
++TEST_F(RoomMigrationTest, RecoveredWeakRecordHasANewOwnershipIdentity)
++{
++    create();
++    auto prior = committed;
++    const auto old = committed->weakRecord(key);
++    const auto revision = committed->revision();
++    reopen();
++    const auto recovered = committed->weakRecord(key);
++    ASSERT_FALSE(old.expired());
++    ASSERT_FALSE(recovered.expired());
++    EXPECT_TRUE(
++        old.owner_before(recovered) || recovered.owner_before(old)
++    );
++    EXPECT_EQ(committed->revision(), revision);
++    EXPECT_EQ(*prior->find(key), *committed->find(key));
++    prior.reset();
++    EXPECT_TRUE(old.expired());
++    EXPECT_FALSE(recovered.expired());
++}

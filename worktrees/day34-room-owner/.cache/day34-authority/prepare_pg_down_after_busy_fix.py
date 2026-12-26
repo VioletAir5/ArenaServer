@@ -1,0 +1,2 @@
+from pathlib import Path
+root=Path.cwd();s=(root/'.cache/day34-authority/run_readiness_final.py').read_text();lines=s.splitlines();lines=["commands=[('pg_down_diagnostic',command,90)]" if line.startswith('commands=') else line for line in lines];(root/'.cache/day34-authority/run_pg_down_after_busy_fix.py').write_text('\n'.join(lines)+'\n')

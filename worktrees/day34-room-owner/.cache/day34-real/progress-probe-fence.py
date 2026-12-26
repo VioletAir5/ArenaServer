@@ -1,0 +1,10 @@
+from pathlib import Path
+import json,time
+p=Path('/home/wzt/ArenaServer/.cache/64day-progress.json');d=json.loads(p.read_text());a=d['active_work'];a['normal_inventory']['total']=1068
+a['lobby_probe_fence'].update(status='all25 native Service tests PASS15.316s;captured version+atomic complete observation; stats captures and rechecks all3 versions to prevent mixed view',green='.cache/day34-real/lobby-probe-fence/all-service-green.json')
+a['coordinator_probe_fence']=dict(status='real native7assertion RED thenversion+statsfence+unknown-view wait fix;15testsPASS3.586s',red='.cache/coordinator-probe-fence/red.json',green='.cache/room-active-keys-proposal/probe-hint-fixed-suite.json',test_setup_correction='oldHint test now awaits fresh target+source health before start; both original300ms limits retained; real immediateUNAVAILABLE proof preserved',setup_proof='.cache/coordinator-probe-hint-fence/proof.json')
+a['focused_latest_attempt']=dict(status='stopped atCoordinator14pass1outdatedsetup failure;not198allgreen',evidence='.cache/day34-real/cleanup-focused-20261104-112116/evidence.json',after_fix='Service25 andCoordinator15 separately pass; unaffected196 baseline retained; complete full ordinary1068 pending')
+a['current_discovery']=dict(status='running ordinary complete',session_id=18085,output='.cache/day34-real/discovery-normal-20261104-112750')
+a['source_freeze']='all product/tests/readme and binaries frozen during complete normalDiscovery; no agent load/edits'
+a['normal_full_guard']='strict1068 exact inventory/noDISABLED/RPC+PG+UBSANON Debug; source+binarybefore/after and boot+pid persisted; no full1068 started yet'
+d['updated_unix_ns']=time.time_ns();p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n');print('recorded native readiness fixes and live completeDiscovery')

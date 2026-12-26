@@ -1,0 +1,24 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-current-formal-observer-v6/managed-hot-entry.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-co-attribution-formal-v7/managed-hot-entry.cpp
+@@ -1,4 +1,3 @@
+-#include "trace.h"
+ #include <unistd.h>
+ 
+ #include <algorithm>
+@@ -1577,7 +1576,7 @@
+                  "production_max_batch_equivalent=1 "
+                  "component_counters_are_hot_business_classifications=0 "
+                  "worker_journal_conflicts_public_stats_available=0 "
+-                 "private_journal_instance_trace=1 "
++                 "private_journal_instance_trace=0 private_co_attribution=1 "
+                  "formal_profile="
+               << Formal << " measure_seconds=" << MeasureSeconds
+               << " formal_slo=0" << std::endl;
+@@ -1599,7 +1598,6 @@
+             std::cout << "BRIDGE_ERROR " << ex.what() << std::endl;
+         }
+         closed = h.close();
+-        day35trace::markPhysicalClosed(closed);
+         finalAuthority = h.finalAuthority;
+         peakFD = h.peakFD;
+         peakRSS = h.peakRSS;

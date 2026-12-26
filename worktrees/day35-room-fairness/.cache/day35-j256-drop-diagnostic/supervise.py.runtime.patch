@@ -1,0 +1,108 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-derived-formal-v25/supervise.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-drop-diagnostic/supervise.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Supervise only the approved single-PID C++ component helper, without fault injection."""
++"""Diagnostic-only private-counter component run; overhead unmeasured; never SLO evidence."""
+ from pathlib import Path
+ import argparse, csv, datetime, hashlib, json, os, signal, subprocess, time, traceback
+ R = Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+@@ -10,26 +10,38 @@
+ a.add_argument('--build-dir', type=Path, required=True)
+ a.add_argument('--profile', choices=['formal'], default='formal')
+ args = a.parse_args()
+-observer_path = C / 'observer-plan.json'
++observer_path = C / 'runtime-plan.json'
+ observer = json.loads(observer_path.read_text())
+-plan = json.loads((C / 'plan.json').read_text())
++plan_path = C / 'build-plan.json'
++plan = json.loads(plan_path.read_text())
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-formal-v25-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-j256-drop-diagnostic-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+ E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
++     'diagnostic_only': True, 'instrumentation_overhead_unmeasured': True, 'ordinary_test_evidence': False,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'v25-uninstrumented-capacity-profile-single-component', 'signals_sent': [],
++     'supervisor_version': 'j256-two-private-counter-TUs-diagnostic-only', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+ leaders, threads = {}, {}
+-tracked = {**plan['pins'], **built['dependencies'], **built['map_LOAD_SHA'], **built['DSOs'], **built['prepared_files']}
++tracked = {**plan['protected_inputs'], **built['LOAD_SHA'], **built['DSOs']}
++tracked[str(C / 'build.py')] = plan['builder_sha256']
++for label, unit in plan['units'].items():
++    tracked[unit['private_source']] = unit['private_source_sha256']
++    proof = built['MMD_proofs'][label]
++    tracked[proof['file']] = proof['file_sha256']
++    staged_source = unit['staged_source'].replace('<OUT>', str(build_dir))
++    assert staged_source in proof['actual_dependencies']
++    for path in proof['actual_dependencies']:
++        tracked[path] = unit['private_source_sha256'] if path == staged_source else plan['known_dependency_hashes'][path]
+ tracked.update(observer['prepared_files'])
+-tracked[str(C / 'plan.json')] = built['plan_sha']
++tracked[str(plan_path)] = built['plan_sha256']
+ tracked[str(observer_path)] = sha(observer_path)
+ tracked[str(build_dir / 'evidence.json')] = sha(build_dir / 'evidence.json')
++tracked[str(build_dir / 'managed.map')] = built['map_sha256']
+ tracked[str(elf)] = built['ELF_sha']
+ def save():
+     (O / 'evidence.json').write_text(json.dumps(E, indent=2) + '\n')
+@@ -168,8 +180,18 @@
+ 
+ try:
+     assert built['status'] == 'BUILT_NOT_RUN' and built['source_commit'] == args.commit
+-    assert built['fresh_TU_count'] > 1 and built['all_repo_objects_from_fresh_build'] and built['source_stable'] and not built['business_run'] and not built['forced']
+-    assert sha(C / 'plan.json') == built['plan_sha']
++    assert built['diagnostic_only'] is True and built['formal_SLO'] is False and built['ordinary_test_evidence'] is False
++    assert built['actual_current_compile_executions'] == 2 and built['retained_qualified_available'] == 51 and built['qualified_available_origins'] == 53
++    assert built['actual_project_link_origins'] == built['complete_linked_TUs'] == 36 and built['retained_actual_project_origins'] == 34
++    assert built['helper_recompiled'] is False and built['production_archive_or_object_writes'] is False and built['all23archives_readonly'] is True
++    assert built['forbidden_old_members_not_extracted'] and built['source_stable'] and built['source_and_baseline_stable'] and built['readonly_input_guards_terminal']
++    assert built['parent_resources_stable'] and not built['all_owned_groups_remaining'] and not built['business_run']
++    assert len(built['objects']) == len(built['compile_rows']) == 53 and sum(row['fresh_in_this_invocation'] for row in built['compile_rows']) == 2
++    assert built['objects'][plan['baseline_helper']] == plan['baseline_helper_sha256']
++    assert any(row['object'] == plan['baseline_helper'] and row['fresh_in_this_invocation'] is False for row in built['compile_rows'])
++    assert sha(plan_path) == built['plan_sha256'] == observer['approved_plan_sha']
++    assert observer['diagnostic_only'] is True and observer['instrumentation_overhead_unmeasured'] is True and observer['formal_slo'] is False
++    assert observer['approved_run'] is True and observer['state'] == 'ROOT_BOUND_DIAGNOSTIC_RUNTIME_SINGLE_RUN'
+     # Root must bind the real successful build before any business run.
+     assert observer.get('approved_build_dir') and observer.get('approved_build_evidence_sha') and observer.get('approved_ELF_sha'), 'Root build binding required before RUN'
+     assert str(build_dir) == observer['approved_build_dir']
+@@ -253,7 +275,7 @@
+         E['all_processes_gone'] and E['all_threads_gone'] and E['group_gone'] and
+         E['fd_before'] == E['fd_after'] and E['threads_before'] == E['threads_after'])
+     E['native_original_gates_met'] = bool(success)
+-    E['status'] = 'FORMAL_CANDIDATE_REQUIRES_AUDIT' if success else 'HOT_WORKLOAD_GAP_PRESERVED'
++    E['status'] = 'DIAGNOSTIC_ORIGINAL_GATES_MET_NOT_SLO' if success else 'DIAGNOSTIC_ORIGINAL_GAP_PRESERVED'
+     E['formal_remaining'] = observer['formal_remaining']
+ except Exception as error:
+     E.update(status='SUPERVISOR_OR_NATIVE_GAP_PRESERVED', error=repr(error))
+@@ -271,13 +293,14 @@
+         E['actual_hashes_after'] = hash_snapshot()
+     E['hashes_stable_before_after'] = E.get('actual_hashes_before') == E.get('actual_hashes_after') == tracked
+     E['raw_files_may_still_grow'] = bool(P and P.poll() is None)
+-    # Ordinary uninstrumented current Release: cold private diagnostics
+-    # are intentionally unavailable, never a false diagnostic failure.
++    # Private whole-lifetime counter rows remain complete in raw stderr.
++    # Offline schema/conservation review is separate from original gates and SLO.
+     E['co_attribution_available'] = False
+     E['co_attribution_instances'] = None
+     E['co_attribution_conservation'] = None
+     E['trace_diagnostic_complete'] = None
+-    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V15'
++    E['cold_diagnostics_status'] = 'PRIVATE_COUNTER_ROWS_RAW_NOT_PARSED_COVERAGE_REVIEW_REQUIRED'
++    E['counter_scope'] = 'Whole private State/Worker lifetime; not a Ready/warm/measurement phase or transport latency claim'
+     E['worker_journal_conflicts_available'] = False
+     E['trace_journals'] = None
+     E['trace_completeness_is_separate_from_original_native_gates'] = True
+@@ -285,4 +308,4 @@
+     save()
+     print(json.dumps({'status': E['status'], 'out': str(O), 'native_exit': E.get('native_exit'),
+                       'forced': E['forced'], 'residual': E.get('residual_processes', []), 'error': E.get('error')}), flush=True)
+-raise SystemExit(0 if E['status'] == 'FORMAL_CANDIDATE_REQUIRES_AUDIT' else 1)
++raise SystemExit(0 if E['status'] == 'DIAGNOSTIC_ORIGINAL_GATES_MET_NOT_SLO' else 1)

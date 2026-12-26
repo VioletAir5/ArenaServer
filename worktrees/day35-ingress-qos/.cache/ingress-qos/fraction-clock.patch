@@ -1,0 +1,36 @@
+--- before
++++ after
+@@ -7715,18 +7715,23 @@
+     EXPECT_TRUE(
+         policy.admit(source, hot, false, resumedTime + 49ms).rejected
+     );
+-    auto next = policy.admit(source, hot, false, resumedTime + 50ms);
++    auto next = policy.admit(source, hot, false, resumedTime + 75ms);
+     ASSERT_TRUE(next.loan);
+     policy.release(*next.loan);
+-    EXPECT_TRUE(policy
+-                    .admit(
+-                        source,
+-                        ingress(ids[0], 7),
+-                        false,
+-                        resumedTime + 50ms
+-                    )
+-                    .rejected);
+-    const auto quiet = resumedTime + 1050ms;
++    auto preservedFraction = policy.admit(
++        source,
++        ingress(ids[0], 7),
++        false,
++        resumedTime + 100ms
++    );
++    ASSERT_TRUE(preservedFraction.loan)
++        << "The 25ms remainder at 75ms must not postpone the next "
++           "20Hz credit";
++    policy.release(*preservedFraction.loan);
++    EXPECT_TRUE(
++        policy.admit(source, hot, false, resumedTime + 100ms).rejected
++    );
++    const auto quiet = resumedTime + 1100ms;
+     std::vector<Policy::Loan> recovered;
+     for (unsigned n = 0; n < 3; ++n)
+     {

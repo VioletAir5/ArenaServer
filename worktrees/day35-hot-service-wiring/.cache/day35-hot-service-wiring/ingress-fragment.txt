@@ -1,0 +1,117 @@
+void LobbyService::State::completeIngressBusiness(
+    const std::shared_ptr<Job>& job,
+    std::expected<LobbyAuthority::IngressCommit, LobbyAuthority::Error> result
+)
+{
+    job->transaction = {};
+    if (!result)
+    {
+        retire(job, authorityError(result.error()));
+        return;
+    }
+    const auto status = abandoned(job);
+    if (status != rpc::OK)
+    {
+        retire(job, status);
+        return;
+    }
+    auto committed = std::move(result->commit);
+    if (committed.reply && result->receipt)
+    {
+        job->roomWait = Job::RoomWait::Command;
+        job->room = result->receipt->room;
+        job->operationId = std::to_string(result->receipt->sequence);
+        coordinator.wake();
+        pollRoom(job);
+        return;
+    }
+    executeReply(job, std::move(committed));
+}
+void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
+{
+    const auto selected = hotOffers && hotOffers->selected(job->execute);
+    const auto status = abandoned(job);
+    if (status != rpc::OK)
+    {
+        if (selected)
+            hotOffers->audit.preAhFailure(HotAudit::PreAhFailure::Rpc);
+        retire(job, status);
+        return;
+    }
+    const auto& request = job->execute;
+    const auto& message = request.message();
+    LobbyAuthority::RoomIngress intent;
+    intent.gatewayInstance = request.gateway_instance();
+    intent.externalConnection = request.connection_id();
+    intent.player = request.player_id();
+    intent.sessionEpoch = request.session_epoch();
+    intent.transportLease = config.transportLease;
+    if (message.has_room_ready_request())
+    {
+        const auto& value = message.room_ready_request();
+        intent.kind = LobbyAuthority::RoomIngress::Kind::Ready;
+        intent.actorIncarnation = value.actor_incarnation();
+        intent.membershipEpoch = value.membership_epoch();
+        intent.ready = value.ready();
+    }
+    else
+    {
+        const auto& value = message.room_input_request();
+        intent.kind = LobbyAuthority::RoomIngress::Kind::Input;
+        intent.actorIncarnation = value.actor_incarnation();
+        intent.membershipEpoch = value.membership_epoch();
+        intent.sequence = value.seq();
+        intent.dx = value.dx();
+        intent.dy = value.dy();
+    }
+    // Original cancellation alias and deadline are prepared before the bracket.
+    auto cancelled = std::shared_ptr<const std::atomic<int>>(job, &job->cancelled);
+    const auto deadline = job->context.deadline;
+    HotAudit::Token token;
+    LobbyAuthority::IngressCompletion complete;
+    if (selected)
+    {
+        token = hotOffers->prepare(intent);
+        try
+        {
+            complete = HotIngressCompletion{HotCaptureLease{hotOffers}, shared_from_this(), job, token};
+        }
+        catch (...)
+        {
+            // Losing audit correlation cannot gate the original business call.
+            hotOffers->audit.abandonBeforeCall(token);
+            hotOffers->audit.exception();
+        }
+    }
+    if (!complete)
+        complete = guarded(job, [self = shared_from_this(), job](auto result)
+        { self->completeIngressBusiness(job, std::move(result)); });
+    const auto before = selected ? hotNanos(Clock::now()) : 0;
+    std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error> accepted;
+    try
+    {
+        accepted = authority.submitIngress(std::move(intent), deadline, std::move(complete), std::move(cancelled));
+    }
+    catch (...)
+    {
+        if (selected)
+        {
+            // As in the original helper, an unreturned API result is unknown,
+            // never a synthetic accepted/rejected result or successful offer.
+            HotOfferControl::add(hotOffers->callExceptions, hotOffers->audit);
+            hotOffers->audit.abandonBeforeCall(token);
+            hotOffers->audit.exception();
+        }
+        throw;
+    }
+    const auto after = selected ? hotNanos(Clock::now()) : 0;
+    if (selected)
+        hotOffers->audit.finishOffer(token, before, after,
+            accepted ? std::optional<LobbyAuthority::Error>{} : accepted.error());
+    if (!accepted)
+    {
+        retire(job, authorityError(accepted.error()));
+        return;
+    }
+    job->transaction = std::move(*accepted);
+}

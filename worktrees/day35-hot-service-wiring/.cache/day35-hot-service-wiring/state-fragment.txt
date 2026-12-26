@@ -1,0 +1,63 @@
+    /** @brief Makes the entire completion payload credit-last, not a nested guard. */
+    struct HotIngressCompletion
+    {
+        HotCaptureLease lease;
+        std::shared_ptr<State> self;
+        std::shared_ptr<Job> job;
+        HotAudit::Token token;
+        void operator()(std::expected<LobbyAuthority::IngressCommit, LobbyAuthority::Error> result) noexcept
+        {
+            // AH is a nested strand of this Service owner; this runs directly.
+            self->hotOffers->committed(token, result);
+            try
+            {
+                self->completeIngressBusiness(job, std::move(result));
+            }
+            catch (...)
+            {
+                self->retire(job, rpc::INTERNAL);
+            }
+        }
+    };
+    std::optional<HotPrepared> prepareHotPair(const Snapshot& snapshot, RoomIdentity id) noexcept
+    {
+        try
+        {
+            if (config.authority.directoryLimits.maxOperationBytes > 32 * 1024)
+                return std::nullopt;
+            auto value = prepareHotIdentity(snapshot, id, hotNanos(Clock::now()), config.authority.wallNow());
+            if (!value)
+                return std::nullopt;
+            hotOffers->key.reserve(20);
+            if (hotOffers->key.capacity() > 64)
+                return std::nullopt;
+            return value;
+        }
+        catch (...)
+        {
+            return std::nullopt;
+        }
+    }
+    bool beginHotPair(const HotPrepared& prepared, const NormalAckStatus& normal) noexcept
+    {
+        auto& hot = *hotOffers;
+        hot.begun = true;
+        hot.start = normal.start;
+        hot.end = normal.end;
+        hot.identity.room = prepared.identity.room;
+        hot.identity.player = prepared.identity.player;
+        hot.identity.externalConnection = prepared.identity.externalConnection;
+        hot.identity.sessionEpoch = prepared.identity.sessionEpoch;
+        hot.identity.membershipEpoch = prepared.identity.membershipEpoch;
+        hot.identity.gateway = prepared.identity.gateway;
+        hot.identity.gatewayLength = prepared.identity.gatewayLength;
+        hot.otherPlayer = prepared.otherPlayer;
+        if (normal.end - normal.start != 60s ||
+            !hot.audit.begin(prepared.identity, hotNanos(normal.start)))
+        {
+            hot.audit.exception();
+            hot.stopped = true;
+            return false;
+        }
+        return true;
+    }

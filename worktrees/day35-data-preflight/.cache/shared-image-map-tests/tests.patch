@@ -1,0 +1,325 @@
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -8816,3 +8816,322 @@
+         service::room::RuntimePhase::Settling
+     );
+ }
++
++TEST_F(
++    TypedRoomIngressTest,
++    AcceptPruneAndEmptyShareImageMapOnlyAfterTheirRealWalAck
++)
++{
++    config.directoryLimits.maxCommands = 2;
++    open();
++    const auto id = match();
++    ready(id);
++    auto lifetime = std::make_shared<int>(0);
++    PendingIngress warm{
++        std::make_shared<std::optional<IngressResult>>(),
++        {}};
++    syncHeld = false;
++    auto admitted = authority->submitIngress(
++        ingress(id, 8),
++        Authority::Clock::now() + 3s,
++        [this,
++         result = warm.result,
++         weak = std::weak_ptr<int>(lifetime)](IngressResult value)
++        {
++            result->emplace(std::move(value));
++            if (!weak.expired())
++            {
++                // The first ACK arms the actual next batch, without a
++                // second pulse or a late teardown rearm.
++                holdWal();
++            }
++        }
++    );
++    ASSERT_TRUE(admitted);
++    warm.cancel = std::move(*admitted);
++    auto input = ingress(id);
++    input.kind = Authority::RoomIngress::Kind::Input;
++    input.sequence = 1;
++    input.dx = 1;
++    input.transportLease = 20s;
++    auto pending = enqueue(input);
++    milliseconds += 1;
++    authority->requestTick();
++    ASSERT_TRUE(until(
++        [&] { return warm.result->has_value() && syncHeld.load(); }
++    ));
++    auto warmed = awaitIngress(warm);
++    ASSERT_TRUE(warmed);
++    const auto before = warmed->commit.committed;
++    const auto oldLease = lease(*before);
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_FALSE(pending.result->has_value());
++    EXPECT_EQ(lease(*authority->snapshot()), oldLease);
++    unblockSync();
++    auto accepted = awaitIngress(pending);
++    ASSERT_TRUE(accepted);
++    ASSERT_TRUE(accepted->receipt);
++    auto latest = accepted->commit.committed;
++    EXPECT_EQ(&latest->core, &before->core);
++    EXPECT_NE(&latest->meta, &before->meta);
++    EXPECT_NE(lease(*latest), oldLease);
++    EXPECT_EQ(&latest->roomImages, &before->roomImages);
++    EXPECT_EQ(latest->roomImages.at(id), before->roomImages.at(id));
++    EXPECT_EQ(lease(*before), oldLease);
++    for (const bool empty : {false, true})
++    {
++        const auto prior = latest;
++        Pending mutation{
++            std::make_shared<std::optional<Result>>(),
++            {}};
++        holdWal();
++        auto call = authority->submitRooms(
++            {1, 1024},
++            [id, empty](const auto&, auto, auto)
++            {
++                Authority::RoomDelta delta;
++                if (!empty)
++                {
++                    delta.commands.push_back(RoomPruneReceipts{id});
++                }
++                delta.reply = pong();
++                return delta;
++            },
++            Authority::Clock::now() + 3s,
++            [result = mutation.result](Result value)
++            { result->emplace(std::move(value)); }
++        );
++        ASSERT_TRUE(call);
++        mutation.cancel = std::move(*call);
++        ASSERT_TRUE(until([] { return syncHeld.load(); }));
++        EXPECT_FALSE(mutation.result->has_value());
++        EXPECT_EQ(authority->snapshot(), prior);
++        unblockSync();
++        auto result = await(mutation);
++        ASSERT_TRUE(result);
++        latest = result->committed;
++        EXPECT_EQ(latest->revision, prior->revision + 1);
++        EXPECT_EQ(&latest->roomImages, &prior->roomImages);
++        EXPECT_EQ(
++            latest->roomImages.at(id),
++            before->roomImages.at(id)
++        );
++    }
++    const auto core = encodeCoreCheckpoint(latest->core).value();
++    const auto meta = latest->meta.SerializeAsString();
++    const auto checkpoint = latest->directory->find(id)
++                                ->image.checkpoint;
++    const auto nextSequence = latest->directory->find(id)
++                                  ->nextSequence;
++    close();
++    open();
++    const auto recovered = authority->snapshot();
++    EXPECT_EQ(encodeCoreCheckpoint(recovered->core).value(), core);
++    EXPECT_EQ(recovered->meta.SerializeAsString(), meta);
++    EXPECT_EQ(
++        recovered->directory->find(id)->image.checkpoint,
++        checkpoint
++    );
++    EXPECT_EQ(
++        recovered->directory->find(id)->nextSequence,
++        nextSequence
++    );
++    EXPECT_EQ(
++        service::room::wire::encodeImage(*recovered->roomImages.at(id)
++        )
++            .value(),
++        service::room::wire::encodeImage(*latest->roomImages.at(id))
++            .value()
++    );
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    MixedWorkerApplyAndMembershipRetireUseFreshImmutableImageMaps
++)
++{
++    open();
++    const auto first = manual(55);
++    login(7, first.room);
++    const auto second = manual(56);
++    login(8, second.room);
++    milliseconds += 50;
++    authority->requestTick();
++    ASSERT_TRUE(until(
++        [&]
++        {
++            const auto view = authority->snapshot();
++            return !view->directory->find(first)->inbox.empty() &&
++                   !view->directory->find(second)->inbox.empty();
++        }
++    ));
++    const auto before = authority->snapshot();
++    const auto oldImage = before->roomImages.at(first);
++    const auto oldBytes = service::room::wire::encodeImage(*oldImage)
++                              .value();
++    const auto oldChecksum = oldImage->actor.checksum;
++    const auto applied = prepareAcceptedCutoff(first);
++    holdWal();
++    auto pending = submit(
++        [applied, second](auto& work, auto capture)
++        {
++            // A pure Prune cannot make a mixed Apply transaction
++            // eligible to reuse the old image map.
++            work.roomChanges.push_back(applied);
++            work.roomChanges.push_back(RoomPruneReceipts{second});
++            capture(pong(applied.image.checksum));
++        }
++    );
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_FALSE(pending.result->has_value());
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_EQ(before->roomImages.at(first), oldImage);
++    unblockSync();
++    auto committed = await(pending);
++    ASSERT_TRUE(committed);
++    const auto after = committed->committed;
++    EXPECT_NE(&after->roomImages, &before->roomImages);
++    EXPECT_NE(after->roomImages.at(first), oldImage);
++    EXPECT_EQ(
++        after->roomImages.at(first)->actor.checksum,
++        applied.image.checksum
++    );
++    EXPECT_EQ(
++        after->roomImages.at(first)->logicalCutoff,
++        oldImage->logicalCutoff + 1
++    );
++    EXPECT_TRUE(after->directory->find(first)->inbox.empty());
++    EXPECT_EQ(oldImage->actor.checksum, oldChecksum);
++    EXPECT_EQ(
++        service::room::wire::encodeImage(*oldImage).value(),
++        oldBytes
++    );
++    const auto route = *after->directory->find(first);
++    const auto member = binding(7);
++    holdWal();
++    auto retiring = submit(
++        [route, member](auto& work, auto capture)
++        {
++            if (!work.online->leaveRoom(member))
++            {
++                throw std::runtime_error(
++                    "real manual member did not leave"
++                );
++            }
++            work.roomChanges.push_back(RoomRetire{
++                route.identity,
++                route.owner,
++                route.ownerEpoch,
++                route.image.cursor,
++                roomImageFingerprint(route.identity, route.image)});
++            capture(pong());
++        }
++    );
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_FALSE(retiring.result->has_value());
++    EXPECT_EQ(authority->snapshot(), after);
++    EXPECT_TRUE(authority->snapshot()->roomImages.contains(first));
++    unblockSync();
++    auto retired = await(retiring);
++    ASSERT_TRUE(retired);
++    const auto final = retired->committed;
++    EXPECT_NE(&final->roomImages, &after->roomImages);
++    EXPECT_FALSE(final->roomImages.contains(first));
++    EXPECT_TRUE(final->roomImages.contains(second));
++    EXPECT_EQ(
++        final->directory->find(first)->lifecycle,
++        RoomRouteLifecycle::Retired
++    );
++    EXPECT_TRUE(after->roomImages.contains(first));
++    EXPECT_EQ(
++        service::room::wire::encodeImage(*oldImage).value(),
++        oldBytes
++    );
++    const auto finalCore = encodeCoreCheckpoint(final->core).value();
++    const auto finalMeta = final->meta.SerializeAsString();
++    close();
++    open();
++    EXPECT_EQ(
++        encodeCoreCheckpoint(authority->snapshot()->core).value(),
++        finalCore
++    );
++    EXPECT_EQ(
++        authority->snapshot()->meta.SerializeAsString(),
++        finalMeta
++    );
++    EXPECT_FALSE(authority->snapshot()->roomImages.contains(first));
++    EXPECT_TRUE(authority->snapshot()->roomImages.contains(second));
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    ImageMapCopyMoveAndMovedFromViewsOutliveSnapshotsWithoutParentChains
++)
++{
++    static_assert(std::is_const_v<std::remove_reference_t<decltype((
++                      std::declval<Authority::Snapshot&>().roomImages
++                  ))>>);
++    open();
++    const auto id = manual();
++    auto original = authority->snapshot();
++    const auto* map = &original->roomImages;
++    const auto imageBytes = service::room::wire::encodeImage(
++                                *original->roomImages.at(id)
++    )
++                                .value();
++    const auto coreBytes = encodeCoreCheckpoint(original->core)
++                               .value();
++    const auto metaBytes = original->meta.SerializeAsString();
++    auto copied = std::make_unique<Authority::Snapshot>(*original);
++    auto moved = std::make_unique<Authority::Snapshot>(
++        std::move(*copied)
++    );
++    EXPECT_EQ(&copied->roomImages, map);
++    EXPECT_EQ(&moved->roomImages, map);
++    Pending pending{std::make_shared<std::optional<Result>>(), {}};
++    auto admitted = authority->submitRooms(
++        {1, 1024},
++        [id](const auto&, auto, auto) {
++            return Authority::RoomDelta{
++                {RoomPruneReceipts{id}},
++                pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [result = pending.result](Result value)
++        { result->emplace(std::move(value)); }
++    );
++    ASSERT_TRUE(admitted);
++    pending.cancel = std::move(*admitted);
++    auto result = await(pending);
++    ASSERT_TRUE(result);
++    const auto latest = result->committed;
++    EXPECT_EQ(&latest->roomImages, map);
++    std::weak_ptr<const Authority::Snapshot> obsolete = original;
++    original.reset();
++    close();
++    EXPECT_TRUE(obsolete.expired());
++    EXPECT_EQ(
++        service::room::wire::encodeImage(*moved->roomImages.at(id))
++            .value(),
++        imageBytes
++    );
++    moved.reset();
++    // Move preserves every borrowed immutable reference in its
++    // source.
++    EXPECT_EQ(&copied->roomImages, map);
++    EXPECT_EQ(
++        service::room::wire::encodeImage(*copied->roomImages.at(id))
++            .value(),
++        imageBytes
++    );
++    EXPECT_EQ(encodeCoreCheckpoint(copied->core).value(), coreBytes);
++    EXPECT_EQ(copied->meta.SerializeAsString(), metaBytes);
++    copied.reset();
++    EXPECT_EQ(&latest->roomImages, map);
++    EXPECT_EQ(
++        service::room::wire::encodeImage(*latest->roomImages.at(id))
++            .value(),
++        imageBytes
++    );
++    EXPECT_TRUE(obsolete.expired());
++}

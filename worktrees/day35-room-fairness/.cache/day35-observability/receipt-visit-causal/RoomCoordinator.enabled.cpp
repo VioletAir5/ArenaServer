@@ -1,0 +1,2707 @@
+/** @file
+ * @brief Joins exact Room worker proposals to the single Lobby
+ * transaction owner.
+ */
+#include "lobby/RoomCoordinator.h"
+
+#include <algorithm>
+#include <atomic>
+#include <deque>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <openssl/crypto.h>
+
+#include "RoomJobIndex.h"
+#include "lobby/LegacyRoomImport.h"
+#include "lobby/Protocol.h"
+#include "room/RoomWire.h"
+
+extern "C"
+{
+    std::atomic<std::uint64_t> day35_receipt_probe_room{0};
+    std::atomic<std::uint64_t> day35_receipt_probe_incarnation{0};
+    std::atomic<std::uint64_t> day35_receipt_probe_visits{0};
+    std::atomic<std::uint64_t> day35_receipt_probe_reuses{0};
+}
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+namespace service::lobby
+{
+namespace
+{
+namespace pb = arena::room;
+namespace rw = service::room::wire;
+using Authority = LobbyAuthority;
+using Status = arena::rpc::Status;
+using Clock = RoomCoordinator::Clock;
+using Image = service::room::RuntimeImage;
+using Work = Authority::WorkingState;
+using Mono = std::chrono::steady_clock;
+constexpr std::int64_t migrationBudget = 8'000'000'000LL;
+std::int64_t nanos(Clock::time_point value)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               value.time_since_epoch()
+    )
+        .count();
+}
+bool terminal(RoomMigrationPhase phase)
+{
+    return phase == RoomMigrationPhase::Committed ||
+           phase == RoomMigrationPhase::Aborted;
+}
+Status authorityStatus(Authority::Error error)
+{
+    switch (error)
+    {
+    case Authority::Error::Cancelled:
+        return arena::rpc::CANCELLED;
+    case Authority::Error::Capacity:
+        return arena::rpc::OVERLOADED;
+    case Authority::Error::OutcomeUnknown:
+        return arena::rpc::OUTCOME_UNKNOWN;
+    case Authority::Error::InvalidState:
+        return arena::rpc::CONFLICT;
+    default:
+        return arena::rpc::UNAVAILABLE;
+    }
+}
+std::string initialTransfer(RoomIdentity id)
+{
+    return "initial-" + std::to_string(id.room) + "-" +
+           std::to_string(id.incarnation);
+}
+std::string
+migrationTransfer(RoomIdentity id, std::uint64_t migration)
+{
+    return "migration-" + std::to_string(id.room) + "-" +
+           std::to_string(id.incarnation) + "-" +
+           std::to_string(migration);
+}
+pb::Image wireImage(RoomIdentity id, const RoomWorkerImage& image)
+{
+    pb::Image value;
+    value.set_version(1);
+    value.set_room_id(id.room);
+    value.set_incarnation(id.incarnation);
+    value.set_physical_tick(image.tick);
+    value.set_checksum(image.checksum);
+    value.set_cursor(image.cursor);
+    value.set_logical_tick(image.logicalTick);
+    value.set_opaque(image.checkpoint);
+    value.set_fingerprint(roomImageFingerprint(id, image));
+    return value;
+}
+RoomWorkerImage directoryImage(const pb::Image& image)
+{
+    return {
+        image.physical_tick(),
+        image.checksum(),
+        image.cursor(),
+        image.opaque(),
+        image.logical_tick()};
+}
+bool sameBase(
+    const RoomRouteRecord* current, const RoomRouteRecord& before
+)
+{
+    return current && current->identity == before.identity &&
+           current->owner == before.owner &&
+           current->ownerEpoch == before.ownerEpoch &&
+           current->image == before.image &&
+           current->lifecycle == before.lifecycle;
+}
+/** @brief Prepare fences ownership, not a tick image that may advance
+ * in its queue. */
+bool samePrepareBase(
+    const RoomRouteRecord* current, const RoomRouteRecord& before
+)
+{
+    return current && current->identity == before.identity &&
+           current->owner == before.owner &&
+           current->ownerEpoch == before.ownerEpoch &&
+           current->lifecycle == before.lifecycle &&
+           current->handoff == before.handoff &&
+           current->migrationWatermark == before.migrationWatermark;
+}
+bool matchesStart(
+    const RoomRouteRecord* route,
+    std::uint64_t id,
+    std::uint64_t sourceEpoch,
+    std::string_view target
+)
+{
+    return route && route->handoff && route->handoff->id == id &&
+           route->handoff->sourceEpoch == sourceEpoch &&
+           RoomClient::nodeOf(route->handoff->target) ==
+               std::optional(std::string(target));
+}
+bool sameHandoff(
+    const RoomRouteRecord* current, const RoomRouteRecord& before
+)
+{
+    return sameBase(current, before) &&
+           current->handoff == before.handoff &&
+           current->migrationWatermark == before.migrationWatermark;
+}
+std::optional<ManagedRoom>
+managed(const RegistryCheckpoint& registry, std::uint64_t room)
+{
+    const auto found = std::find_if(
+        registry.rooms.begin(),
+        registry.rooms.end(),
+        [&](const auto& entry)
+        { return entry.roomId.value() == room; }
+    );
+    return found != registry.rooms.end() ? found->managed
+                                         : std::nullopt;
+}
+service::room::RuntimeAllocation allocation(const ManagedRoom& room)
+{
+    const service::room::Member first{
+        room.members[0].playerId,
+        room.members[0].sessionId,
+        room.members[0].roomEpoch};
+    const service::room::Member second{
+        room.members[1].playerId,
+        room.members[1].sessionId,
+        room.members[1].roomEpoch};
+    return {
+        room.matchId,
+        {first, second},
+        {room.members[0].initialMmr, room.members[1].initialMmr}};
+} /** @brief A stable rendezvous score chooses initial owners, never
+     an alternate route. */
+std::uint64_t score(RoomIdentity room, std::string_view node)
+{
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (auto value : {room.room, room.incarnation})
+        for (unsigned shift = 0; shift < 64; shift += 8)
+        {
+            hash ^= (value >> shift) & 255;
+            hash *= 1099511628211ULL;
+        }
+    for (unsigned char value : node)
+    {
+        hash ^= value;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+void removePending(Work& work, RoomIdentity id)
+{
+    auto* entries = work.meta.mutable_pending_rooms();
+    for (int index = entries->size(); index-- > 0;)
+        if (entries->Get(index).room_id() == id.room &&
+            entries->Get(index).incarnation() == id.incarnation)
+            entries->DeleteSubrange(index, 1);
+}
+const arena::lobby_meta::PendingRoom*
+pending(const arena::lobby_meta::Metadata& metadata, RoomIdentity id)
+{
+    for (const auto& entry : metadata.pending_rooms())
+        if (entry.room_id() == id.room &&
+            entry.incarnation() == id.incarnation)
+            return &entry;
+    return nullptr;
+}
+bool manualPending(
+    const Authority::Snapshot& snapshot, RoomIdentity id
+)
+{
+    const auto* entry = pending(snapshot.meta, id);
+    return entry && !entry->match_id();
+}
+/** @brief Returns a bounded public error without storing a caller
+ * request ID. */
+std::string publicReply(
+    const service::room::RuntimeCommand& command,
+    const pb::CommandResult& result,
+    const Image& image
+)
+{
+    if (command.kind ==
+        service::room::RuntimeCommandKind::SettlementAck)
+        return {};
+    auto encoded = encodeRoomReply(command, result, image);
+    arena::protocol::Envelope reply;
+    if (encoded)
+        reply = std::move(*encoded);
+    else
+    {
+        reply.set_msg_id(arena::protocol::MSG_ERROR);
+        reply.mutable_error()->set_code(encoded.error());
+    }
+    std::string bytes;
+    if (!reply.SerializeToString(&bytes) || bytes.size() > 16 * 1024)
+        throw std::invalid_argument("invalid bounded room receipt");
+    return bytes;
+}
+} // namespace
+
+struct RoomCoordinator::State : std::enable_shared_from_this<State>
+{
+    using Lane = detail::RoomJobLane;
+    using JobKey = detail::RoomJobKey;
+    using Token = detail::RoomJobIndex::Token;
+    /** @brief Restores the exact physical loan across nested
+     * continuations. */
+    struct JobScope
+    {
+        State& state;
+        Token previous;
+        JobScope(State& value, Token token)
+            : state(value)
+            , previous(value.currentJob)
+        {
+            state.currentJob = token;
+        }
+        ~JobScope()
+        {
+            state.currentJob = previous;
+        }
+    };
+    struct Health
+    {
+        std::string worker;
+        /// Only a positive probe from this discovery version
+        /// qualifies.
+        std::uint64_t version{0};
+        Mono::time_point due{};
+        bool ready{false}, probing{false};
+    };
+    struct Installed
+    {
+        /// Confirmed process instance; a restart cannot reuse its
+        /// grant.
+        std::string owner;
+        /// Canonical ownership epoch, independent of advancing tick
+        /// images.
+        std::uint64_t epoch{0};
+    };
+    /** @brief Retains one ready discovery node's exact probe
+     * qualification. */
+    struct QualifiedNode
+    {
+        /// Ready discovery node in its original configured order.
+        std::string node;
+        /// Exact positive-probe process identity, when qualified.
+        std::optional<std::string> worker;
+        /// Ready node awaiting a probe for the current runtime
+        /// version.
+        bool unknown{false};
+        bool operator==(const QualifiedNode&) const = default;
+    };
+    /** @brief Captures one coherent ready-node view for this owner
+     * pass. */
+    struct QualifiedWorkers
+    {
+        /// Runtime snapshot version shared by every ready-node row.
+        std::uint64_t version{0};
+        /// Probe qualification captured once on this owner pass.
+        std::vector<QualifiedNode> nodes;
+        bool operator==(const QualifiedWorkers&) const = default;
+        /** @brief Borrows one captured ready-node row without
+         * allocating. */
+        const QualifiedNode* find(std::string_view node
+        ) const noexcept
+        {
+            const auto found = std::find_if(
+                nodes.begin(),
+                nodes.end(),
+                [&](const auto& value) { return value.node == node; }
+            );
+            return found == nodes.end() ? nullptr : &*found;
+        }
+    };
+    /** @brief Preserves the existing per-route control-before-data
+     * priority. */
+    enum class WorkKind
+    {
+        Progress, ///< Continue the current durable handoff.
+        Recover,  ///< Recover a missing or replaced owner.
+        Prune, ///< Remove applied receipts whose retention elapsed.
+        Data   ///< Execute an already canonical cutoff.
+    };
+    /** @brief Owns a semantic scheduling choice without a route
+     * borrow. */
+    struct WorkItem
+    {
+        /// Exact room lifetime, without borrowing its directory
+        /// record.
+        RoomIdentity room;
+        /// Existing per-route scheduling priority.
+        WorkKind kind;
+        /// Owned replacement worker only for a recovery action.
+        std::string target;
+    };
+    /** @brief Summarizes only applied receipts over one time
+     * interval. */
+    struct ReceiptMemo
+    {
+        /// Sorted lifetime identity for linear reuse by the next work
+        /// view.
+        RoomIdentity room;
+        /// Control-block identity prevents ABA without retaining old
+        /// payloads.
+        std::weak_ptr<const RoomRouteRecord> record;
+        /// Clock rollback before this point requires a fresh scan.
+        std::int64_t evaluatedAt{0};
+        /// Existing expired receipts still require Control pruning.
+        bool expired{false};
+        /// Strictly future applied expiry; INT64_MAX remains a valid
+        /// value.
+        std::optional<std::int64_t> nextFuture;
+    };
+    /** @brief Bounds derived candidates by snapshot, qualification
+     * and time. */
+    struct WorkView
+    {
+        /// Coherent Authority snapshot used to classify the work.
+        std::uint64_t revision{0};
+        /// Discovery and health facts determining owner
+        /// qualification.
+        QualifiedWorkers qualified;
+        /// Lower time bound; clock rollback requires
+        /// reclassification.
+        Clock::time_point builtAt;
+        /// Earliest strictly future applied receipt expiry, if any.
+        std::optional<std::int64_t> nextReceipt;
+        /// Sorted semantic candidates; admission and retry remain
+        /// live.
+        std::vector<WorkItem> items;
+        /// Sorted weak summaries contain no prior directory or
+        /// snapshot owner.
+        std::vector<ReceiptMemo> receipts;
+    };
+    struct Action
+    {
+        RoomIdentity room;
+        bool isolated{false};
+        std::size_t cost{1};
+        Clock::time_point deadline;
+        std::function<bool(Work&)> mutate;
+        Authority::RoomBudget roomBudget;
+        std::function<
+            bool(const Authority::Snapshot&, std::vector<RoomDirectoryCommand>&)>
+            build;
+
+        std::function<void(bool, Status)> complete;
+    };
+    struct Admin
+    {
+        RoomIdentity room;
+        std::uint64_t epoch{0}, migration{0};
+        std::string target;
+        Clock::time_point deadline;
+        MigrationCompletion completion;
+        std::atomic<bool> cancelled{false};
+        bool finished{false};
+    };
+    State(
+        boost::asio::any_io_executor executor,
+        Authority& owner,
+        Config value
+    )
+        : authority(owner)
+        , config(std::move(value))
+        , strand(boost::asio::make_strand(executor))
+        , timer(strand)
+        , client(executor, config.client)
+        , controlClient(executor, config.client)
+        , hintClient(executor, config.client)
+    {
+        if (!executor || !config.now || !config.wallNow ||
+            !config.maxInflight || config.maxInflight > 256 ||
+            !config.maxBatch || config.maxBatch > 128 ||
+            config.poll < std::chrono::milliseconds(1) ||
+            config.poll > std::chrono::milliseconds(100) ||
+            config.probe < std::chrono::milliseconds(10) ||
+            config.probe > std::chrono::milliseconds(1000))
+            throw std::invalid_argument(
+                "invalid Room coordinator configuration"
+            );
+    }
+    ~State()
+    {
+        if (!config.client.token.empty())
+            OPENSSL_cleanse(
+                config.client.token.data(),
+                config.client.token.size()
+            );
+    }
+    std::vector<std::string> configured() const
+    {
+        std::vector<std::string> result;
+        if (config.client.runtime)
+        {
+            for (const auto& node :
+                 config.client.runtime->snapshot()->nodes())
+                if (node.service == "room")
+                    result.push_back(node.id);
+        }
+        else
+            for (const auto& node : config.client.nodes)
+                result.push_back(node.id);
+        std::sort(result.begin(), result.end());
+        result.erase(
+            std::unique(result.begin(), result.end()),
+            result.end()
+        );
+        return result;
+    }
+    std::uint64_t runtimeVersion() const noexcept
+    {
+        return config.client.runtime
+                   ? config.client.runtime->snapshot()->version()
+                   : 1;
+    }
+    std::optional<std::string> worker(std::string_view node) const
+    {
+        const auto found = health.find(std::string(node));
+        if (found == health.end() || !found->second.ready ||
+            found->second.version != runtimeVersion())
+            return {};
+        const auto allowed = client.nodes();
+        if (std::find(allowed.begin(), allowed.end(), node) ==
+            allowed.end())
+            return {};
+        return found->second.worker;
+    }
+    std::optional<std::string> initialOwner(RoomIdentity id) const
+    {
+        const auto nodes = client.nodes();
+        std::optional<std::string> selected;
+        std::uint64_t highest = 0;
+        for (const auto& node : nodes)
+            if (const auto live = worker(node))
+            {
+                const auto candidate = score(id, node);
+                if (!selected || candidate > highest)
+                {
+                    selected = live;
+                    highest = candidate;
+                }
+            }
+        return selected;
+    }
+    /** @brief Captures ready discovery and current probe
+     * qualification once. Configuration order remains the rendezvous
+     * tie-break order.
+     */
+    QualifiedWorkers qualifiedWorkers() const
+    {
+        QualifiedWorkers result;
+        const auto runtime = config.client.runtime
+                                 ? config.client.runtime->snapshot()
+                                 : nullptr;
+        result.version = runtime ? runtime->version() : 1;
+        const auto append = [&](const std::string& node)
+        {
+            const auto observed = health.find(node);
+            const bool unknown = observed == health.end() ||
+                                 observed->second.version !=
+                                     result.version;
+            QualifiedNode item{node, std::nullopt, unknown};
+            if (!unknown && observed->second.ready)
+                item.worker = observed->second.worker;
+            result.nodes.push_back(std::move(item));
+        };
+        if (runtime)
+        {
+            for (const auto& node : runtime->nodes())
+                if (node.service == "room" && node.ready)
+                    append(node.id);
+        }
+        else
+            for (const auto& node : config.client.nodes)
+                append(node.id);
+        return result;
+    }
+    /** @brief Bounds a derived plan by real discovery and receipt
+     * time. */
+    bool
+    currentWorkView(const WorkView& view, Clock::time_point now) const
+    {
+        return workView.get() == &view &&
+               view.qualified.version == runtimeVersion() &&
+               now >= view.builtAt &&
+               (!view.nextReceipt || nanos(now) < *view.nextReceipt);
+    }
+    /** @brief Reuses semantic work only; physical quotas/retries stay
+     * live. */
+    std::shared_ptr<const WorkView> schedulingWork(
+        const std::shared_ptr<const Authority::Snapshot>& snapshot
+    )
+    {
+        const auto now = config.now();
+        auto qualified = qualifiedWorkers();
+        if (qualified.version != runtimeVersion())
+        {
+            requestPass();
+            return {};
+        }
+        if (workView && workView->revision == snapshot->revision &&
+            workView->qualified == qualified &&
+            currentWorkView(*workView, now))
+            return workView;
+        const auto previous = workView;
+        auto next = std::make_shared<WorkView>();
+        next->revision = snapshot->revision;
+        next->qualified = std::move(qualified);
+        next->builtAt = now;
+        next->items.reserve(snapshot->roomImages.size());
+        next->receipts.reserve(snapshot->roomImages.size());
+        std::size_t previousReceipt = 0;
+        const auto nowNanos = nanos(now);
+        for (const auto& [id, image] : snapshot->roomImages)
+        {
+            (void)image;
+            const auto record = snapshot->directory->weakRecord(id);
+            const auto route = record.lock();
+            if (!route ||
+                route->lifecycle == RoomRouteLifecycle::Retired ||
+                manualPending(*snapshot, id))
+                continue;
+            if (route->handoff && !terminal(route->handoff->phase))
+            {
+                next->items.push_back({id, WorkKind::Progress, {}});
+                continue;
+            }
+            const auto node = RoomClient::nodeOf(route->owner);
+            const auto* observed = node ? next->qualified.find(*node)
+                                        : nullptr;
+            if (!observed || !observed->worker)
+            {
+                // Ready discovery with no current probe is unknown,
+                // not dead.
+                if (observed && observed->unknown)
+                    continue;
+                std::optional<std::string> target;
+                std::uint64_t best = 0;
+                for (const auto& candidate : next->qualified.nodes)
+                    if (candidate.worker &&
+                        *candidate.worker != route->owner)
+                    {
+                        const auto weight = score(id, candidate.node);
+                        if (!target || weight > best)
+                        {
+                            target = candidate.worker;
+                            best = weight;
+                        }
+                    }
+                if (target)
+                    next->items.push_back(
+                        {id, WorkKind::Recover, std::move(*target)}
+                    );
+                continue;
+            }
+            if (*observed->worker != route->owner)
+            {
+                next->items.push_back(
+                    {id, WorkKind::Recover, *observed->worker}
+                );
+                continue;
+            }
+            ReceiptMemo memo{id, record, nowNanos, false, {}};
+            const ReceiptMemo* cached = nullptr;
+            if (previous)
+            {
+                while (previousReceipt < previous->receipts.size() &&
+                       previous->receipts[previousReceipt].room < id)
+                    ++previousReceipt;
+                if (previousReceipt < previous->receipts.size() &&
+                    previous->receipts[previousReceipt].room == id)
+                    cached = &previous->receipts[previousReceipt];
+            }
+            const bool reusable = cached &&
+                                  !cached->record.owner_before(record
+                                  ) &&
+                                  !record.owner_before(cached->record
+                                  ) &&
+                                  nowNanos >= cached->evaluatedAt &&
+                                  (!cached->nextFuture ||
+                                   nowNanos < *cached->nextFuture);
+            if (reusable)
+            {
+                if (id.room == day35_receipt_probe_room.load(
+                                   std::memory_order_relaxed
+                               ) &&
+                    id.incarnation ==
+                        day35_receipt_probe_incarnation.load(
+                            std::memory_order_relaxed
+                        ))
+                    day35_receipt_probe_reuses.fetch_add(
+                        1,
+                        std::memory_order_relaxed
+                    );
+                memo = *cached;
+            }
+            else
+                for (const auto& [key, receipt] : route->receipts)
+                {
+                    if (id.room == day35_receipt_probe_room.load(
+                                       std::memory_order_relaxed
+                                   ) &&
+                        id.incarnation ==
+                            day35_receipt_probe_incarnation.load(
+                                std::memory_order_relaxed
+                            ))
+                        day35_receipt_probe_visits.fetch_add(
+                            1,
+                            std::memory_order_relaxed
+                        );
+                    (void)key;
+                    if (!receipt.applied)
+                        continue;
+                    if (receipt.expiresAt <= nowNanos)
+                        memo.expired = true;
+                    else if (!memo.nextFuture || receipt.expiresAt < *memo.nextFuture)
+                        memo.nextFuture = receipt.expiresAt;
+                }
+            if (memo.nextFuture &&
+                (!next->nextReceipt ||
+                 *memo.nextFuture < *next->nextReceipt))
+                next->nextReceipt = memo.nextFuture;
+            const bool expired = memo.expired;
+            next->receipts.push_back(std::move(memo));
+            if (expired)
+            {
+                next->items.push_back({id, WorkKind::Prune, {}});
+                continue;
+            }
+            if (std::any_of(
+                    route->inbox.begin(),
+                    route->inbox.end(),
+                    [](const auto& input) {
+                        return input.operation.kind ==
+                               RoomIngressKind::Tick;
+                    }
+                ))
+                next->items.push_back({id, WorkKind::Data, {}});
+        }
+        // Publish only a complete plan. A pass retains its own
+        // immutable view across the existing synchronous
+        // post-allocation fallback.
+        workView = std::move(next);
+        return workView;
+    }
+    arena::internal_rpc::Context context() const
+    {
+        return {
+            Mono::now() + config.client.timeout,
+            "lobby-room-coordinator",
+            {"lobby"}};
+    }
+    void refresh()
+    {
+        auto snapshot = authority.snapshot();
+        const auto version = runtimeVersion();
+        std::size_t healthy = 0;
+        for (const auto& [node, value] : health)
+        {
+            if (value.ready && worker(node))
+                ++healthy;
+        }
+        std::lock_guard lock(mutex);
+        counts.rpcInflight = client.inflight() +
+                             controlClient.inflight() +
+                             hintClient.inflight();
+        counts.inflight = running.size() + transports;
+        counts.walInflight = writing;
+        counts.cacheHintPending = pendingHints.size();
+        counts.cacheHintInflight = hintTransports;
+        counts.healthyWorkers = healthy;
+        countsVersion = version;
+        counts.stopping = stopping.load();
+        counts.ready = !counts.stopping && healthy && snapshot &&
+                       snapshot->core.rooms.actors.empty() &&
+                       authority.stats().ready;
+        counts.stopped = counts.stopping && !timerPending &&
+                         !writing && actions.empty() &&
+                         running.empty() && !transports &&
+                         !counts.migrations && !wakePosted.load();
+    }
+    void done(RoomIdentity id, bool success = false)
+    {
+        auto key = running.release(currentJob, id);
+        if (!key)
+            return;
+        if (!success)
+        {
+            try
+            {
+                retry.insert_or_assign(
+                    std::move(*key),
+                    Mono::now() + config.probe
+                );
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Retry bookkeeping cannot retain a completed
+                // physical loan.
+            }
+            std::lock_guard lock(mutex);
+            ++counts.rejected;
+        }
+    }
+    RoomClient& jobClient()
+    {
+        const auto* found = running.find(currentJob);
+        return found && found->lane == Lane::Data ? client
+                                                  : controlClient;
+    }
+    /** @brief Keeps the physical RPC loan until its owner
+     * continuation executes. */
+    template <class Reply, class Start, class Completion>
+    void rpc(RoomIdentity id, Start start, Completion completion)
+    {
+        auto handler = std::make_shared<Completion>(
+            std::move(completion)
+        );
+        ++transports;
+        auto self = shared_from_this();
+        const auto token = currentJob;
+        auto received = [self, id, handler, token](
+                            RoomClient::Result<Reply> result
+                        ) mutable
+        {
+            boost::asio::post(
+                self->strand,
+                [self,
+                 id,
+                 handler,
+                 token,
+                 result = std::move(result)]() mutable
+                {
+                    JobScope scope(*self, token);
+                    --self->transports;
+                    try
+                    {
+                        (*handler)(std::move(result));
+                    }
+                    catch (...)
+                    {
+                        self->done(id);
+                    }
+                    self->requestPass();
+                }
+            );
+        };
+        RoomClient::Admission admitted = std::unexpected(
+            arena::rpc::INTERNAL
+        );
+        try
+        {
+            admitted = start(received);
+        }
+        catch (...)
+        {
+            // Match an admission rejection so private completion
+            // accounting drains.
+            admitted = std::unexpected(arena::rpc::INTERNAL);
+        }
+        if (!admitted)
+        {
+            --transports;
+            try
+            {
+                (*handler)(RoomClient::Result<Reply>(
+                    std::unexpected(admitted.error())
+                ));
+            }
+            catch (...)
+            {
+                done(id);
+            }
+        }
+    }
+    void enqueue(std::shared_ptr<Action> action)
+    {
+        auto completion = std::move(action->complete);
+        action->complete = [self = shared_from_this(),
+                            token = currentJob,
+                            completion = std::move(completion
+                            )](bool ok, Status status)
+        {
+            JobScope scope(*self, token);
+            completion(ok, status);
+        };
+
+        if (stopping.load())
+        {
+            action->complete(false, arena::rpc::UNAVAILABLE);
+            return;
+        }
+        if (actions.size() >= 2 * config.maxInflight)
+        {
+            action->complete(false, arena::rpc::OVERLOADED);
+            return;
+        }
+        actions.push_back(std::move(action));
+    }
+    static std::size_t
+    applyBudget(const RoomRouteRecord& before, const RoomApply& apply)
+    {
+        std::size_t bytes = 128;
+        const auto add = [&](std::size_t amount)
+        {
+            if (amount >
+                std::numeric_limits<std::size_t>::max() - bytes)
+                throw std::bad_alloc();
+            bytes += amount;
+        };
+        // The producer knows these retained values. This deliberately
+        // over-reserves encoded payload bytes; it is not
+        // introspection of an arbitrary builder's external captures.
+        add(before.owner.capacity());
+        add(before.image.checkpoint.capacity());
+        add(before.inbox.capacity() * sizeof(RoomOrderedInput));
+        for (const auto& input : before.inbox)
+        {
+            add(input.operation.id.capacity());
+            add(input.operation.payload.capacity());
+        }
+        for (const auto& [key, receipt] : before.receipts)
+        {
+            add(sizeof(RoomReceipt));
+            add(key.capacity());
+            add(receipt.fingerprint.capacity());
+            add(receipt.response.capacity());
+        }
+        add(apply.owner.capacity());
+        add(apply.image.checkpoint.capacity());
+        for (const auto& reply : apply.replies)
+            add(reply.response.capacity());
+        if (apply.replay)
+            add(apply.replay->bytes.capacity());
+        return bytes;
+    }
+    /** @brief Batches independent, revalidated candidates into one
+     * Authority WAL. */
+    void flush()
+    {
+        if (writing || actions.empty())
+            return;
+        auto batch = std::make_shared<
+            std::vector<std::shared_ptr<Action>>>();
+        std::size_t cost = 0;
+        auto deadline = config.now() + std::chrono::seconds(1);
+        std::set<RoomIdentity> rooms;
+        const bool isolated = actions.front()->isolated;
+        const bool roomOnly = bool(actions.front()->build);
+        const auto limits = authority.roomBudgetLimits();
+        std::size_t roomCommands = 0, roomBytes = 0;
+        while (!actions.empty() &&
+               cost + actions.front()->cost <= config.maxBatch &&
+               !rooms.contains(actions.front()->room) &&
+               bool(actions.front()->build) == roomOnly &&
+               (!roomOnly || (actions.front()->roomBudget.commands <=
+                                  limits.commands - roomCommands &&
+                              actions.front()->roomBudget.bytes <=
+                                  limits.bytes - roomBytes)) &&
+               (batch->empty() ||
+                (!isolated && !actions.front()->isolated)))
+        {
+            rooms.insert(actions.front()->room);
+            auto item = std::move(actions.front());
+            actions.pop_front();
+            cost += item->cost;
+            if (roomOnly)
+            {
+                roomCommands += item->roomBudget.commands;
+                roomBytes += item->roomBudget.bytes;
+            }
+            deadline = std::min(deadline, item->deadline);
+            batch->push_back(std::move(item));
+        }
+        if (batch->empty())
+        {
+            auto item = std::move(actions.front());
+            actions.pop_front();
+            item->complete(false, arena::rpc::OVERLOADED);
+            return;
+        }
+        auto accepted = std::make_shared<std::vector<bool>>(
+            batch->size(),
+            false
+        );
+        writing = true;
+        Authority::Completion completion =
+            [self = shared_from_this(), batch, accepted](auto result)
+        {
+            boost::asio::post(
+                self->strand,
+                [self, batch, accepted, result = std::move(result)](
+                ) mutable
+                {
+                    self->writing = false;
+                    const auto status = result ? arena::rpc::OK
+                                               : authorityStatus(
+                                                     result.error()
+                                                 );
+                    for (std::size_t index = 0; index < batch->size();
+                         ++index)
+                    {
+                        try
+                        {
+                            (*batch)[index]->complete(
+                                result && (*accepted)[index],
+                                status
+                            );
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
+                    self->requestPass();
+                }
+            );
+        };
+        std::expected<Authority::Cancellation, Authority::Error>
+            submitted;
+        if (roomOnly)
+            submitted = authority.submitRooms(
+                {roomCommands, roomBytes},
+                [batch, accepted](
+                    const Authority::Snapshot& snapshot,
+                    auto,
+                    auto
+                )
+                {
+                    Authority::RoomDelta delta;
+                    std::fill(
+                        accepted->begin(),
+                        accepted->end(),
+                        false
+                    );
+                    for (std::size_t index = 0; index < batch->size();
+                         ++index)
+                        (*accepted)[index] = (*batch)[index]->build(
+                            snapshot,
+                            delta.commands
+                        );
+                    arena::protocol::Envelope reply;
+                    reply.set_msg_id(arena::protocol::MSG_PONG);
+                    reply.mutable_pong();
+                    delta.reply = std::move(reply);
+                    return delta;
+                },
+                deadline,
+                std::move(completion)
+            );
+        else
+            submitted = authority.submit(
+                [batch,
+                 accepted](Work& work, Authority::Capture capture)
+                {
+                    std::fill(
+                        accepted->begin(),
+                        accepted->end(),
+                        false
+                    );
+                    for (std::size_t index = 0; index < batch->size();
+                         ++index)
+                        (*accepted
+                        )[index] = (*batch)[index]->mutate(work);
+                    arena::protocol::Envelope reply;
+                    reply.set_msg_id(arena::protocol::MSG_PONG);
+                    reply.mutable_pong();
+                    capture(std::move(reply));
+                },
+                deadline,
+                std::move(completion)
+            );
+        if (!submitted)
+        {
+            writing = false;
+            for (const auto& item : *batch)
+                item->complete(
+                    false,
+                    authorityStatus(submitted.error())
+                );
+        }
+    }
+    void change(
+        RoomRouteRecord route,
+        RoomDirectoryCommand command,
+        std::function<void(bool, Status)> completed = {}
+    )
+    {
+        const auto id = route.identity;
+        auto action = std::make_shared<Action>();
+        action->room = id;
+        action->deadline = config.now() + std::chrono::seconds(1);
+        if (std::holds_alternative<RoomPruneReceipts>(command))
+        {
+            action->roomBudget = {1, 64};
+            action->build =
+                [route = std::move(route),
+                 command = std::move(command
+                 )](const Authority::Snapshot& snapshot,
+                    std::vector<RoomDirectoryCommand>& changes)
+            {
+                if (!sameHandoff(
+                        snapshot.directory->find(route.identity),
+                        route
+                    ))
+                    return false;
+                changes.push_back(command);
+                return true;
+            };
+        }
+        else
+        {
+            action->mutate =
+                [route = std::move(route),
+                 command = std::move(command)](Work& work)
+            {
+                if (!sameHandoff(
+                        work.base->directory->find(route.identity),
+                        route
+                    ))
+                    return false;
+                work.roomChanges.push_back(command);
+                return true;
+            };
+        }
+        action->complete =
+            [self = shared_from_this(),
+             id,
+             completed = std::move(completed)](bool ok, Status status)
+        {
+            self->done(id, ok);
+            if (completed)
+                completed(ok, status);
+        };
+        enqueue(std::move(action));
+    }
+    void probeNodes()
+    {
+        const auto version = runtimeVersion();
+        const auto nodes = configured();
+        std::erase_if(
+            health,
+            [&](const auto& entry)
+            {
+                return !entry.second.probing && std::find(
+                                                    nodes.begin(),
+                                                    nodes.end(),
+                                                    entry.first
+                                                ) == nodes.end();
+            }
+        );
+        for (const auto& node : nodes)
+        {
+            auto& current = health[node];
+            if (current.probing || Mono::now() < current.due ||
+                controlClient.inflight() >= config.client.maxInflight)
+                continue;
+            current.probing = true;
+            current.due = Mono::now() + config.probe;
+            rpc<pb::HealthReply>(
+                {},
+                [&](auto cb) {
+                    return jobClient()
+                        .probe(node, context(), std::move(cb));
+                },
+                [self = shared_from_this(), node, version](auto result
+                )
+                {
+                    const auto found = self->health.find(node);
+                    if (found == self->health.end())
+                        return;
+                    auto& state = found->second;
+                    state.probing = false;
+                    state.ready = result && result->ready() &&
+                                  version == self->runtimeVersion();
+                    state.version = version;
+                    if (state.ready)
+                        state.worker = result->worker_id();
+                }
+            );
+        }
+    }
+    void completeAdmin(
+        const std::shared_ptr<Admin>& admin,
+        std::expected<RoomHandoff, Status> result
+    )
+    {
+        if (admin->finished)
+            return;
+        admin->finished = true;
+        {
+            std::lock_guard lock(mutex);
+            --counts.migrations;
+        }
+        auto completion = std::move(admin->completion);
+        try
+        {
+            completion(std::move(result));
+        }
+        catch (...)
+        {
+        }
+    }
+    void prepare(const std::shared_ptr<Admin>& admin)
+    {
+        if (stopping.load() || admin->cancelled.load())
+        {
+            completeAdmin(
+                admin,
+                std::unexpected(arena::rpc::CANCELLED)
+            );
+            return;
+        }
+        if (config.now() >= admin->deadline)
+        {
+            completeAdmin(
+                admin,
+                std::unexpected(arena::rpc::DEADLINE_EXCEEDED)
+            );
+            return;
+        }
+        const auto snapshot = authority.snapshot();
+        const auto* route = snapshot && snapshot->directory
+                                ? snapshot->directory->find(
+                                      admin->room
+                                  )
+                                : nullptr;
+        if (!route || route->lifecycle != RoomRouteLifecycle::Active)
+        {
+            completeAdmin(
+                admin,
+                std::unexpected(arena::rpc::NOT_FOUND)
+            );
+            return;
+        }
+        if (route->handoff && route->handoff->id == admin->migration)
+        {
+            const auto& h = *route->handoff;
+            if (h.sourceEpoch != admin->epoch ||
+                RoomClient::nodeOf(h.target) !=
+                    std::optional(admin->target))
+                completeAdmin(
+                    admin,
+                    std::unexpected(arena::rpc::CONFLICT)
+                );
+            else
+                completeAdmin(admin, h);
+            return;
+        }
+        const auto target = worker(admin->target);
+        if (!target)
+        {
+            completeAdmin(
+                admin,
+                std::unexpected(arena::rpc::UNAVAILABLE)
+            );
+            return;
+        }
+        if (route->ownerEpoch != admin->epoch ||
+            route->owner == *target ||
+            route->migrationWatermark >= admin->migration ||
+            (route->handoff && !terminal(route->handoff->phase)))
+        {
+            completeAdmin(
+                admin,
+                std::unexpected(arena::rpc::CONFLICT)
+            );
+            return;
+        }
+        const auto now = nanos(config.now());
+        if (now < 0 || now > INT64_MAX - migrationBudget)
+        {
+            completeAdmin(
+                admin,
+                std::unexpected(arena::rpc::OVERLOADED)
+            );
+            return;
+        }
+        auto action = std::make_shared<Action>();
+        action->room = admin->room;
+        action->isolated = true;
+        action->deadline = admin->deadline;
+        const auto before = *route;
+        const auto cutoff = now + migrationBudget;
+        action->mutate =
+            [admin, before, target = *target, cutoff](Work& work)
+        {
+            if (admin->cancelled.load() ||
+                work.now >= admin->deadline)
+                return false;
+            const auto* current = work.base->directory->find(
+                before.identity
+            );
+            // A duplicate queued behind the first durable Prepare
+            // keeps its original target instance and deadline,
+            // including after Commit.
+            if (matchesStart(
+                    current,
+                    admin->migration,
+                    admin->epoch,
+                    admin->target
+                ))
+                return true;
+            if (!samePrepareBase(current, before))
+                return false;
+            work.roomChanges.push_back(RoomPrepare{
+                before.identity,
+                admin->epoch,
+                admin->migration,
+                target,
+                cutoff});
+            return true;
+        };
+        action->complete =
+            [self = shared_from_this(), admin](bool, Status status)
+        {
+            auto snapshot = self->authority.snapshot();
+            auto* route = snapshot
+                              ? snapshot->directory->find(admin->room)
+                              : nullptr;
+            if (matchesStart(
+                    route,
+                    admin->migration,
+                    admin->epoch,
+                    admin->target
+                ))
+                self->completeAdmin(admin, *route->handoff);
+            else
+                self->completeAdmin(
+                    admin,
+                    std::unexpected(
+                        status == arena::rpc::OK
+                            ? (admin->cancelled.load()
+                                   ? arena::rpc::CANCELLED
+                                   : arena::rpc::CONFLICT)
+                            : status
+                    )
+                );
+        };
+        enqueue(std::move(action));
+    } /** @brief Publishes only worker-validated state with its
+         original reservation. */
+    void createRoom(
+        arena::lobby_meta::PendingRoom reservation, std::string owner
+    )
+    {
+        const RoomIdentity id{
+            reservation.room_id(),
+            reservation.incarnation()};
+        const auto snapshot = authority.snapshot();
+        pb::CreateRequest request;
+        request.set_version(1);
+        request.set_worker_id(owner);
+        request.set_room_id(id.room);
+        request.set_incarnation(id.incarnation);
+        auto policy = rw::packPolicy(config.policy);
+        if (!policy)
+        {
+            done(id);
+            return;
+        }
+        *request.mutable_policy() = std::move(*policy);
+        request.set_created_wall_millis(reservation.created_unix_ms()
+        );
+        std::optional<ManagedRoom> cohort;
+        if (reservation.match_id())
+        {
+            cohort = managed(snapshot->core.registry, id.room);
+            if (!cohort || cohort->matchId != reservation.match_id())
+            {
+                done(id);
+                return;
+            }
+            auto value = rw::packAllocation(allocation(*cohort));
+            if (!value)
+            {
+                done(id);
+                return;
+            }
+            *request.mutable_allocation() = std::move(*value);
+        }
+        rpc<pb::CreateReply>(
+            id,
+            [&](auto cb) {
+                return jobClient()
+                    .create(request, context(), std::move(cb));
+            },
+            [self = shared_from_this(),
+             id,
+             reservation,
+             owner,
+             cohort](auto result)
+            {
+                if (!result || self->stopping.load())
+                {
+                    self->done(id);
+                    return;
+                }
+                // No worker cache is needed until Lobby durably owns
+                // this image. Expired reservations therefore leave no
+                // private Stage behind.
+                auto action = std::make_shared<Action>();
+                action->room = id;
+                action->deadline = self->config.now() +
+                                   std::chrono::seconds(1);
+                action->mutate = [id,
+                                  reservation,
+                                  owner,
+                                  cohort,
+                                  image = result->image()](Work& work)
+                {
+                    const auto* current = pending(work.meta, id);
+                    if (!current ||
+                        current->SerializeAsString() !=
+                            reservation.SerializeAsString() ||
+                        current->deadline_nanos() <=
+                            nanos(work.now) ||
+                        work.base->directory->find(id))
+                        return false;
+                    if (cohort)
+                    {
+                        const auto actual = work.online->managedRoom(
+                            arena::domain::RoomId{id.room}
+                        );
+                        if (!actual ||
+                            actual->matchId != cohort->matchId ||
+                            actual->roomId != cohort->roomId ||
+                            actual->members != cohort->members)
+                            return false;
+                    }
+                    work.roomChanges.push_back(
+                        RoomCreate{id, owner, directoryImage(image)}
+                    );
+                    if (reservation.match_id())
+                    {
+                        work.queue->release(
+                            reservation.match_id(),
+                            work.now,
+                            arena::domain::RoomId{id.room}
+                        );
+                        removePending(work, id);
+                    }
+                    return true;
+                };
+                action->complete = [self, id](bool ok, Status)
+                {
+                    self->done(id, ok);
+                    if (ok)
+                    {
+                        std::lock_guard lock(self->mutex);
+                        ++self->counts.created;
+                    }
+                };
+                self->enqueue(std::move(action));
+            }
+        );
+    }
+    /** @brief Validates an already durable legacy value on its worker
+     * before adoption. */
+    void stageInitial(
+        RoomIdentity id,
+        const std::string& owner,
+        const pb::Image& image,
+        std::function<void(bool)> complete
+    )
+    {
+        if (stopping.load())
+        {
+            complete(false);
+            return;
+        }
+        pb::StageRequest request;
+        request.set_version(1);
+        request.set_worker_id(owner);
+        request.set_owner_epoch(1);
+        request.set_transfer_id(initialTransfer(id));
+        *request.mutable_image() = image;
+        rpc<pb::StageReceipt>(
+            id,
+            [&](auto cb) {
+                return jobClient()
+                    .stage(request, context(), std::move(cb));
+            },
+            [complete = std::move(complete)](auto result)
+            { complete(bool(result)); }
+        );
+    }
+    void adopt(Image image, std::string owner)
+    {
+        const RoomIdentity id{
+            image.actor.roomId.value(),
+            image.actor.incarnation};
+        auto encoded = rw::packImage(image, 0);
+        if (!encoded)
+        {
+            done(id);
+            return;
+        }
+        const auto bytes = encoded->opaque();
+        stageInitial(
+            id,
+            owner,
+            *encoded,
+            [self = shared_from_this(),
+             id,
+             owner,
+             encoded = *encoded,
+             bytes](bool ok)
+            {
+                if (!ok)
+                {
+                    self->done(id);
+                    return;
+                }
+                auto action = std::make_shared<Action>();
+                action->room = id;
+                action->deadline = self->config.now() +
+                                   std::chrono::seconds(1);
+                action->mutate =
+                    [id, owner, encoded, bytes](Work& work)
+                {
+                    if (work.base->directory->find(id))
+                        return false;
+                    const auto values = splitLegacyRooms(
+                        work.legacyRooms
+                    );
+                    if (!values)
+                        return false;
+                    const auto found = std::find_if(
+                        values->images.begin(),
+                        values->images.end(),
+                        [&](const auto& value)
+                        {
+                            return value.actor.roomId.value() ==
+                                       id.room &&
+                                   value.actor.incarnation ==
+                                       id.incarnation;
+                        }
+                    );
+                    if (found == values->images.end())
+                        return false;
+                    const auto current = rw::encodeImage(*found);
+                    if (!current || *current != bytes)
+                        return false;
+                    for (const auto& contribution :
+                         work.legacyRooms.roomCounters)
+                        if (contribution.roomId.value() == id.room)
+                        {
+                            const auto
+                                count = contribution.counters
+                                            .persistenceRejected;
+                            if (count >
+                                UINT64_MAX - work.legacyRooms
+                                                 .unattributedCounters
+                                                 .persistenceRejected)
+                                return false;
+                            work.legacyRooms.unattributedCounters
+                                .persistenceRejected += count;
+                        }
+                    std::erase_if(
+                        work.legacyRooms.actors,
+                        [&](const auto& value)
+                        { return value.roomId.value() == id.room; }
+                    );
+                    std::erase_if(
+                        work.legacyRooms.matches,
+                        [&](const auto& value) {
+                            return value.allocation.roomId.value() ==
+                                   id.room;
+                        }
+                    );
+                    std::erase_if(
+                        work.legacyRooms.roomCounters,
+                        [&](const auto& value)
+                        { return value.roomId.value() == id.room; }
+                    );
+                    work.roomChanges.push_back(
+                        RoomCreate{id, owner, directoryImage(encoded)}
+                    );
+                    return true;
+                };
+                action->complete = [self, id](bool applied, Status)
+                {
+                    self->done(id, applied);
+                    if (applied)
+                    {
+                        std::lock_guard lock(self->mutex);
+                        ++self->counts.created;
+                    }
+                };
+                self->enqueue(std::move(action));
+            }
+        );
+    }
+    void expire(arena::lobby_meta::PendingRoom reservation)
+    {
+        const RoomIdentity id{
+            reservation.room_id(),
+            reservation.incarnation()};
+        auto action = std::make_shared<Action>();
+        action->room = id;
+        action->deadline = config.now() + std::chrono::seconds(1);
+        action->mutate = [id, reservation](Work& work)
+        {
+            const auto* current = pending(work.meta, id);
+            if (!current ||
+                current->SerializeAsString() !=
+                    reservation.SerializeAsString() ||
+                current->deadline_nanos() > nanos(work.now))
+                return false;
+            if (reservation.match_id())
+            {
+                work.online->finishMatch(
+                    arena::domain::RoomId{id.room},
+                    reservation.match_id()
+                );
+                work.queue->release(reservation.match_id(), work.now);
+            }
+            else if (const auto* route = work.base->directory->find(id))
+            {
+                const auto registry = work.online->checkpoint();
+                const bool bound = std::any_of(
+                    registry.entries.begin(),
+                    registry.entries.end(),
+                    [&](const auto& entry)
+                    {
+                        return entry.snapshot.roomId &&
+                               entry.snapshot.roomId->value() ==
+                                   id.room;
+                    }
+                );
+                if (!bound &&
+                    route->lifecycle != RoomRouteLifecycle::Retired)
+                    work.roomChanges.push_back(RoomRetire{
+                        id,
+                        route->owner,
+                        route->ownerEpoch,
+                        route->image.cursor,
+                        roomImageFingerprint(id, route->image)});
+            }
+            removePending(work, id);
+            return true;
+        };
+        action->complete =
+            [self = shared_from_this(), id](bool ok, Status)
+        { self->done(id, ok); };
+        enqueue(std::move(action));
+    } /** @brief Confirms one cache grant per worker instance and
+         ownership epoch. */
+    void run(RoomRouteRecord route, std::uint64_t revision)
+    {
+        const auto id = route.identity;
+        auto found = installed.find(id);
+        if (found != installed.end() &&
+            found->second.owner == route.owner &&
+            found->second.epoch == route.ownerEpoch)
+        {
+            // Execute carries the current canonical base; advancing
+            // an image does not grant ownership again. UUID/epoch
+            // changes still activate.
+            execute(std::move(route));
+            return;
+        }
+        pb::ActivateRequest request;
+        request.set_version(1);
+        request.set_worker_id(route.owner);
+        request.set_owner_epoch(route.ownerEpoch);
+        request.set_directory_revision(revision);
+        *request.mutable_image() = wireImage(id, route.image);
+        if (route.handoff &&
+            route.handoff->phase == RoomMigrationPhase::Committed &&
+            route.owner == route.handoff->target &&
+            route.ownerEpoch == route.handoff->targetEpoch)
+            request.set_transfer_id(
+                migrationTransfer(id, route.handoff->id)
+            );
+        rpc<pb::CacheReceipt>(
+            id,
+            [&](auto cb) {
+                return jobClient()
+                    .activate(request, context(), std::move(cb));
+            },
+            [self = shared_from_this(),
+             route = std::move(route)](auto result) mutable
+            {
+                if (!result || self->stopping.load())
+                {
+                    self->done(route.identity);
+                    return;
+                }
+                const auto snapshot = self->authority.snapshot();
+                if (!snapshot ||
+                    !sameBase(
+                        snapshot->directory->find(route.identity),
+                        route
+                    ))
+                {
+                    self->done(route.identity, true);
+                    return;
+                }
+                self->installed[route.identity] = {
+                    route.owner,
+                    route.ownerEpoch};
+                self->execute(std::move(route));
+            }
+        );
+    }
+    void execute(RoomRouteRecord route)
+    {
+        const auto id = route.identity;
+        if (stopping.load())
+        {
+            done(id);
+            return;
+        }
+        const auto final = std::find_if(
+            route.inbox.begin(),
+            route.inbox.end(),
+            [](const auto& value)
+            { return value.operation.kind == RoomIngressKind::Tick; }
+        );
+        if (final == route.inbox.end())
+        {
+            done(id, true);
+            return;
+        }
+        pb::ExecuteRequest request;
+        request.set_version(1);
+        request.set_worker_id(route.owner);
+        request.set_owner_epoch(route.ownerEpoch);
+        *request.mutable_base() = wireImage(id, route.image);
+        const auto count = static_cast<std::size_t>(std::distance(
+                               route.inbox.begin(),
+                               final
+                           )) +
+                           1;
+        if (count > rw::kMaxOperations)
+        {
+            done(id);
+            return;
+        }
+        std::vector<service::room::RuntimeCommand> commands;
+        commands.reserve(count - 1);
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            const auto& input = route.inbox[index];
+            auto& operation = *request.add_operations();
+            operation.set_cursor(input.sequence);
+            operation.set_logical_tick(input.operation.tick);
+            operation.set_payload(input.operation.payload);
+            if (input.operation.kind == RoomIngressKind::Tick)
+                operation.set_kind(pb::OP_TICK);
+            else
+            {
+                operation.set_kind(pb::OP_COMMAND);
+                auto command = rw::decodeCommand(
+                    input.operation.payload
+                );
+                if (!command)
+                {
+                    done(id);
+                    return;
+                }
+                commands.push_back(std::move(*command));
+            }
+        }
+        rpc<pb::ExecuteReply>(
+            id,
+            [&](auto cb) {
+                return jobClient()
+                    .execute(request, context(), std::move(cb));
+            },
+            [self = shared_from_this(),
+             route = std::move(route),
+             commands = std::move(commands),
+             count](auto result) mutable
+            {
+                if (!result || self->stopping.load())
+                {
+                    self->done(route.identity);
+                    return;
+                }
+                self->proposal(
+                    std::move(route),
+                    std::move(commands),
+                    count,
+                    std::move(*result)
+                );
+            }
+        );
+    }
+    void proposal(
+        RoomRouteRecord before,
+        std::vector<service::room::RuntimeCommand> commands,
+        std::size_t count,
+        pb::ExecuteReply reply
+    )
+    {
+        const auto id = before.identity;
+        auto image = rw::unpackImage(reply.image());
+        if (!image ||
+            reply.results_size() != static_cast<int>(commands.size()))
+        {
+            done(id);
+            return;
+        }
+        RoomApply apply{
+            id,
+            before.owner,
+            before.ownerEpoch,
+            directoryImage(reply.image()),
+            {},
+            std::nullopt};
+        for (std::size_t index = 0; index < commands.size(); ++index)
+            apply.replies.push_back(
+                {before.inbox[index].sequence,
+                 publicReply(
+                     commands[index],
+                     reply.results(static_cast<int>(index)),
+                     *image
+                 )}
+            );
+        apply.replies.push_back({before.inbox[count - 1].sequence, {}}
+        );
+        if (reply.has_replay())
+        {
+            auto tick = rw::decodeTick(reply.replay());
+            auto previous = rw::decodeImage(before.image.checkpoint);
+            if (!tick || !previous)
+            {
+                done(id);
+                return;
+            }
+            auto segment = rw::encodeReplayLog(
+                {previous->policy.actor, previous->actor, {*tick}}
+            );
+            if (!segment)
+            {
+                done(id);
+                return;
+            }
+            apply.replay = RoomReplayExtent{
+                tick->tick,
+                tick->tick,
+                std::move(*segment)};
+        }
+        const bool release = reply.release_membership(),
+                   retire = reply.retire();
+        const auto proof = reply.image().fingerprint();
+        auto action = std::make_shared<Action>();
+        action->cost = retire ? 2 : 1;
+        action->room = id;
+        action->deadline = config.now() + std::chrono::seconds(1);
+        const bool
+            localApply = !release && !retire &&
+                         (!image->managed ||
+                          image->managed->phase !=
+                              service::room::RuntimePhase::Finished
+                         ) &&
+                         (image->managed ||
+                          apply.image.tick > before.image.tick);
+        const auto reservedBytes = localApply
+                                       ? applyBudget(before, apply)
+                                       : 0;
+        // Retained receipts may over-reserve a valid encoded Apply.
+        // Preserve the bounded full path instead of rejecting the
+        // room on every retry; its journal framing limit still
+        // applies.
+        const auto limits = authority.roomBudgetLimits();
+        if (localApply && limits.commands >= 1 &&
+            reservedBytes <= limits.bytes)
+        {
+            action->roomBudget = {1, reservedBytes};
+            action->build =
+                [before = std::move(before),
+                 apply = std::move(apply),
+                 count](
+                    const Authority::Snapshot& snapshot,
+                    std::vector<RoomDirectoryCommand>& changes
+                )
+            {
+                const auto* current = snapshot.directory->find(
+                    before.identity
+                );
+                if (!sameBase(current, before) ||
+                    current->inbox.size() < count ||
+                    (current->handoff &&
+                     !terminal(current->handoff->phase) &&
+                     current->handoff->phase !=
+                         RoomMigrationPhase::Preparing))
+                    return false;
+                for (std::size_t index = 0; index < count; ++index)
+                    if (current->inbox[index] != before.inbox[index])
+                        return false;
+                changes.push_back(apply);
+                return true;
+            };
+        }
+        else
+        {
+            action->mutate = [before = std::move(before),
+                              apply = std::move(apply),
+                              count,
+                              release,
+                              retire,
+                              proof,
+                              image = std::move(*image)](Work& work)
+            {
+                const auto* current = work.base->directory->find(
+                    before.identity
+                );
+                if (!sameBase(current, before) ||
+                    current->inbox.size() < count ||
+                    (current->handoff &&
+                     !terminal(current->handoff->phase) &&
+                     current->handoff->phase !=
+                         RoomMigrationPhase::Preparing))
+                    return false;
+                for (std::size_t index = 0; index < count; ++index)
+                    if (current->inbox[index] != before.inbox[index])
+                        return false;
+                if (release)
+                {
+                    if (!image.managed)
+                        return false;
+                    const auto match = image.managed->allocation
+                                           .matchId;
+                    const auto
+                        currentCohort = work.online->managedRoom(
+                            arena::domain::RoomId{
+                                before.identity.room}
+                        );
+                    if (currentCohort &&
+                        currentCohort->matchId != match)
+                        return false;
+                    work.online->finishMatch(
+                        arena::domain::RoomId{before.identity.room},
+                        match
+                    );
+                }
+                work.roomChanges.push_back(apply);
+                if (retire &&
+                    (image.managed ||
+                     work.online
+                         ->roomMembers(arena::domain::RoomId{
+                             before.identity.room})
+                         .empty()))
+                    work.roomChanges.push_back(RoomRetire{
+                        before.identity,
+                        before.owner,
+                        before.ownerEpoch,
+                        apply.image.cursor,
+                        proof});
+                return true;
+            };
+        }
+        action->complete =
+            [self = shared_from_this(), id](bool ok, Status)
+        {
+            self->done(id, ok);
+            if (ok)
+            {
+                std::lock_guard lock(self->mutex);
+                ++self->counts.applied;
+            }
+        };
+        enqueue(std::move(action));
+    }
+    void progress(RoomRouteRecord route)
+    {
+        const auto id = route.identity;
+        const auto h = *route.handoff;
+        if (nanos(config.now()) >= h.deadline)
+        {
+            change(std::move(route), RoomAbort{id, h.id});
+            return;
+        }
+        switch (h.phase)
+        {
+        case RoomMigrationPhase::Preparing:
+        case RoomMigrationPhase::Freezing:
+            change(std::move(route), RoomFreeze{id, h.id, true});
+            return;
+        case RoomMigrationPhase::Frozen:
+        {
+            const auto node = RoomClient::nodeOf(h.target);
+            const auto live = node ? worker(*node) : std::nullopt;
+            if (!live || *live != h.target)
+            {
+                done(id);
+                return;
+            }
+            pb::StageRequest request;
+            request.set_version(1);
+            request.set_worker_id(h.target);
+            request.set_owner_epoch(h.targetEpoch);
+            request.set_transfer_id(migrationTransfer(id, h.id));
+            *request.mutable_image() = wireImage(id, route.image);
+            rpc<pb::StageReceipt>(
+                id,
+                [&](auto cb) {
+                    return jobClient()
+                        .stage(request, context(), std::move(cb));
+                },
+                [self = shared_from_this(),
+                 route = std::move(route),
+                 h,
+                 id](auto result) mutable
+                {
+                    if (!result || self->stopping.load())
+                    {
+                        self->done(id);
+                        return;
+                    }
+                    self->change(
+                        std::move(route),
+                        RoomTransferred{
+                            id,
+                            h.id,
+                            h.target,
+                            h.targetEpoch,
+                            result->fingerprint()}
+                    );
+                }
+            );
+            return;
+        }
+        case RoomMigrationPhase::Transferred:
+            change(
+                std::move(route),
+                RoomCommit{id, h.id},
+                [self = shared_from_this()](bool ok, Status)
+                {
+                    if (ok)
+                    {
+                        std::lock_guard lock(self->mutex);
+                        ++self->counts.migrated;
+                    }
+                }
+            );
+            return;
+        default:
+            done(id, true);
+            return;
+        }
+    }
+    void
+    recoverOwner(RoomRouteRecord route, const std::string& target)
+    {
+        if (route.migrationWatermark == UINT64_MAX ||
+            route.ownerEpoch > UINT64_MAX - 2)
+        {
+            done(route.identity);
+            return;
+        }
+        const auto now = nanos(config.now());
+        if (now < 0 || now > INT64_MAX - migrationBudget)
+        {
+            done(route.identity);
+            return;
+        }
+        change(
+            route,
+            RoomPrepare{
+                route.identity,
+                route.ownerEpoch,
+                route.migrationWatermark + 1,
+                target,
+                now + migrationBudget}
+        );
+    }
+    bool eligible(
+        RoomIdentity id,
+        Lane lane = Lane::Control,
+        std::string owner = {},
+        std::uint64_t epoch = 0
+    )
+    {
+        if (lane == Lane::Control && owner.empty())
+        {
+            const auto snapshot = authority.snapshot();
+            const auto* route = snapshot && snapshot->directory
+                                    ? snapshot->directory->find(id)
+                                    : nullptr;
+            if (route)
+            {
+                owner = route->owner;
+                epoch = route->ownerEpoch;
+            }
+        }
+        JobKey key{id, std::move(owner), epoch, lane};
+        if (running.contains(key))
+            return false;
+        if (running.size(lane) >= (lane == Lane::Data
+                                       ? 2 * config.maxInflight
+                                       : config.maxInflight))
+            return false;
+        const auto found = retry.find(key);
+        if (found != retry.end() && Mono::now() < found->second)
+            return false;
+        if (nextToken == UINT64_MAX)
+            return false;
+        const auto token = nextToken + 1;
+        if (!running.insert(token, std::move(key)))
+            return false;
+        // All allocation has succeeded before qualification is
+        // consumed.
+        retry.erase(*running.find(token));
+        currentJob = nextToken = token;
+        return true;
+    }
+    void schedule(
+        const std::shared_ptr<const Authority::Snapshot>& snapshot
+    )
+    {
+        if (!snapshot || !snapshot->directory)
+            return;
+        std::erase_if(
+            retry,
+            [&](const auto& entry)
+            {
+                const auto* route = snapshot->directory->find(
+                    entry.first.room
+                );
+                return Mono::now() >= entry.second ||
+                       (!route &&
+                        !pending(snapshot->meta, entry.first.room)) ||
+                       (route && entry.first.lane == Lane::Data &&
+                        (route->owner != entry.first.owner ||
+                         route->ownerEpoch != entry.first.epoch));
+            }
+        );
+        for (const auto& reservation : snapshot->meta.pending_rooms())
+        {
+            const RoomIdentity id{
+                reservation.room_id(),
+                reservation.incarnation()};
+            if (nanos(config.now()) >= reservation.deadline_nanos())
+            {
+                if (eligible(id))
+                    expire(reservation);
+                continue;
+            }
+            if (snapshot->directory->find(id))
+                continue;
+            auto owner = initialOwner(id);
+            if (owner && eligible(id))
+                createRoom(reservation, std::move(*owner));
+        }
+        if (!snapshot->core.rooms.actors.empty())
+        {
+            const auto legacy = splitLegacyRooms(snapshot->core.rooms
+            );
+            if (legacy)
+                for (const auto& image : legacy->images)
+                {
+                    const RoomIdentity id{
+                        image.actor.roomId.value(),
+                        image.actor.incarnation};
+                    auto owner = initialOwner(id);
+                    if (owner && eligible(id))
+                        adopt(image, std::move(*owner));
+                }
+        }
+        const auto controlRevision = snapshot->directory
+                                         ->controlRevision();
+        if (!installedRevision ||
+            *installedRevision != controlRevision)
+        {
+            std::erase_if(
+                installed,
+                [&](const auto& entry)
+                {
+                    const auto* route = snapshot->directory->find(
+                        entry.first
+                    );
+                    return !route || route->lifecycle ==
+                                         RoomRouteLifecycle::Retired;
+                }
+            );
+            installedRevision = controlRevision;
+        }
+        const auto view = schedulingWork(snapshot);
+        if (!view)
+            return;
+        const auto invalidate = [&]
+        {
+            // A nested fallback may already have published a fresher
+            // view.
+            if (workView == view)
+                workView.reset();
+            requestPass();
+        };
+        const auto& items = view->items;
+        if (!items.empty())
+        {
+            auto start = routeAfter ? std::upper_bound(
+                                          items.begin(),
+                                          items.end(),
+                                          *routeAfter,
+                                          [](RoomIdentity id,
+                                             const WorkItem& item)
+                                          { return id < item.room; }
+                                      )
+                                    : items.begin();
+            if (start == items.end())
+                start = items.begin();
+            auto current = start;
+            do
+            {
+                const auto& item = *current;
+                if (++current == items.end())
+                    current = items.begin();
+                if (item.kind == WorkKind::Data &&
+                    running.size(Lane::Data) >=
+                        2 * config.maxInflight)
+                    continue;
+                // An expiry or runtime change can invalidate a long
+                // pass. Admission still uses this pass's coherent
+                // Authority view.
+                if (!currentWorkView(*view, config.now()))
+                {
+                    invalidate();
+                    return;
+                }
+                const auto* route = snapshot->directory->find(
+                    item.room
+                );
+                if (!route)
+                    continue;
+                switch (item.kind)
+                {
+                case WorkKind::Progress:
+                    if (eligible(item.room))
+                        progress(*route);
+                    break;
+                case WorkKind::Recover:
+                    if (eligible(item.room))
+                        recoverOwner(*route, item.target);
+                    break;
+                case WorkKind::Prune:
+                    if (eligible(item.room))
+                        change(*route, RoomPruneReceipts{item.room});
+                    break;
+                case WorkKind::Data:
+                    if (eligible(
+                            item.room,
+                            Lane::Data,
+                            route->owner,
+                            route->ownerEpoch
+                        ))
+                    {
+                        routeAfter = item.room;
+                        run(*route, snapshot->revision);
+                    }
+                    break;
+                }
+            } while (current != start);
+        }
+        // Full Data lanes must not hide newly due Control pruning
+        // work.
+        if (!currentWorkView(*view, config.now()))
+            invalidate();
+    }
+    using HintKey = std::pair<RoomIdentity, std::string>;
+    struct Hint
+    {
+        std::uint64_t epoch{0};
+        bool retire{false}, inflight{false}, finished{false},
+            wanted{true};
+        unsigned attempts{0};
+        Mono::time_point due{};
+    };
+    /** @brief Rebuilds intents only when published owner control
+     * facts change. */
+    void reconcileHints(const Authority::Snapshot& snapshot)
+    {
+        if (hintControlRevision ==
+            snapshot.directory->controlRevision())
+            return;
+        std::map<HintKey, std::pair<std::uint64_t, bool>> desired;
+        for (const auto id : snapshot.directory->ids())
+        {
+            const auto& route = *snapshot.directory->find(id);
+            if (route.lifecycle == RoomRouteLifecycle::Retired)
+                desired[{id, route.owner}] = {route.ownerEpoch, true};
+            if (route.handoff)
+            {
+                const auto& h = *route.handoff;
+                if (h.phase == RoomMigrationPhase::Frozen ||
+                    h.phase == RoomMigrationPhase::Transferred ||
+                    h.phase == RoomMigrationPhase::Committed)
+                    desired[{id, h.source}] = {
+                        h.sourceEpoch,
+                        h.phase == RoomMigrationPhase::Committed};
+                if (h.phase == RoomMigrationPhase::Aborted)
+                    desired[{id, h.target}] = {h.targetEpoch, true};
+            }
+        }
+        for (auto& [key, hint] : hints)
+            hint.wanted = false;
+        for (const auto& [key, value] : desired)
+        {
+            auto& hint = hints[key];
+            hint.wanted = true;
+            if (hint.epoch != value.first ||
+                hint.retire != value.second)
+            {
+                const bool inflight = hint.inflight;
+                hint = Hint{value.first, value.second, inflight};
+            }
+            if (!hint.finished && !hint.inflight)
+                pendingHints.insert(key);
+        }
+        for (auto it = hints.begin(); it != hints.end();)
+        {
+            if (!it->second.wanted)
+            {
+                pendingHints.erase(it->first);
+                if (!it->second.inflight)
+                {
+                    it = hints.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        hintControlRevision = snapshot.directory->controlRevision();
+        std::lock_guard lock(mutex);
+        ++counts.cacheReconciliations;
+    }
+    /** @brief Dispatches only unfinished intents, with independent
+     * finite loans. */
+    void cleanup(const Authority::Snapshot& snapshot)
+    {
+        reconcileHints(snapshot);
+        for (auto pending = pendingHints.begin();
+             pending != pendingHints.end() && hintTransports < 16;)
+        {
+            const auto key = *pending++;
+            const auto found = hints.find(key);
+            if (found == hints.end())
+            {
+                pendingHints.erase(key);
+                continue;
+            }
+            auto& hint = found->second;
+            if (!hint.wanted || hint.finished || hint.inflight)
+            {
+                pendingHints.erase(key);
+                continue;
+            }
+            if (Mono::now() < hint.due)
+                continue;
+            const auto node = RoomClient::nodeOf(key.second);
+            const auto live = node ? worker(*node) : std::nullopt;
+            // A restarted process has already invalidated recovered
+            // active caches.
+            if (live && *live != key.second)
+            {
+                hint.finished = true;
+                pendingHints.erase(key);
+                continue;
+            }
+            if (!live)
+                continue;
+            pb::HintRequest request;
+            request.set_version(1);
+            request.set_worker_id(key.second);
+            request.set_owner_epoch(hint.epoch);
+            request.set_directory_revision(snapshot.revision);
+            request.set_room_id(key.first.room);
+            request.set_incarnation(key.first.incarnation);
+            pendingHints.erase(key);
+            hint.inflight = true;
+            ++hint.attempts;
+            ++hintTransports;
+            const auto expected = std::pair{hint.epoch, hint.retire};
+            rpc<pb::CacheReceipt>(
+                {},
+                [&](auto cb)
+                {
+                    return hint.retire ? hintClient.retire(
+                                             request,
+                                             context(),
+                                             std::move(cb)
+                                         )
+                                       : hintClient.freeze(
+                                             request,
+                                             context(),
+                                             std::move(cb)
+                                         );
+                },
+                [self = shared_from_this(), key, expected](auto result
+                )
+                {
+                    --self->hintTransports;
+                    const auto found = self->hints.find(key);
+                    if (found == self->hints.end())
+                        return;
+                    auto& hint = found->second;
+                    hint.inflight = false;
+                    if (!hint.wanted)
+                    {
+                        self->pendingHints.erase(key);
+                        self->hints.erase(found);
+                        return;
+                    }
+                    // An old physical loan cannot resolve a newer
+                    // desired epoch or kind.
+                    if (std::pair{hint.epoch, hint.retire} !=
+                        expected)
+                    {
+                        self->pendingHints.insert(key);
+                        return;
+                    }
+                    hint.finished = bool(result) ||
+                                    (!result &&
+                                     (result.error() ==
+                                          arena::rpc::NOT_FOUND ||
+                                      result.error() ==
+                                          arena::rpc::CONFLICT)) ||
+                                    hint.attempts >= 3;
+                    hint.due = Mono::now() + self->config.probe;
+                    if (!hint.finished)
+                        self->pendingHints.insert(key);
+                }
+            );
+        }
+    }
+    void arm()
+    {
+        if (timerPending || stopping.load())
+            return;
+        timerPending = true;
+        timer.expires_after(config.poll);
+        timer.async_wait(
+            [self = shared_from_this()](auto error)
+            {
+                self->timerPending = false;
+                if (!error)
+                    self->pass();
+                else
+                    self->refresh();
+            }
+        );
+    }
+    /** @brief Posts a publication hint without synchronous owner
+     * reentry. */
+    void publicationWake() noexcept
+    {
+        std::lock_guard lock(mutex);
+        if (stopping.load() || wakePosted.exchange(true))
+            return;
+        try
+        {
+            boost::asio::post(
+                strand,
+                [self = shared_from_this()]
+                {
+                    self->wakePosted.store(false);
+                    self->pass();
+                }
+            );
+        }
+        catch (...)
+        {
+            // Publication owns no loan here; the existing poll
+            // retries work.
+            wakePosted.store(false);
+        }
+    }
+    /** @brief Retries the optional slot only from an accepted owner
+     * pass. */
+    void watchPublications()
+    {
+        {
+            std::lock_guard lock(mutex);
+            if (publicationCancellation || stopping.load())
+                return;
+        }
+        std::expected<Authority::Cancellation, Authority::Error>
+            registered;
+        try
+        {
+            registered = authority.subscribePublications(
+                [weak = weak_from_this()]
+                {
+                    if (const auto state = weak.lock())
+                        state->publicationWake();
+                }
+            );
+        }
+        catch (const std::bad_alloc&)
+        {
+            return; // Optional callable construction must not skip
+                    // this pass.
+        }
+        if (!registered)
+            return; // An occupied slot or allocation failure
+                    // preserves polling.
+        Authority::Cancellation cancel;
+        {
+            std::lock_guard lock(mutex);
+            if (stopping.load())
+                cancel = std::move(*registered);
+            else
+                publicationCancellation = std::move(*registered);
+        }
+        if (cancel)
+            cancel();
+    }
+    /** @brief Batches ready completions behind one existing owner
+     * wake. */
+    void requestPass() noexcept
+    {
+        if (wakePosted.exchange(true))
+            return;
+        try
+        {
+            boost::asio::post(
+                strand,
+                [self = shared_from_this()]
+                {
+                    self->wakePosted.store(false);
+                    self->pass();
+                }
+            );
+        }
+        catch (...)
+        {
+            wakePosted.store(false);
+            // Owner completions may have queued actions; preserve
+            // synchronous drain if posting cannot allocate.
+            if (strand.running_in_this_thread())
+                pass();
+        }
+    }
+    void pass() noexcept
+    {
+        try
+        {
+            if (stopping.load())
+            {
+                while (!actions.empty())
+                {
+                    auto action = std::move(actions.front());
+                    actions.pop_front();
+                    action->complete(false, arena::rpc::UNAVAILABLE);
+                }
+                refresh();
+                return;
+            }
+            watchPublications();
+            JobScope scope(*this, 0);
+            probeNodes();
+            const auto snapshot = authority.snapshot();
+            if (authority.stats().ready)
+                schedule(snapshot);
+            if (snapshot && snapshot->directory)
+            {
+                JobScope scope(*this, 0);
+                cleanup(*snapshot);
+            }
+            flush();
+            arm();
+            refresh();
+        }
+        catch (...)
+        {
+            try
+            {
+                arm();
+                refresh();
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    Authority& authority;
+    Config config;
+    boost::asio::strand<boost::asio::any_io_executor> strand;
+    boost::asio::steady_timer timer;
+    RoomClient client, controlClient, hintClient;
+    std::map<std::string, Health> health;
+    std::map<RoomIdentity, Installed> installed;
+    /// Pruning grants depends only on durable directory control
+    /// facts.
+    std::optional<std::uint64_t> installedRevision;
+    /// Derived semantic work; it owns no route pointer or physical
+    /// loan.
+    std::shared_ptr<const WorkView> workView;
+    std::map<JobKey, Mono::time_point> retry;
+    detail::RoomJobIndex running;
+    Token currentJob{0}, nextToken{0};
+    std::optional<RoomIdentity> routeAfter;
+    std::deque<std::shared_ptr<Action>> actions;
+    std::map<HintKey, Hint> hints;
+    std::set<HintKey> pendingHints;
+    std::optional<std::uint64_t> hintControlRevision;
+    std::size_t transports{0}, hintTransports{0};
+    bool writing{false}, timerPending{false};
+    std::atomic<bool> stopping{false}, wakePosted{false};
+    mutable std::mutex mutex;
+    /// Protected with stop/post admission; the callable owns no
+    /// Coordinator.
+    Authority::Cancellation publicationCancellation;
+    /// Guards the published statistics' discovery provenance with
+    /// counts.
+    std::uint64_t countsVersion{0};
+    Stats counts;
+};
+RoomCoordinator::RoomCoordinator(
+    boost::asio::any_io_executor executor,
+    LobbyAuthority& authority,
+    Config config
+)
+    : m_state(std::make_shared<State>(
+          executor, authority, std::move(config)
+      ))
+{
+    boost::asio::post(
+        m_state->strand,
+        [state = m_state] { state->pass(); }
+    );
+}
+RoomCoordinator::~RoomCoordinator() noexcept
+{
+    stop();
+}
+void RoomCoordinator::wake() noexcept
+{
+    const auto state = m_state;
+    if (!state->stopping.load())
+        state->requestPass();
+}
+std::expected<RoomCoordinator::Cancellation, Status>
+RoomCoordinator::startMigration(
+    RoomIdentity room,
+    std::uint64_t epoch,
+    std::uint64_t migration,
+    std::string target,
+    Clock::time_point deadline,
+    MigrationCompletion completion
+)
+{
+    const auto state = m_state;
+    if (!room.room || !room.incarnation || !epoch || !migration ||
+        !completion ||
+        !RoomClient::nodeOf(
+            target + ":00000000000000000000000000000000"
+        ))
+        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+    if (deadline <= state->config.now())
+        return std::unexpected(arena::rpc::DEADLINE_EXCEEDED);
+    auto admin = std::make_shared<State::Admin>();
+    admin->room = room;
+    admin->epoch = epoch;
+    admin->migration = migration;
+    admin->target = std::move(target);
+    admin->deadline = deadline;
+    admin->completion = std::move(completion);
+    {
+        std::lock_guard lock(state->mutex);
+        if (state->stopping.load())
+            return std::unexpected(arena::rpc::UNAVAILABLE);
+        if (state->counts.migrations >= state->config.maxInflight)
+            return std::unexpected(arena::rpc::OVERLOADED);
+        ++state->counts.migrations;
+        state->counts.stopped = false;
+    }
+    try
+    {
+        boost::asio::post(
+            state->strand,
+            [state, admin]
+            {
+                try
+                {
+                    state->prepare(admin);
+                }
+                catch (...)
+                {
+                    state->completeAdmin(
+                        admin,
+                        std::unexpected(arena::rpc::INTERNAL)
+                    );
+                }
+                state->pass();
+            }
+        );
+    }
+    catch (...)
+    {
+        std::lock_guard lock(state->mutex);
+        --state->counts.migrations;
+        return std::unexpected(arena::rpc::OVERLOADED);
+    }
+    return Cancellation(
+        [weak = std::weak_ptr<State::Admin>(admin)]
+        {
+            if (auto admin = weak.lock())
+                admin->cancelled.store(true);
+        }
+    );
+}
+RoomCoordinator::Stats RoomCoordinator::stats() const
+{
+    auto state = m_state;
+    std::lock_guard lock(state->mutex);
+    auto stats = state->counts;
+    stats.rpcInflight = state->client.inflight() +
+                        state->controlClient.inflight() +
+                        state->hintClient.inflight();
+    stats.stopping = state->stopping.load();
+    if (state->countsVersion != state->runtimeVersion())
+    {
+        stats.healthyWorkers = 0;
+        stats.ready = false;
+    }
+    stats.ready = stats.ready && !stats.stopping;
+    return stats;
+}
+void RoomCoordinator::stop() noexcept
+{
+    const auto state = m_state;
+    Authority::Cancellation cancel;
+    {
+        std::lock_guard lock(state->mutex);
+        if (state->stopping.exchange(true))
+            return;
+        cancel = std::move(state->publicationCancellation);
+    }
+    if (cancel)
+        cancel();
+    try
+    {
+        state->client.stop();
+        state->controlClient.stop();
+        state->hintClient.stop();
+        boost::asio::post(
+            state->strand,
+            [state]
+            {
+                boost::system::error_code ignored;
+                state->timer.cancel(ignored);
+                state->pass();
+            }
+        );
+    }
+    catch (...)
+    {
+    }
+}
+} // namespace service::lobby

@@ -1,0 +1,3 @@
+from pathlib import Path
+import subprocess,json
+root=Path.cwd();out=root/'.cache/day34-storage';r=subprocess.run(['ctest','--test-dir','build','--show-only=json-v1'],capture_output=True,text=True);(out/'inventory-before-rpc-configure.json').write_text(r.stdout);data=json.loads(r.stdout);print(json.dumps({'count':len(data['tests']),'matching':[t['name'] for t in data['tests'] if any(x in t['name'] for x in ['StorageRpc','RuntimeConfigPython','RuntimeConfigDiscovery','InternalRpcBoundary','ServiceRpcMetadata'])]}))

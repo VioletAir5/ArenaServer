@@ -1,0 +1,42 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-quota-formal-v17/build.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-data-preflight-formal-v18/build.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Incremental Release only: current Co/Client/helper over the proven fresh v16 closure."""
++"""Incremental Release only: current Co/Client/helper over the proven V17 closure."""
+ import argparse, hashlib, json, os, pathlib, re, shlex, shutil, signal, subprocess
+ HERE=pathlib.Path(__file__).resolve().parent
+ PLAN=HERE/'plan.json'
+@@ -18,12 +18,12 @@
+     for kind in ('archives','flags'):
+         for p,h in T[kind].items(): assert sha(p)==h,('baseline drift',p)
+     assert sha(T['ELF'])==T['ELF_sha256'] and sha(T['map'])==T['map_sha256']
+-    assert sha(T['successful_v16_evidence'])==T['successful_v16_evidence_sha256']
++    assert sha(T['successful_v17_evidence'])==T['successful_v17_evidence_sha256']
+ def retained():
+     for p,v in T['retained_objects'].items(): assert sha(p)==v['sha256'] and pathlib.Path(p).stat().st_mtime_ns==v['mtime_ns'],('unexpected production recompile',p)
+     for kind in ('retained_archives','flags'):
+         for p,h in T[kind].items(): assert sha(p)==h,('retained input drift',p)
+-    assert sha(T['successful_v16_evidence'])==T['successful_v16_evidence_sha256']
++    assert sha(T['successful_v17_evidence'])==T['successful_v17_evidence_sha256']
+ def identity(pid):
+     f=(pathlib.Path('/proc')/str(pid)/'stat').read_text().rsplit(')',1)[1].split()
+     return {'pid':pid,'starttoken':int(f[19])}
+@@ -73,7 +73,7 @@
+ threads_before=len(list(pathlib.Path('/proc/self/task').iterdir()))
+ e={'status':'INCREMENTAL_RELEASE_STARTED_NOT_RUN','source_commit':P['source_commit'],'plan_sha':sha(PLAN),
+    'profile':P['profile'],'prepared_files':P['prepared_files'],'commands':[],'forced':False,'business_run':False,
+-   'formal_slo':False,'backups':backups,'original_v16_evidence_sha':T['successful_v16_evidence_sha256'],
++   'formal_slo':False,'backups':backups,'original_v17_evidence_sha':T['successful_v17_evidence_sha256'],
+    'fresh_TU_count':None,'planned_current_TU_count':3,'retained_compatible_TU_count':50,
+    'fd_before':fd_before,'threads_before':threads_before}
+ def save(): (out/'evidence.json').write_text(json.dumps(e,indent=2)+'\n')
+@@ -191,7 +191,7 @@
+     for p,v in backups.items(): assert sha(v['backup'])==v['sha256']
+     e.update(current_recompiled_TU_count=len(actual),current_recompiled_sources=actual,
+              retained_compatible_TU_count=50,complete_fresh_closure=True,
+-             complete_closure_origin='50 compatible d0f3 fresh objects plus 3 current header-dependent objects; not 53 new compiles',
++             complete_closure_origin='50 compatible V17 closure objects plus 3 current header-dependent objects; not 53 new compiles',
+              retained_stable=True,prior_evidence_unchanged=True)
+ except Exception as error:
+     e.update(status='FAILED_PRESERVED_NO_RETRY',error=str(error))

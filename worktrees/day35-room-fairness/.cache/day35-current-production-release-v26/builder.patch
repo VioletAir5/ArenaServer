@@ -1,0 +1,109 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-drop-diagnostic/build.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-current-production-release-v26/build.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Build two private diagnostic objects; retain V25 helper and all archives readonly.
++"""Build three current production objects; retain V25 helper and all archives readonly.
+ No CMake, archive writer, old object writer, helper compile or workload is invoked.
+ """
+ import argparse,hashlib,json,os,re,shlex,shutil,signal,subprocess,time,traceback
+@@ -54,14 +54,16 @@
+     assert at==len(data)
+     return {'members':members,'order':order}
+ def source_and_pins():
+-    assert P['state']=='ROOT_BOUND_PRIVATE_SOURCES_REVIEWED','Root must freeze both reviewed private source hashes first'
++    assert P['state']=='ROOT_BOUND_CURRENT_PRODUCTION_AFTER_NORMAL193','Root must bind passed ordinary193 validation and the committed current production source first'
++    assert P['source_commit'] and P['normal_commit_binding'] and P['normal_commit_binding']['commit']==P['source_commit']
++    assert P['normal_commit_binding']['ordinary_unique_current']==193
+     assert sha(__file__)==P['builder_sha256']
+     assert git('rev-parse','HEAD')==P['source_commit'] and not git('status','--porcelain','--untracked-files=no')
+     assert sha(P['baseline_evidence'])==P['baseline_evidence_sha256']
+     assert sha(P['original_helper_source'])==P['original_helper_source_sha256']
+     for item in P['units'].values():
+-        assert item['private_source_sha256'] and sha(item['private_source'])==item['private_source_sha256']
+-        assert sha(item['original']['source'])==item['original_source_sha256']
++        assert item['production_source_sha256'] and sha(item['production_source'])==item['production_source_sha256']
++        assert item['production_source']==item['original']['source']
+         assert '-O3' in item['argv'] and '-DNDEBUG' in item['argv'] and '-std=gnu++23' in item['argv']
+         assert not any('fsanitize' in arg for arg in item['argv'])
+     for path,wanted in P['protected_inputs'].items():assert sha(path)==wanted,('Protected baseline/input drift',path)
+@@ -96,19 +98,19 @@
+ if args.prepare:
+     assert args.out is None
+     member_proof()
+-    print(json.dumps({'status':'DIAGNOSTIC_METADATA_READY_NOT_BUILT_NOT_RUN','current_compile_forecast':2,'retained_qualified_available':51,'qualified_available_origins':53,'actual_project_link_origins_expected':36,'old_members_forbidden':P['forbidden_selected_members'],'readonly_ARs':23}))
++    print(json.dumps({'status':'CURRENT_PRODUCTION_METADATA_READY_NOT_BUILT_NOT_RUN','current_compile_forecast':3,'retained_qualified_available':50,'qualified_available_origins':53,'actual_project_link_origins_expected':36,'old_members_forbidden':P['forbidden_selected_members'],'readonly_ARs':23}))
+     raise SystemExit(0)
+ assert args.out is not None
+ out=args.out.resolve();assert out.parent==HERE and not out.exists(),'Use a unique output directory directly under this cache'
+ out.mkdir();stage=out/'derived-sources'/'leaf';stage.mkdir(parents=True)
+-e={'status':'DIAGNOSTIC_BUILD_STARTED','source_commit':P['source_commit'],'plan_sha256':sha(PLAN),'diagnostic_only':True,'formal_SLO':False,'ordinary_test_evidence':False,'business_run':False,'actual_current_compile_executions':0,'commands':[],'resource_before':resources(),'source_and_baseline_stable':False,'available_origins':None,'actual_project_link_origins':None}
++e={'status':'CURRENT_PRODUCTION_BUILD_STARTED','source_commit':P['source_commit'],'plan_sha256':sha(PLAN),'diagnostic_only':False,'formal_SLO':False,'forced':False,'ordinary_test_evidence':False,'business_run':False,'actual_current_compile_executions':0,'commands':[],'resource_before':resources(),'source_and_baseline_stable':False,'available_origins':None,'actual_project_link_origins':None}
+ def checkpoint():save(out/'evidence.json',e)
+ def expand(argv):return [arg.replace('<OUT>',str(out)) for arg in argv]
+ def run(label,argv,cwd,timeout):
+     row={'label':label,'argv':argv,'cwd':str(cwd),'signals':[],'log':str(out/(label+'.log'))};e['commands'].append(row);checkpoint()
+     with Path(row['log']).open('wb') as log:
+         process=subprocess.Popen(argv,cwd=cwd,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+-        if label.startswith('compile-private-'):e['actual_current_compile_executions']+=1
++        if label.startswith('compile-production-'):e['actual_current_compile_executions']+=1
+         owned=identity(process.pid);assert owned and owned['pgid']==process.pid
+         row['identity']=owned;checkpoint()
+         try:row['rc']=process.wait(timeout=timeout)
+@@ -128,19 +130,19 @@
+ try:
+     e['baseline_member_proof']=member_proof();newobjects={};newrows=[];e['MMD_proofs']={}
+     for label,item in P['units'].items():
+-        src=Path(item['private_source']);staged=stage/src.name
+-        shutil.copy2(src,staged);assert sha(staged)==item['private_source_sha256']
+-        obj=out/('private-'+label+'.o');dep=out/('private-'+label+'.d')
+-        run('compile-private-'+label,expand(item['argv']),item['cwd'],300)
++        src=Path(item['production_source']);staged=stage/src.name
++        shutil.copy2(src,staged);assert sha(staged)==item['production_source_sha256']
++        obj=out/('production-'+label+'.o');dep=out/('production-'+label+'.d')
++        run('compile-production-'+label,expand(item['argv']),item['cwd'],300)
+         deps=dep_paths(dep,item['cwd']);assert str(staged) in deps and item['required_public_header'] in deps
+         for path in deps:
+-            if path==str(staged):assert sha(path)==item['private_source_sha256']
++            if path==str(staged):assert sha(path)==item['production_source_sha256']
+             else:assert P['known_dependency_hashes'].get(path)==sha(path),('Actual MMD outside sealed headers',label,path)
+-        e['MMD_proofs'][label]={'file':str(dep),'file_sha256':sha(dep),'actual_dependencies':deps,'staged_source_sha256':sha(staged)}
++        e['MMD_proofs'][label]={'file':str(dep),'file_sha256':sha(dep),'actual_dependencies':deps,'staged_source_sha256':sha(staged),'production_source':str(src),'production_source_sha256':item['production_source_sha256']}
+         newobjects[str(obj)]=sha(obj);newrows.append({'source':str(staged),'object':str(obj),'argv':expand(item['argv']),'cwd':item['cwd'],'fresh_in_this_invocation':True})
+         source_and_pins();checkpoint()
+     before_link={path:sha(path) for proof in e['MMD_proofs'].values() for path in proof['actual_dependencies']}
+-    run('link-private-diagnostic',expand(P['link']['argv']),P['link']['cwd'],120)
++    run('link-current-production',expand(P['link']['argv']),P['link']['cwd'],120)
+     mapfile=out/'managed.map';assert mapfile.stat().st_size<=64*1024*1024
+     text=mapfile.read_text();selected=extraction_set(text,P['link']['cwd'])
+     project={pair for pair in selected if pair[0].startswith(str(ROOT)+'/')}
+@@ -158,7 +160,7 @@
+     wanted={**P['baseline_all_LOADs'],**newobjects}
+     assert loads==wanted,('LOAD path/hash drift',sorted(set(loads)-set(wanted)),sorted(set(wanted)-set(loads)))
+     assert set(path for path in loads if path.endswith('.a'))==set(P['archives']) and len(P['archives'])==23
+-    assert str(out/'private-worker.o') in loads and str(out/'private-coordinator.o') in loads and P['baseline_helper'] in loads
++    assert all(str(out/('production-'+label+'.o')) in loads for label in P['units']) and P['baseline_helper'] in loads
+     source_and_pins();assert all(sha(path)==h for path,h in before_link.items()),'Compile inputs changed during link'
+     run('readelf-dynamic',['readelf','-d',str(out/'managed-entry')],ROOT,30)
+     run('ldd',['ldd',str(out/'managed-entry')],ROOT,30)
+@@ -170,10 +172,10 @@
+             path=Path(match[1] or match[2]).resolve();dsos[str(path)]=sha(path)
+     assert dsos==P['baseline_DSOs'],'DSO closure changed'
+     available={k:v for k,v in P['qualified_baseline_objects'].items() if k not in P['old_override_objects']};available.update(newobjects)
+-    assert len(available)==53 and len(newobjects)==2 and len(project)+3==36
++    assert len(available)==53 and len(newobjects)==3 and len(project)==32 and len(project)+4==36
+     retained_rows=[{**row,'fresh_in_this_invocation':False} for row in P['qualified_baseline_compile_rows'] if row['object'] not in P['old_override_objects']]
+-    assert len(retained_rows)==51 and any(row['object']==P['baseline_helper'] for row in retained_rows)
+-    e.update(status='BUILT_NOT_RUN',ELF=str(out/'managed-entry'),ELF_sha256=sha(out/'managed-entry'),ELF_sha=sha(out/'managed-entry'),objects=available,compile_rows=retained_rows+newrows,qualified_available_origins=53,retained_qualified_available=51,actual_project_link_origins=36,retained_actual_project_origins=34,actual_current_compile_executions=2,helper_recompiled=False,production_archive_or_object_writes=False,all23archives_readonly=True,selected_project_archive_members=[list(x) for x in sorted(project)],forbidden_old_members_not_extracted=True,LOAD_SHA=loads,map_sha256=sha(mapfile),DSOs=dsos,source_and_baseline_stable=True,source_stable=True,all_repo_objects_from_fresh_build=True,fresh_TU_count=53,complete_linked_TUs=36,legacy_origin_semantics='fresh_TU_count and objects53 mean complete qualified AVAILABLE origins, NOT53extracted/fresh. Actualprojectlink36=33retainedAR+1retainedhelper+2freshprivate.',complete_fresh_closure=True,instrumentation_overhead_unmeasured=True)
++    assert len(retained_rows)==50 and any(row['object']==P['baseline_helper'] for row in retained_rows)
++    e.update(status='BUILT_NOT_RUN',ELF=str(out/'managed-entry'),ELF_sha256=sha(out/'managed-entry'),ELF_sha=sha(out/'managed-entry'),objects=available,compile_rows=retained_rows+newrows,qualified_available_origins=53,retained_qualified_available=50,actual_project_link_origins=36,retained_actual_project_origins=33,actual_current_compile_executions=3,helper_recompiled=False,protected_archive_or_object_writes=False,all23archives_readonly=True,selected_project_archive_members=[list(x) for x in sorted(project)],forbidden_old_members_not_extracted=True,LOAD_SHA=loads,map_sha256=sha(mapfile),DSOs=dsos,source_and_baseline_stable=True,source_stable=True,current_production_TU_count=3,current_linked_TU_count=3,current_new_helper_TU_count=0,retained_compatible_TU_count=50,origin_semantics='Qualified AVAILABLE53=50retained+3currentproduction; actualprojectlink36=32retainedAR+1retainedhelper+3currentproduction. No current helper compile or protected archive/object writes.',instrumentation_overhead_unmeasured=False,dependencies=before_link,source_pins={item['production_source']:item['production_source_sha256'] for item in P['units'].values()},normal_evidence=P['normal_evidence'],normal_audit=P['normal_audit'],normal_commit_binding=P['normal_commit_binding'])
+ except BaseException as error:
+     e.update(status='FAILED_PRESERVED_NO_RETRY',error=repr(error),traceback=traceback.format_exc())
+     raise
+@@ -182,5 +184,5 @@
+     if not e['parent_resources_stable'] or e['all_owned_groups_remaining']:e['status']='FAILED_PRESERVED_NO_RETRY'
+     try:source_and_pins();e['readonly_input_guards_terminal']=True
+     except BaseException as drift:e['readonly_input_guards_terminal']=False;e['terminal_drift']=repr(drift);e['status']='FAILED_PRESERVED_NO_RETRY'
+-    checkpoint();print(json.dumps({'status':e['status'],'out':str(out),'evidence_sha256':sha(out/'evidence.json'),'current_compile_executions':e['actual_current_compile_executions'],'qualified_available_origins':e.get('qualified_available_origins'),'actual_project_link_origins':e.get('actual_project_link_origins'),'diagnostic_only':True,'formal_SLO':False}),flush=True)
++    checkpoint();print(json.dumps({'status':e['status'],'out':str(out),'evidence_sha256':sha(out/'evidence.json'),'current_compile_executions':e['actual_current_compile_executions'],'qualified_available_origins':e.get('qualified_available_origins'),'actual_project_link_origins':e.get('actual_project_link_origins'),'diagnostic_only':False,'formal_SLO':False}),flush=True)
+ raise SystemExit(0 if e['status']=='BUILT_NOT_RUN' else 1)

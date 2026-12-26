@@ -1,0 +1,106 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-shared-image-formal-v22/build.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-inherited-metadata-formal-v23/build.py
+@@ -24,7 +24,7 @@
+         assert sha(path)==h,('original archive drift',path)
+     for group in (T['protected'],T['flags'],T['DSOs']):
+         for path,h in group.items(): assert sha(path)==h,('protected input drift',path)
+-    for key in ('base_V18','base_V19','base_V20','base_V21'):
++    for key in ('base_V18','base_V19','base_V20','base_V21','base_V22'):
+         assert sha(T[key+'_evidence'])==T[key+'_evidence_sha256']
+     if not after:
+         assert all(not pathlib.Path(path).exists() for path in T['absent_before'])
+@@ -110,13 +110,13 @@
+    'plan_sha':sha(PLAN),'normal_audit':P['normal_audit'],'profile':P['profile'],'prepared_files':P['prepared_files'],
+    'commands':[],'backups':{},'absent_before':T['absent_before'],'business_run':False,'formal_slo':False,'forced':False,
+    # Legacy supervisor field means complete linked origin closure, NOT new compile count.
+-   'fresh_TU_count':None,'planned_complete_linked_TUs':53,'planned_current_production_TU_count':5,
+-   'planned_current_new_helper_TU_count':1,'planned_current_linked_TU_count':5,'planned_unlinked_new_service_TU_count':1,
+-   'retained_compatible_TU_count':48,'all_repo_objects_from_fresh_build':False,
++   'fresh_TU_count':None,'planned_complete_linked_TUs':53,'planned_current_production_TU_count':1,
++   'planned_current_new_helper_TU_count':1,'planned_current_linked_TU_count':2,'planned_unlinked_new_service_TU_count':0,
++   'retained_compatible_TU_count':51,'all_repo_objects_from_fresh_build':False,
+    'legacy_origin_fields_semantics':{
+-       'fresh_TU_count':'53 is the complete traceable linked origin closure (48 retained + 4 current linked production + 1 current helper), NOT 53 current fresh compiles',
++       'fresh_TU_count':'53 is the complete traceable linked origin closure (51 retained + 1 current linked production + 1 current helper), NOT 53 current fresh compiles',
+        'all_repo_objects_from_fresh_build':'True means every linked object has verified original-fresh or current-build provenance, NOT that all were rebuilt in this invocation',
+-       'current_freshness':'Only actual_current_compile_executions=6 (5 production including unlinked Service + 1 helper) counts this invocation; retained_compatible_TU_count=48'},
++       'current_freshness':'Only actual_current_compile_executions=2 (1 production AH + 1 helper) counts this invocation; retained_compatible_TU_count=51; Service is retained and unlinked'},
+    'fd_before':fd_before,'threads_before':threads_before}
+ def save(): (out/'evidence.json').write_text(json.dumps(e,indent=2)+'\n')
+ def expand(values): return [v.replace('<OUT>',str(out)) for v in values]
+@@ -180,13 +180,13 @@
+     for path in T['objects']: origin_deps_before.update(depfiles(T['old_helper_dep'] if path==T['old_helper_object'] else path+'.d'))
+     e['origin_dependencies_before_production_compile']=origin_deps_before
+     save()
+-    run('build-four-production-libraries',C['cmake_argv'],P['root'],900)
++    run('build-authority-library',C['cmake_argv'],P['root'],900)
+     stable_originals(after=True); source()
+     for path,h in origin_deps_before.items(): assert sha(path)==h,('compile input drift',path)
+-    log=(out/'build-four-production-libraries.log').read_text()
++    log=(out/'build-authority-library.log').read_text()
+     compiled=[line.split('Building CXX object',1)[1].strip() for line in log.splitlines() if 'Building CXX object' in line]
+     expected={pathlib.Path(path).name for path in T['mutable_objects']}
+-    assert len(compiled)==5 and {pathlib.Path(path).name for path in compiled}==expected,('unexpected compile scope',compiled)
++    assert len(compiled)==1 and {pathlib.Path(path).name for path in compiled}==expected,('unexpected compile scope',compiled)
+     for path,item in T['mutable_objects'].items():
+         assert pathlib.Path(path).is_file()
+         if item['existed_before']: assert pathlib.Path(path).stat().st_mtime_ns!=item['before_mtime_ns']
+@@ -205,7 +205,7 @@
+     dep_before=dict(P['pins'])
+     for path in T['objects']:
+         if path!=T['old_helper_object']: dep_before.update(depfiles(path+'.d'))
+-    # Retained origin uses inherited J256 full-MD, not a private-helper MMD.
++    # Retained origin uses the sealed V22 actual helper MMD; inherited J256 full-MD stays separately protected.
+     inherited_helper_dependencies = depfiles(T['old_helper_dep'])
+     dep_before.update(inherited_helper_dependencies)
+     dep_before[str(HERE/'managed-hot-entry.cpp')]=sha(HERE/'managed-hot-entry.cpp')
+@@ -216,10 +216,10 @@
+     helper_dependency_sha256 = sha(helper_dependency_file)
+     helper_source = str(HERE/'managed-hot-entry.cpp')
+     assert actual_helper_dependencies.get(helper_source) == P['pins'][helper_source]
+-    assert str(pathlib.Path(P['root'])/'services/lobby/include/lobby/LobbyAuthority.h') in actual_helper_dependencies, 'Changed AH header absent from actual helper MMD'
++    assert str(pathlib.Path(P['root'])/'services/lobby/include/lobby/LobbyAuthority.h') in actual_helper_dependencies, 'Current unchanged AH header absent from actual helper MMD'
+     allowed_helper_dependencies = {**inherited_helper_dependencies, **P['pins']}
+     uncovered = [p for p,h in actual_helper_dependencies.items() if p != helper_source and allowed_helper_dependencies.get(p) != h]
+-    assert not uncovered, ('Actual helper dependency outside frozen full-MD/Ppins', uncovered[:20])
++    assert not uncovered, ('Actual helper dependency outside frozen V22 actual MMD/Ppins', uncovered[:20])
+     e.update(actual_helper_dependency_file=str(helper_dependency_file),
+              actual_helper_dependency_file_sha256=helper_dependency_sha256,
+              actual_helper_dependencies=actual_helper_dependencies)
+@@ -239,8 +239,7 @@
+     for path,h in T['archives'].items():
+         assert actual_ar[path]==(archive_proofs[path]['sha256'] if path in archive_proofs else h)
+     assert str(out/'managed-helper.o') in loads and T['old_helper_object'] not in loads
+-    service=next(v['archive'] for v in T['mutable_objects'].values() if v['archive'] not in T['archives'])
+-    assert service not in loads,'Service is an extra production artifact, not part of formal closure'
++    assert all(path not in loads for path in T['extra_archives']), 'Retained Service is unlinked'
+     objects={p:sha(p) for p in T['objects'] if p!=T['old_helper_object']}
+     objects[str(out/'managed-helper.o')]=sha(out/'managed-helper.o'); assert len(objects)==53
+     run('readelf-dynamic',['/usr/bin/readelf','-dW',str(out/'managed-entry')],P['root'],30)
+@@ -275,19 +274,19 @@
+         record={'source':row['file'],'object':obj,'argv':argv,'cwd':row['directory']}
+         if obj in wanted: compile_rows.append(record)
+         elif obj in T['mutable_objects']: extra.append(record)
+-    assert len(compile_rows)==52 and len(extra)==1
++    assert len(compile_rows)==52 and not extra
+     compile_rows.append({'source':str(HERE/'managed-hot-entry.cpp'),'object':str(out/'managed-helper.o'),
+                          'argv':expand(C['compile_helper']['argv']),'cwd':C['compile_helper']['cwd']})
+     e.update(status='BUILT_NOT_RUN',fresh_TU_count=53,complete_linked_TUs=53,
+-             current_production_TU_count=5,current_new_helper_TU_count=1,current_linked_TU_count=5,
+-             unlinked_new_service_TU_count=1,all_repo_objects_from_fresh_build=True,ELF=str(out/'managed-entry'),ELF_sha=sha(out/'managed-entry'),
++             current_production_TU_count=1,current_new_helper_TU_count=1,current_linked_TU_count=2,
++             unlinked_new_service_TU_count=0,all_repo_objects_from_fresh_build=True,ELF=str(out/'managed-entry'),ELF_sha=sha(out/'managed-entry'),
+              source_stable=True,original_J256_helper_and_ELF_unchanged=True,prior_evidence_unchanged=True,
+              objects=objects,compile_rows=compile_rows,extra_service_compile_rows=extra,
+-             extra_service_object_sha={p:sha(p) for p in T['mutable_objects'] if p not in T['objects']},
+-             map_LOAD_SHA=loads,DSOs=dsos,dependencies=dep_after,actual_current_compile_executions=6,
++             extra_service_object_sha={p:sha(p) for p in T['extra_objects']},
++             map_LOAD_SHA=loads,DSOs=dsos,dependencies=dep_after,actual_current_compile_executions=2,
+              actual_cmake_compile_lines=compiled,complete_fresh_closure=True,
+-             complete_closure_origin='48 retained V21 objects + 4 current linked production TUs (AH/Ingress/Co/Archiver) + 1 freshly compiled exact J64 helper =53; extra Service TU/AR is unlinked',
+-             helper_dependency_provenance='Old origin guard uses inherited J256 CMake full-MD superset; this current helper has emitted MMD with AH-header membership, frozen full-MD/Ppins coverage and pre/post-link hash checks')
++             complete_closure_origin='51 retained V22 objects (including RoomIngress) + 1 current linked AH TU + 1 freshly compiled exact J64 helper =53; existing Service TU/AR is retained read-only and unlinked',
++             helper_dependency_provenance='Old origin guard uses sealed V22 actual helper MMD; current helper emits MMD with current AH-header membership, frozen V22 actual MMD/Ppins coverage and pre/post-link hash checks; inherited original J256 full-MD remains protected')
+ except Exception as error:
+     e.update(status='FAILED_PRESERVED_NO_RETRY',error=str(error)); raise
+ finally:

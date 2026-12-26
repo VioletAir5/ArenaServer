@@ -1,0 +1,14 @@
+--- a/tests/lobby/LobbyProcessIntegrationTest.py
++++ b/tests/lobby/LobbyProcessIntegrationTest.py
+@@ -138,8 +138,9 @@
+ 
+     def offline_replay_export(self):
+         directory=self.cluster.root/'exported-replays'
+-        command=[str(self.args.replay_export),'--state-dir',str(self.cluster.root/'lobby-state'),
+-                 '--output-dir',str(directory)]
++        state=self.cluster.root/'lobby-state'
++        command=[str(self.args.replay_export),'--state-dir',str(state),
++                 '--archive-dir',str(state/'archives'),'--output-dir',str(directory)]
+         locked=subprocess.run(command,cwd=self.args.repository_root,stdin=subprocess.DEVNULL,
+             stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=8)
+         require(locked.returncode == 2 and json.loads(locked.stdout)['status'] == 'unavailable',

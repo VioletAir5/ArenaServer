@@ -1,0 +1,133 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ private/RoomCoordinator.cpp
+@@ -3,6 +3,9 @@
+  * transaction owner.
+  */
+ #include "lobby/RoomCoordinator.h"
++// [DEBUG-D35-B64] BEGIN INCLUDE
++#include "Timeline.h"
++// [DEBUG-D35-B64] END INCLUDE
+ 
+ #include <algorithm>
+ #include <array>
+@@ -862,6 +865,19 @@
+         auto key = running.release(currentJob, id);
+         if (!key)
+             return;
++        // [DEBUG-D35-B64] BEGIN JOB_RELEASE
++        if (b64_timeline::enabled())
++        {
++            b64_timeline::record(
++                b64_timeline::Kind::JobRelease,
++                currentJob,
++                id.room,
++                id.incarnation,
++                -1,
++                success ? 1 : 0
++            );
++        }
++        // [DEBUG-D35-B64] END JOB_RELEASE
+         dataLoans.erase(currentJob);
+         if (!success)
+         {
+@@ -1143,6 +1159,27 @@
+             auto self = capture->owner;
+             JobScope scope(*self, capture->token);
+             --self->transports;
++            // [DEBUG-D35-B64] BEGIN EXECUTE_OWNER_CONSUME
++            if constexpr (std::is_same_v<Reply, pb::ExecuteReply>)
++            {
++                if (b64_timeline::enabled())
++                {
++                    const auto& observed = *capture->result;
++                    b64_timeline::record(
++                        b64_timeline::Kind::ExecuteOwnerConsume,
++                        capture->token,
++                        capture->room.room,
++                        capture->room.incarnation,
++                        static_cast<std::int32_t>(
++                            observed ? arena::rpc::OK
++                                     : observed.error()
++                        ),
++                        observed ? observed->image().cursor() : 0,
++                        observed ? observed->owner_epoch() : 0
++                    );
++                }
++            }
++            // [DEBUG-D35-B64] END EXECUTE_OWNER_CONSUME
+             try
+             {
+                 capture->handler(std::move(*capture->result));
+@@ -1173,6 +1210,25 @@
+                     std::memory_order_acq_rel
+                 ))
+                 return;
++            // [DEBUG-D35-B64] BEGIN EXECUTE_CLIENT_CALLBACK
++            if constexpr (std::is_same_v<Reply, pb::ExecuteReply>)
++            {
++                if (b64_timeline::enabled())
++                {
++                    b64_timeline::record(
++                        b64_timeline::Kind::ExecuteCompletion,
++                        capture->token,
++                        capture->room.room,
++                        capture->room.incarnation,
++                        static_cast<std::int32_t>(
++                            result ? arena::rpc::OK : result.error()
++                        ),
++                        result ? result->image().cursor() : 0,
++                        result ? result->owner_epoch() : 0
++                    );
++                }
++            }
++            // [DEBUG-D35-B64] END EXECUTE_CLIENT_CALLBACK
+             try
+             {
+                 capture->result.emplace(std::move(result));
+@@ -1202,6 +1258,23 @@
+         {
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
++        // [DEBUG-D35-B64] BEGIN EXECUTE_ADMISSION
++        if constexpr (std::is_same_v<Reply, pb::ExecuteReply>)
++        {
++            if (b64_timeline::enabled())
++            {
++                b64_timeline::record(
++                    b64_timeline::Kind::ExecuteAdmission,
++                    token,
++                    id.room,
++                    id.incarnation,
++                    static_cast<std::int32_t>(
++                        admitted ? arena::rpc::OK : admitted.error()
++                    )
++                );
++            }
++        }
++        // [DEBUG-D35-B64] END EXECUTE_ADMISSION
+         if (!admitted)
+         {
+             // Synthetic and real results use the same
+@@ -2373,6 +2446,22 @@
+             id,
+             std::move(admission),
+             [&](auto cb) {
++                // [DEBUG-D35-B64] BEGIN EXECUTE_SUBMIT
++                if (b64_timeline::enabled())
++                {
++                    b64_timeline::record(
++                        b64_timeline::Kind::ExecuteSubmit,
++                        currentJob,
++                        request.base().room_id(),
++                        request.base().incarnation(),
++                        -1,
++                        request.base().cursor(),
++                        request
++                            .operations(request.operations_size() - 1)
++                            .cursor()
++                    );
++                }
++                // [DEBUG-D35-B64] END EXECUTE_SUBMIT
+                 return jobClient()
+                     .execute(request, context(), std::move(cb));
+             },

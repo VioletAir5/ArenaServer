@@ -1,0 +1,62 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-derived-formal-v25/root-launch.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-drop-diagnostic/root-launch.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""One explicitly approved V25 wrapper launch with observed parent resources."""
++"""One explicitly approved diagnostic-only wrapper launch; overhead unmeasured, never SLO."""
+ import argparse
+ import datetime
+ import hashlib
+@@ -114,19 +114,33 @@
+         parser.error('NULL future bindings are not executable.')
+     build = args.build_dir.resolve(strict=True)
+     if str(build) != plan['actualBuildDir'] or build.parent != C:
+-        parser.error('The exact reviewed V25 build directory is required.')
++        parser.error('The exact reviewed private diagnostic build directory is required.')
+     if sha(__file__) != plan['rootLaunchSHA'] or sha(C / 'run-with-clock.py') != plan['wrapperSHA']:
+         parser.error('Launcher or wrapper source pin changed.')
+-    if sha(C / 'observer-plan.json') != plan['observerSHA']:
++    if sha(C / 'runtime-plan.json') != plan['observerSHA']:
+         parser.error('Observer pin changed.')
+     if sha(plan['rootRuntimeReviewPath']) != plan['rootRuntimeReviewSHA']:
+         parser.error('Root runtime review pin changed.')
+     if sha(build / 'evidence.json') != plan['buildEvidenceSHA']:
+         parser.error('Build evidence pin changed.')
+     evidence = json.loads((build / 'evidence.json').read_text())
+-    observer = json.loads((C / 'observer-plan.json').read_text())
++    observer = json.loads((C / 'runtime-plan.json').read_text())
+     if evidence['status'] != 'BUILT_NOT_RUN' or evidence['source_commit'] != COMMIT:
+         parser.error('Only the actual successful current build is executable.')
++    if (evidence['diagnostic_only'] is not True or evidence['formal_SLO'] is not False
++            or evidence['actual_current_compile_executions'] != 2
++            or evidence['retained_qualified_available'] != 51 or evidence['qualified_available_origins'] != 53
++            or evidence['actual_project_link_origins'] != 36 or evidence['helper_recompiled'] is not False
++            or evidence['production_archive_or_object_writes'] is not False
++            or not evidence['readonly_input_guards_terminal'] or not evidence['forbidden_old_members_not_extracted']):
++        parser.error('Only the exact reviewed two-private-TU diagnostic origin closure is executable.')
++    if (observer['diagnostic_only'] is not True or observer['formal_slo'] is not False
++            or observer['instrumentation_overhead_unmeasured'] is not True
++            or observer['approved_run'] is not True
++            or observer['state'] != 'ROOT_BOUND_DIAGNOSTIC_RUNTIME_SINGLE_RUN'
++            or evidence['plan_sha256'] != observer['approved_plan_sha']
++            or sha(C / 'build-plan.json') != evidence['plan_sha256']):
++        parser.error('Diagnostic-only runtime and build-plan binding required.')
+     if evidence['ELF_sha'] != plan['ELFSHA'] or sha(evidence['ELF']) != plan['ELFSHA']:
+         parser.error('Actual ELF pin changed.')
+     if (observer['source_commit'] != COMMIT or observer['approved_build_dir'] != str(build)
+@@ -144,13 +158,14 @@
+     parent = identity(os.getpid())
+     if parent['sid'] != parent['pid'] or parent['pgid'] != parent['pid']:
+         raise RuntimeError('Launcher did not enter its own session/group')
+-    name = 'formal-launch-v25-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
++    name = 'diagnostic-launch-j256-drop-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
+     output = C / (name + '-' + str(os.getpid()))
+     output.mkdir(exist_ok=False)
+     record_path = output / 'launch.json'
+     command = [sys.executable, str(C / 'run-with-clock.py'), '--commit', COMMIT,
+                '--build-dir', str(build)]
+     record = dict(status='ROOT_PREFLIGHT_COMPLETE', rc=None, argv=sys.argv,
++                  diagnostic_only=True, formal_slo=False, instrumentation_overhead_unmeasured=True, ordinary_test_evidence=False,
+                   cwd=os.getcwd(), source_commit=COMMIT, build_dir=str(build),
+                   build_evidence_sha=plan['buildEvidenceSHA'], ELF_sha=plan['ELFSHA'],
+                   observer_sha=plan['observerSHA'], runtime_review_sha=plan['rootRuntimeReviewSHA'],

@@ -1,0 +1,10 @@
+--- GREEN
++++ REFERENCE-prune-continue
+@@ -646,6 +646,7 @@
+             if (expired)
+             {
+                 next->items.push_back({id, WorkKind::Prune, {}});
++                continue;
+             }
+             // Pruning and Data own independent loans. A busy or
+             // cooling Control job must not hide this room's pending

@@ -1,0 +1,92 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-inherited-metadata-profile-v23/run-perf-clock-mono.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-rpc-latency-profile-plan/run-perf-clock-mono.py
+@@ -1,18 +1,30 @@
+ #!/usr/bin/env python3
+-"""Unchanged J64 formal supervisor plus owned-target perf/read-only clock observers.
+-No offline decode is run. Root must authorize this diagnostic separately.
++"""Diagnostic-only ae4 J256 reused Release ELF with owned-target perf/MONO observers.
++Original supervisor/workload/gates unchanged; overhead unmeasured, never SLO.
++No build or offline decode. Root must bind and authorize this one profile separately.
+ """
+ from pathlib import Path
+ import argparse,datetime,hashlib,json,os,selectors,signal,subprocess,sys,time,traceback
+ D=Path(__file__).resolve().parent
+-C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-inherited-metadata-formal-v23')
++C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-derived-formal-v25')
+ sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+ a=argparse.ArgumentParser();a.add_argument('--commit',required=True);a.add_argument('--build-dir',required=True,type=Path);args=a.parse_args()
+-plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text());observer=json.loads((D/'observerplan.json').read_text())
++observer=json.loads((D/'observerplan.json').read_text())
++assert observer['status']=='ROOT_APPROVED_SINGLE_DIAGNOSTIC_PROFILE' and observer['approvedRun'] is True,'Root single diagnostic profile grant required'
++assert all(observer[k] for k in ['expected_build_dir','capacity_plan_sha','build_evidence_sha','ELF_sha','bound_observer_sha','root_runtime_review_path','root_runtime_review_sha']),'NULL future execution bindings are not executable'
++assert observer['diagnostic_only'] is True and observer['formal_slo'] is False and observer['overhead_unmeasured'] is True
++assert sha(observer['root_runtime_review_path'])==observer['root_runtime_review_sha']
++plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text())
++qualification=json.loads(Path(observer['origin_qualification']['path']).read_text())
++assert sha(observer['origin_qualification']['path'])==observer['origin_qualification']['sha256']
++assert qualification['source_commit']==args.commit and qualification['qualified_available_project_object_origins']==53
++assert qualification['actual_extracted_project_AR_members']==35 and qualification['actual_direct_helper_objects']==1 and qualification['actual_project_link_origins']==36
+ assert args.commit==plan['source_commit']==built['source_commit']
+ assert built['status']=='BUILT_NOT_RUN' and built['plan_sha']==sha(C/'plan.json')
+ assert built['all_repo_objects_from_fresh_build'] and built['source_stable'] and not built['forced'] and not built['business_run']
+-assert built['fresh_TU_count']==built['complete_linked_TUs']==53 and built['actual_current_compile_executions']==2 and built['current_production_TU_count']==1 and built['current_new_helper_TU_count']==1 and built['current_linked_TU_count']==2 and built['unlinked_new_service_TU_count']==0 and built['retained_compatible_TU_count']==51 and len(built['objects'])==53
++assert built['actual_current_compile_executions']==1 and built['current_production_TU_count']==0 and built['current_new_helper_TU_count']==1 and built['current_linked_TU_count']==1 and built['unlinked_new_service_TU_count']==0
++assert built['retained_compatible_TU_count']==52 and len(built['objects'])==len(built['compile_rows'])==53
++# Legacy53 labels enumerate AVAILABLE origins; actual selected35AR+directhelper1=36 per sealed qualification. This profile compiles zero TUs.
+ assert args.commit==observer['expected_commit'] and str(build)==observer['expected_build_dir']
+ assert sha(C/'plan.json')==observer['capacity_plan_sha'] and sha(build/'evidence.json')==observer['build_evidence_sha'] and built['ELF_sha']==observer['ELF_sha']
+ assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=plan['root'],text=True).strip()==args.commit and not subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=plan['root'],text=True).strip()
+@@ -27,8 +39,10 @@
+ assert bound['guard_seconds']==300 and bound['profiles']['formal']==observer['expected_formal_profile']
+ assert sha(C/'managed-hot-entry.cpp')==observer['helper_sha']
+ for p,h in plan['pins'].items():assert sha(p)==h,p
+-O=D/('perf-clock-mono-launch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
+-E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False,'actual_build_evidence_sha':observer['build_evidence_sha'],'actual_ELF_sha':observer['ELF_sha'],'capacity_plan_sha':observer['capacity_plan_sha'],'closure_current_TUs':1,'closure_retained_TUs':51,'closure_origin_TUs':53,'actual_compile_executions':2,'extra_Service_unlinked_TUs':0,'legacy_origin_semantics':'53 counts complete traceable origin closure, not53newcompiles'}
++O=D/('perf-j256-rpc-latency-mono-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
++E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False,'actual_build_evidence_sha':observer['build_evidence_sha'],'actual_ELF_sha':observer['ELF_sha'],'capacity_plan_sha':observer['capacity_plan_sha'],'qualified_available_project_origins':53,'actual_project_link_origins':36,'actual_selected_project_AR_members':35,'actual_direct_helper_objects':1,'profile_compile_executions':0,'baseline_build_compile_executions':1,'baseline_retained_available_production_origins':52,'helper_recompiled_for_profile':False,'legacy_origin_semantics':'53 qualified AVAILABLE origins include17unextracted members; actual link35AR+1helper=36. Entire existing V25 ELF reused without any compilation.'}
++readonly_sources={str(source):sha(source) for source in [C/'supervise.py',C/'clock-sidecar.py',C/'plan.json',C/'observer-plan.json',D/'observerplan.json',Path(__file__),Path(observer['origin_qualification']['path'])]}
++E['readonly_observer_sources_before']=readonly_sources
+ perf=clock=supervisor=None;native=None;perf_id=clock_id=None;perf_log=clock_log=None
+ 
+ def save():(O/'evidence.json').write_text(json.dumps(E,indent=2)+'\n')
+@@ -51,7 +65,7 @@
+  assert int(message['starttoken'])==n['starttoken'],'RUNNING birth token differs from current owned native'
+  assert n['ppid']==supervisor.pid,'Native is not this owned supervisor direct child'
+  assert message['exe']==n['exe']==str(Path(built['ELF']).resolve())
+- assert Path(message['out']).resolve().parent==C and Path(message['out']).name.startswith('supervised-formal-v23-')
++ assert Path(message['out']).resolve().parent==C and Path(message['out']).name.startswith('supervised-formal-v25-')
+  # The only attach PID comes from THIS Popen supervisor's newly-created native.
+  native={**n,'role':'native_owned_by_this_supervisor'};E['owned_children'].append(native)
+  E['native_RUNNING_message']=message;E['native_identity_verified_mono_ns']=time.monotonic_ns()
+@@ -75,7 +89,7 @@
+  argv=[sys.executable,str(C/'supervise.py'),'--commit',args.commit,'--profile','formal','--build-dir',str(build)]
+  with (O/'supervisor-output.log').open('w') as log:
+   supervisor=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,start_new_session=True)
+-  sid=own(supervisor,'owned_formal_supervisor');E['supervisor_argv']=argv;save()
++  sid=own(supervisor,'owned_original_gate_supervisor');E['supervisor_argv']=argv;save()
+   selector=selectors.DefaultSelector();selector.register(supervisor.stdout,selectors.EVENT_READ)
+   while True:
+    observe_recorder()
+@@ -124,6 +138,8 @@
+    E['measurement_clock_source']='native AUTOMATIC_INSTANCE; capture records retained separately; perf mapping pending actualclock verification'
+  E['owned_identities_gone']={x['role']:not same(x) for x in E['owned_children']}
+  if not all(E['owned_identities_gone'].values()):E['observer_gaps'].append('owned_identity_still_alive')
++ E['original_native_gates_are_not_profile_acceptance']=True
++ E['formal_slo']=False;E['diagnostic_only']=True;E['instrumentation_overhead_unmeasured']=True
+  E['status']='PROFILE_DIAGNOSTIC_TERMINAL_ORIGINAL_GATES_PRESERVED'
+ except Exception as error:
+  E.update(status='OBSERVER_WRAPPER_GAP_PRESERVED',error=repr(error));(O/'error.log').write_text(traceback.format_exc())
+@@ -156,6 +172,12 @@
+    if n:E['final_owned_group_members'].append(n)
+   except (FileNotFoundError,ProcessLookupError,PermissionError):continue
+  if not all(E['final_owned_gone'].values()) or E['final_owned_group_members']:E['observer_gaps'].append('owned_identity_or_group_residue_requires_Root_attention')
++ E['readonly_observer_sources_after']={}
++ for path in readonly_sources:
++  try:E['readonly_observer_sources_after'][path]=sha(path)
++  except OSError:E['readonly_observer_sources_after'][path]=None
++ if E['readonly_observer_sources_after']!=readonly_sources:E['observer_gaps'].append('readonly_observer_source_drift')
++ E['formal_slo']=False;E['diagnostic_only']=True;E['instrumentation_overhead_unmeasured']=True
+  save()
+- print(json.dumps({'status':E['status'],'out':str(O),'supervisor_rc':E.get('supervisor_rc'),'profile_partial':E['profile_partial'],'observer_gaps':E['observer_gaps'],'final_owned_gone':E['final_owned_gone']}),flush=True)
++ print(json.dumps({'status':E['status'],'out':str(O),'supervisor_rc':E.get('supervisor_rc'),'profile_partial':E['profile_partial'],'observer_gaps':E['observer_gaps'],'final_owned_gone':E['final_owned_gone'],'diagnostic_only':True,'formal_slo':False,'instrumentation_overhead_unmeasured':True}),flush=True)
+ raise SystemExit(E.get('supervisor_rc',1) or (1 if E['observer_gaps'] else 0))

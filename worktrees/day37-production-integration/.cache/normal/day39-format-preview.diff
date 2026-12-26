@@ -1,0 +1,438 @@
+--- services/gateway/src/net/RemoteLobbyRoutes.cpp	(before formatting)
++++ services/gateway/src/net/RemoteLobbyRoutes.cpp	(after formatting)
+@@ -343,8 +343,7 @@
+             ),
+             MessageRouteOptions{
+                 message != arena::protocol::MSG_LOGIN_REQUEST,
+-                1000ms
+-            }
++                1000ms}
+         );
+     routes->seal();
+     return routes;
+--- shared/include/tracing/TraceParent.h	(before formatting)
++++ shared/include/tracing/TraceParent.h	(after formatting)
+@@ -14,29 +14,34 @@
+ namespace arena::tracing
+ {
+ class TraceParent;
+-/** @brief Reads exactly 55 lowercase version 00 bytes without allocation.
++/** @brief Reads exactly 55 lowercase version 00 bytes without
++ * allocation.
+  * @param[in] value Complete wire value, without header whitespace.
+  * @return No value for malformed data or an all-zero trace/parent ID.
+- * Unknown flag bits are preserved, never interpreted as a sampling rule.
++ * Unknown flag bits are preserved, never interpreted as a sampling
++ * rule.
+  */
+-inline std::optional<TraceParent> parseTraceParent(
+-    std::string_view value
++inline std::optional<TraceParent>
++parseTraceParent(std::string_view value) noexcept;
++/** @brief Generates fresh nonzero 128-bit trace and 64-bit parent
++ * IDs.
++ * @param[in] sampled Sets only the sampled flag on this fresh root.
++ * @return No value on RNG failure or an all-zero generated ID. No
++ * retry, key, payload, logging or process-local correlation is
++ * involved.
++ */
++inline std::optional<TraceParent> makeTraceParent(bool sampled
+ ) noexcept;
+-/** @brief Generates fresh nonzero 128-bit trace and 64-bit parent IDs.
+- * @param[in] sampled Sets only the sampled flag on this fresh root.
+- * @return No value on RNG failure or an all-zero generated ID. No retry,
+- * key, payload, logging or process-local correlation is involved.
+- */
+-inline std::optional<TraceParent> makeTraceParent(bool sampled) noexcept;
+ 
+-/** @brief Owns one validated traceparent; copies never borrow wire input.
+- * This value forwards context only. It does not create a child span,
+- * maintain tracestate or export tracing data.
++/** @brief Owns one validated traceparent; copies never borrow wire
++ * input. This value forwards context only. It does not create a child
++ * span, maintain tracestate or export tracing data.
+  */
+ class TraceParent final
+ {
+ public:
+-    /** @brief Borrows the complete 55-byte value until this owner changes. */
++    /** @brief Borrows the complete 55-byte value until this owner
++     * changes. */
+     std::string_view view() const noexcept
+     {
+         return {m_value.data(), m_value.size()};
+@@ -46,7 +51,8 @@
+     {
+         return {m_value.data() + 3, 32};
+     }
+-    /** @brief Borrows the 16 lowercase hexadecimal parent ID bytes. */
++    /** @brief Borrows the 16 lowercase hexadecimal parent ID bytes.
++     */
+     std::string_view parentId() const noexcept
+     {
+         return {m_value.data() + 36, 16};
+@@ -54,16 +60,15 @@
+ 
+ private:
+     TraceParent() = default;
+-    friend std::optional<TraceParent> parseTraceParent(
+-        std::string_view
+-    ) noexcept;
+-    /// Fixed validated spelling, with no terminator or heap allocation.
++    friend std::optional<TraceParent>
++        parseTraceParent(std::string_view) noexcept;
++    /// Fixed validated spelling, with no terminator or heap
++    /// allocation.
+     std::array<char, 55> m_value{};
+ };
+ 
+-inline std::optional<TraceParent> parseTraceParent(
+-    std::string_view value
+-) noexcept
++inline std::optional<TraceParent>
++parseTraceParent(std::string_view value) noexcept
+ {
+     if (value.size() != 55 || value.substr(0, 3) != "00-" ||
+         value[35] != '-' || value[52] != '-')
+@@ -89,10 +94,12 @@
+     return result;
+ }
+ 
+-inline std::optional<TraceParent> makeTraceParent(bool sampled) noexcept
++inline std::optional<TraceParent> makeTraceParent(bool sampled
++) noexcept
+ {
+     std::array<unsigned char, 24> random{};
+-    if (RAND_bytes(random.data(), static_cast<int>(random.size())) != 1)
++    if (RAND_bytes(random.data(), static_cast<int>(random.size())) !=
++        1)
+         return std::nullopt;
+     std::array<char, 55> value{};
+     value[0] = value[1] = '0';
+--- shared/src/rpc/RequestContract.cpp	(before formatting)
++++ shared/src/rpc/RequestContract.cpp	(after formatting)
+@@ -275,7 +275,8 @@
+     std::optional<tracing::TraceParent> traceParent;
+     if (!request.traceparent().empty())
+     {
+-        traceParent = tracing::parseTraceParent(request.traceparent());
++        traceParent = tracing::parseTraceParent(request.traceparent()
++        );
+         if (!traceParent)
+             return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+     }
+@@ -346,7 +347,10 @@
+         request.service_token().size() > 256 ||
+         request.ByteSizeLong() > maxPayloadBytes)
+         return std::unexpected(arena::rpc::INVALID_ARGUMENT);
+-    if (const auto error = prepareClientRequestContext(request, options))
++    if (const auto error = prepareClientRequestContext(
++            request,
++            options
++        ))
+         return std::unexpected(*error);
+     auto deadline = admitted + options.timeout;
+     if (options.context)
+--- shared/src/rpc/RequestContract.h	(before formatting)
++++ shared/src/rpc/RequestContract.h	(after formatting)
+@@ -37,7 +37,8 @@
+     const arena::rpc::Request& request, const Server::Config& config
+ );
+ 
+-/** @brief Copies the parent's validated path and trace to the request.
++/** @brief Copies the parent's validated path and trace to the
++ * request.
+  */
+ std::optional<arena::rpc::Status> prepareClientRequestContext(
+     arena::rpc::Request& request, const Options& options
+--- tests/shared/rpc/RpcServerTest.cpp	(before formatting)
++++ tests/shared/rpc/RpcServerTest.cpp	(after formatting)
+@@ -2247,10 +2247,14 @@
+     };
+     std::mutex observationMutex;
+     std::vector<Observation> observed;
+-    const auto observe = [&](std::string service, const auto& input, const Context& context)
++    const auto observe = [&](std::string service,
++                             const auto& input,
++                             const Context& context)
+     {
+         std::lock_guard lock(observationMutex);
+-        observed.push_back({std::move(service), input.traceparent(), context});
++        observed.push_back(
++            {std::move(service), input.traceparent(), context}
++        );
+     };
+     {
+         auto storageConfig = config();
+@@ -2261,19 +2265,23 @@
+         storageConfig.readTimeout = 1000ms;
+         RunningServer storage(
+             storageConfig,
+-            {{"storage.echo", [&](auto input, Context context, auto complete) -> Server::Cancellation
+-            {
+-                observe("storage", input, context);
+-                auto output = response();
+-                output.set_payload(input.payload());
+-                complete(std::move(output));
+-                return {};
+-            }}}
++            {{"storage.echo",
++              [&](auto input, Context context, auto complete
++              ) -> Server::Cancellation
++              {
++                  observe("storage", input, context);
++                  auto output = response();
++                  output.set_payload(input.payload());
++                  complete(std::move(output));
++                  return {};
++              }}}
+         );
+         Client child(
+             storage.io.get_executor(),
+             {boost::asio::ip::address_v4::loopback(), storage.port()},
+-            4, nullptr, Client::Config{1, 500ms}
++            4,
++            nullptr,
++            Client::Config{1, 500ms}
+         );
+         auto authConfig = config();
+         authConfig.strictRequestWire = true;
+@@ -2281,43 +2289,56 @@
+         authConfig.readTimeout = 1000ms;
+         RunningServer auth(
+             authConfig,
+-            {{"auth.forward", [&](auto input, Context context, auto complete) -> Server::Cancellation
+-            {
+-                observe("auth", input, context);
+-                auto forwarded = request();
+-                forwarded.set_method("storage.echo");
+-                forwarded.set_caller_service("auth");
+-                forwarded.set_target_service("storage");
+-                forwarded.set_service_token(std::string(32, 't'));
+-                forwarded.set_payload(input.payload());
+-                Options options;
+-                options.context = std::move(context);
+-                const auto admitted = child.call(
+-                    std::move(forwarded), options,
+-                    [complete](auto output) mutable { complete(std::move(output)); }
+-                );
+-                if (!admitted)
+-                {
+-                    complete(response(admitted.error()));
+-                    return {};
+-                }
+-                return [call = *admitted] { call.cancel(); };
+-            }}}
++            {{"auth.forward",
++              [&](auto input, Context context, auto complete
++              ) -> Server::Cancellation
++              {
++                  observe("auth", input, context);
++                  auto forwarded = request();
++                  forwarded.set_method("storage.echo");
++                  forwarded.set_caller_service("auth");
++                  forwarded.set_target_service("storage");
++                  forwarded.set_service_token(std::string(32, 't'));
++                  forwarded.set_payload(input.payload());
++                  Options options;
++                  options.context = std::move(context);
++                  const auto admitted = child.call(
++                      std::move(forwarded),
++                      options,
++                      [complete](auto output) mutable
++                      { complete(std::move(output)); }
++                  );
++                  if (!admitted)
++                  {
++                      complete(response(admitted.error()));
++                      return {};
++                  }
++                  return [call = *admitted] { call.cancel(); };
++              }}}
+         );
+         Client caller(
+             auth.io.get_executor(),
+             {boost::asio::ip::address_v4::loopback(), auth.port()},
+-            4, nullptr, Client::Config{1, 500ms}
++            4,
++            nullptr,
++            Client::Config{1, 500ms}
+         );
+         for (unsigned index = 0; index < 3; ++index)
+         {
+-            const auto parent = index == 1
+-                                    ? std::optional<tracing::TraceParent>{}
+-                                    : (index == 0 ? firstParent : secondParent);
+-            const auto correlation = "legacy-parent-" + std::to_string(index);
++            const auto
++                parent = index == 1
++                             ? std::optional<tracing::TraceParent>{}
++                             : (index == 0 ? firstParent
++                                           : secondParent);
++            const auto correlation = "legacy-parent-" +
++                                     std::to_string(index);
+             Options options;
+             options.context = Context{
+-                Clock::now() + 1s, correlation, {"lobby"}, {}, parent};
++                Clock::now() + 1s,
++                correlation,
++                {"lobby"},
++                {},
++                parent};
+             auto input = request();
+             input.set_method("auth.forward");
+             input.set_payload("call-" + std::to_string(index));
+@@ -2334,14 +2355,28 @@
+             {
+                 const auto& item = observed[index * 2 + hop];
+                 EXPECT_EQ(item.service, hop ? "storage" : "auth");
+-                EXPECT_EQ(item.wire, parent ? std::string(parent->view()) : "");
+-                ASSERT_EQ(item.context.traceParent.has_value(), parent.has_value());
++                EXPECT_EQ(
++                    item.wire,
++                    parent ? std::string(parent->view()) : ""
++                );
++                ASSERT_EQ(
++                    item.context.traceParent.has_value(),
++                    parent.has_value()
++                );
+                 if (parent)
+-                    EXPECT_EQ(item.context.traceParent->view(), parent->view());
++                    EXPECT_EQ(
++                        item.context.traceParent->view(),
++                        parent->view()
++                    );
+                 EXPECT_EQ(item.context.correlationId, correlation);
+-                EXPECT_EQ(item.context.servicePath,
+-                    hop ? (std::vector<std::string>{"lobby", "auth", "storage"})
+-                        : (std::vector<std::string>{"lobby", "auth"}));
++                EXPECT_EQ(
++                    item.context.servicePath,
++                    hop ? (std::vector<std::string>{
++                              "lobby",
++                              "auth",
++                              "storage"})
++                        : (std::vector<std::string>{"lobby", "auth"})
++                );
+                 EXPECT_GT(item.context.deadline, Clock::now());
+             }
+         }
+@@ -2353,11 +2388,15 @@
+         child.stop();
+         auth.server->stop();
+         storage.server->stop();
+-        ASSERT_TRUE(until([&]
+-        {
+-            return caller.stats().stopped && child.stats().stopped &&
+-                   auth.server->stats().stopped && storage.server->stats().stopped;
+-        }));
++        ASSERT_TRUE(until(
++            [&]
++            {
++                return caller.stats().stopped &&
++                       child.stats().stopped &&
++                       auth.server->stats().stopped &&
++                       storage.server->stats().stopped;
++            }
++        ));
+         EXPECT_EQ(caller.stats().physicalCalls, 0U);
+         EXPECT_EQ(child.stats().physicalCalls, 0U);
+         EXPECT_EQ(auth.server->stats().physicalJobs, 0U);
+@@ -2401,14 +2440,20 @@
+             ASSERT_TRUE(output);
+             EXPECT_EQ(output->status(), arena::rpc::INVALID_ARGUMENT);
+             EXPECT_TRUE(output->payload().empty());
+-            EXPECT_EQ(output->SerializeAsString().find(text), std::string::npos);
++            EXPECT_EQ(
++                output->SerializeAsString().find(text),
++                std::string::npos
++            );
+         }
+         EXPECT_EQ(calls.load(), 0);
+         EXPECT_EQ(server.server->stats().accepted, 0U);
+     }
+ }
+ 
+-TEST(RpcServerTest, StrictRequestWireBoundsUniqueTraceParentBeforeAnyJob)
++TEST(
++    RpcServerTest,
++    StrictRequestWireBoundsUniqueTraceParentBeforeAnyJob
++)
+ {
+     const auto base = request().SerializeAsString();
+     const std::string valid =
+@@ -2427,11 +2472,13 @@
+         peer.sendBody(body);
+         EXPECT_FALSE(peer.receive());
+         ++rejected;
+-        ASSERT_TRUE(until([&]
+-        {
+-            return server.server->stats().rejected == rejected &&
+-                   server.server->stats().physicalPeers == 0;
+-        }));
++        ASSERT_TRUE(until(
++            [&]
++            {
++                return server.server->stats().rejected == rejected &&
++                       server.server->stats().physicalPeers == 0;
++            }
++        ));
+         EXPECT_EQ(calls.load(), 0);
+         EXPECT_EQ(server.server->stats().physicalJobs, 0U);
+     }
+--- tests/shared/rpc/TraceParentTest.cpp	(before formatting)
++++ tests/shared/rpc/TraceParentTest.cpp	(after formatting)
+@@ -12,8 +12,8 @@
+ namespace
+ {
+ using namespace arena::tracing;
+-constexpr std::string_view known =
+-    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
++constexpr std::string_view
++    known = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+ static_assert(!std::is_default_constructible_v<TraceParent>);
+ static_assert(std::is_trivially_copyable_v<TraceParent>);
+ static_assert(sizeof(TraceParent) <= 64);
+@@ -50,9 +50,13 @@
+ TEST(TraceParentCodec, RejectsMalformedVersionLengthHexAndZeroIds)
+ {
+     std::vector<std::string> invalid{
+-        "", std::string(known.substr(0, 54)), std::string(known) + "x",
+-        " " + std::string(known), std::string(known) + "\n"};
+-    for (const auto index : {0U, 1U, 2U, 3U, 34U, 35U, 36U, 51U, 52U, 53U, 54U})
++        "",
++        std::string(known.substr(0, 54)),
++        std::string(known) + "x",
++        " " + std::string(known),
++        std::string(known) + "\n"};
++    for (const auto index :
++         {0U, 1U, 2U, 3U, 34U, 35U, 36U, 51U, 52U, 53U, 54U})
+     {
+         auto input = std::string(known);
+         input[index] = 'G';
+@@ -82,7 +86,10 @@
+     }
+ }
+ 
+-TEST(TraceParentCodec, FreshSecureRootsAreNonzeroAndUseRequestedSampleBit)
++TEST(
++    TraceParentCodec,
++    FreshSecureRootsAreNonzeroAndUseRequestedSampleBit
++)
+ {
+     std::set<std::string> traces, parents;
+     for (const bool sampled : {false, true})
+@@ -94,7 +101,11 @@
+             EXPECT_EQ(root->view().substr(53), sampled ? "01" : "00");
+             EXPECT_NE(root->traceId(), std::string(32, '0'));
+             EXPECT_NE(root->parentId(), std::string(16, '0'));
+-            EXPECT_TRUE(traces.insert(std::string(root->traceId())).second);
+-            EXPECT_TRUE(parents.insert(std::string(root->parentId())).second);
++            EXPECT_TRUE(
++                traces.insert(std::string(root->traceId())).second
++            );
++            EXPECT_TRUE(
++                parents.insert(std::string(root->parentId())).second
++            );
+         }
+ }

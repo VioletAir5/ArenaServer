@@ -1,0 +1,99 @@
+--- a/tests/room/RoomWorkerTest.cpp
++++ b/tests/room/RoomWorkerTest.cpp
+@@ -29,6 +29,9 @@
+ std::atomic<unsigned> failScheduling{0}, failedScheduling{0};
+ std::atomic<std::uint64_t> slowRoom{0};
+ std::atomic<bool> cpuEntered{false};
++// Test-only pause applies exclusively to the ready-ring fault setup.
++std::atomic<std::uint64_t> pausedRoom{0};
++std::atomic<bool> pauseEntered{false};
+ } // namespace
+ extern "C" void* realNew(std::size_t) asm("__real__Znwm");
+ extern "C" void* wrappedNew(std::size_t) asm("__wrap__Znwm");
+@@ -144,6 +147,13 @@
+     const service::room::RuntimeCutoff& cutoff
+ )
+ {
++    const auto room=image.actor.roomId.value();
++    if (pausedRoom.load()==room)
++    {
++        pauseEntered.store(true);
++        pauseEntered.notify_all();
++        while(pausedRoom.load()==room) pausedRoom.wait(room);
++    }
+     if (slowRoom.load() == image.actor.roomId.value())
+     {
+         cpuEntered.store(true);
+@@ -1506,6 +1516,9 @@
+         }
+         return n;
+     };
++    // Initialize any process runtime's first-thread helpers before measuring
++    // every actual kernel task; no thread is filtered from the baseline.
++    std::thread([] {}).join();
+     const auto threads = threadCount(), fds = descriptors();
+     {
+         Harness h;
+@@ -1692,18 +1705,19 @@
+         h.call("room.activate", h.activation(image)).status(),
+         arena::rpc::OK
+     );
+-    slowRoom.store(7);
+-    cpuEntered.store(false);
++    pausedRoom.store(7);
++    pauseEntered.store(false);
+     failedScheduling.store(0);
+     struct Reset
+     {
+         ~Reset()
+         {
+-            slowRoom.store(0);
++            pausedRoom.store(0);
++            pausedRoom.notify_all();
+             failScheduling.store(0);
+         }
+     } reset;
+-    std::vector<std::optional<arena::rpc::Response>> replies(97);
++    auto replies=std::make_shared<std::vector<std::optional<arena::rpc::Response>>>(97);
+     auto submit = [&](std::size_t i)
+     {
+         return h.client->call(
+@@ -1712,22 +1726,21 @@
+                 unwrap(wire::serializeMessage(h.execution(image)))
+             ),
+             {},
+-            [&, i](auto r) { replies[i] = std::move(r); }
++            [replies, i](auto r) { (*replies)[i] = std::move(r); }
+         );
+     };
+     auto first = submit(0);
+     ASSERT_TRUE(first);
+-    ASSERT_TRUE(h.until([] { return cpuEntered.load(); }, 100ms));
+-    for (std::size_t i = 1; i < replies.size(); ++i)
++    ASSERT_TRUE(h.until([] { return pauseEntered.load(); }, 100ms));
++    for (std::size_t i = 1; i < replies->size(); ++i)
+         ASSERT_TRUE(submit(i));
+-    ASSERT_TRUE(h.until(
+-        [&] { return h.worker->stats().activeJobs == 97; },
+-        250ms
+-    ));
++    // Real admission is an event condition under the existing finite fixture guard,
++    // independent of consumer pause duration and the tick-lag SLO.
++    ASSERT_TRUE(h.until([&]{return h.worker->stats().activeJobs==97;}));
+     ASSERT_EQ(h.worker->stats().pendingOperations, 97);
+     ASSERT_EQ(h.worker->stats().computing, 1);
+     ASSERT_EQ(h.worker->stats().dropped, 0);
+-    for (const auto& reply : replies)
++    for (const auto& reply : *replies)
+         ASSERT_FALSE(reply.has_value());
+     pb::HintRequest frozen;
+     frozen.set_version(1);
+@@ -1741,6 +1754,8 @@
+     ASSERT_EQ(h.worker->stats().activeRoutes, 0);
+     ASSERT_EQ(h.worker->stats().activeJobs, 97);
+     failScheduling.store(4);
++    pausedRoom.store(0);
++    pausedRoom.notify_all();
+     ASSERT_TRUE(
+         h.until([] { return failedScheduling.load() == 1; }, 1s)
+     );

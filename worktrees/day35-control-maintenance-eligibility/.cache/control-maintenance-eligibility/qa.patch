@@ -1,0 +1,287 @@
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index 929785f..1c31a21 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -5706,3 +5706,282 @@ TEST_F(
+         std::to_string(first->receipt->sequence)
+     ));
+ }
++
++class PendingControlMaintenanceTest : public LobbyAuthorityTest
++{
++protected:
++    void
++    verifyControlBeforeMaintenance(bool prune, bool expiredTransport)
++    {
++        open();
++        const auto id = match();
++        ready(id);
++        if (prune && !expiredTransport)
++            milliseconds = 11001;
++        authority->requestTick();
++        ASSERT_TRUE(until(
++            [&]
++            {
++                const auto* route = authority->snapshot()
++                                        ->directory->find(id);
++                return std::any_of(
++                    route->inbox.begin(),
++                    route->inbox.end(),
++                    [](const auto& entry) {
++                        return entry.operation.kind ==
++                               RoomIngressKind::Tick;
++                    }
++                );
++            }
++        ));
++        const auto apply = prepareAcceptedCutoff(id);
++        const auto firstTime = milliseconds.load() + 50;
++        const auto controlTime = firstTime + 50;
++        const auto finalTime = controlTime + 2;
++        call(
++            [&](auto& work, auto capture)
++            {
++                const auto& entry = work.base->core.registry.entries
++                                        .front();
++                auto* receipt = work.meta.add_receipts();
++                receipt->set_key("future-control-maintenance");
++                receipt->set_method(arena::protocol::MSG_LOGIN_REQUEST
++                );
++                receipt->set_request_fingerprint(std::string(32, 'f')
++                );
++                receipt->set_player_id(entry.snapshot.playerId.value()
++                );
++                receipt->set_session_id(
++                    entry.snapshot.sessionId.value()
++                );
++                receipt->set_epoch(entry.snapshot.epoch);
++                receipt->set_expires_nanos(
++                    (controlTime + 1) * 1'000'000
++                );
++                receipt->set_reply(pong().SerializeAsString());
++                if (expiredTransport)
++                    work.meta.mutable_transports(0)
++                        ->set_lease_deadline_nanos(
++                            controlTime * 1'000'000
++                        );
++                capture(pong());
++            }
++        );
++        const auto original = authority->snapshot();
++        const auto originalImage = original->roomImages.at(id);
++        const auto armLifetime = std::make_shared<int>(0);
++        const auto
++            controlKeys = std::make_shared<std::set<std::string>>();
++        Pending data{std::make_shared<std::optional<Result>>(), {}};
++        Pending control{
++            std::make_shared<std::optional<Result>>(),
++            {}};
++        milliseconds = firstTime;
++        holdWal();
++        auto admitted = authority->submit(
++            [](auto&, auto capture) { capture(pong()); },
++            Authority::Clock::now() + 3s,
++            [this,
++             result = data.result,
++             arm = std::weak_ptr<int>(armLifetime)](Result value)
++            {
++                const bool committed = bool(value);
++                result->emplace(std::move(value));
++                if (committed && !arm.expired())
++                    holdWal();
++            },
++            true
++        );
++        ASSERT_TRUE(admitted);
++        authority->requestTick();
++        ASSERT_TRUE(until([] { return syncHeld.load(); }));
++        EXPECT_FALSE(data.result->has_value());
++        EXPECT_EQ(authority->snapshot(), original);
++        milliseconds = controlTime;
++        authority->requestTick();
++        auto accepted = authority->submitRooms(
++            {1, config.journal.maxRecordBytes},
++            [id, apply, prune](const auto&, auto, auto)
++            {
++                std::vector<RoomDirectoryCommand> commands;
++                if (prune)
++                    commands.emplace_back(RoomPruneReceipts{id});
++                else
++                    commands.emplace_back(apply);
++                return Authority::RoomDelta{
++                    std::move(commands),
++                    pong()};
++            },
++            Authority::Clock::now() + 3s,
++            [this,
++             result = control.result,
++             controlKeys,
++             finalTime,
++             arm = std::weak_ptr<int>(armLifetime)](Result value)
++            {
++                const bool committed = bool(value);
++                result->emplace(std::move(value));
++                if (committed && !arm.expired())
++                {
++                    *controlKeys = lastWalKeys(
++                        directory / "authority.wal"
++                    );
++                    milliseconds = finalTime;
++                    holdWal();
++                }
++            }
++        );
++        ASSERT_TRUE(accepted);
++        unblockSync();
++        ASSERT_TRUE(until(
++            [&]
++            { return data.result->has_value() && syncHeld.load(); }
++        ));
++        ASSERT_TRUE(**data.result);
++        const auto first = (**data.result)->committed;
++        ASSERT_TRUE(first->core.queue.lastNow);
++        EXPECT_EQ(
++            *first->core.queue.lastNow,
++            Authority::Clock::time_point{} +
++                std::chrono::milliseconds(firstTime)
++        );
++        EXPECT_FALSE(control.result->has_value());
++        EXPECT_EQ(authority->snapshot(), first);
++        EXPECT_EQ(first->roomImages.at(id), originalImage);
++        const auto firstMeta = first->meta.SerializeAsString();
++        const auto firstCore = encodeCoreCheckpoint(first->core)
++                                   .value();
++        const auto receiptCount = first->directory->find(id)
++                                      ->receipts.size();
++        unblockSync();
++        ASSERT_TRUE(until(
++            [&]
++            { return control.result->has_value() && syncHeld.load(); }
++        ));
++        ASSERT_TRUE(**control.result);
++        const auto controlled = (**control.result)->committed;
++        EXPECT_EQ(authority->snapshot(), controlled);
++        if (expiredTransport)
++        {
++            EXPECT_NE(&controlled->core, &first->core);
++            EXPECT_TRUE(controlKeys->contains("authority/core"));
++        }
++        else
++        {
++            EXPECT_EQ(&controlled->core, &first->core);
++            EXPECT_EQ(&controlled->meta, &first->meta);
++            EXPECT_FALSE(controlKeys->contains("authority/core"));
++            EXPECT_FALSE(controlKeys->contains("authority/meta"));
++        }
++        EXPECT_EQ(controlled->meta.SerializeAsString(), firstMeta);
++        EXPECT_EQ(
++            encodeCoreCheckpoint(controlled->core).value(),
++            firstCore
++        );
++        EXPECT_EQ(
++            controlled->core.queue.search,
++            first->core.queue.search
++        );
++        EXPECT_EQ(
++            controlled->core.queue.lastNow,
++            first->core.queue.lastNow
++        );
++        ASSERT_EQ(controlled->meta.receipts_size(), 1);
++        EXPECT_EQ(
++            controlled->meta.receipts(0).key(),
++            "future-control-maintenance"
++        );
++        if (!prune)
++        {
++            EXPECT_NE(controlled->roomImages.at(id), originalImage);
++            EXPECT_EQ(
++                controlled->directory->find(id)->image.cursor,
++                apply.image.cursor
++            );
++            EXPECT_EQ(first->roomImages.at(id), originalImage);
++        }
++        else if (!expiredTransport)
++            EXPECT_LT(
++                controlled->directory->find(id)->receipts.size(),
++                receiptCount
++            );
++        EXPECT_TRUE(std::any_of(
++            controlKeys->begin(),
++            controlKeys->end(),
++            [](const auto& key)
++            { return key.starts_with("room-directory/"); }
++        ));
++        const auto controlledRevision = controlled->revision;
++        unblockSync();
++        ASSERT_TRUE(until(
++            [&]
++            {
++                const auto current = authority->snapshot();
++                return current->revision > controlledRevision &&
++                       current->core.queue.lastNow &&
++                       *current->core.queue.lastNow ==
++                           Authority::Clock::time_point{} +
++                               std::chrono::milliseconds(finalTime);
++            }
++        ));
++        const auto maintained = authority->snapshot();
++        EXPECT_NE(&maintained->core, &controlled->core);
++        EXPECT_EQ(maintained->revision, controlledRevision + 1);
++        EXPECT_EQ(maintained->meta.receipts_size(), 0);
++        EXPECT_EQ(controlled->meta.SerializeAsString(), firstMeta);
++        EXPECT_EQ(
++            encodeCoreCheckpoint(first->core).value(),
++            firstCore
++        );
++        EXPECT_EQ(
++            controlled->core.queue.lastNow,
++            first->core.queue.lastNow
++        );
++        EXPECT_TRUE(lastWalKeys(directory / "authority.wal")
++                        .contains("authority/core"));
++        if (expiredTransport)
++            EXPECT_EQ(
++                maintained->meta.transports_size(),
++                first->meta.transports_size() - 1
++            );
++        const auto revision = maintained->revision;
++        const auto core = encodeCoreCheckpoint(maintained->core)
++                              .value();
++        const auto meta = maintained->meta.SerializeAsString();
++        close();
++        open();
++        EXPECT_EQ(authority->snapshot()->revision, revision);
++        EXPECT_EQ(
++            encodeCoreCheckpoint(authority->snapshot()->core).value(),
++            core
++        );
++        EXPECT_EQ(
++            authority->snapshot()->meta.SerializeAsString(),
++            meta
++        );
++    }
++};
++
++TEST_F(
++    PendingControlMaintenanceTest,
++    ApplyAckPreservesDebtUntilFollowingDataWal
++)
++{
++    verifyControlBeforeMaintenance(false, false);
++}
++
++TEST_F(
++    PendingControlMaintenanceTest,
++    PruneAckPreservesFutureMetadataAndPendingDebt
++)
++{
++    verifyControlBeforeMaintenance(true, false);
++}
++
++TEST_F(
++    PendingControlMaintenanceTest,
++    ExpiredTransportStillForcesFullControlCandidate
++)
++{
++    verifyControlBeforeMaintenance(false, true);
++}

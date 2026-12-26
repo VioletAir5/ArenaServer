@@ -1,0 +1,38 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-peek-formal-v20/run-with-clock.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic-run/run-with-clock.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Optional read-only mode0 clock observer around the unchanged-guard v20 component supervisor."""
++"""Optional read-only mode0 clock observer around the unchanged-guard ACK-only diagnostic component supervisor."""
+ from pathlib import Path
+ import argparse, datetime, hashlib, json, os, subprocess, sys
+ C = Path(__file__).resolve().parent
+@@ -39,16 +39,23 @@
+ assert observer.get('approved_build_dir') and observer.get('approved_build_evidence_sha') and observer.get('approved_ELF_sha'), 'Root build binding required before RUN'
+ assert str(build) == observer['approved_build_dir']
+ assert sha(build / 'evidence.json') == observer['approved_build_evidence_sha']
+-assert e['ELF_sha'] == observer['approved_ELF_sha']
+-assert e['plan_sha'] == sha(C / 'plan.json')
+-assert e['status'] == 'BUILT_NOT_RUN' and e['fresh_TU_count'] > 1 and e['all_repo_objects_from_fresh_build'] and e['source_stable']
++assert e['ELF_sha256'] == observer['approved_ELF_sha']
++assert observer.get('approved_root_build_audit') and observer.get('approved_root_build_audit_sha'), 'Root build audit binding required'
++assert sha(observer['approved_root_build_audit']) == observer['approved_root_build_audit_sha']
++assert observer.get('approved_build_plan') and observer.get('approved_plan_sha')
++assert e['plan_sha256'] == observer['approved_plan_sha'] == sha(observer['approved_build_plan'])
++assert e['status'] == 'BUILT_DIAGNOSTIC_NOT_RUN' and e['actual_current_compile_executions'] == 3
++assert e['retained_compatible_TUs'] == 50 and e['complete_linked_origin_TUs'] == len(e['objects']) == 53
++assert e['source_stable'] and e['original_inputs_unchanged'] and e['parent_resources_stable']
++assert e['diagnostic_not_SLO'] and not e['business_run'] and not e['forced']
++assert all(row['rc'] == 0 and not row.get('timeout') and row['pid_gone'] and not row['group_remaining'] for row in e['commands'])
+ for path, expected in observer['prepared_files'].items():
+     assert sha(path) == expected, path
+ assert sha(C / 'clock-sidecar.py') == '43aaf10e8f10e3864d5e6fc35c7768dc9f8d6ec36f70dcaabcd8029ae76ddc80'
+-run = C / ('clock-launch-v20-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++run = C / ('clock-launch-ack-batch-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ run.mkdir()
+ record = {'status': 'OBSERVER_PREFLIGHT', 'source_commit': args.commit, 'build': str(build),
+-          'formal_slo': False, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,
++          'formal_slo': False, 'diagnostic_not_SLO': True, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,
+           'observer_plan_sha': sha(C / 'observer-plan.json'), 'wrapper_source_sha': sha(__file__),
+           'sidecar_source_sha': sha(C / 'clock-sidecar.py'), 'owned': [], 'observer_gaps': [],
+           'scope': 'Single native component TGID plus supervisor and optional read-only clock observer. No perf or fault injection.'}

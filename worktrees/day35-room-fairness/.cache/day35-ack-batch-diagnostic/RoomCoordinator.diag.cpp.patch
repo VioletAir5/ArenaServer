@@ -1,0 +1,142 @@
+--- services/lobby/src/RoomCoordinator.cpp
++++ RoomCoordinator.diag.cpp
+@@ -2,7 +2,9 @@
+  * @brief Joins exact Room worker proposals to the single Lobby
+  * transaction owner.
+  */
+-#include "lobby/RoomCoordinator.h"
++/* ACK-DIAG-BEGIN:Co-include */
++#include "/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic/AckBatchCounts.private.h"
++/* ACK-DIAG-END:Co-include */#include "lobby/RoomCoordinator.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -283,7 +285,9 @@
+ } // namespace
+ 
+ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+-{
++{/* ACK-DIAG-BEGIN:Co-counts */
++    ack_batch_diag::Co diagAck;
++/* ACK-DIAG-END:Co-counts */
+     using Lane = detail::RoomJobLane;
+     using JobKey = detail::RoomJobKey;
+     using Token = detail::RoomJobIndex::Token;
+@@ -452,7 +456,10 @@
+     /** @brief Retains one ordered submission until owner callbacks
+      * return. */
+     struct Submission
+-    {
++    {/* ACK-DIAG-BEGIN:Co-submission-scalars */
++        std::size_t diagLane{0}, diagCommands{0};
++        bool diagCommandsValid{false};
++/* ACK-DIAG-END:Co-submission-scalars */
+         /// Prepared Action captures retain their original physical
+         /// job tokens.
+         std::vector<std::shared_ptr<Action>> actions;
+@@ -819,7 +826,10 @@
+             if (value.ready && worker(node))
+                 ++healthy;
+         }
+-        std::lock_guard lock(mutex);
++/* ACK-DIAG-BEGIN:Co-seal-open */
++        bool diagStopped = false;
++        {
++/* ACK-DIAG-END:Co-seal-open */        std::lock_guard lock(mutex);
+         counts.rpcInflight = client.inflight() +
+                              controlClient.inflight() +
+                              hintClient.inflight();
+@@ -848,7 +858,12 @@
+         // seal. Install a poll before unlocking, even if its post
+         // subsequently fails.
+         if (counts.stopping && !counts.stopped && !timerPending)
+-            arm(true);
++            arm(true);/* ACK-DIAG-BEGIN:Co-seal-footer */
++        diagStopped = counts.stopped;
++        }
++        if (diagStopped)
++            diagAck.dump("Co", "OWNER_STOPPED");
++/* ACK-DIAG-END:Co-seal-footer */
+     }
+     void done(RoomIdentity id, bool success = false)
+     {
+@@ -1430,7 +1445,16 @@
+             if (batch->resultState.load(std::memory_order_acquire) !=
+                 2)
+                 return;
+-            for (std::size_t index = 0; index < batch->actions.size();
++/* ACK-DIAG-BEGIN:Co-success-ACK */
++            if (batch->committed)
++            {
++                if (!batch->diagCommandsValid)
++                    diagAck.header.flags |= ack_batch_diag::Incomplete;
++                // Invalid generic deltas have no command-sum claim.
++                diagAck.ack(batch->diagLane, batch->actions.size(),
++                    batch->diagCommandsValid ? batch->diagCommands : 0);
++            }
++/* ACK-DIAG-END:Co-success-ACK */            for (std::size_t index = 0; index < batch->actions.size();
+                  ++index)
+                 try
+                 {
+@@ -1480,7 +1504,9 @@
+         // overloaded.
+         if (submittedRoom(actions.front()->room))
+             return;
+-        auto batch = std::make_shared<Submission>();
++        auto batch = std::make_shared<Submission>();/* ACK-DIAG-BEGIN:Co-lane */
++        batch->diagLane = selected == &dataActions ? 0 : 1;
++/* ACK-DIAG-END:Co-lane */
+         batch->actions.reserve(
+             std::min(actions.size(), config.maxBatch)
+         );
+@@ -1554,7 +1580,9 @@
+                           auto
+                       )
+             {
+-                Authority::RoomDelta delta;
++/* ACK-DIAG-BEGIN:Co-builder-reset */
++                batch->diagCommandsValid = false;
++/* ACK-DIAG-END:Co-builder-reset */                Authority::RoomDelta delta;
+                 std::fill(
+                     batch->accepted.begin(),
+                     batch->accepted.end(),
+@@ -1568,7 +1596,10 @@
+                                                      snapshot,
+                                                      delta.commands
+                                                  );
+-                arena::protocol::Envelope reply;
++/* ACK-DIAG-BEGIN:Co-builder-count */
++                batch->diagCommands = delta.commands.size();
++                batch->diagCommandsValid = true;
++/* ACK-DIAG-END:Co-builder-count */                arena::protocol::Envelope reply;
+                 reply.set_msg_id(arena::protocol::MSG_PONG);
+                 reply.mutable_pong();
+                 delta.reply = std::move(reply);
+@@ -1576,7 +1607,10 @@
+             };
+         else
+             mutation = [batch](Work& work, Authority::Capture capture)
+-            {
++            {/* ACK-DIAG-BEGIN:Co-generic-before */
++                const auto diagBefore = work.roomChanges.size();
++                batch->diagCommandsValid = false;
++/* ACK-DIAG-END:Co-generic-before */
+                 std::fill(
+                     batch->accepted.begin(),
+                     batch->accepted.end(),
+@@ -1587,7 +1621,14 @@
+                      ++index)
+                     batch->accepted[index] = batch->actions[index]
+                                                  ->mutate(work);
+-                arena::protocol::Envelope reply;
++/* ACK-DIAG-BEGIN:Co-generic-after */
++                const auto diagAfter = work.roomChanges.size();
++                if (diagAfter >= diagBefore)
++                {
++                    batch->diagCommands = diagAfter - diagBefore;
++                    batch->diagCommandsValid = true;
++                }
++/* ACK-DIAG-END:Co-generic-after */                arena::protocol::Envelope reply;
+                 reply.set_msg_id(arena::protocol::MSG_PONG);
+                 reply.mutable_pong();
+                 capture(std::move(reply));

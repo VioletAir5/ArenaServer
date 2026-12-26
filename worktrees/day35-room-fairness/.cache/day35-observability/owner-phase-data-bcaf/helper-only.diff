@@ -1,0 +1,20 @@
+--- READONLY11d8/native-co128-phase.cpp
++++ CACHE/native-co128-phase.cpp
+@@ -146,7 +146,7 @@
+  if(!wait([&]{return (!authority||authority->stats().stopped)&&(!a||a->stats().stopped)&&(!b||b->stats().stopped);}))return false;
+  if(archive){archive->stop();if(!wait([&]{return archive->stats().closed;}))return false;}
+  const auto au=authority?authority->stats():Authority::Stats{};
+- const auto co=coordinator?coordinator->stats():RoomCoordinator::Stats{};
++ const auto co=coordinator?coordinator->stats():RoomCoordinator::Stats{};::arena::day35_phase::closedRejected=co.rejected;
+  const auto wa=a?a->stats():service::room::RoomWorker::Stats{};
+  const auto wb=b?b->stats():service::room::RoomWorker::Stats{};
+  const auto arCheck=archiver?archiver->stats():ReplayArchiver::Stats{};
+@@ -170,7 +170,7 @@
+ int main(int argc,char** argv){::arena::day35_phase::markers(day35_authority_phase_variant_marker(),day35_coordinator_phase_variant_marker());
+  if(argc!=2)return 64;std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount(),threadsBefore=taskCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
+  std::cout<<"PROCESS pid="<<getpid()<<" fd_before="<<before<<" owner_now_ns="<<ownerNanos()<<" mono_now_ns="<<monoNanos()<<std::endl;
+- {Harness h(output);try{h.open();h.bootstrap();h.warmup();::arena::day35_phase::snapshot(0);result=h.measure();::arena::day35_phase::snapshot(1);ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();if(closed){::arena::day35_phase::snapshot(2);const bool phaseDumpOk=::arena::day35_phase::dump(output);std::cout<<"PHASE_DUMP ok="<<phaseDumpOk<<std::endl;}peakFD=h.peakFD;peakRSS=h.peakRSS;if(!closed){std::cout<<"CLOSE_FAILURE graceful=0 closed=0 reason=physical_barrier_guard p99_ms=unavailable"<<std::endl;std::_Exit(3);}}
++ {Harness h(output);try{h.open();h.bootstrap();h.warmup();::arena::day35_phase::snapshot(0,h.coordinator->stats().rejected);result=h.measure();::arena::day35_phase::snapshot(1,h.coordinator->stats().rejected);ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();if(closed){::arena::day35_phase::snapshot(2,::arena::day35_phase::closedRejected);const bool phaseDumpOk=::arena::day35_phase::dump(output);std::cout<<"PHASE_DUMP ok="<<phaseDumpOk<<std::endl;}peakFD=h.peakFD;peakRSS=h.peakRSS;if(!closed){std::cout<<"CLOSE_FAILURE graceful=0 closed=0 reason=physical_barrier_guard p99_ms=unavailable"<<std::endl;std::_Exit(3);}}
+  const auto after=fdCount(),threadsAfter=taskCount();std::cout<<"RESULT ran="<<ran<<" missing="<<result.missing<<" durable_logical="<<result.logical<<" durable_physical="<<result.physical<<" expected_due=40000 closed="<<closed<<" fd_before="<<before<<" fd_after="<<after<<" threads_before="<<threadsBefore<<" threads_after="<<threadsAfter<<" fd_peak="<<peakFD<<" rss_peak_kb="<<peakRSS<<" hwm_kb="<<statusValue("VmHWM:")<<" pid="<<getpid()<<" p99_ms=unavailable"<<std::endl;
+  return !ran||!closed||before!=after||threadsBefore!=threadsAfter?3:result.missing?2:0;
+ }

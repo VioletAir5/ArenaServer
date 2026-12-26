@@ -1,0 +1,52 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-queue-local-maintenance/.cache/queue-local-maintenance/LobbyAuthorityTest.before-deterministic-watermarks.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-queue-local-maintenance/tests/lobby/LobbyAuthorityTest.cpp
+@@ -5989,6 +5989,49 @@
+ class QueueLocalMaintenanceTest : public TypedRoomIngressTest
+ {
+ protected:
++    void SetUp() override
++    {
++        LobbyAuthorityTest::SetUp();
++        open();
++        const auto initial = authority->snapshot();
++        ASSERT_TRUE(initial);
++        ASSERT_TRUE(initial->core.registry.entries.empty());
++        ASSERT_TRUE(initial->core.registry.rooms.empty());
++        ASSERT_TRUE(initial->core.queue.entries.empty());
++        ASSERT_TRUE(initial->roomImages.empty());
++        ASSERT_EQ(initial->meta.transports_size(), 0);
++        ASSERT_EQ(initial->meta.pending_rooms_size(), 0);
++        ASSERT_EQ(initial->meta.receipts_size(), 0);
++        ASSERT_EQ(initial->meta.settlements_size(), 0);
++        auto core = initial->core;
++        auto metadata = initial->meta;
++        close();
++        // Persist equal logical inputs before either implementation
++        // recovers. Production entropy remains untouched; only this
++        // empty test WAL is seeded.
++        core.registry.epochWatermark = 100;
++        core.registry.sessionWatermark = 1000;
++        metadata.set_reserved_epoch(100);
++        ASSERT_TRUE(OnlineRegistry::validateCheckpoint(
++            core.registry,
++            config.registry
++        ));
++        const auto encoded = encodeCoreCheckpoint(core);
++        ASSERT_TRUE(encoded);
++        AtomicJournal journal(context.get_executor(), config.journal);
++        std::optional<AtomicJournal::Result> result;
++        ASSERT_TRUE(journal.commit(
++            journal.snapshot()->revision,
++            {{"authority/core", *encoded},
++             {"authority/meta", metadata.SerializeAsString()}},
++            [&](auto value) { result.emplace(std::move(value)); }
++        ));
++        ASSERT_TRUE(until([&] { return result.has_value(); }));
++        ASSERT_TRUE(*result);
++        journal.stop();
++        ASSERT_TRUE(until([&] { return journal.stats().closed; }));
++        EXPECT_EQ(journal.stats().pending, 0u);
++    }
+     static std::string hexadecimal(std::string_view bytes)
+     {
+         constexpr char digits[] = "0123456789abcdef";

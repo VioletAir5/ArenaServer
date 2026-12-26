@@ -1,0 +1,2667 @@
+#include "lobby/LobbyService.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <boost/asio/io_context.hpp>
+#include <gtest/gtest.h>
+
+#include "lobby/ReplayArchive.h"
+#include "room/RoomWire.h"
+#include "room/RoomWorker.h"
+#include "rpc/Server.h"
+#include "security/SecureErase.h"
+
+namespace
+{
+std::atomic<bool> holdLobbySync{false}, lobbySyncHeld{false};
+std::mutex lobbySyncMutex;
+std::condition_variable lobbySyncChanged;
+bool releaseLobbySync{true};
+std::string lobbySyncMarker;
+void unblockLobbySync()
+{
+    std::lock_guard lock(lobbySyncMutex);
+    releaseLobbySync = true;
+    lobbySyncChanged.notify_all();
+}
+} // namespace
+extern "C" int __real_fdatasync(int);
+extern "C" int __wrap_fdatasync(int descriptor)
+{
+    std::array<char, 4096> path{};
+    const auto link = "/proc/self/fd/" + std::to_string(descriptor);
+    const auto count = ::readlink(
+        link.c_str(),
+        path.data(),
+        path.size()
+    );
+    if (count > 0 &&
+        std::string_view(path.data(), static_cast<std::size_t>(count))
+            .ends_with("/lobby/authority.wal") &&
+        holdLobbySync.load())
+    {
+        std::unique_lock lock(lobbySyncMutex);
+        if (!lobbySyncMarker.empty())
+        {
+            std::ifstream journal(link, std::ios::binary);
+            const std::string bytes{
+                std::istreambuf_iterator<char>(journal),
+                {}};
+            if (bytes.find(lobbySyncMarker) == std::string::npos)
+                return __real_fdatasync(descriptor);
+        }
+        holdLobbySync = false;
+        lobbySyncHeld = true;
+        lobbySyncChanged.notify_all();
+        lobbySyncChanged.wait(lock, [] { return releaseLobbySync; });
+    }
+    return __real_fdatasync(descriptor);
+}
+
+namespace service::lobby
+{
+namespace
+{
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Server = arena::internal_rpc::Server;
+using Context = arena::internal_rpc::Context;
+namespace wire = arena::protocol;
+namespace rpc = arena::rpc;
+namespace dto = arena::storage;
+using Execute = LobbyService::Result<arena::lobby::ExecuteReply>;
+const std::string gatewayId(32, '1');
+const std::string password = "lobby-private-password-fixture";
+
+std::int64_t civilNow()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch()
+    )
+        .count();
+}
+
+// Auth and Storage are external collaborator fixtures. Authority,
+// WAL, Queue, two RoomWorkers, clients and actual RPC sockets remain
+// real in every case.
+struct Dependencies
+{
+    struct Claims
+    {
+        std::uint64_t player, epoch;
+        std::int64_t expires;
+    };
+    boost::asio::io_context& io;
+    std::unique_ptr<Server> auth, storage;
+    bool holdAuth{false}, holdAuthHealth{false}, authReady{true},
+        storageReady{true};
+    rpc::Status authError{rpc::OK}, playerError{rpc::OK},
+        saveError{rpc::OK};
+    bool persistUnknown{false};
+    unsigned authCalls{0}, playerCalls{0}, saveCalls{0},
+        matchCalls{0}, receiptCalls{0};
+    unsigned cancellations{0};
+    std::uint64_t issued{0}, nextId{1000};
+    std::map<std::string, Claims> tokens;
+    std::map<std::uint64_t, dto::MatchRecord> saved;
+    std::vector<std::pair<Server::Completion, arena::rpc::Response>>
+        held;
+    std::vector<std::string> settlementKeys;
+    explicit Dependencies(boost::asio::io_context& context)
+        : io(context)
+    {
+        Server::Config config;
+        config.service = "auth";
+        config.callerTokens = {{"lobby", std::string(48, 'a')}};
+        Server::Handlers handlers;
+        handlers.emplace(
+            "health.ready",
+            [this](auto, auto, auto complete)
+            {
+                arena::rpc::Response result;
+                if (!authReady)
+                    result.set_status(rpc::UNAVAILABLE);
+                if (holdAuthHealth)
+                    held.emplace_back(
+                        std::move(complete),
+                        std::move(result)
+                    );
+                else
+                    complete(std::move(result));
+                return Server::Cancellation{};
+            }
+        );
+        handlers.emplace(
+            "auth.authenticate",
+            [this](auto request, auto, auto complete)
+            {
+                ++authCalls;
+                arena::auth::AuthenticateRequest input;
+                const bool parsed = input.ParseFromString(
+                    request.payload()
+                );
+                arena::security::eraseSecret(*request.mutable_payload(
+                ));
+                arena::rpc::Response response;
+                std::optional<Claims> prior;
+                std::uint64_t player = 0;
+                if (parsed &&
+                    input.credential_kind() ==
+                        arena::auth::AuthenticateRequest::PASSWORD &&
+                    input.credential() == password)
+                {
+                    if (input.account() == "alice")
+                        player = 42;
+                    if (input.account() == "bob")
+                        player = 43;
+                }
+                else if (parsed && input.credential_kind() == arena::auth::AuthenticateRequest::JWT)
+                {
+                    const auto found = tokens.find(input.credential()
+                    );
+                    if (found != tokens.end() &&
+                        found->second.expires > civilNow() &&
+                        input.proposed_epoch() > found->second.epoch)
+                    {
+                        prior = found->second;
+                        player = prior->player;
+                    }
+                }
+                arena::security::eraseSecret(
+                    *input.mutable_credential()
+                );
+                if (authError != rpc::OK)
+                    response.set_status(authError);
+                else if (!player || !input.proposed_epoch())
+                    response.set_status(rpc::UNAUTHENTICATED);
+                else
+                {
+                    arena::auth::AuthenticateReply reply;
+                    reply.set_player_id(player);
+                    reply.set_epoch(input.proposed_epoch());
+                    reply.set_expires_at_unix(civilNow() + 300);
+                    const auto token = "aGVhZGVy.Y2xhaW1z.c2ln" +
+                                       std::to_string(++issued);
+                    tokens.emplace(
+                        token,
+                        Claims{
+                            player,
+                            input.proposed_epoch(),
+                            reply.expires_at_unix()}
+                    );
+                    reply.set_session_token(token);
+                    reply.set_resumed(prior.has_value());
+                    if (prior)
+                    {
+                        reply.set_previous_epoch(prior->epoch);
+                        reply.set_previous_expires_at_unix(
+                            prior->expires
+                        );
+                    }
+                    reply.SerializeToString(response.mutable_payload()
+                    );
+                    arena::security::eraseSecret(
+                        *reply.mutable_session_token()
+                    );
+                }
+                if (holdAuth)
+                {
+                    held.emplace_back(
+                        std::move(complete),
+                        std::move(response)
+                    );
+                    return Server::Cancellation([this]
+                                                { ++cancellations; });
+                }
+                complete(std::move(response));
+                return Server::Cancellation{};
+            }
+        );
+        auth = std::make_unique<Server>(
+            io.get_executor(),
+            std::move(config),
+            std::move(handlers)
+        );
+        config = {};
+        config.service = "storage";
+        config.callerTokens = {{"lobby", std::string(48, 's')}};
+        handlers.clear();
+        for (const auto* method :
+             {"health.ready",
+              "player.get",
+              "match.allocate_ids",
+              "match.save_result",
+              "match.get",
+              "settlement.get"})
+            handlers.emplace(
+                method,
+                [this, method](auto request, auto, auto complete)
+                {
+                    auto response = handle(method, request);
+                    complete(std::move(response));
+                    return Server::Cancellation{};
+                }
+            );
+        storage = std::make_unique<Server>(
+            io.get_executor(),
+            std::move(config),
+            std::move(handlers)
+        );
+    }
+    void release()
+    {
+        auto replies = std::move(held);
+        held.clear();
+        for (auto& [complete, response] : replies)
+            complete(std::move(response));
+    }
+    arena::rpc::Response handle(
+        std::string_view method, const arena::rpc::Request& request
+    )
+    {
+        arena::rpc::Response response;
+        if (method == "health.ready")
+        {
+            if (!storageReady)
+                response.set_status(rpc::UNAVAILABLE);
+            return response;
+        }
+        if (method == "player.get")
+        {
+            ++playerCalls;
+            if (playerError != rpc::OK)
+            {
+                response.set_status(playerError);
+                return response;
+            }
+            dto::PlayerGetRequest input;
+            if (!input.ParseFromString(request.payload()))
+            {
+                response.set_status(rpc::INVALID_ARGUMENT);
+                return response;
+            }
+            dto::PlayerGetReply reply;
+            auto* player = reply.mutable_player();
+            player->set_player_id(input.player_id());
+            player->set_account_id(input.player_id());
+            player->set_state("active");
+            player->set_display_name("Fixture player");
+            player->set_mmr(input.player_id() == 42 ? 1100 : 1105);
+            reply.SerializeToString(response.mutable_payload());
+            return response;
+        }
+        if (method == "match.allocate_ids")
+        {
+            dto::AllocateIdsRequest input;
+            if (!input.ParseFromString(request.payload()) ||
+                !input.count())
+            {
+                response.set_status(rpc::INVALID_ARGUMENT);
+                return response;
+            }
+            dto::AllocateIdsReply reply;
+            reply.set_first(nextId);
+            nextId += input.count();
+            reply.set_last(nextId - 1);
+            reply.SerializeToString(response.mutable_payload());
+            return response;
+        }
+        if (method == "match.save_result")
+        {
+            ++saveCalls;
+            settlementKeys.push_back(request.idempotency_key());
+            dto::SaveResultRequest input;
+            if (!input.ParseFromString(request.payload()) ||
+                !input.has_match())
+            {
+                response.set_status(rpc::INVALID_ARGUMENT);
+                return response;
+            }
+            if (saveError == rpc::OK ||
+                (saveError == rpc::OUTCOME_UNKNOWN && persistUnknown))
+                saved.insert_or_assign(
+                    input.match().match_id(),
+                    input.match()
+                );
+            if (saveError != rpc::OK)
+            {
+                response.set_status(saveError);
+                return response;
+            }
+            dto::SaveResultReply reply;
+            *reply.mutable_match() = input.match();
+            receipt(
+                input.match().match_id(),
+                *reply.mutable_settlement()
+            );
+            reply.SerializeToString(response.mutable_payload());
+            return response;
+        }
+        if (method == "match.get")
+        {
+            ++matchCalls;
+            dto::MatchGetRequest input;
+            if (!input.ParseFromString(request.payload()))
+            {
+                response.set_status(rpc::INVALID_ARGUMENT);
+                return response;
+            }
+            const auto found = saved.find(input.match_id());
+            if (found == saved.end())
+            {
+                response.set_status(rpc::NOT_FOUND);
+                return response;
+            }
+            dto::MatchGetReply reply;
+            *reply.mutable_match() = found->second;
+            reply.SerializeToString(response.mutable_payload());
+            return response;
+        }
+        ++receiptCalls;
+        dto::SettlementGetRequest input;
+        if (!input.ParseFromString(request.payload()))
+        {
+            response.set_status(rpc::INVALID_ARGUMENT);
+            return response;
+        }
+        if (!saved.contains(input.settlement_id()))
+        {
+            response.set_status(rpc::NOT_FOUND);
+            return response;
+        }
+        dto::SettlementGetReply reply;
+        receipt(input.settlement_id(), *reply.mutable_settlement());
+        reply.SerializeToString(response.mutable_payload());
+        return response;
+    }
+    static void
+    receipt(std::uint64_t id, dto::SettlementRecord& value)
+    {
+        value.set_settlement_id(id);
+        value.set_match_id(id);
+        value.set_event_id("01020304-0506-5708-890a-0b0c0d0e0f10");
+        value.set_replayed(true);
+    }
+};
+
+struct Harness
+{
+    boost::asio::io_context io;
+    Dependencies dependencies{io};
+    std::filesystem::path directory;
+    LobbyService::Config config;
+    std::unique_ptr<LobbyService> service;
+    std::array<std::unique_ptr<::service::room::RoomWorker>, 2>
+        workers;
+    std::uint64_t requestId{0};
+    explicit Harness(bool startNow = true)
+    {
+        std::string pattern = (std::filesystem::temp_directory_path(
+                               ) /
+                               "arena-lobby-service-XXXXXX")
+                                  .string();
+        if (!::mkdtemp(pattern.data()))
+            throw std::runtime_error(
+                "cannot create private Lobby journal directory"
+            );
+        directory = pattern;
+        config.authority.journal.directory = directory / "lobby";
+        std::filesystem::create_directories(
+            config.authority.journal.directory
+        );
+        config.authority.bootId = "lobby-service-test-boot";
+        config.authority.wallNow = civilNow;
+        config.authority.rooms.externalTicks = true;
+        config.authority.rooms.externalSettlement = true;
+        config.authority.rooms.battleDurationTicks = 6;
+        config.authority.rooms.readyTimeoutTicks = 200;
+        config.authority.rooms.resultRetention = 5s;
+        config.authority.registry.grace = 1s;
+        config.auth.endpoint = {
+            boost::asio::ip::address_v4::loopback(),
+            dependencies.auth->port()};
+        config.auth.token = std::string(48, 'a');
+        config.auth.maxInflight = 16;
+        config.storage.endpoint = {
+            boost::asio::ip::address_v4::loopback(),
+            dependencies.storage->port()};
+        config.storage.token = std::string(48, 's');
+        config.storage.maxInflight = 16;
+        config.maxJobs = 16;
+        config.transportLease = 5s;
+        config.receiptRetention = 10s;
+        config.settlementMaxElapsed = 2s;
+        config.settlementMaxAttempts = 4;
+        config.retryBase = 10ms;
+        config.retryMax = 20ms;
+        config.rooms.token = std::string(48, 'r');
+        config.rooms.maxInflight = 32;
+        config.rooms.timeout = 1s;
+        for (std::size_t index = 0; index != workers.size(); ++index)
+        {
+            ::service::room::RoomWorker::Config worker;
+            worker.nodeId = index ? "room-b" : "room-a";
+            worker.token = config.rooms.token;
+            worker.directory = directory / worker.nodeId;
+            workers[index] = std::make_unique<
+                service::room::RoomWorker>(io.get_executor(), worker);
+            config.rooms.nodes.push_back(
+                {worker.nodeId,
+                 {boost::asio::ip::address_v4::loopback(),
+                  workers[index]->port()}}
+            );
+        }
+        if (!until(
+                [&] {
+                    return workers[0]->stats().ready &&
+                           workers[1]->stats().ready;
+                }
+            ))
+            throw std::runtime_error(
+                "real Room workers did not become ready"
+            );
+        if (startNow)
+            start();
+    }
+    ~Harness()
+    {
+        unblockLobbySync();
+        stop();
+        for (auto& worker : workers)
+            worker->stop();
+        EXPECT_TRUE(until(
+            [&] {
+                return workers[0]->stats().stopped &&
+                       workers[1]->stats().stopped;
+            }
+        ));
+        for (auto& worker : workers)
+        {
+            EXPECT_TRUE(worker->stats().journalClosed);
+            EXPECT_EQ(worker->stats().activeJobs, 0u);
+            EXPECT_EQ(worker->stats().journalPending, 0u);
+            EXPECT_EQ(worker->stats().rpcActive, 0u);
+            EXPECT_EQ(worker->stats().rpcPeers, 0u);
+            worker.reset();
+        }
+        dependencies.release();
+        dependencies.auth->stop();
+        dependencies.storage->stop();
+        EXPECT_TRUE(until(
+            [&]
+            {
+                return dependencies.auth->stats().stopped &&
+                       dependencies.storage->stats().stopped;
+            }
+        ));
+        dependencies.auth.reset();
+        dependencies.storage.reset();
+        io.restart();
+        io.poll();
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+    template <class Predicate>
+    bool
+    until(Predicate predicate, std::chrono::milliseconds budget = 4s)
+    {
+        const auto end = Clock::now() + budget;
+        while (!predicate() && Clock::now() < end)
+        {
+            io.restart();
+            io.run_for(1ms);
+            std::this_thread::sleep_for(1ms);
+        }
+        return predicate();
+    }
+    void pump(std::chrono::milliseconds duration)
+    {
+        const auto end = Clock::now() + duration;
+        while (Clock::now() < end)
+        {
+            io.restart();
+            io.run_for(1ms);
+        }
+    }
+    void start()
+    {
+        service = std::make_unique<LobbyService>(
+            io.get_executor(),
+            config
+        );
+        if (!until(
+                [&] {
+                    return service->stats().initialized ||
+                           service->stats().failed;
+                }
+            ) ||
+            service->stats().failed)
+            throw std::runtime_error("Lobby initialization failed");
+        if (!until([&] { return service->stats().ready; }))
+            throw std::runtime_error("Lobby readiness timed out");
+    }
+    void stop()
+    {
+        if (!service)
+            return;
+        service->stop();
+        dependencies.release();
+        EXPECT_TRUE(until([&] { return service->stats().stopped; }));
+        EXPECT_EQ(service->stats().active, 0u);
+        EXPECT_EQ(service->stats().authInflight, 0u);
+        EXPECT_EQ(service->stats().storageInflight, 0u);
+        EXPECT_EQ(service->stats().roomInflight, 0u);
+        EXPECT_EQ(service->stats().coordinatorPending, 0u);
+        service.reset();
+        io.restart();
+        io.poll();
+    }
+    void restart()
+    {
+        stop();
+        start();
+    }
+    static Context context(std::chrono::milliseconds budget = 2s)
+    {
+        return {
+            Clock::now() + budget,
+            "gateway-lobby-fixture",
+            {"gateway", "lobby"}};
+    }
+    arena::lobby::ExecuteRequest request(
+        std::uint64_t connection,
+        const arena::lobby::ExecuteReply* session = nullptr
+    )
+    {
+        arena::lobby::ExecuteRequest value;
+        value.set_gateway_instance(gatewayId);
+        value.set_connection_id(connection);
+        value.mutable_message()->set_request_id(++requestId);
+        if (session)
+        {
+            value.set_player_id(session->session().player_id());
+            value.set_session_epoch(session->session().epoch());
+        }
+        return value;
+    }
+    Execute execute(arena::lobby::ExecuteRequest request)
+    {
+        std::optional<Execute> result;
+        auto accepted = service->execute(
+            std::move(request),
+            context(),
+            [&](auto reply) { result.emplace(std::move(reply)); }
+        );
+        if (!accepted)
+            return std::unexpected(accepted.error());
+        if (!until([&] { return result.has_value(); }))
+            throw std::runtime_error("Lobby execution timed out");
+        return std::move(*result);
+    }
+    arena::lobby::ExecuteRequest loginRequest(
+        std::string account,
+        std::uint64_t connection,
+        std::string operation,
+        std::string credential = password,
+        bool jwt = false
+    )
+    {
+        auto value = request(connection);
+        value.mutable_message()->set_msg_id(wire::MSG_LOGIN_REQUEST);
+        auto* login = value.mutable_message()->mutable_login_request(
+        );
+        login->set_account(std::move(account));
+        login->set_credential(std::move(credential));
+        login->set_operation_key(std::move(operation));
+        login->set_credential_kind(
+            jwt ? wire::CREDENTIAL_JWT : wire::CREDENTIAL_PASSWORD
+        );
+        return value;
+    }
+    arena::lobby::ExecuteReply login(
+        std::string account,
+        std::uint64_t connection,
+        std::string operation,
+        std::string credential = password,
+        bool jwt = false
+    )
+    {
+        auto result = execute(loginRequest(
+            std::move(account),
+            connection,
+            std::move(operation),
+            std::move(credential),
+            jwt
+        ));
+        if (!result || !result->message().has_login_response() ||
+            !result->message().login_response().accepted())
+            throw std::runtime_error("fixture login failed");
+        return std::move(*result);
+    }
+    Execute state(
+        std::uint64_t connection,
+        const arena::lobby::ExecuteReply& session
+    )
+    {
+        auto value = request(connection, &session);
+        value.mutable_message()->mutable_session_state_request();
+        return execute(std::move(value));
+    }
+    Execute roomStatus(
+        std::uint64_t connection,
+        const arena::lobby::ExecuteReply& session
+    )
+    {
+        auto value = request(connection, &session);
+        value.mutable_message()->mutable_room_status_request();
+        return execute(std::move(value));
+    }
+    void joinRoom(
+        std::uint64_t connection,
+        const arena::lobby::ExecuteReply& session,
+        std::uint64_t room
+    )
+    {
+        auto value = request(connection, &session);
+        value.mutable_message()
+            ->mutable_room_join_request()
+            ->set_room_id(room);
+        auto result = execute(std::move(value));
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->message().has_room_join_response());
+    }
+    arena::lobby::HeartbeatReply
+    heartbeat(std::vector<std::uint64_t> ids)
+    {
+        arena::lobby::HeartbeatRequest request;
+        request.set_gateway_instance(gatewayId);
+        for (const auto id : ids)
+            request.add_connection_ids(id);
+        std::optional<
+            LobbyService::Result<arena::lobby::HeartbeatReply>>
+            reply;
+        auto accepted = service->heartbeat(
+            request,
+            context(),
+            [&](auto r) { reply.emplace(std::move(r)); }
+        );
+        if (!accepted || !until([&] { return reply.has_value(); }) ||
+            !*reply)
+            throw std::runtime_error("heartbeat failed");
+        return std::move(**reply);
+    }
+    void detach(
+        std::uint64_t connection,
+        const arena::lobby::ExecuteReply& session
+    )
+    {
+        arena::lobby::DetachRequest request;
+        request.set_gateway_instance(gatewayId);
+        request.set_connection_id(connection);
+        request.set_player_id(session.session().player_id());
+        request.set_session_epoch(session.session().epoch());
+        std::optional<LobbyService::Result<arena::lobby::DetachReply>>
+            reply;
+        auto accepted = service->detach(
+            request,
+            context(),
+            [&](auto r) { reply.emplace(std::move(r)); }
+        );
+        ASSERT_TRUE(accepted);
+        ASSERT_TRUE(until([&] { return reply.has_value(); }));
+        ASSERT_TRUE(*reply);
+        EXPECT_GT((**reply).committed_revision(), 0u);
+    }
+    struct Match
+    {
+        std::uint64_t id, room, incarnation, aliceEpoch, bobEpoch;
+        arena::lobby::ExecuteReply alice, bob;
+    };
+    Match match()
+    {
+        auto alice = login("alice", 1, "match-alice-00000001");
+        auto bob = login("bob", 2, "match-bob-0000000001");
+        for (const auto* session : {&alice, &bob})
+        {
+            auto value = request(session == &alice ? 1 : 2, session);
+            value.mutable_message()
+                ->mutable_match_join_request()
+                ->set_join_key(9);
+            auto joined = execute(std::move(value));
+            if (!joined ||
+                !joined->message().has_match_join_response())
+                throw std::runtime_error("match join failed");
+            EXPECT_EQ(
+                joined->message().match_join_response().state().mmr(),
+                session == &alice ? 1100u : 1105u
+            );
+        }
+        std::optional<arena::protocol::RoomStatus> status;
+        if (!until(
+                [&]
+                {
+                    auto result = roomStatus(1, alice);
+                    if (result &&
+                        result->message().has_room_status_response())
+                        status = result->message()
+                                     .room_status_response()
+                                     .state();
+                    return status.has_value();
+                }
+            ))
+            throw std::runtime_error("managed room not allocated");
+        if (status->members_size() != 2)
+            throw std::runtime_error("incomplete match cohort");
+        Match result{
+            status->match_id(),
+            status->snapshot().room_id(),
+            status->snapshot().incarnation(),
+            0,
+            0,
+            std::move(alice),
+            std::move(bob)};
+        for (const auto& member : status->members())
+            (member.player_id() == 42
+                 ? result.aliceEpoch
+                 : result.bobEpoch) = member.member_epoch();
+        return result;
+    }
+    void ready(const Match& match)
+    {
+        for (unsigned i = 0; i != 2; ++i)
+        {
+            const auto& session = i ? match.bob : match.alice;
+            auto value = request(i + 1, &session);
+            auto* ready = value.mutable_message()
+                              ->mutable_room_ready_request();
+            ready->set_ready(true);
+            ready->set_actor_incarnation(match.incarnation);
+            ready->set_membership_epoch(
+                i ? match.bobEpoch : match.aliceEpoch
+            );
+            auto result = execute(std::move(value));
+            ASSERT_TRUE(result);
+            ASSERT_TRUE(result->message().has_room_ready_response());
+        }
+    }
+};
+struct DurableRooms
+{
+    CoreCheckpoint core;
+    std::map<RoomIdentity, service::room::RuntimeImage> images;
+    std::map<RoomIdentity, RoomRouteLifecycle> lifecycle;
+};
+arena::lobby_meta::Metadata
+durableMetadata(Harness& fixture, DurableRooms* rooms = nullptr)
+{
+    fixture.stop();
+    arena::lobby_meta::Metadata metadata;
+    {
+        AtomicJournal reader(
+            fixture.io.get_executor(),
+            fixture.config.authority.journal
+        );
+        const auto snapshot = reader.snapshot();
+        const auto found = snapshot->values.find("authority/meta");
+        if (found == snapshot->values.end() ||
+            !metadata.ParseFromString(found->second))
+            throw std::runtime_error("durable metadata missing");
+        const auto core = decodeCoreCheckpoint(
+            snapshot->values.at("authority/core")
+        );
+        EXPECT_TRUE(core);
+        if (core)
+        {
+            EXPECT_TRUE(core->distributedRooms);
+            EXPECT_TRUE(core->rooms.actors.empty());
+            EXPECT_TRUE(core->rooms.matches.empty());
+        }
+        if (rooms)
+        {
+            if (!core)
+                throw std::runtime_error("missing durable core");
+            rooms->core = *core;
+            RoomMigration migration(
+                fixture.config.authority.directoryLimits,
+                fixture.config.authority.bootId
+            );
+            const auto directory = migration.load(reader);
+            if (!directory)
+                throw std::runtime_error("invalid durable directory");
+            for (const auto id : (*directory)->ids())
+            {
+                const auto* route = (*directory)->find(id);
+                auto image = service::room::wire::decodeImage(
+                    route->image.checkpoint
+                );
+                if (!image)
+                    throw std::runtime_error(
+                        "invalid durable room image"
+                    );
+                rooms->images.emplace(id, std::move(*image));
+                rooms->lifecycle.emplace(id, route->lifecycle);
+            }
+        }
+        const auto archives = assembleReplayArchives(*snapshot);
+        EXPECT_TRUE(archives);
+        reader.stop();
+        EXPECT_TRUE(fixture.until([&]
+                                  { return reader.stats().closed; }));
+    }
+    return metadata;
+}
+void businessError(const Execute& result, wire::ErrorCode code)
+{
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->message().has_error());
+    EXPECT_EQ(
+        result->message().error().code(),
+        static_cast<unsigned>(code)
+    );
+    EXPECT_GT(result->committed_revision(), 0u);
+}
+
+/** @brief Uses public policy to archive a small real 20 Hz history.
+ */
+void configureArchive(Harness& h)
+{
+    h.config.archive.emplace();
+    h.config.archive->store.directory = h.directory / "lobby" /
+                                        "archives";
+    h.config.archive->archiver.minRecords = 1;
+    h.config.archive->archiver.pollInterval = 5ms;
+    h.config.archive->archiver.maxDeferral = 20ms;
+}
+
+TEST(
+    LobbyServiceTest, SharedArchivePublishesRealRoomHistoryAndReopens
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.start();
+    const auto alice = h.login("alice", 1, "archive-login-0000001");
+    h.joinRoom(1, alice, 7);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto stats = h.service->stats();
+            return stats.archiver.publishedGroups > 0 &&
+                   stats.archive.files > 0;
+        }
+    ));
+    const auto archived = h.service->stats();
+    EXPECT_TRUE(archived.archiveEnabled);
+    EXPECT_GT(archived.archive.fileBytes, 0);
+    EXPECT_FALSE(archived.archiver.failed);
+    const auto status = h.roomStatus(1, alice);
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->message().has_room_status_response());
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto closed = h.service->stats();
+    EXPECT_EQ(closed.active, 0);
+    EXPECT_EQ(closed.archiver.pending, 0);
+    EXPECT_EQ(closed.archiver.pendingBytes, 0);
+    EXPECT_EQ(closed.archive.pending, 0);
+    EXPECT_EQ(closed.archive.pendingBytes, 0);
+    EXPECT_TRUE(closed.archive.closed);
+    EXPECT_TRUE(closed.authority.journal.closed);
+    h.service.reset();
+    h.start();
+    const auto recovered = h.service->stats();
+    EXPECT_FALSE(recovered.failed);
+    EXPECT_GE(recovered.roomTicks, archived.roomTicks);
+    EXPECT_GE(recovered.archive.files, archived.archive.files);
+    const auto current = h.roomStatus(1, alice);
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->message().has_room_status_response());
+    EXPECT_EQ(
+        current->message()
+            .room_status_response()
+            .state()
+            .snapshot()
+            .room_id(),
+        status->message()
+            .room_status_response()
+            .state()
+            .snapshot()
+            .room_id()
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    StopKeepsAuthorityAliveUntilArchiveManifestSyncCompletes
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.start();
+    struct Release
+    {
+        ~Release()
+        {
+            holdLobbySync = false;
+            unblockLobbySync();
+            std::lock_guard lock(lobbySyncMutex);
+            lobbySyncMarker.clear();
+        }
+    } release;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        // This first archive namespace key is absent from all earlier
+        // WAL frames. Only its actual publication fdatasync can hold.
+        lobbySyncMarker = "room-directory/archive/";
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    const auto alice = h.login("alice", 1, "archive-held-00000001");
+    h.joinRoom(1, alice, 7);
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    const auto held = h.service->stats();
+    ASSERT_GT(held.archive.files, 0);
+    ASSERT_GT(held.archiver.pending, 0);
+    ASSERT_GT(held.authority.journal.pending, 0);
+    EXPECT_EQ(held.archiver.publishedGroups, 0);
+    h.service->stop();
+    h.pump(50ms);
+    const auto stopping = h.service->stats();
+    EXPECT_TRUE(stopping.stopping);
+    EXPECT_FALSE(stopping.stopped);
+    EXPECT_FALSE(stopping.authority.stopping);
+    EXPECT_FALSE(stopping.authority.journal.closed);
+    EXPECT_FALSE(stopping.archive.closed);
+    EXPECT_GT(stopping.archiver.pending, 0);
+    unblockLobbySync();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto drained = h.service->stats();
+    EXPECT_EQ(drained.active, 0);
+    EXPECT_TRUE(drained.archiver.stopped);
+    EXPECT_EQ(drained.archiver.pending, 0);
+    EXPECT_EQ(drained.archive.pending, 0);
+    EXPECT_TRUE(drained.authority.stopped);
+    EXPECT_TRUE(drained.authority.journal.closed);
+    EXPECT_TRUE(drained.archive.closed);
+}
+
+TEST(
+    LobbyServiceTest,
+    MissingPublishedArchiveFailsClosedOnServiceRecovery
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.start();
+    const auto alice = h.login("alice", 1, "archive-missing-00001");
+    h.joinRoom(1, alice, 7);
+    ASSERT_TRUE(h.until(
+        [&]
+        { return h.service->stats().archiver.publishedGroups > 0; }
+    ));
+    h.stop();
+    std::size_t removed = 0;
+    for (const auto& file : std::filesystem::directory_iterator(
+             h.config.archive->store.directory
+         ))
+        if (file.path().extension() == ".pack")
+        {
+            ASSERT_TRUE(std::filesystem::remove(file.path()));
+            ++removed;
+        }
+    ASSERT_GT(removed, 0);
+    h.service = std::make_unique<LobbyService>(
+        h.io.get_executor(),
+        h.config
+    );
+    ASSERT_TRUE(h.until([&] { return h.service->stats().failed; }));
+    EXPECT_FALSE(h.service->stats().ready);
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    EXPECT_TRUE(h.service->stats().archive.closed);
+    EXPECT_TRUE(h.service->stats().authority.journal.closed);
+}
+
+TEST(
+    LobbyServiceTest, InvalidArchivePolicyFailsClosedOnOwnerAndDrains
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.config.archive->archiver.minRecords = 0;
+    // File-store construction succeeds; the deferred controller
+    // policy is rejected asynchronously under the Service State
+    // keep-alive.
+    ASSERT_NO_THROW(
+        h.service = std::make_unique<LobbyService>(
+            h.io.get_executor(),
+            h.config
+        )
+    );
+    EXPECT_FALSE(h.service->stats().ready);
+    ASSERT_TRUE(h.until([&] { return h.service->stats().failed; }));
+    EXPECT_FALSE(h.service->stats().ready);
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    EXPECT_EQ(h.service->stats().active, 0);
+    EXPECT_TRUE(h.service->stats().archive.closed);
+    EXPECT_TRUE(h.service->stats().authority.journal.closed);
+}
+
+TEST(
+    LobbyServiceTest,
+    StopBeforeArchiveConstructionDrainsWithoutBorrowing
+)
+{
+    Harness h(false);
+    configureArchive(h);
+    h.service = std::make_unique<LobbyService>(
+        h.io.get_executor(),
+        h.config
+    );
+    // No owner callback has run since construction queued start().
+    h.service->stop();
+    ASSERT_TRUE(h.until([&] { return h.service->stats().stopped; }));
+    const auto stopped = h.service->stats();
+    EXPECT_FALSE(stopped.ready);
+    EXPECT_FALSE(stopped.failed);
+    EXPECT_TRUE(stopped.archiver.stopped);
+    EXPECT_EQ(stopped.archiver.pending, 0);
+    EXPECT_EQ(stopped.archiver.writtenPacks, 0);
+    EXPECT_EQ(stopped.active, 0);
+    EXPECT_TRUE(stopped.authority.journal.closed);
+    EXPECT_TRUE(stopped.archive.closed);
+}
+
+TEST(LobbyServiceTest, ServiceRejectsAnExternallyInjectedArchiveStore)
+{
+    Harness h(false);
+    ReplayArchiveStore::Config external;
+    external.directory = h.directory / "external-archives";
+    auto store = std::make_shared<ReplayArchiveStore>(
+        h.io.get_executor(),
+        external
+    );
+    h.config.authority.archiveStore = store;
+    EXPECT_THROW(
+        (void)LobbyService(h.io.get_executor(), h.config),
+        std::invalid_argument
+    );
+    h.config.authority.archiveStore.reset();
+    store->stop();
+    ASSERT_TRUE(h.until([&] { return store->stats().closed; }));
+}
+
+TEST(
+    LobbyServiceTest,
+    ConcurrentLoginsReserveDifferentEpochsAndCommitExactSessionProjection
+)
+{
+    Harness h;
+    std::optional<Execute> alice, bob;
+    auto a = h.service->execute(
+        h.loginRequest("alice", 1, "alice-concurrent-0001"),
+        Harness::context(),
+        [&](auto r) { alice.emplace(std::move(r)); }
+    );
+    auto b = h.service->execute(
+        h.loginRequest("bob", 2, "bob-concurrent-000001"),
+        Harness::context(),
+        [&](auto r) { bob.emplace(std::move(r)); }
+    );
+    ASSERT_TRUE(a);
+    ASSERT_TRUE(b);
+    ASSERT_TRUE(h.until([&] { return alice && bob; }));
+    ASSERT_TRUE(*alice);
+    ASSERT_TRUE(*bob);
+    ASSERT_TRUE((*alice)->message().has_login_response());
+    ASSERT_TRUE((*bob)->message().has_login_response());
+    EXPECT_NE((*alice)->session().epoch(), (*bob)->session().epoch());
+    EXPECT_NE(
+        (*alice)->session().session_id(),
+        (*bob)->session().session_id()
+    );
+    for (const auto* reply : {&**alice, &**bob})
+    {
+        EXPECT_GT(reply->committed_revision(), 0u);
+        EXPECT_EQ(
+            reply->session().player_id(),
+            reply->message().login_response().player_id()
+        );
+        EXPECT_EQ(
+            reply->session().epoch(),
+            reply->message().login_response().session_epoch()
+        );
+        EXPECT_EQ(
+            reply->session().session_id(),
+            reply->message().login_response().session_id()
+        );
+        EXPECT_GT(reply->session().expires_at_unix(), civilNow());
+    }
+    EXPECT_EQ(h.dependencies.authCalls, 2u);
+    EXPECT_EQ(h.dependencies.playerCalls, 2u);
+    EXPECT_FALSE(h.service->stats().failed);
+}
+
+TEST(
+    LobbyServiceTest,
+    ManualRoutesAndInputAcknowledgementsUseTheRealRoomTick
+)
+{
+    Harness h;
+    auto alice = h.login("alice", 1, "manual-alice-00000001");
+    h.joinRoom(1, alice, 7);
+    auto state = h.state(1, alice);
+    ASSERT_TRUE(state);
+    ASSERT_TRUE(state->message().has_session_state_response());
+    EXPECT_EQ(
+        state->message().session_state_response().room_id(),
+        7u
+    );
+    auto snapshotRequest = h.request(1, &alice);
+    snapshotRequest.mutable_message()->mutable_room_snapshot_request(
+    );
+    auto snapshot = h.execute(snapshotRequest);
+    ASSERT_TRUE(snapshot);
+    ASSERT_TRUE(snapshot->message().has_room_snapshot_response());
+    const auto
+        first = snapshot->message().room_snapshot_response().state();
+    ASSERT_EQ(first.players_size(), 1);
+    EXPECT_GT(first.tick(), 0u);
+    auto input = h.request(1, &alice);
+    auto* control = input.mutable_message()
+                        ->mutable_room_input_request();
+    control->set_actor_incarnation(first.incarnation());
+    control->set_membership_epoch(first.players(0).member_epoch());
+    control->set_seq(1);
+    control->set_dx(1);
+    control->set_dy(0);
+    const auto requestId = input.message().request_id();
+    auto applied = h.execute(input);
+    ASSERT_TRUE(applied);
+    ASSERT_TRUE(applied->message().has_room_input_response());
+    EXPECT_EQ(applied->message().request_id(), requestId);
+    EXPECT_EQ(
+        applied->message().msg_id(),
+        wire::MSG_ROOM_INPUT_RESPONSE
+    );
+    EXPECT_EQ(
+        applied->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    EXPECT_GT(
+        applied->message().room_input_response().state().tick(),
+        first.tick()
+    );
+    EXPECT_EQ(
+        applied->message()
+            .room_input_response()
+            .state()
+            .players(0)
+            .last_seq(),
+        1u
+    );
+    input.mutable_message()->set_request_id(++h.requestId);
+    auto duplicate = h.execute(input);
+    ASSERT_TRUE(duplicate);
+    ASSERT_TRUE(duplicate->message().has_room_input_response());
+    EXPECT_EQ(
+        duplicate->message().room_input_response().result(),
+        wire::ROOM_INPUT_DUPLICATE
+    );
+    input.mutable_message()
+        ->mutable_room_input_request()
+        ->set_actor_incarnation(first.incarnation() + 1);
+    input.mutable_message()->set_request_id(++h.requestId);
+    businessError(h.execute(input), wire::ERR_BUSINESS_FAILURE);
+    auto ping = h.request(1, &alice);
+    ping.mutable_message()->mutable_ping()->set_nonce(99);
+    auto pong = h.execute(std::move(ping));
+    ASSERT_TRUE(pong);
+    EXPECT_EQ(pong->message().pong().nonce(), 99u);
+    auto leave = h.request(1, &alice);
+    leave.mutable_message()->mutable_room_leave_request();
+    auto left = h.execute(std::move(leave));
+    ASSERT_TRUE(left);
+    ASSERT_TRUE(left->message().has_room_leave_response());
+    EXPECT_EQ(
+        left->message().room_leave_response().state().room_id(),
+        0u
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    CommittedSnapshotReadsPreserveInputAckWithoutNewJournalWork
+)
+{
+    Harness h;
+    const auto alice = h.login("alice", 1, "read-snapshot-alice-01");
+    h.joinRoom(1, alice, 73);
+    auto query = h.request(1, &alice);
+    query.mutable_message()->mutable_room_snapshot_request();
+    std::optional<wire::RoomSnapshot> initial;
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto value = h.execute(query);
+            if (value &&
+                value->message().has_room_snapshot_response())
+                initial = value->message()
+                              .room_snapshot_response()
+                              .state();
+            return initial && initial->players_size() == 1;
+        }
+    ));
+    auto input = h.request(1, &alice);
+    auto* command = input.mutable_message()
+                        ->mutable_room_input_request();
+    command->set_actor_incarnation(initial->incarnation());
+    command->set_membership_epoch(initial->players(0).member_epoch());
+    command->set_seq(1);
+    command->set_dx(1);
+    const auto applied = h.execute(input);
+    ASSERT_TRUE(applied);
+    ASSERT_TRUE(applied->message().has_room_input_response());
+    ASSERT_EQ(
+        applied->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    const auto acknowledged = applied->message()
+                                  .room_input_response()
+                                  .state();
+    const auto afterAck = h.execute(query);
+    ASSERT_TRUE(afterAck);
+    ASSERT_TRUE(afterAck->message().has_room_snapshot_response());
+    const auto& visible = afterAck->message()
+                              .room_snapshot_response()
+                              .state();
+    ASSERT_EQ(visible.players_size(), 1);
+    EXPECT_EQ(visible.players(0).last_seq(), 1u);
+    EXPECT_GE(visible.tick(), acknowledged.tick());
+    if (visible.tick() == acknowledged.tick())
+    {
+        EXPECT_EQ(visible.checksum(), acknowledged.checksum());
+    }
+    h.config.authority.autoTicks = false;
+    h.restart();
+    h.pump(150ms);
+    const auto stable = h.execute(query);
+    ASSERT_TRUE(stable);
+    ASSERT_TRUE(stable->message().has_room_snapshot_response());
+    const auto
+        expected = stable->message().room_snapshot_response().state();
+    arena::lobby::MigrationStatusRequest status;
+    status.set_version(1);
+    status.set_room_id(expected.room_id());
+    status.set_incarnation(expected.incarnation());
+    const auto canonical = h.service->migrationStatus(status);
+    ASSERT_TRUE(canonical);
+    EXPECT_EQ(expected.tick(), canonical->physical_tick());
+    EXPECT_EQ(expected.checksum(), canonical->checksum());
+    EXPECT_EQ(expected.players(0).last_seq(), 1u);
+    const auto before = h.service->stats();
+    for (unsigned index = 0; index != 24; ++index)
+    {
+        query.mutable_message()->set_request_id(++h.requestId);
+        const auto read = h.execute(query);
+        ASSERT_TRUE(read);
+        ASSERT_TRUE(read->message().has_room_snapshot_response());
+        EXPECT_EQ(
+            read->message().request_id(),
+            query.message().request_id()
+        );
+        EXPECT_EQ(
+            read->message()
+                .room_snapshot_response()
+                .state()
+                .SerializeAsString(),
+            expected.SerializeAsString()
+        );
+        EXPECT_EQ(
+            read->committed_revision(),
+            before.committedRevision
+        );
+    }
+    EXPECT_EQ(
+        h.service->stats().committedRevision,
+        before.committedRevision
+    );
+    EXPECT_EQ(h.service->stats().roomTicks, before.roomTicks);
+}
+
+TEST(
+    LobbyServiceTest,
+    CommittedTerminalQueriesRetainExactLogicalCohortWithoutWrites
+)
+{
+    Harness h;
+    const auto match = h.match();
+    h.ready(match);
+    std::optional<wire::RoomStatus> finished;
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto read = h.roomStatus(1, match.alice);
+            if (read && read->message().has_room_status_response())
+                finished = read->message()
+                               .room_status_response()
+                               .state();
+            return finished &&
+                   finished->phase() == wire::ROOM_PHASE_FINISHED;
+        }
+    ));
+    h.config.authority.autoTicks = false;
+    h.restart();
+    h.pump(150ms);
+    auto query = h.request(1, &match.alice);
+    query.mutable_message()
+        ->mutable_settlement_request()
+        ->set_match_id(match.id);
+    const auto before = h.service->stats();
+    for (unsigned index = 0; index != 12; ++index)
+    {
+        const auto status = h.roomStatus(1, match.alice);
+        ASSERT_TRUE(status);
+        ASSERT_TRUE(status->message().has_room_status_response());
+        EXPECT_EQ(
+            status->message()
+                .room_status_response()
+                .state()
+                .SerializeAsString(),
+            finished->SerializeAsString()
+        );
+        EXPECT_EQ(
+            status->committed_revision(),
+            before.committedRevision
+        );
+        query.mutable_message()->set_request_id(++h.requestId);
+        const auto result = h.execute(query);
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(result->message().has_settlement_response());
+        EXPECT_EQ(
+            result->message()
+                .settlement_response()
+                .state()
+                .SerializeAsString(),
+            finished->settlement().SerializeAsString()
+        );
+        EXPECT_EQ(
+            result->committed_revision(),
+            before.committedRevision
+        );
+    }
+    EXPECT_EQ(
+        h.service->stats().committedRevision,
+        before.committedRevision
+    );
+    EXPECT_EQ(h.service->stats().roomTicks, before.roomTicks);
+    const auto fresh = h.login(
+        "alice",
+        3,
+        "read-new-logical-session-01"
+    );
+    ASSERT_NE(
+        fresh.session().session_id(),
+        match.alice.session().session_id()
+    );
+    businessError(
+        h.roomStatus(1, match.alice),
+        wire::ERR_UNAUTHENTICATED
+    );
+    businessError(h.roomStatus(3, fresh), wire::ERR_BUSINESS_FAILURE);
+    auto outsider = h.request(3, &fresh);
+    outsider.mutable_message()
+        ->mutable_settlement_request()
+        ->set_match_id(match.id);
+    businessError(h.execute(outsider), wire::ERR_BUSINESS_FAILURE);
+}
+
+TEST(LobbyServiceTest, CommittedReadsCannotRenewExpiredTransportOrJwt)
+{
+    {
+        auto now = Clock::now();
+        Harness h(false);
+        h.config.authority.now = [&] { return now; };
+        h.config.transportLease = 150ms;
+        h.start();
+        const auto alice = h.login(
+            "alice",
+            1,
+            "read-lease-alice-00001"
+        );
+        h.joinRoom(1, alice, 74);
+        auto query = h.request(1, &alice);
+        query.mutable_message()->mutable_room_snapshot_request();
+        const auto seeded = h.execute(query);
+        ASSERT_TRUE(seeded);
+        ASSERT_TRUE(seeded->message().has_room_snapshot_response());
+        ASSERT_EQ(
+            seeded->message()
+                .room_snapshot_response()
+                .state()
+                .players_size(),
+            1
+        );
+        h.config.authority.autoTicks = false;
+        h.restart();
+        h.pump(150ms);
+        const auto before = h.service->stats().committedRevision;
+        now += 100ms;
+        const auto read = h.execute(query);
+        ASSERT_TRUE(read);
+        ASSERT_TRUE(read->message().has_room_snapshot_response());
+        EXPECT_EQ(read->committed_revision(), before);
+        now += 51ms;
+        businessError(h.execute(query), wire::ERR_UNAUTHENTICATED);
+        businessError(h.execute(query), wire::ERR_UNAUTHENTICATED);
+        EXPECT_EQ(h.service->stats().committedRevision, before);
+        EXPECT_EQ(h.dependencies.authCalls, 1u);
+    }
+    {
+        auto wall = civilNow();
+        Harness h(false);
+        h.config.authority.wallNow = [&] { return wall; };
+        h.config.authority.autoTicks = false;
+        h.start();
+        const auto alice = h.login(
+            "alice",
+            1,
+            "read-expiry-alice-0001"
+        );
+        h.joinRoom(1, alice, 75);
+        auto query = h.request(1, &alice);
+        query.mutable_message()->mutable_room_snapshot_request();
+        const auto before = h.service->stats().committedRevision;
+        wall = alice.session().expires_at_unix();
+        businessError(h.execute(query), wire::ERR_UNAUTHENTICATED);
+        EXPECT_EQ(h.service->stats().committedRevision, before);
+        EXPECT_EQ(h.dependencies.authCalls, 1u);
+    }
+}
+
+TEST(
+    LobbyServiceTest,
+    CommittedSnapshotsConvergeAfterJoinLeaveAndRejoin
+)
+{
+    Harness h;
+    const auto alice = h.login("alice", 1, "read-roster-alice-0001");
+    const auto bob = h.login("bob", 2, "read-roster-bob-000001");
+    h.joinRoom(1, alice, 76);
+    auto query = h.request(1, &alice);
+    query.mutable_message()->mutable_room_snapshot_request();
+    std::optional<wire::RoomSnapshot> image;
+    const auto readMembers = [&](unsigned count)
+    {
+        const auto read = h.execute(query);
+        if (read && read->message().has_room_snapshot_response())
+            image = read->message().room_snapshot_response().state();
+        return image &&
+               image->players_size() == static_cast<int>(count);
+    };
+    ASSERT_TRUE(h.until([&] { return readMembers(1); }));
+    const auto oldEpoch = image->players(0).member_epoch();
+    h.joinRoom(2, bob, 76);
+    ASSERT_TRUE(h.until([&] { return readMembers(2); }));
+    auto leave = h.request(1, &alice);
+    leave.mutable_message()->mutable_room_leave_request();
+    const auto left = h.execute(leave);
+    ASSERT_TRUE(left);
+    ASSERT_TRUE(left->message().has_room_leave_response());
+    query = h.request(2, &bob);
+    query.mutable_message()->mutable_room_snapshot_request();
+    ASSERT_TRUE(h.until([&] { return readMembers(1); }));
+    EXPECT_EQ(
+        image->players(0).player_id(),
+        bob.session().player_id()
+    );
+    h.joinRoom(1, alice, 76);
+    ASSERT_TRUE(h.until([&] { return readMembers(2); }));
+    const auto found = std::find_if(
+        image->players().begin(),
+        image->players().end(),
+        [&](const auto& player)
+        { return player.player_id() == alice.session().player_id(); }
+    );
+    ASSERT_NE(found, image->players().end());
+    EXPECT_GT(found->member_epoch(), oldEpoch);
+}
+
+TEST(
+    LobbyServiceTest,
+    CancelledRoomWaiterDoesNotDiscardItsPhysicallyAdmittedCommand
+)
+{
+    Harness h;
+    const auto alice = h.login("alice", 1, "cancel-room-command-01");
+    h.joinRoom(1, alice, 71);
+    auto snapshotRequest = h.request(1, &alice);
+    snapshotRequest.mutable_message()->mutable_room_snapshot_request(
+    );
+    const auto snapshot = h.execute(snapshotRequest);
+    ASSERT_TRUE(snapshot);
+    ASSERT_TRUE(snapshot->message().has_room_snapshot_response());
+    const auto
+        first = snapshot->message().room_snapshot_response().state();
+    ASSERT_EQ(first.players_size(), 1);
+    service::room::RuntimeCommand command;
+    command.kind = service::room::RuntimeCommandKind::Input;
+    command.caller = service::room::RuntimeAuthorization{
+        {arena::domain::PlayerId{42},
+         arena::domain::SessionId{alice.session().session_id()},
+         first.players(0).member_epoch()},
+        alice.session().epoch(),
+        1,
+        true};
+    command.incarnation = first.incarnation();
+    command.sequence = 1;
+    command.dx = 1;
+    command.dy = -1;
+    const auto marker = service::room::wire::encodeCommand(command);
+    ASSERT_TRUE(marker);
+    auto input = h.request(1, &alice);
+    auto* control = input.mutable_message()
+                        ->mutable_room_input_request();
+    control->set_actor_incarnation(first.incarnation());
+    control->set_membership_epoch(first.players(0).member_epoch());
+    control->set_seq(1);
+    control->set_dx(1);
+    control->set_dy(-1);
+    const auto revision = h.service->stats().committedRevision;
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncMarker = *marker;
+        lobbySyncHeld = false;
+        releaseLobbySync = false;
+        holdLobbySync = true;
+    }
+    unsigned callbacks = 0;
+    std::optional<Execute> result;
+    auto accepted = h.service->execute(
+        input,
+        Harness::context(),
+        [&](auto value)
+        {
+            ++callbacks;
+            result.emplace(std::move(value));
+        }
+    );
+    ASSERT_TRUE(accepted);
+    // The hook matches this command's complete canonical payload in a
+    // newly written frame; an unrelated background tick cannot
+    // satisfy the hold.
+    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
+    EXPECT_FALSE(result);
+    EXPECT_GE(h.service->stats().committedRevision, revision);
+    (*accepted)();
+    ASSERT_TRUE(h.until([&] { return result.has_value(); }));
+    ASSERT_FALSE(*result);
+    EXPECT_EQ(result->error(), rpc::CANCELLED);
+    unblockLobbySync();
+    std::optional<wire::RoomSnapshot> current;
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto recovered = h.execute(snapshotRequest);
+            if (recovered &&
+                recovered->message().has_room_snapshot_response())
+                current = recovered->message()
+                              .room_snapshot_response()
+                              .state();
+            return current && current->players_size() == 1 &&
+                   current->players(0).last_seq() == 1;
+        }
+    ));
+    EXPECT_EQ(current->players(0).last_dx(), 1);
+    EXPECT_EQ(current->players(0).last_dy(), -1);
+    const auto duplicate = h.execute(input);
+    ASSERT_TRUE(duplicate);
+    ASSERT_TRUE(duplicate->message().has_room_input_response());
+    EXPECT_EQ(
+        duplicate->message().room_input_response().result(),
+        wire::ROOM_INPUT_DUPLICATE
+    );
+    EXPECT_EQ(callbacks, 1u);
+}
+
+TEST(
+    LobbyServiceTest,
+    LobbyRestartRetainsTheActualWorkerOwnerAndItsInputSequence
+)
+{
+    Harness h;
+    const std::array identities{
+        h.workers[0]->stats().workerId,
+        h.workers[1]->stats().workerId};
+    const auto alice = h.login("alice", 1, "worker-owner-restart-01");
+    h.joinRoom(1, alice, 72);
+    auto query = h.request(1, &alice);
+    query.mutable_message()->mutable_room_snapshot_request();
+    auto before = h.execute(query);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(before->message().has_room_snapshot_response());
+    const auto
+        initial = before->message().room_snapshot_response().state();
+    ASSERT_EQ(initial.players_size(), 1);
+    auto input = h.request(1, &alice);
+    auto* control = input.mutable_message()
+                        ->mutable_room_input_request();
+    control->set_actor_incarnation(initial.incarnation());
+    control->set_membership_epoch(initial.players(0).member_epoch());
+    control->set_seq(1);
+    control->set_dx(1);
+    const auto applied = h.execute(input);
+    ASSERT_TRUE(applied);
+    ASSERT_TRUE(applied->message().has_room_input_response());
+    h.restart();
+    EXPECT_EQ(h.workers[0]->stats().workerId, identities[0]);
+    EXPECT_EQ(h.workers[1]->stats().workerId, identities[1]);
+    const auto after = h.execute(query);
+    ASSERT_TRUE(after);
+    ASSERT_TRUE(after->message().has_room_snapshot_response());
+    const auto&
+        state = after->message().room_snapshot_response().state();
+    EXPECT_EQ(state.incarnation(), initial.incarnation());
+    ASSERT_EQ(state.players_size(), 1);
+    EXPECT_EQ(state.players(0).last_seq(), 1u);
+    EXPECT_EQ(
+        state.players(0).member_epoch(),
+        initial.players(0).member_epoch()
+    );
+    control->set_seq(2);
+    const auto continued = h.execute(input);
+    ASSERT_TRUE(continued);
+    ASSERT_TRUE(continued->message().has_room_input_response());
+    EXPECT_EQ(
+        continued->message().room_input_response().result(),
+        wire::ROOM_INPUT_APPLIED
+    );
+    EXPECT_EQ(
+        continued->message()
+            .room_input_response()
+            .state()
+            .players(0)
+            .last_seq(),
+        2u
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    RejectedManualRoomJoinsCannotAllocateDurableOrWorkerState
+)
+{
+    Harness h;
+    const auto match = h.match();
+    DurableRooms beforeRooms;
+    const auto before = durableMetadata(h, &beforeRooms);
+    h.start();
+    // Readiness probes finish before cached routes are reinstalled.
+    const auto recovered = h.roomStatus(1, match.alice);
+    ASSERT_TRUE(recovered);
+    ASSERT_TRUE(recovered->message().has_room_status_response());
+    EXPECT_EQ(
+        recovered->message()
+            .room_status_response()
+            .state()
+            .snapshot()
+            .room_id(),
+        match.room
+    );
+    const auto activeWorkers = [&]
+    {
+        return h.workers[0]->stats().activeRoutes +
+               h.workers[1]->stats().activeRoutes;
+    };
+    const auto activeBefore = activeWorkers();
+    auto reserved = h.request(1, &match.alice);
+    reserved.mutable_message()
+        ->mutable_room_join_request()
+        ->set_room_id((std::uint64_t{1} << 63) | 7);
+    businessError(h.execute(reserved), wire::ERR_BUSINESS_FAILURE);
+    auto impossible = h.request(1, &match.alice);
+    impossible.mutable_message()
+        ->mutable_room_join_request()
+        ->set_room_id(93);
+    businessError(h.execute(impossible), wire::ERR_BUSINESS_FAILURE);
+    h.pump(100ms);
+    EXPECT_EQ(activeWorkers(), activeBefore);
+    DurableRooms afterRooms;
+    const auto after = durableMetadata(h, &afterRooms);
+    EXPECT_EQ(
+        after.incarnation_high_water(),
+        before.incarnation_high_water()
+    );
+    EXPECT_EQ(
+        after.pending_rooms_size(),
+        before.pending_rooms_size()
+    );
+    EXPECT_EQ(afterRooms.images.size(), beforeRooms.images.size());
+    for (const auto& [id, image] : afterRooms.images)
+    {
+        (void)image;
+        EXPECT_NE(id.room, 93u);
+    }
+}
+
+TEST(
+    LobbyServiceTest,
+    LiveWorkerMetricsMoveToRetiredLedgerWithoutDropsOrDuplicates
+)
+{
+    {
+        Harness h;
+        const auto alice = h.login(
+            "alice",
+            1,
+            "live-metric-manual-001"
+        );
+        h.joinRoom(1, alice, 94);
+        auto query = h.request(1, &alice);
+        query.mutable_message()->mutable_room_snapshot_request();
+        const auto snapshot = h.execute(query);
+        ASSERT_TRUE(snapshot);
+        ASSERT_TRUE(snapshot->message().has_room_snapshot_response());
+        const auto actor = snapshot->message()
+                               .room_snapshot_response()
+                               .state();
+        EXPECT_EQ(h.service->stats().roomActors, 1u);
+        EXPECT_GE(h.service->stats().roomTicks, actor.tick());
+        auto leave = h.request(1, &alice);
+        leave.mutable_message()->mutable_room_leave_request();
+        const auto left = h.execute(leave);
+        ASSERT_TRUE(left);
+        ASSERT_TRUE(left->message().has_room_leave_response());
+        ASSERT_TRUE(h.until(
+            [&]
+            {
+                return h.workers[0]->stats().activeRoutes +
+                           h.workers[1]->stats().activeRoutes ==
+                       0;
+            }
+        ));
+        const auto retired = h.service->stats();
+        DurableRooms facts;
+        durableMetadata(h, &facts);
+        const RoomIdentity id{94, actor.incarnation()};
+        ASSERT_EQ(
+            facts.lifecycle.at(id),
+            RoomRouteLifecycle::Retired
+        );
+        EXPECT_EQ(retired.roomActors, 0u);
+        EXPECT_EQ(
+            retired.roomTicks,
+            facts.images.at(id).counters.ticks
+        );
+        EXPECT_EQ(
+            facts.core.rooms.unattributedCounters.ticks,
+            facts.images.at(id).counters.ticks
+        );
+        h.start();
+        h.pump(100ms);
+        EXPECT_EQ(h.service->stats().roomTicks, retired.roomTicks);
+        EXPECT_EQ(h.service->stats().roomActors, 0u);
+    }
+    {
+        Harness h(false);
+        h.config.authority.rooms.battleDurationTicks = 1;
+        h.config.authority.rooms.resultRetention = 500ms;
+        h.start();
+        const auto match = h.match();
+        h.ready(match);
+        std::optional<wire::RoomStatus> finished;
+        ASSERT_TRUE(h.until(
+            [&]
+            {
+                const auto status = h.roomStatus(1, match.alice);
+                if (status &&
+                    status->message().has_room_status_response() &&
+                    status->message()
+                            .room_status_response()
+                            .state()
+                            .phase() == wire::ROOM_PHASE_FINISHED)
+                    finished = status->message()
+                                   .room_status_response()
+                                   .state();
+                return finished.has_value();
+            }
+        ));
+        EXPECT_EQ(h.service->stats().roomActors, 1u);
+        EXPECT_EQ(h.service->stats().settlementsCommitted, 1u);
+        EXPECT_GE(
+            h.service->stats().roomTicks,
+            finished->snapshot().tick()
+        );
+        ASSERT_TRUE(h.until(
+            [&]
+            {
+                return h.workers[0]->stats().activeRoutes +
+                           h.workers[1]->stats().activeRoutes ==
+                       0;
+            }
+        ));
+        EXPECT_EQ(h.service->stats().roomActors, 0u);
+        EXPECT_EQ(h.service->stats().settlementsCommitted, 1u);
+        h.restart();
+        EXPECT_EQ(h.service->stats().settlementsCommitted, 1u);
+    }
+    {
+        Harness h(false);
+        h.config.settlementMaxAttempts = 1;
+        h.dependencies.saveError = rpc::INTERNAL;
+        h.start();
+        const auto match = h.match();
+        h.ready(match);
+        ASSERT_TRUE(
+            h.until([&] { return h.dependencies.saveCalls == 1; })
+        );
+        h.pump(150ms);
+        const auto metadata = durableMetadata(h);
+        ASSERT_EQ(metadata.settlements_size(), 1);
+        ASSERT_EQ(
+            metadata.settlements(0).phase(),
+            arena::lobby_meta::SettlementDelivery::BLOCKED
+        );
+        h.start();
+        EXPECT_TRUE(h.until(
+            [&] { return h.service->stats().settlementsBlocked == 1; }
+        ));
+        EXPECT_EQ(h.service->stats().roomActors, 1u);
+        EXPECT_GT(h.service->stats().roomTicks, 0u);
+        EXPECT_EQ(h.service->stats().settlementsCommitted, 0u);
+        h.restart();
+        EXPECT_EQ(h.service->stats().settlementsBlocked, 1u);
+    }
+}
+
+TEST(
+    LobbyServiceTest,
+    PasswordReceiptSurvivesRestartAndCannotStealANewerPasswordSession
+)
+{
+    Harness h;
+    const std::string operation = "password-operation-0001";
+    auto first = h.login("alice", 1, operation);
+    h.joinRoom(1, first, 7);
+    const auto firstRevision = first.committed_revision();
+    h.restart();
+    auto recovered = h.login("alice", 2, operation);
+    EXPECT_EQ(
+        recovered.session().session_id(),
+        first.session().session_id()
+    );
+    EXPECT_GT(recovered.session().epoch(), first.session().epoch());
+    EXPECT_GT(recovered.committed_revision(), firstRevision);
+    EXPECT_TRUE(recovered.message().login_response().resumed());
+    EXPECT_EQ(recovered.message().login_response().room_id(), 7u);
+    const auto beforeReplay = h.dependencies.authCalls;
+    auto repeated = h.login("alice", 2, operation);
+    EXPECT_EQ(
+        repeated.session().epoch(),
+        recovered.session().epoch()
+    );
+    EXPECT_EQ(
+        repeated.session().session_id(),
+        recovered.session().session_id()
+    );
+    EXPECT_EQ(h.dependencies.authCalls, beforeReplay + 1);
+    auto fresh = h.login("alice", 3, "password-new-session-0001");
+    EXPECT_NE(
+        fresh.session().session_id(),
+        recovered.session().session_id()
+    );
+    EXPECT_FALSE(fresh.message().login_response().resumed());
+    businessError(
+        h.execute(h.loginRequest("alice", 4, operation)),
+        wire::ERR_UNAUTHENTICATED
+    );
+    auto current = h.state(3, fresh);
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->message().has_session_state_response());
+    EXPECT_EQ(
+        current->message().session_state_response().session_id(),
+        fresh.session().session_id()
+    );
+    h.stop();
+    std::ifstream input(
+        h.config.authority.journal.directory / "authority.wal",
+        std::ios::binary
+    );
+    const std::string contents(
+        (std::istreambuf_iterator<char>(input)),
+        std::istreambuf_iterator<char>{}
+    );
+    ASSERT_FALSE(contents.empty());
+    EXPECT_EQ(contents.find(password), std::string::npos);
+    EXPECT_EQ(contents.find(std::string(48, 'a')), std::string::npos);
+    EXPECT_EQ(contents.find(std::string(48, 's')), std::string::npos);
+}
+
+TEST(
+    LobbyServiceTest,
+    OldJwtIsRecoverableOnlyForTheExactDurableOperationReceipt
+)
+{
+    Harness h;
+    auto passwordLogin = h.login("alice", 1, "jwt-initial-pass-0001");
+    h.joinRoom(1, passwordLogin, 7);
+    const auto oldToken = passwordLogin.message()
+                              .login_response()
+                              .session_token();
+    auto renewed = h.login(
+        "",
+        2,
+        "jwt-resume-operation-01",
+        oldToken,
+        true
+    );
+    h.restart();
+    auto recovered = h.login(
+        "",
+        3,
+        "jwt-resume-operation-01",
+        oldToken,
+        true
+    );
+    EXPECT_EQ(
+        recovered.session().session_id(),
+        renewed.session().session_id()
+    );
+    EXPECT_GT(recovered.session().epoch(), renewed.session().epoch());
+    EXPECT_EQ(recovered.message().login_response().room_id(), 7u);
+    EXPECT_TRUE(recovered.message().login_response().resumed());
+    businessError(
+        h.execute(h.loginRequest(
+            "",
+            4,
+            "jwt-other-operation-01",
+            oldToken,
+            true
+        )),
+        wire::ERR_UNAUTHENTICATED
+    );
+    auto current = h.state(3, recovered);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(
+        current->session().epoch(),
+        recovered.session().epoch()
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    HeartbeatAndDetachFenceOldPhysicalConnectionsAndKeepCurrentBinding
+)
+{
+    Harness h;
+    auto first = h.login("alice", 1, "transport-initial-0001");
+    h.joinRoom(1, first, 7);
+    auto replacement = h.login(
+        "",
+        2,
+        "transport-resume-00001",
+        first.message().login_response().session_token(),
+        true
+    );
+    auto heartbeat = h.heartbeat({1, 2, 99});
+    EXPECT_EQ(
+        (std::vector<std::uint64_t>(
+            heartbeat.revoked_connection_ids().begin(),
+            heartbeat.revoked_connection_ids().end()
+        )),
+        (std::vector<std::uint64_t>{1, 99})
+    );
+    h.detach(1, first);
+    auto stillCurrent = h.state(2, replacement);
+    ASSERT_TRUE(stillCurrent);
+    ASSERT_TRUE(stillCurrent->message().has_session_state_response());
+    h.detach(2, replacement);
+    auto detached = h.heartbeat({2});
+    ASSERT_EQ(detached.revoked_connection_ids_size(), 1);
+    EXPECT_EQ(detached.revoked_connection_ids(0), 2u);
+    auto resumed = h.login(
+        "",
+        3,
+        "transport-resume-00002",
+        replacement.message().login_response().session_token(),
+        true
+    );
+    EXPECT_EQ(
+        resumed.session().session_id(),
+        replacement.session().session_id()
+    );
+    EXPECT_EQ(resumed.message().login_response().room_id(), 7u);
+}
+
+TEST(
+    LobbyServiceTest,
+    LeaseExpiryAndExpiredGraceNeverFallBackToAFreshJwtSession
+)
+{
+    Harness h(false);
+    h.config.transportLease = 150ms;
+    h.config.authority.registry.grace = 200ms;
+    h.start();
+    auto alice = h.login("alice", 1, "lease-alice-initial-01");
+    h.pump(450ms);
+    businessError(h.state(1, alice), wire::ERR_UNAUTHENTICATED);
+    businessError(
+        h.execute(h.loginRequest(
+            "",
+            2,
+            "lease-expired-jwt-001",
+            alice.message().login_response().session_token(),
+            true
+        )),
+        wire::ERR_UNAUTHENTICATED
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    ExpiredManagedMemberJwtIsRejectedWithHistoricalFinishedCohortRetained
+)
+{
+    Harness h(false);
+    h.config.authority.registry.grace = 150ms;
+    h.config.authority.rooms.battleDurationTicks = 1000;
+    h.start();
+    const auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto response = h.roomStatus(2, match.bob);
+            return response &&
+                   response->message().has_room_status_response() &&
+                   response->message()
+                           .room_status_response()
+                           .state()
+                           .phase() == wire::ROOM_PHASE_PLAYING;
+        }
+    ));
+    h.detach(1, match.alice);
+    std::optional<wire::RoomStatus> finished;
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            const auto response = h.roomStatus(2, match.bob);
+            if (response &&
+                response->message().has_room_status_response())
+                finished = response->message()
+                               .room_status_response()
+                               .state();
+            return finished &&
+                   finished->phase() == wire::ROOM_PHASE_FINISHED;
+        }
+    ));
+    ASSERT_TRUE(finished->has_settlement());
+    EXPECT_EQ(
+        finished->settlement().reason(),
+        wire::SETTLEMENT_REASON_MEMBER_UNAVAILABLE
+    );
+    ASSERT_TRUE(h.dependencies.saved.contains(match.id));
+    EXPECT_EQ(finished->members_size(), 2);
+    const auto bobBefore = h.state(2, match.bob);
+    ASSERT_TRUE(bobBefore);
+    ASSERT_TRUE(bobBefore->message().has_session_state_response());
+    EXPECT_EQ(
+        bobBefore->message().session_state_response().room_id(),
+        0u
+    );
+
+    // A failed resume still commits the candidate's maintenance
+    // state. The finished actor keeps its immutable, now historical
+    // cohort.
+    const auto staleToken = match.alice.message()
+                                .login_response()
+                                .session_token();
+    businessError(
+        h.execute(h.loginRequest("", 3, "", staleToken, true)),
+        wire::ERR_UNAUTHENTICATED
+    );
+    const auto bobAfter = h.state(2, match.bob);
+    ASSERT_TRUE(bobAfter);
+    ASSERT_TRUE(bobAfter->message().has_session_state_response());
+    EXPECT_EQ(
+        bobAfter->session().session_id(),
+        match.bob.session().session_id()
+    );
+    EXPECT_EQ(
+        bobAfter->session().epoch(),
+        match.bob.session().epoch()
+    );
+    const auto metadata = durableMetadata(h);
+    EXPECT_EQ(metadata.receipts_size(), 2);
+    ASSERT_EQ(metadata.settlements_size(), 1);
+    EXPECT_EQ(
+        metadata.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    h.start();
+    businessError(
+        h.execute(h.loginRequest(
+            "",
+            4,
+            "expired-managed-retry-01",
+            staleToken,
+            true
+        )),
+        wire::ERR_UNAUTHENTICATED
+    );
+    EXPECT_FALSE(h.service->stats().failed);
+}
+TEST(
+    LobbyServiceTest,
+    DelayedOldLoginCannotReplaceTheNewerCommittedPlayerEpoch
+)
+{
+    Harness h;
+    h.dependencies.holdAuth = true;
+    std::optional<Execute> old;
+    auto accepted = h.service->execute(
+        h.loginRequest("alice", 1, "old-login-operation-01"),
+        Harness::context(),
+        [&](auto r) { old.emplace(std::move(r)); }
+    );
+    ASSERT_TRUE(accepted);
+    ASSERT_TRUE(h.until([&] { return h.dependencies.authCalls == 1; })
+    );
+    h.dependencies.holdAuth = false;
+    auto latest = h.login("alice", 2, "new-login-operation-01");
+    h.dependencies.release();
+    ASSERT_TRUE(h.until([&] { return old.has_value(); }));
+    businessError(*old, wire::ERR_UNAUTHENTICATED);
+    auto current = h.state(2, latest);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->session().epoch(), latest.session().epoch());
+    EXPECT_EQ(h.heartbeat({1, 2}).revoked_connection_ids_size(), 1);
+}
+
+TEST(
+    LobbyServiceTest,
+    TwoPlayersReachDurableSettlementAndReplayJournalChecksumsStayValid
+)
+{
+    Harness h;
+    auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            auto response = h.roomStatus(1, match.alice);
+            return response &&
+                   response->message().has_room_status_response() &&
+                   response->message()
+                           .room_status_response()
+                           .state()
+                           .phase() == wire::ROOM_PHASE_PLAYING;
+        }
+    ));
+    for (unsigned i = 0; i != 2; ++i)
+    {
+        auto request = h.request(
+            i + 1,
+            i ? &match.bob : &match.alice
+        );
+        auto* input = request.mutable_message()
+                          ->mutable_room_input_request();
+        input->set_actor_incarnation(match.incarnation);
+        input->set_membership_epoch(
+            i ? match.bobEpoch : match.aliceEpoch
+        );
+        input->set_seq(1);
+        input->set_dx(i ? -1 : 1);
+        auto applied = h.execute(std::move(request));
+        ASSERT_TRUE(applied);
+        ASSERT_TRUE(applied->message().has_room_input_response());
+        EXPECT_EQ(
+            applied->message().room_input_response().result(),
+            wire::ROOM_INPUT_APPLIED
+        );
+    }
+    bool finished = false;
+    std::optional<wire::RoomStatus> status;
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            auto response = h.roomStatus(1, match.alice);
+            if (response &&
+                response->message().has_room_status_response())
+            {
+                status = response->message()
+                             .room_status_response()
+                             .state();
+                finished = status->phase() ==
+                           wire::ROOM_PHASE_FINISHED;
+            }
+            return finished;
+        }
+    ));
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->has_settlement());
+    EXPECT_EQ(status->settlement().match_id(), match.id);
+    EXPECT_EQ(
+        status->played_ticks(),
+        h.config.authority.rooms.battleDurationTicks
+    );
+    ASSERT_TRUE(h.dependencies.saved.contains(match.id));
+    EXPECT_EQ(
+        h.dependencies.saved.at(match.id).final_checksum(),
+        status->snapshot().checksum()
+    );
+    EXPECT_EQ(h.dependencies.saveCalls, 1u);
+    ASSERT_EQ(h.dependencies.settlementKeys.size(), 1u);
+    EXPECT_EQ(
+        h.dependencies.settlementKeys[0],
+        "lobby-settlement/" + std::to_string(match.id)
+    );
+    auto current = h.state(1, match.alice);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(
+        current->message().session_state_response().room_id(),
+        0u
+    );
+    auto receipt = h.request(1, &match.alice);
+    receipt.mutable_message()
+        ->mutable_settlement_request()
+        ->set_match_id(match.id);
+    auto result = h.execute(std::move(receipt));
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(result->message().has_settlement_response());
+    EXPECT_EQ(
+        result->message()
+            .settlement_response()
+            .state()
+            .final_checksum(),
+        status->snapshot().checksum()
+    );
+    const auto metadata = durableMetadata(h);
+    ASSERT_EQ(metadata.settlements_size(), 1);
+    EXPECT_EQ(
+        metadata.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    EXPECT_EQ(metadata.settlements(0).attempts(), 1u);
+}
+
+TEST(
+    LobbyServiceTest,
+    UnknownSettlementAcknowledgementIsReconciledWithoutResavingOrEarlyFinish
+)
+{
+    Harness h;
+    h.dependencies.saveError = rpc::OUTCOME_UNKNOWN;
+    h.dependencies.persistUnknown = true;
+    auto match = h.match();
+    h.ready(match);
+    bool finished = false;
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            auto response = h.roomStatus(1, match.alice);
+            finished = response &&
+                       response->message().has_room_status_response(
+                       ) &&
+                       response->message()
+                               .room_status_response()
+                               .state()
+                               .phase() == wire::ROOM_PHASE_FINISHED;
+            return finished;
+        }
+    ));
+    EXPECT_EQ(h.dependencies.saveCalls, 1u);
+    EXPECT_EQ(h.dependencies.matchCalls, 1u);
+    EXPECT_EQ(h.dependencies.receiptCalls, 1u);
+    const auto metadata = durableMetadata(h);
+    ASSERT_EQ(metadata.settlements_size(), 1);
+    EXPECT_EQ(metadata.settlements(0).attempts(), 2u);
+    EXPECT_EQ(
+        metadata.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
+    );
+    h.start();
+    h.pump(150ms);
+    EXPECT_EQ(h.dependencies.saveCalls, 1u);
+    auto current = h.state(1, match.alice);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(
+        current->message().session_state_response().room_id(),
+        0u
+    );
+}
+
+TEST(
+    LobbyServiceTest,
+    ExhaustedSettlementBudgetRemainsBlockedAcrossRealJournalRecovery
+)
+{
+    Harness h(false);
+    h.config.settlementMaxAttempts = 2;
+    h.start();
+    h.dependencies.saveError = rpc::UNAVAILABLE;
+    auto match = h.match();
+    h.ready(match);
+    ASSERT_TRUE(h.until(
+        [&]
+        {
+            return h.dependencies.saveCalls == 1 &&
+                   h.dependencies.matchCalls == 1;
+        }
+    ));
+    h.pump(150ms);
+    auto metadata = durableMetadata(h);
+    ASSERT_EQ(metadata.settlements_size(), 1);
+    EXPECT_EQ(metadata.settlements(0).attempts(), 2u);
+    EXPECT_EQ(
+        metadata.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::BLOCKED
+    );
+    const auto deadline = metadata.settlements(0).deadline_nanos();
+    h.start();
+    h.pump(200ms);
+    EXPECT_EQ(h.dependencies.saveCalls, 1u);
+    EXPECT_EQ(h.dependencies.matchCalls, 1u);
+    auto status = h.roomStatus(1, match.alice);
+    ASSERT_TRUE(status);
+    ASSERT_TRUE(status->message().has_room_status_response());
+    EXPECT_EQ(
+        status->message().room_status_response().state().phase(),
+        wire::ROOM_PHASE_SETTLING
+    );
+    EXPECT_FALSE(status->message()
+                     .room_status_response()
+                     .state()
+                     .has_settlement());
+    metadata = durableMetadata(h);
+    EXPECT_EQ(metadata.settlements(0).attempts(), 2u);
+    EXPECT_EQ(metadata.settlements(0).deadline_nanos(), deadline);
+}
+
+TEST(
+    LobbyServiceTest,
+    DependencyOutageConsumesFrozenElapsedBudgetEvenBeforeFirstSubmission
+)
+{
+    Harness h(false);
+    h.config.authority.rooms.battleDurationTicks = 20;
+    h.config.settlementMaxElapsed = 1s;
+    h.start();
+    auto match = h.match();
+    h.ready(match);
+    h.dependencies.storageReady = false;
+    h.pump(2300ms);
+    auto metadata = durableMetadata(h);
+    ASSERT_EQ(metadata.settlements_size(), 1);
+    EXPECT_EQ(metadata.settlements(0).attempts(), 0u);
+    EXPECT_EQ(
+        metadata.settlements(0).phase(),
+        arena::lobby_meta::SettlementDelivery::BLOCKED
+    );
+    EXPECT_EQ(h.dependencies.saveCalls, 0u);
+    h.dependencies.storageReady = true;
+    h.start();
+    h.pump(150ms);
+    EXPECT_EQ(h.dependencies.saveCalls, 0u);
+}
+
+TEST(
+    LobbyServiceTest,
+    CancellationOverloadAndTypedDependencyErrorsDoNotLeakJobsOrReplaceAuthority
+)
+{
+    Harness h(false);
+    h.config.maxJobs = 1;
+    h.start();
+    h.dependencies.holdAuth = true;
+    std::optional<Execute> cancelled;
+    std::size_t activeWhenNotified = 0;
+    auto accepted = h.service->execute(
+        h.loginRequest("alice", 1, "cancel-login-operation-01"),
+        Harness::context(),
+        [&](auto r)
+        {
+            activeWhenNotified = h.service->stats().active;
+            cancelled.emplace(std::move(r));
+        }
+    );
+    ASSERT_TRUE(accepted);
+    ASSERT_TRUE(h.until([&] { return h.dependencies.authCalls == 1; })
+    );
+    bool called = false;
+    auto overload = h.service->execute(
+        h.loginRequest("bob", 2, "overload-operation-001"),
+        Harness::context(),
+        [&](auto) { called = true; }
+    );
+    ASSERT_FALSE(overload);
+    EXPECT_EQ(overload.error(), rpc::OVERLOADED);
+    (*accepted)();
+    (*accepted)();
+    ASSERT_TRUE(h.until([&] { return cancelled.has_value(); }));
+    ASSERT_FALSE(*cancelled);
+    EXPECT_EQ(cancelled->error(), rpc::CANCELLED);
+    EXPECT_GE(activeWhenNotified, 1u);
+    EXPECT_FALSE(called);
+    ASSERT_TRUE(
+        h.until([&] { return h.service->stats().authInflight == 0; })
+    );
+    h.dependencies.holdAuth = false;
+    h.dependencies.release();
+    for (const auto status :
+         {rpc::INCOMPATIBLE_VERSION,
+          rpc::CALL_CYCLE,
+          rpc::OUTCOME_UNKNOWN})
+    {
+        h.dependencies.authError = status;
+        auto result = h.execute(
+            h.loginRequest("alice", 1, "dependency-failure-001")
+        );
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), status);
+    }
+    h.dependencies.authError = rpc::OK;
+    auto alice = h.login("alice", 1, "after-cancel-login-001");
+    ASSERT_TRUE(alice.message().has_login_response());
+    EXPECT_FALSE(h.service->stats().failed);
+}
+
+TEST(
+    LobbyServiceTest,
+    InvalidInputRejectsBeforeWorkAndStoppedServiceReleasesPhysicalDescriptors
+)
+{
+    const auto descriptors = []
+    {
+        return std::distance(
+            std::filesystem::directory_iterator("/proc/self/fd"),
+            std::filesystem::directory_iterator{}
+        );
+    };
+    const auto baseline = descriptors();
+    {
+        Harness h;
+        bool called = false;
+        auto request = h.loginRequest(
+            "alice",
+            1,
+            "valid-operation-key-01"
+        );
+        request.set_gateway_instance("invalid");
+        auto rejected = h.service->execute(
+            request,
+            Harness::context(),
+            [&](auto) { called = true; }
+        );
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error(), rpc::INVALID_ARGUMENT);
+        request = h.loginRequest("alice", 1, "short");
+        EXPECT_FALSE(h.service->execute(
+            request,
+            Harness::context(),
+            [&](auto) { called = true; }
+        ));
+        request = h.loginRequest(
+            "alice",
+            1,
+            "valid-operation-key-02"
+        );
+        request.mutable_message()->set_msg_id(
+            wire::MSG_ROOM_INPUT_REQUEST
+        );
+        EXPECT_FALSE(h.service->execute(
+            request,
+            Harness::context(),
+            [&](auto) { called = true; }
+        ));
+        arena::lobby::HeartbeatRequest heartbeat;
+        heartbeat.set_gateway_instance(gatewayId);
+        for (unsigned i = 1; i <= 513; ++i)
+            heartbeat.add_connection_ids(i);
+        EXPECT_FALSE(h.service->heartbeat(
+            heartbeat,
+            Harness::context(),
+            [&](auto) { called = true; }
+        ));
+        EXPECT_FALSE(called);
+        EXPECT_EQ(h.dependencies.authCalls, 0u);
+        h.stop();
+    }
+    EXPECT_EQ(descriptors(), baseline);
+}
+TEST(
+    LobbyServiceTest,
+    CorruptJournalSurfacesFatalInitializationWithoutReadiness
+)
+{
+    Harness h(false);
+    {
+        std::ofstream corrupted(
+            h.config.authority.journal.directory / "authority.wal",
+            std::ios::binary
+        );
+        corrupted << "invalid-private-journal";
+    }
+    h.service = std::make_unique<LobbyService>(
+        h.io.get_executor(),
+        h.config
+    );
+    ASSERT_TRUE(h.until([&] { return h.service->stats().failed; }));
+    EXPECT_FALSE(h.service->stats().ready);
+    h.stop();
+}
+TEST(
+    LobbyServiceTest,
+    ReceiptExpiresExactlyAtItsFrozenCutoffBeforeTickGarbageCollection
+)
+{
+    auto now = Clock::now();
+    const auto admitted = now;
+    Harness h(false);
+    h.config.authority.autoTicks = false;
+    h.config.authority.now = [&] { return now; };
+    h.config.receiptRetention = 1s;
+    h.start();
+    const std::string operation = "exact-receipt-expiry-01";
+    const auto original = h.login("alice", 1, operation);
+    now = admitted + 1s - 1ns;
+    auto before = h.execute(h.loginRequest("alice", 1, operation));
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(before->message().has_login_response());
+    EXPECT_EQ(before->session().epoch(), original.session().epoch());
+    EXPECT_EQ(
+        before->session().session_id(),
+        original.session().session_id()
+    );
+    now = admitted + 1s;
+    const auto authentications = h.dependencies.authCalls;
+    auto expired = h.execute(h.loginRequest("alice", 1, operation));
+    businessError(expired, wire::ERR_UNAUTHENTICATED);
+    // The original password still must be checked once. The expired
+    // receipt must never cause a second authentication using its
+    // retained bearer token.
+    EXPECT_EQ(h.dependencies.authCalls, authentications + 1);
+    const auto beforeReconnect = h.dependencies.authCalls;
+    auto expiredReconnect = h.execute(
+        h.loginRequest("alice", 2, operation)
+    );
+    businessError(expiredReconnect, wire::ERR_UNAUTHENTICATED);
+    EXPECT_EQ(h.dependencies.authCalls, beforeReconnect + 1);
+    auto current = h.state(1, original);
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->message().has_session_state_response());
+    EXPECT_EQ(current->session().epoch(), original.session().epoch());
+    EXPECT_EQ(
+        current->session().session_id(),
+        original.session().session_id()
+    );
+}
+
+TEST(
+    LobbyServiceProbeFence,
+    ChangedDiscoveryCannotReusePreviousReadyObservation
+)
+{
+    Harness h(false);
+    auto snapshot = [&](unsigned version)
+    {
+        const auto name = version == 1 ? "old" : "replacement";
+        const std::string
+            document = "{\"version\":\"" + std::to_string(version) +
+                       "\",\"desiredReady\":true,\"drainGraceMs\":"
+                       "100,\"nodes\":["
+                       "{\"service\":\"auth\",\"nodeId\":\"" +
+                       name + "\",\"host\":\"127.0.0.1\",\"port\":" +
+                       std::to_string(h.dependencies.auth->port()) +
+                       ",\"ready\":true},"
+                       "{\"service\":\"storage\",\"nodeId\":\"" +
+                       name + "\",\"host\":\"127.0.0.1\",\"port\":" +
+                       std::to_string(h.dependencies.storage->port()
+                       ) +
+                       ",\"ready\":true}]}";
+        auto parsed = arena::runtime::ConfigSnapshot::parse(document);
+        if (!parsed)
+            throw std::runtime_error("invalid probe snapshot");
+        return *parsed;
+    };
+    auto store = std::make_shared<arena::runtime::ConfigStore>(
+        snapshot(1)
+    );
+    h.config.auth.runtime = store;
+    h.config.storage.runtime = store;
+    h.start();
+    ASSERT_TRUE(h.service->stats().ready);
+    h.dependencies.holdAuthHealth = true;
+    ASSERT_TRUE(h.until([&] { return !h.dependencies.held.empty(); })
+    );
+    ASSERT_TRUE(store->publish(snapshot(2)));
+    EXPECT_FALSE(h.service->stats().ready
+    ) << "new route identity has no successful readiness observation";
+    h.dependencies.holdAuthHealth = false;
+    h.dependencies.release();
+    h.pump(20ms);
+    EXPECT_FALSE(h.service->stats().ready)
+        << "late successful old-version probe cannot authorize the "
+           "new route";
+    EXPECT_TRUE(h.until([&] { return h.service->stats().ready; }));
+}
+} // namespace
+} // namespace service::lobby

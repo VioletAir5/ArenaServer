@@ -1,0 +1,7 @@
+Allow two ordered Coordinator submissions within bounded credits
+
+Keep up to two disjoint Apply or Prune batches submitted while retaining room reservations and delivering owner callbacks in FIFO order. Preserve exclusive lifecycle barriers, generation ownership, shutdown draining and existing queue bounds.
+
+Reserve three typed progress credits inside the existing Authority control limit for the two Coordinator submissions and one Archiver publication.
+
+Validation: 162 unique focused ordinary cases qualified (75 current plus 87 unchanged cases retained); old quota policy fails the new real Apply/Archive case as expected. Two real B64 batches publish 128 Apply actions in one durable transaction.

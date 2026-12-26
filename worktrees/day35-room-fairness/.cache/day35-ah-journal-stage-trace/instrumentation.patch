@@ -1,0 +1,379 @@
+--- services/lobby/src/LobbyAuthority.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ah-journal-stage-trace/LobbyAuthority.trace.cpp
+@@ -3,6 +3,7 @@
+  * publication and replies.
+  */
+ #include "lobby/LobbyAuthority.h"
++#include "trace.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1097,6 +1098,7 @@
+     }
+     struct Batch
+     {
++        std::uint64_t traceTransaction{};
+         std::shared_ptr<Snapshot> snapshot;
+         std::optional<RoomMigration::Candidate> directoryCandidate;
+         std::vector<std::shared_ptr<Job>> jobs;
+@@ -2580,6 +2582,15 @@
+     )
+     try
+     {
++        if (!batch->traceTransaction)
++            batch->traceTransaction = day35trace::newTransaction();
++        day35trace::Context traceContext(batch->traceTransaction);
++        day35trace::Span traceAdmit(day35trace::AhAdmit,
++            batch->traceTransaction, batch->snapshot->revision);
++        day35trace::point(day35trace::AhStore, batch->traceTransaction,
++            batch->snapshot->revision,
++            reinterpret_cast<std::uintptr_t>(store.get()),
++            (std::uint64_t(batch->bootstrap) << 1) | std::uint64_t(batch->roomTurn));
+         writing = true;
+         {
+             std::lock_guard lock(mutex);
+@@ -2626,6 +2637,12 @@
+             [self = shared_from_this(),
+              batch](AtomicJournal::Result result)
+             {
++                day35trace::Context traceContext(batch->traceTransaction);
++                day35trace::Span traceCallback(day35trace::AhCallback,
++                    batch->traceTransaction, batch->snapshot->revision);
++                day35trace::point(day35trace::AhOutcome, batch->traceTransaction,
++                    batch->snapshot->revision, result ? 0 : 1 + static_cast<std::uint64_t>(result.error()),
++                    result ? *result : 0);
+                 self->writing = false;
+                 {
+                     std::lock_guard lock(self->mutex);
+@@ -2690,6 +2707,9 @@
+                         self->fail();
+                         return;
+                     }
++                    day35trace::point(day35trace::AhAfterCanonicalSchedule,
++                        batch->traceTransaction, batch->snapshot->revision,
++                        batch->scheduled.size());
+                     self->notifyPublication();
+                     logRoomPublications(batch->roomEvents);
+                     for (const auto binding : batch->revoked)
+@@ -2725,9 +2745,15 @@
+                         error == Error::InvalidState)
+                         self->fail();
+                 }
++                traceCallback.finish();
++                day35trace::Span traceCallbackTail(day35trace::AhCallbackTail,
++                    batch->traceTransaction, batch->snapshot->revision);
+                 self->pump();
+             }
+         );
++        traceAdmit.finish();
++        day35trace::point(day35trace::AhOutcome, batch->traceTransaction,
++            batch->snapshot->revision, accepted ? 100 : 101);
+         if (!accepted)
+         {
+             if (batch->roomTurn)
+@@ -2767,6 +2793,11 @@
+     }
+     void transact(std::vector<std::shared_ptr<Job>> jobs, bool tick)
+     {
++        const auto traceTransaction = day35trace::newTransaction();
++        day35trace::Context traceContext(traceTransaction);
++        day35trace::Span traceWhole(day35trace::AhWhole, traceTransaction);
++        day35trace::Span tracePhase;
++        day35trace::point(day35trace::AhShape, traceTransaction, 0, jobs.size(), 0);
+         const auto maintenanceThrough = tick ? maintenanceRequested
+                                              : 0;
+         const bool maintenance = tick && maintenanceThrough >
+@@ -2813,14 +2844,20 @@
+                                       frozen.now,
+                                       frozen.wall
+                                   );
++            traceWhole.revision = source->revision;
++            day35trace::point(day35trace::AhMode, traceTransaction,
++                source->revision, roomOnly, tick);
+             std::unique_ptr<WorkingState> candidate;
+             std::vector<RoomDirectoryCommand> roomChanges;
++            tracePhase.start(day35trace::AhWorking, traceTransaction, source->revision);
+             if (!roomOnly)
+                 candidate = working(source, &frozen);
++            tracePhase.finish();
+             auto& changes = roomOnly ? roomChanges
+                                      : candidate->roomChanges;
+             std::set<RoomIdentity> selectedRooms;
+             slots.reserve(jobs.size());
++            tracePhase.start(day35trace::AhBuilders, traceTransaction, source->revision);
+             for (std::size_t index = 0; index < jobs.size(); ++index)
+             {
+                 const auto& job = jobs[index];
+@@ -2889,6 +2926,8 @@
+                         }
+                     );
+             }
++            tracePhase.finish();
++            tracePhase.start(day35trace::AhAdvanceCutoffs, traceTransaction, source->revision);
+             std::vector<ScheduledAdmission> scheduled;
+             std::vector<RoomIdentity> blocked;
+             std::optional<RoomIdentity> after;
+@@ -2928,6 +2967,11 @@
+                     return;
+                 }
+             }
++            tracePhase.finish();
++            day35trace::point(day35trace::AhShape, traceTransaction,
++                source->revision, jobs.size(), changes.size());
++            day35trace::point(day35trace::AhScheduled, traceTransaction,
++                source->revision, scheduled.size(), blocked.size());
+             if (!roomOnly)
+                 reconcileTransports(*candidate, registry);
+             for (const auto& slot : slots)
+@@ -2943,6 +2987,7 @@
+                 roomDirectoryCandidate;
+             std::shared_ptr<Snapshot> next;
+             std::vector<AtomicJournal::Mutation> mutations;
++            tracePhase.start(day35trace::AhFreeze, traceTransaction, source->revision);
+             if (roomOnly)
+             {
+                 next = freezeRooms(
+@@ -2951,6 +2996,8 @@
+                     frozen.now,
+                     roomDirectoryCandidate
+                 );
++                tracePhase.finish();
++                tracePhase.start(day35trace::AhEncode, traceTransaction, source->revision);
+                 mutations = roomDirectoryCandidate->mutations();
+                 if (mutations.empty())
+                     mutations.push_back(
+@@ -2966,10 +3013,14 @@
+                     source->revision + 1,
+                     source.get()
+                 );
++                tracePhase.finish();
++                tracePhase.start(day35trace::AhEncode, traceTransaction, source->revision);
+                 mutations = encode(frozenView, candidate.get());
+                 next = std::move(frozenView.snapshot);
+             }
++            tracePhase.finish();
+             auto batch = std::make_shared<Batch>();
++            batch->traceTransaction = traceTransaction;
+             batch->snapshot = next;
+             batch->scheduled = std::move(scheduled);
+             batch->cutoffAfter = after;
+@@ -3024,16 +3075,19 @@
+                 resume();
+                 return;
+             }
++            traceWhole.arg = 1;
+             admit(std::move(batch), std::move(mutations));
+         }
+         catch (const std::overflow_error&)
+         {
++            tracePhase.finish(); traceWhole.arg = 2;
+             closeSlots(slots);
+             failJobs(jobs, Error::InvalidState);
+             fail();
+         }
+         catch (const std::bad_alloc&)
+         {
++            tracePhase.finish(); traceWhole.arg = 3;
+             closeSlots(slots);
+             failJobs(jobs, Error::Capacity);
+             if (tick)
+@@ -3043,6 +3097,7 @@
+         }
+         catch (...)
+         {
++            tracePhase.finish(); traceWhole.arg = 4;
+             closeSlots(slots);
+             failJobs(jobs, Error::InvalidState);
+             if (tick && jobs.empty())
+--- shared/src/persistence/AtomicJournal.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ah-journal-stage-trace/AtomicJournal.trace.cpp
+@@ -3,6 +3,7 @@
+  * recovers CAS state.
+  */
+ #include "persistence/AtomicJournal.h"
++#include "trace.h"
+ 
+ #include <fcntl.h>
+ #include <sys/file.h>
+@@ -747,6 +748,7 @@
+     {
+         std::lock_guard gate(mutex);
+         ++counts.ioFailures;
++        day35trace::journalIncrement(traceJournal, 2);
+         counts.poisoned = true;
+         counts.accepting = false;
+         stopping = true;
+@@ -754,8 +756,10 @@
+         return std::unexpected(Error::OutcomeUnknown);
+     }
+ 
+-    Result process(Job& job)
+-    {
++    Result process(Job& job, const day35trace::JobInfo& traceJob)
++    {
++        day35trace::Span tracePrepare(day35trace::JournalPrepare,
++            traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
+         {
+             std::lock_guard gate(mutex);
+             if (counts.poisoned)
+@@ -767,6 +771,7 @@
+         {
+             std::lock_guard gate(mutex);
+             ++counts.conflicts;
++        day35trace::journalIncrement(traceJournal, 0);
+             return std::unexpected(Error::Conflict);
+         }
+         if (current->revision ==
+@@ -790,6 +795,7 @@
+         next->m_reclaimCharge = reclaimCharge(*next, stateBytes);
+         if (!next->m_reclaimCharge)
+             return std::unexpected(Error::Capacity);
++        tracePrepare.finish();
+         std::size_t offset;
+         {
+             std::lock_guard gate(mutex);
+@@ -797,6 +803,8 @@
+         }
+         if (bytes.size() > config.maxBytes - offset)
+         {
++            day35trace::Span traceCompact(day35trace::JournalCompact,
++                traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
+             const auto image = checkpoint(
+                 *current,
+                 config,
+@@ -808,9 +816,19 @@
+                 return uncertain();
+             offset = image->size();
+         }
+-        if (!writeAll(journal.get(), bytes, offset) ||
+-            !syncFile(journal.get()))
++        if (![&]() {
++                day35trace::Span traceWrite(day35trace::JournalWrite,
++                    traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
++                return writeAll(journal.get(), bytes, offset);
++            }() ||
++            ![&]() {
++                day35trace::Span traceSync(day35trace::JournalSync,
++                    traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
++                return syncFile(journal.get());
++            }())
+             return uncertain();
++        day35trace::Span tracePublish(day35trace::JournalPublish,
++            traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job);
+         published.store(std::move(next), std::memory_order_release);
+         {
+             std::lock_guard gate(mutex);
+@@ -822,8 +840,11 @@
+ 
+     /** @brief Pending accounting survives disk completion until owner
+      * delivery. */
+-    void deliver(Job job, Result result) noexcept
+-    {
++    void deliver(Job job, Result result, day35trace::JobInfo traceJob) noexcept
++    {
++        day35trace::jobOutcome(traceJob, result ? 0 : 1 + static_cast<std::uint64_t>(result.error()));
++        const auto tracePosted = day35trace::stamp().wall;
++        const auto traceIndex = traceJob.index;
+         const auto charge = job.charge;
+         try
+         {
+@@ -832,8 +853,13 @@
+                 [self = shared_from_this(),
+                  completion = std::move(job.completion),
+                  result,
+-                 charge]() mutable
++                 charge, traceIndex, tracePosted]() mutable
+                 {
++                    const auto traceJob = day35trace::jobInfo(traceIndex);
++                    day35trace::waitRow(day35trace::JournalDeliveryQueue, traceJob, tracePosted);
++                    day35trace::Span traceDeliver(day35trace::JournalDeliver,
++                        traceJob.transaction, traceJob.revision, traceJob.journal, traceJob.job,
++                        result ? 0 : 1 + static_cast<std::uint64_t>(result.error()));
+                     try
+                     {
+                         completion(result);
+@@ -880,6 +906,7 @@
+         for (;;)
+         {
+             Job job;
++            day35trace::JobInfo traceJob;
+             Snapshot* retired = nullptr;
+             {
+                 std::unique_lock gate(mutex);
+@@ -905,6 +932,7 @@
+                 {
+                     job = std::move(queue.front());
+                     queue.pop_front();
++                    traceJob = traceLinks.pop();
+                     preferReclaim = true;
+                 }
+                 else
+@@ -922,17 +950,18 @@
+                 }
+                 continue;
+             }
++            day35trace::waitRow(day35trace::JournalQueue, traceJob, traceJob.enqueue);
+             Result result = std::unexpected(Error::Capacity);
+             try
+             {
+-                result = process(job);
++                result = process(job, traceJob);
+             }
+             catch (...)
+             {
+                 // All potentially allocating preparation precedes
+                 // write admission.
+             }
+-            deliver(std::move(job), result);
++            deliver(std::move(job), result, traceJob);
+         }
+         journal = FileDescriptor{};
+         lock = FileDescriptor{};
+@@ -943,6 +972,8 @@
+             // always off-writer releases, including after close.
+             reclamation->writer = {};
+             counts.writerStopped = true;
++            day35trace::journalClosed(traceJournal, counts.conflicts,
++                counts.rejected, counts.ioFailures);
+         }
+         work.reset();
+     }
+@@ -970,6 +1001,9 @@
+     /// Pending counts additionally include active and undelivered
+     /// jobs.
+     std::deque<Job> queue;
++    // Private diagnostic linkage only; Job layout/admission charge is unchanged.
++    std::uint64_t traceJournal{};
++    day35trace::QueueLinks traceLinks;
+     /// All counters are protected by mutex.
+     Stats counts;
+     /// Disk failure and explicit shutdown both retire admission
+@@ -1093,6 +1127,9 @@
+           std::move(executor), std::move(config)
+       ))
+ {
++    m_state->traceJournal = day35trace::registerJournal(
++        this, m_state.get(), m_state->config.directory.native(),
++        m_state->config.maxPending);
+     m_state->writer = std::thread([state = m_state] { state->run(); }
+     );
+ }
+@@ -1183,6 +1220,7 @@
+                      state->counts.pendingBytes)
+     {
+         ++state->counts.rejected;
++        day35trace::journalIncrement(state->traceJournal, 1);
+         return false;
+     }
+     try
+@@ -1192,8 +1230,10 @@
+     catch (...)
+     {
+         ++state->counts.rejected;
++        day35trace::journalIncrement(state->traceJournal, 1);
+         return false;
+     }
++    state->traceLinks.push(state->traceJournal, expectedRevision);
+     ++state->counts.pending;
+     state->counts.pendingBytes += charge;
+     state->wake.notify_one();

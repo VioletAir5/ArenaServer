@@ -1,0 +1,69 @@
+--- before
++++ after
+@@ -4359,7 +4359,35 @@
+     // existing manualPending guard excludes it from the pulse while
+     // its already-created Active directory route can migrate.
+     s.stopCoordinator();
+-    s.elapsed += 50;
++    // Authority deadlines use the real steady clock. Qualify the
++    // injected domain clock after the large bootstrap, keeping every
++    // unchanged one-second Action deadline in the real future.
++    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
++                    Authority::Clock::now() - s.origin + 3s
++    )
++                    .count();
++    ASSERT_GT(s.now() + 1s, Authority::Clock::now());
++    const auto qualified = s.authority->snapshot();
++    ASSERT_EQ(qualified->meta.pending_rooms_size(), 1);
++    ASSERT_EQ(
++        qualified->meta.pending_rooms(0).room_id(),
++        rooms.back().room
++    );
++    const auto domainNanos = std::chrono::duration_cast<
++                                 std::chrono::nanoseconds>(
++                                 s.now().time_since_epoch()
++    )
++                                 .count();
++    ASSERT_GT(
++        qualified->meta.pending_rooms(0).deadline_nanos(),
++        domainNanos
++    );
++    for (const auto id : rooms)
++        for (const auto& [key, receipt] :
++             qualified->directory->find(id)->receipts)
++            ASSERT_GT(receipt.expiresAt, domainNanos)
++                << "expired receipt room=" << id.room
++                << " key=" << key;
+     s.authority->requestTick();
+     ASSERT_TRUE(s.until(
+         [&]
+@@ -4406,6 +4434,8 @@
+         }
+     ));
+     ASSERT_EQ(s.coordinator->stats().queuedDataActions, 0u);
++    ASSERT_EQ(s.coordinator->stats().queuedControlActions, 0u);
++    ASSERT_EQ(s.coordinator->stats().walInflight, 0u);
+     ASSERT_EQ(s.coordinator->stats().rejected, 0u);
+     ASSERT_TRUE(s.coordinator->stats().ready);
+     ASSERT_EQ(s.coordinator->stats().healthyWorkers, 2u);
+@@ -4431,6 +4461,11 @@
+     auto adminResult = std::make_shared<std::optional<AdminReply>>();
+     const auto rejected = s.coordinator->stats().rejected;
+     LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
++    ASSERT_GT(s.now() + 1s, Authority::Clock::now());
++    ASSERT_GT(
++        before->meta.pending_rooms(0).deadline_nanos(),
++        domainNanos
++    );
+     ASSERT_TRUE(s.coordinator->startMigration(
+         adminRoom,
+         admin->ownerEpoch,
+@@ -4534,6 +4569,8 @@
+             s.authority->snapshot()->directory->find(rooms[i])->image,
+             before->directory->find(rooms[i])->image
+         );
++    ASSERT_EQ(s.coordinator->stats().queuedControlActions, 0u);
++    ASSERT_GT(s.now() + 1s, Authority::Clock::now());
+     ASSERT_TRUE(pause.releaseAndRearm());
+     ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+     ASSERT_TRUE(s.until(

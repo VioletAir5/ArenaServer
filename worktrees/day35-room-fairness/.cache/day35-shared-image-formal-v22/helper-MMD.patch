@@ -1,0 +1,42 @@
+--- before-MMD-build.py
++++ build.py
+@@ -205,12 +205,28 @@
+     dep_before=dict(P['pins'])
+     for path in T['objects']:
+         if path!=T['old_helper_object']: dep_before.update(depfiles(path+'.d'))
+-    # Exact old helper .d is include provenance only; original J256 helper is not rebuilt.
+-    dep_before.update(depfiles(T['old_helper_dep']))
++    # Retained origin uses inherited J256 full-MD, not a private-helper MMD.
++    inherited_helper_dependencies = depfiles(T['old_helper_dep'])
++    dep_before.update(inherited_helper_dependencies)
+     dep_before[str(HERE/'managed-hot-entry.cpp')]=sha(HERE/'managed-hot-entry.cpp')
+     e['dependencies_before_helper_compile']=dep_before
+     run('compile-independent-j64-helper',expand(C['compile_helper']['argv']),C['compile_helper']['cwd'],180)
++    helper_dependency_file = out/'managed-helper.d'
++    actual_helper_dependencies = depfiles(helper_dependency_file)
++    helper_dependency_sha256 = sha(helper_dependency_file)
++    helper_source = str(HERE/'managed-hot-entry.cpp')
++    assert actual_helper_dependencies.get(helper_source) == P['pins'][helper_source]
++    assert str(pathlib.Path(P['root'])/'services/lobby/include/lobby/LobbyAuthority.h') in actual_helper_dependencies, 'Changed AH header absent from actual helper MMD'
++    allowed_helper_dependencies = {**inherited_helper_dependencies, **P['pins']}
++    uncovered = [p for p,h in actual_helper_dependencies.items() if p != helper_source and allowed_helper_dependencies.get(p) != h]
++    assert not uncovered, ('Actual helper dependency outside frozen full-MD/Ppins', uncovered[:20])
++    e.update(actual_helper_dependency_file=str(helper_dependency_file),
++             actual_helper_dependency_file_sha256=helper_dependency_sha256,
++             actual_helper_dependencies=actual_helper_dependencies)
++    save()
++    assert sha(helper_dependency_file) == helper_dependency_sha256 and depfiles(helper_dependency_file) == actual_helper_dependencies, 'Helper MMD/dependencies changed before link'
+     run('link-independent-j64-helper',expand(C['link']['argv']),C['link']['cwd'],120)
++    assert sha(helper_dependency_file) == helper_dependency_sha256 and depfiles(helper_dependency_file) == actual_helper_dependencies, 'Helper MMD/dependencies changed after link'
+     loads={}
+     for line in (out/'managed.map').read_text().splitlines():
+         if not line.startswith('LOAD '): continue
+@@ -271,7 +287,7 @@
+              map_LOAD_SHA=loads,DSOs=dsos,dependencies=dep_after,actual_current_compile_executions=6,
+              actual_cmake_compile_lines=compiled,complete_fresh_closure=True,
+              complete_closure_origin='48 retained V21 objects + 4 current linked production TUs (AH/Ingress/Co/Archiver) + 1 freshly compiled exact J64 helper =53; extra Service TU/AR is unlinked',
+-             helper_dependency_provenance='actual old helper .d include set inherited with current hashes; J64 source adds no include or compiler flag')
++             helper_dependency_provenance='Old origin guard uses inherited J256 CMake full-MD superset; this current helper has emitted MMD with AH-header membership, frozen full-MD/Ppins coverage and pre/post-link hash checks')
+ except Exception as error:
+     e.update(status='FAILED_PRESERVED_NO_RETRY',error=str(error)); raise
+ finally:

@@ -1,0 +1,82 @@
+--- before06c
++++ after
+@@ -6890,6 +6890,10 @@
+     config.maxPending = 4;
+     const auto archived = archiveSource();
+     const auto other = manual(55);
++    const auto joined = login(9, other.room);
++    ASSERT_TRUE(joined.accepted());
++    ASSERT_EQ(joined.player_id(), 9u);
++    ASSERT_EQ(joined.room_id(), other.room);
+     const std::array ids{archived, other};
+     milliseconds += 50;
+     authority->requestTick();
+@@ -6919,6 +6923,26 @@
+         prepareAcceptedCutoff(ids[0]),
+         prepareAcceptedCutoff(ids[1])};
+     const auto before = authority->snapshot();
++    ASSERT_TRUE(std::any_of(
++        before->core.registry.entries.begin(),
++        before->core.registry.entries.end(),
++        [&](const auto& entry)
++        {
++            return entry.snapshot.playerId == PlayerId{9} &&
++                   entry.snapshot.roomId &&
++                   entry.snapshot.roomId->value() == other.room;
++        }
++    ));
++    const auto manualApply = service::room::wire::decodeImage(
++        applies[1].image.checkpoint
++    );
++    ASSERT_TRUE(manualApply);
++    ASSERT_FALSE(manualApply->managed);
++    ASSERT_EQ(manualApply->actor.players.size(), 1u);
++    ASSERT_GT(
++        applies[1].image.tick,
++        before->directory->find(other)->image.tick
++    );
+     holdWal();
+     struct ReleaseHeldWal
+     {
+@@ -6990,12 +7014,16 @@
+             Authority::Clock::now() + 3s,
+             [this,
+              n,
++             id = ids[n],
+              result = item.result,
+              order,
+              publisherAdmitted,
+              probeResult](Result value)
+             {
+-                EXPECT_TRUE(value);
++                EXPECT_TRUE(value)
++                    << "Apply index=" << n << " room=" << id.room
++                    << " error="
++                    << (value ? -1 : static_cast<int>(value.error()));
+                 EXPECT_FALSE(order->empty());
+                 if (n == 0)
+                 {
+@@ -7048,7 +7076,10 @@
+             }
+         );
+         admittedApply[n] = bool(admitted);
+-        EXPECT_TRUE(admitted);
++        EXPECT_TRUE(admitted)
++            << "Apply admission index=" << n
++            << " room=" << ids[n].room << " error="
++            << (admitted ? -1 : static_cast<int>(admitted.error()));
+         if (admitted)
+             item.cancel = std::move(*admitted);
+         published[n] = std::move(item);
+@@ -7113,7 +7144,10 @@
+         if (admittedApply[n])
+         {
+             auto result = await(published[n]);
+-            ASSERT_TRUE(result);
++            ASSERT_TRUE(result)
++                << "Apply completion index=" << n
++                << " room=" << ids[n].room << " error="
++                << (result ? -1 : static_cast<int>(result.error()));
+             EXPECT_GT(
+                 result->committed->revision,
+                 lastGenericRevision

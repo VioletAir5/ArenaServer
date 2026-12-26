@@ -1,0 +1,1308 @@
+#include <atomic>
+#include <barrier>
+#include <memory>
+#include <span>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
+
+#include "net/ArenaProtocol.h"
+#include "net/ConnectionHost.h"
+#include "net/PacketBuffer.h"
+#include "net/RequestExecution.h"
+#include "protocol/EnvelopeCodec.hpp"
+#include "protocol/PacketCodec.hpp"
+
+#include "runtime/OwnerScheduler.h"
+
+namespace
+{
+using namespace service::gateway;
+namespace wire = arena::protocol;
+struct Transport final : ITransport
+{
+    std::string output;
+    std::string outputAtShutdown;
+    unsigned shutdownCalls{0};
+    bool open = true;
+    std::uint64_t id() const noexcept override
+    {
+        return 1;
+    }
+    void send(std::span<const std::byte> bytes) override
+    {
+        if (shutdownCalls)
+            return;
+        output.append(
+            reinterpret_cast<const char*>(bytes.data()),
+            bytes.size()
+        );
+    }
+    void shutdown() override
+    {
+        ++shutdownCalls;
+        outputAtShutdown = output;
+    }
+    void close() override
+    {
+        open = false;
+    }
+    bool connected() const noexcept override
+    {
+        return open;
+    }
+    void pauseRead() override
+    {
+    }
+    void resumeRead() override
+    {
+    }
+    std::size_t pendingBytes() const noexcept override
+    {
+        return 0;
+    }
+};
+struct MessageDispatchTest : testing::Test
+{
+    std::shared_ptr<Transport>
+        transport = std::make_shared<Transport>();
+    ConnectionContext::Ptr
+        context = std::make_shared<ConnectionContext>(
+            1,
+            InetAddress("127.0.0.1", 1),
+            arena::runtime::OwnerClock::now(),
+            std::make_shared<RejectionCounters>()
+        );
+    std::vector<std::function<void()>> posts;
+    std::vector<std::function<void()>> deadlines;
+    int cancellations = 0;
+    std::shared_ptr<ConnectionHost> runtime;
+
+    void start(
+        std::shared_ptr<MessageRegistry> registry,
+        std::shared_ptr<spdlog::logger> logger = {},
+        RequestAdmission admission = {}
+    )
+    {
+        registry->seal();
+        runtime = std::make_shared<ConnectionHost>(
+            transport,
+            context,
+            arena::runtime::OwnerScheduler{
+                [&](auto task) { posts.push_back(std::move(task)); },
+                [&](auto, auto task)
+                {
+                    deadlines.push_back(std::move(task));
+                    return arena::runtime::OwnerTimer(
+                        [&] { ++cancellations; }
+                    );
+                }
+            },
+            makeArenaProtocolHandler(
+                context,
+                std::move(registry),
+                {},
+                std::move(logger),
+                std::move(admission)
+            )
+        );
+        runtime->start();
+    }
+    void receive(const wire::Envelope& request)
+    {
+        const auto payload = service::protocol::EnvelopeCodec::encode(
+            request
+        );
+        ASSERT_TRUE(payload);
+        const auto frame = service::protocol::PacketCodec::encode(
+            1,
+            7,
+            std::as_bytes(std::span(*payload))
+        );
+        ASSERT_TRUE(frame);
+        runtime->received(
+            std::as_bytes(
+                std::span(frame->peek(), frame->readableBytes())
+            )
+        );
+    }
+    wire::Envelope response()
+    {
+        wire::Envelope result;
+        service::protocol::PacketCodec decoder(kMaxPacketSize);
+        int responses = 0;
+        decoder.feed(
+            std::as_bytes(std::span(transport->output)),
+            [&](const auto& header, std::string_view payload)
+            {
+                EXPECT_EQ(header.m_type, 2);
+                EXPECT_EQ(header.m_requestId, 7);
+                EXPECT_TRUE(
+                    service::protocol::EnvelopeCodec::decode(
+                        std::as_bytes(std::span(payload)),
+                        result
+                    )
+                );
+                ++responses;
+                return true;
+            }
+        );
+        EXPECT_EQ(responses, 1);
+        return result;
+    }
+};
+TEST_F(
+    MessageDispatchTest,
+    UnknownMessageReturnsStableTypedErrorAndRequestId
+)
+{
+    start(std::make_shared<MessageRegistry>());
+    wire::Envelope request;
+    request.set_msg_id(999);
+    request.set_request_id(1234567890123ULL);
+    request.mutable_ping()->set_nonce(9);
+    receive(request);
+    const auto reply = response();
+    EXPECT_EQ(reply.msg_id(), wire::MSG_ERROR);
+    EXPECT_EQ(reply.request_id(), 1234567890123ULL);
+    ASSERT_TRUE(reply.has_error());
+    EXPECT_EQ(reply.error().code(), 1001);
+    EXPECT_EQ(reply.error().message(), "unknown message");
+    EXPECT_TRUE(runtime->connected());
+}
+TEST_F(MessageDispatchTest, TypedBusinessExceptionMapsToStableError)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [](auto, auto)
+        { throw BusinessError(wire::ERR_BUSINESS_FAILURE); },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(77);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    const auto reply = response();
+    EXPECT_EQ(reply.request_id(), 77);
+    ASSERT_TRUE(reply.has_error());
+    EXPECT_EQ(reply.error().code(), 2001);
+    EXPECT_EQ(reply.error().message(), "business failure");
+    EXPECT_TRUE(runtime->connected());
+}
+TEST_F(
+    MessageDispatchTest, TimeoutRepliesOnceAndLateCompletionIsIgnored
+)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    RequestCompletion late;
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto, auto complete) { late = std::move(complete); },
+        MessageRouteOptions{false, std::chrono::milliseconds(5)}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(88);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    EXPECT_TRUE(transport->output.empty());
+    ASSERT_EQ(deadlines.size(), 1);
+    deadlines.front()();
+    const auto reply = response();
+    EXPECT_EQ(reply.request_id(), 88);
+    ASSERT_TRUE(reply.has_error());
+    EXPECT_EQ(reply.error().code(), 1004);
+    EXPECT_EQ(reply.error().message(), "request timed out");
+    const auto before = transport->output;
+    wire::Envelope success;
+    success.mutable_login_response()->set_accepted(true);
+    late(std::move(success));
+    EXPECT_EQ(transport->output, before);
+    EXPECT_EQ(cancellations, 1);
+}
+TEST_F(
+    MessageDispatchTest, MalformedBusinessReplyBecomesInternalError
+)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [](auto, auto complete) { complete(wire::Envelope{}); },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(99);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    const auto reply = response();
+    ASSERT_TRUE(reply.has_error());
+    EXPECT_EQ(reply.error().code(), 9000);
+    EXPECT_EQ(reply.error().message(), "internal error");
+    EXPECT_TRUE(runtime->connected());
+}
+
+TEST_F(MessageDispatchTest, ResponseRespectsOuterPacketBudget)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [](auto, auto complete)
+        {
+            wire::Envelope reply;
+            reply.mutable_pong();
+            reply.GetReflection()
+                ->MutableUnknownFields(&reply)
+                ->AddLengthDelimited(
+                    100,
+                    std::string(
+                        service::protocol::EnvelopeCodec::kMaxBytes -
+                            16,
+                        'x'
+                    )
+                );
+            complete(std::move(reply));
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(107);
+    request.mutable_ping();
+    receive(request);
+    const auto reply = response();
+    ASSERT_TRUE(reply.has_error());
+    EXPECT_EQ(reply.error().code(), wire::ERR_INTERNAL);
+    EXPECT_TRUE(runtime->connected());
+}
+TEST_F(
+    MessageDispatchTest,
+    LegacyRequestIdFallbackAndSpdlogTraceStayConsistent
+)
+{
+    std::ostringstream output;
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(
+        output
+    );
+    auto logger = std::make_shared<spdlog::logger>(
+        "request-test",
+        sink
+    );
+    logger->set_pattern("%v");
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [](auto request, auto complete)
+        {
+            EXPECT_EQ(request->requestId, 7);
+            EXPECT_EQ(request->context->connectionId, 1);
+            wire::Envelope reply;
+            reply.mutable_login_response()->set_accepted(true);
+            complete(reply);
+            complete(
+                std::move(reply)
+            ); // A copied completion still replies once.
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry, logger);
+    wire::Envelope
+        request; // no MsgId, no inner request_id: v1 fallback
+    request.mutable_login_request()->set_credential(
+        "never-log-this-secret"
+    );
+    receive(request);
+    const auto reply = response();
+    EXPECT_EQ(reply.request_id(), 7);
+    EXPECT_EQ(reply.msg_id(), 0);
+    EXPECT_TRUE(reply.login_response().accepted());
+    EXPECT_EQ(cancellations, 1);
+    const auto logs = output.str();
+    EXPECT_NE(
+        logs.find(
+            "event=request_start connection_id=1 request_id=7 "
+            "msg_id=10"
+        ),
+        std::string::npos
+    );
+    EXPECT_NE(
+        logs.find(
+            "event=request_handler connection_id=1 "
+            "request_id=7 msg_id=10"
+        ),
+        std::string::npos
+    );
+    EXPECT_NE(
+        logs.find(
+            "event=request_end connection_id=1 request_id=7 "
+            "msg_id=10 code=0"
+        ),
+        std::string::npos
+    );
+    EXPECT_EQ(logs.find("never-log-this-secret"), std::string::npos);
+}
+TEST_F(
+    MessageDispatchTest,
+    AuthenticationIsCheckedBeforeRegisteredBusinessHandler
+)
+{
+    int calls = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto, auto complete)
+        {
+            ++calls;
+            wire::Envelope reply;
+            reply.mutable_login_response()->set_accepted(true);
+            complete(std::move(reply));
+        }
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(101);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    EXPECT_EQ(response().error().code(), 1003);
+    EXPECT_EQ(calls, 0);
+    EXPECT_TRUE(deadlines.empty());
+    transport->output.clear();
+    ASSERT_TRUE(context->session->markAuthenticated());
+    receive(request);
+    EXPECT_TRUE(response().login_response().accepted());
+    EXPECT_EQ(calls, 1);
+}
+TEST_F(
+    MessageDispatchTest, MismatchedMsgIdAndPayloadNeverInvokeHandler
+)
+{
+    int calls = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto) { ++calls; },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(102);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    EXPECT_EQ(response().error().code(), 1002);
+    EXPECT_EQ(calls, 0);
+}
+TEST_F(
+    MessageDispatchTest,
+    OldCompletionAndTimerCannotFinishReusedRequestId
+)
+{
+    std::vector<RequestCompletion> callbacks;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto, auto complete)
+        { callbacks.push_back(std::move(complete)); },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(103);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    deadlines[0]();
+    EXPECT_EQ(response().error().code(), 1004);
+    transport->output.clear();
+    receive(request);
+    wire::Envelope reply;
+    reply.mutable_login_response()->set_accepted(true);
+    callbacks[0](reply);
+    deadlines[0]();
+    EXPECT_TRUE(transport->output.empty());
+    callbacks[1](std::move(reply));
+    EXPECT_TRUE(response().login_response().accepted());
+}
+TEST_F(
+    MessageDispatchTest,
+    DuplicateActiveRequestTerminatesOriginalWithOneError
+)
+{
+    RequestCompletion late;
+    int calls = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto, auto complete)
+        {
+            ++calls;
+            late = std::move(complete);
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(104);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    receive(request);
+    EXPECT_EQ(response().error().code(), 1006);
+    EXPECT_EQ(calls, 1);
+    const auto before = transport->output;
+    late(std::unexpected(wire::ERR_BUSINESS_FAILURE));
+    EXPECT_EQ(transport->output, before);
+}
+TEST_F(MessageDispatchTest, PendingRequestsHaveAnExplicitBound)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [](auto, auto) {},
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.mutable_login_request()->set_account("alice");
+    for (int i = 1; i <= 65; ++i)
+    {
+        request.set_request_id(i);
+        receive(request);
+    }
+    EXPECT_EQ(response().error().code(), 1005);
+    EXPECT_EQ(deadlines.size(), 64);
+}
+TEST_F(
+    MessageDispatchTest,
+    DisconnectCancelsTimersAndLateCallbacksOwnNoConnection
+)
+{
+    RequestCompletion late;
+    std::shared_ptr<const RequestMessage> ownedRequest;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto complete)
+        {
+            ownedRequest = std::move(request);
+            late = std::move(complete);
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(105);
+    request.mutable_login_request()->set_account("copied");
+    receive(request);
+    std::weak_ptr<ConnectionHost> weak = runtime;
+    runtime->close();
+    posts[0]();
+    runtime->transportClosed();
+    runtime.reset();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(cancellations, 1);
+    EXPECT_EQ(
+        ownedRequest->envelope.login_request().account(),
+        "copied"
+    );
+    late(std::unexpected(wire::ERR_BUSINESS_FAILURE));
+    deadlines[0]();
+    EXPECT_TRUE(transport->output.empty());
+}
+TEST_F(
+    MessageDispatchTest,
+    UntypedExceptionsAndInvalidTypedCodesMapToInternal
+)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [](auto, auto)
+        {
+            throw std::runtime_error("private implementation detail");
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(106);
+    request.mutable_login_request()->set_account("alice");
+    receive(request);
+    EXPECT_EQ(response().error().code(), 9000);
+    EXPECT_EQ(
+        transport->output.find("private implementation detail"),
+        std::string::npos
+    );
+    EXPECT_EQ(
+        BusinessError(static_cast<ErrorCode>(9999)).code(),
+        wire::ERR_INTERNAL
+    );
+}
+TEST(
+    MessageRegistryTest,
+    RejectsDuplicateMissingInvalidAndLateRegistrations
+)
+{
+    MessageRegistry registry;
+    MessageHandler handler = [](auto, auto) {};
+    EXPECT_THROW(
+        registry.registerHandler(wire::MSG_UNSPECIFIED, handler),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        registry.registerHandler(wire::MSG_ERROR, handler),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        registry.registerHandler(wire::MSG_PING, {}),
+        std::invalid_argument
+    );
+    EXPECT_THROW(
+        registry.registerHandler(
+            wire::MSG_PING,
+            handler,
+            {false, std::chrono::milliseconds(0)}
+        ),
+        std::invalid_argument
+    );
+    registry.registerHandler(wire::MSG_PING, handler);
+    EXPECT_THROW(
+        registry.registerHandler(wire::MSG_PING, handler),
+        std::invalid_argument
+    );
+    registry.seal();
+    EXPECT_THROW(
+        registry.registerHandler(wire::MSG_LOGIN_REQUEST, handler),
+        std::logic_error
+    );
+}
+
+TEST_F(
+    MessageDispatchTest,
+    ForeignThreadCompletionRunsOnlyOnConnectionOwner
+)
+{
+    RequestCompletion complete;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto request, auto callback)
+        {
+            EXPECT_EQ(request->envelope.ping().nonce(), 42);
+            complete = std::move(callback);
+        },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(701);
+    request.mutable_ping()->set_nonce(42);
+    receive(request);
+    std::thread worker(
+        [complete]
+        {
+            wire::Envelope reply;
+            reply.mutable_pong()->set_nonce(42);
+            complete(reply);
+            complete(std::move(reply));
+        }
+    );
+    worker.join();
+    EXPECT_TRUE(transport->output.empty());
+    ASSERT_EQ(posts.size(), 1);
+    posts.front()();
+    EXPECT_EQ(response().pong().nonce(), 42);
+    EXPECT_EQ(cancellations, 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    SaturatedCompletionMailboxFallsBackToExistingDeadline
+)
+{
+    std::vector<RequestCompletion> completions;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto complete)
+        { completions.push_back(std::move(complete)); },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(702);
+    request.mutable_ping();
+    receive(request);
+    const auto post = runtime->poster();
+    std::thread worker(
+        [&, post]
+        {
+            for (std::size_t i = 0;
+                 i < ConnectionHost::kMaxPostedActions;
+                 ++i)
+                EXPECT_TRUE(post([](ConnectionChannel&) {}));
+            wire::Envelope reply;
+            reply.mutable_pong();
+            completions.front()(std::move(reply));
+        }
+    );
+    worker.join();
+    EXPECT_EQ(posts.size(), ConnectionHost::kMaxPostedActions);
+    EXPECT_TRUE(transport->output.empty());
+    deadlines.front()();
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+    transport->output.clear();
+    for (auto& task : posts)
+        task();
+    receive(
+        request
+    ); // The deadline released the original pending slot.
+    ASSERT_EQ(completions.size(), 2);
+    wire::Envelope reply;
+    reply.mutable_pong()->set_nonce(9);
+    completions.front()(reply);
+    EXPECT_TRUE(transport->output.empty());
+    completions.back()(std::move(reply));
+    EXPECT_EQ(response().pong().nonce(), 9);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    ForeignThreadCompletionAfterTeardownRetainsNoHost
+)
+{
+    RequestCompletion complete;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto callback) { complete = std::move(callback); },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(703);
+    request.mutable_ping();
+    receive(request);
+    const std::weak_ptr<ConnectionHost> weak = runtime;
+    runtime->transportClosed();
+    runtime.reset();
+    EXPECT_TRUE(weak.expired());
+    std::thread worker(
+        [complete]
+        { complete(std::unexpected(wire::ERR_BUSINESS_FAILURE)); }
+    );
+    worker.join();
+    EXPECT_TRUE(posts.empty());
+    EXPECT_TRUE(transport->output.empty());
+    EXPECT_EQ(cancellations, 1);
+}
+
+TEST(MessageRegistryTest, RouteLookupRequiresPublishedSealedTable)
+{
+    MessageRegistry registry;
+    registry
+        .registerHandler(wire::MSG_PING, [](auto, auto) {}, {false});
+    EXPECT_THROW(registry.find(wire::MSG_PING), std::logic_error);
+    registry.seal();
+    ASSERT_NE(registry.find(wire::MSG_PING), nullptr);
+    EXPECT_FALSE(
+        registry.find(wire::MSG_PING)->options.requiresAuthentication
+    );
+    EXPECT_EQ(registry.find(999), nullptr);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    PendingForeignReplyEnqueuesBeforeTransportShutdown
+)
+{
+    RequestCompletion complete;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto callback) { complete = std::move(callback); },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(801);
+    request.mutable_ping();
+    receive(request);
+    runtime->shutdown();
+    runtime->shutdown();
+    EXPECT_TRUE(runtime->connected());
+    EXPECT_FALSE(runtime->acceptingInput());
+    EXPECT_EQ(transport->shutdownCalls, 0);
+    std::thread worker(
+        [complete]
+        {
+            wire::Envelope reply;
+            reply.mutable_pong()->set_nonce(801);
+            complete(std::move(reply));
+        }
+    );
+    worker.join();
+    EXPECT_EQ(transport->shutdownCalls, 0);
+    ASSERT_EQ(posts.size(), 1);
+    posts.front()();
+    EXPECT_EQ(response().pong().nonce(), 801);
+    EXPECT_EQ(transport->shutdownCalls, 1);
+    EXPECT_EQ(transport->outputAtShutdown, transport->output);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    ExistingDeadlineCompletesDrainAfterTimeoutReply
+)
+{
+    RequestCompletion late;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto complete) { late = std::move(complete); },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(802);
+    request.mutable_ping();
+    receive(request);
+    runtime->shutdown();
+    EXPECT_EQ(transport->shutdownCalls, 0);
+    deadlines.front()();
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+    EXPECT_EQ(transport->shutdownCalls, 1);
+    EXPECT_EQ(transport->outputAtShutdown, transport->output);
+    const auto before = transport->output;
+    late(std::unexpected(wire::ERR_BUSINESS_FAILURE));
+    deadlines.front()();
+    EXPECT_EQ(transport->output, before);
+    EXPECT_EQ(transport->shutdownCalls, 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    DrainingRefusesNewRoutesButPreservesAcceptedWork
+)
+{
+    std::vector<RequestCompletion> completions;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto complete)
+        { completions.push_back(std::move(complete)); },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(803);
+    request.mutable_ping();
+    receive(request);
+    request.set_request_id(804);
+    receive(request);
+    runtime->shutdown();
+    request.set_request_id(805);
+    receive(request);
+    ASSERT_EQ(completions.size(), 2);
+    EXPECT_EQ(deadlines.size(), 2);
+    wire::Envelope reply;
+    reply.mutable_pong();
+    completions.front()(reply);
+    EXPECT_EQ(transport->shutdownCalls, 0);
+    const auto firstSize = transport->output.size();
+    completions.back()(std::move(reply));
+    EXPECT_GT(transport->output.size(), firstSize);
+    EXPECT_EQ(transport->shutdownCalls, 1);
+    EXPECT_EQ(transport->outputAtShutdown, transport->output);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    CloseCancelsPendingDrainWithoutTransportShutdown
+)
+{
+    RequestCompletion late;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto complete) { late = std::move(complete); },
+        {false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(806);
+    request.mutable_ping();
+    receive(request);
+    runtime->shutdown();
+    runtime->close();
+    ASSERT_EQ(posts.size(), 1);
+    posts.front()();
+    runtime->transportClosed();
+    std::thread worker(
+        [late] { late(std::unexpected(wire::ERR_BUSINESS_FAILURE)); }
+    );
+    worker.join();
+    deadlines.front()();
+    EXPECT_EQ(transport->shutdownCalls, 0);
+    EXPECT_TRUE(transport->output.empty());
+    EXPECT_EQ(cancellations, 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    IdleProtocolDrainImmediatelyShutsTransportOnce
+)
+{
+    start(std::make_shared<MessageRegistry>());
+    runtime->shutdown();
+    runtime->shutdown();
+    EXPECT_EQ(transport->shutdownCalls, 1);
+    EXPECT_FALSE(runtime->acceptingInput());
+}
+
+TEST_F(
+    MessageDispatchTest,
+    DispatcherDrainGatesDirectAdmissionAndNotifiesOnce
+)
+{
+    RequestCompletion complete;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto callback) { complete = std::move(callback); },
+        {false}
+    );
+    start(registry);
+    unsigned replies = 0, drained = 0;
+    RequestDispatcher dispatcher(
+        context,
+        registry,
+        [&](ConnectionChannel&, const ReplyMetadata&, MessageReply)
+        {
+            ++replies;
+            return wire::ERR_OK;
+        }
+    );
+    const auto request = [&](std::uint64_t id)
+    {
+        wire::Envelope envelope;
+        envelope.mutable_ping();
+        return ReplyMetadata{
+            std::make_shared<const RequestMessage>(RequestMessage{
+                1,
+                id,
+                wire::MSG_PING,
+                std::move(envelope),
+                context
+            }),
+            7,
+            true
+        };
+    };
+    dispatcher.dispatch(*runtime, request(901), true);
+    dispatcher.drain([&] { ++drained; });
+    dispatcher.drain([&] { drained += 100; });
+    dispatcher.dispatch(*runtime, request(902), true);
+    EXPECT_EQ(deadlines.size(), 1);
+    EXPECT_EQ(drained, 0);
+    wire::Envelope reply;
+    reply.mutable_pong();
+    complete(reply);
+    complete(std::move(reply));
+    EXPECT_EQ(replies, 1);
+    EXPECT_EQ(drained, 1);
+    dispatcher.dispatch(*runtime, request(903), true);
+    EXPECT_EQ(deadlines.size(), 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    ReentrantDrainWaitsUntilReplySinkHasEnqueuedReply
+)
+{
+    RequestCompletion complete;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto callback) { complete = std::move(callback); },
+        {false}
+    );
+    start(registry);
+    std::vector<std::string> order;
+    RequestDispatcher* current = nullptr;
+    RequestDispatcher dispatcher(
+        context,
+        registry,
+        [&](ConnectionChannel&, const ReplyMetadata&, MessageReply)
+        {
+            current->drain([&] { order.emplace_back("drained"); });
+            order.emplace_back("reply");
+            return wire::ERR_OK;
+        }
+    );
+    current = &dispatcher;
+    wire::Envelope request;
+    request.mutable_ping();
+    dispatcher.dispatch(
+        *runtime,
+        ReplyMetadata{
+            std::make_shared<const RequestMessage>(RequestMessage{
+                1,
+                904,
+                wire::MSG_PING,
+                std::move(request),
+                context
+            }),
+            7,
+            true
+        },
+        true
+    );
+    wire::Envelope reply;
+    reply.mutable_pong();
+    complete(std::move(reply));
+    EXPECT_EQ(order, (std::vector<std::string>{"reply", "drained"}));
+}
+
+TEST_F(
+    MessageDispatchTest,
+    OwnerActionCannotRunAfterTimeoutOrFinishReusedId
+)
+{
+    std::vector<std::shared_ptr<RequestExecution>> executions;
+    unsigned cancelled = 0, mutations = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto)
+        {
+            ASSERT_TRUE(request->execution);
+            EXPECT_GT(
+                request->execution->deadline(),
+                arena::runtime::OwnerClock::now()
+            );
+            EXPECT_FALSE(request->execution->correlationId().empty());
+            request->execution->setCancellation([&] { ++cancelled; });
+            executions.push_back(request->execution);
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(501);
+    request.mutable_login_request();
+    receive(request);
+    ASSERT_EQ(executions.size(), 1);
+    std::thread worker(
+        [&]
+        {
+            EXPECT_TRUE(
+                executions[0]->completeOnOwner(
+                    [&]() -> MessageReply
+                    {
+                        ++mutations;
+                        wire::Envelope reply;
+                        reply.mutable_login_response()->set_accepted(
+                            true
+                        );
+                        return reply;
+                    }
+                )
+            );
+        }
+    );
+    worker.join();
+    ASSERT_EQ(posts.size(), 1);
+    deadlines[0]();
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+    EXPECT_EQ(cancelled, 1);
+    transport->output.clear();
+    receive(request);
+    ASSERT_EQ(executions.size(), 2);
+    posts[0]();
+    EXPECT_EQ(mutations, 0);
+    EXPECT_TRUE(transport->output.empty());
+    EXPECT_TRUE(
+        executions[1]->completeOnOwner(
+            [&]() -> MessageReply
+            {
+                ++mutations;
+                wire::Envelope reply;
+                reply.mutable_login_response()->set_accepted(true);
+                return reply;
+            }
+        )
+    );
+    EXPECT_TRUE(response().login_response().accepted());
+    EXPECT_EQ(mutations, 1);
+    EXPECT_EQ(cancelled, 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    DisconnectConsumesLateCancellationRegistrationOnce
+)
+{
+    std::shared_ptr<RequestExecution> execution;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto) { execution = request->execution; },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(502);
+    request.mutable_login_request();
+    receive(request);
+    ASSERT_TRUE(execution);
+    runtime->transportClosed();
+    std::atomic<unsigned> cancelled{0};
+    std::vector<std::thread> threads;
+    for (unsigned i = 0; i != 8; ++i)
+        threads.emplace_back(
+            [&] { execution->setCancellation([&] { ++cancelled; }); }
+        );
+    for (auto& thread : threads)
+        thread.join();
+    EXPECT_EQ(cancelled.load(), 1);
+    EXPECT_FALSE(execution->completeOnOwner(
+        []() -> MessageReply
+        {
+            ADD_FAILURE() << "late owner action executed";
+            return wire::Envelope{};
+        }
+    ));
+    EXPECT_TRUE(transport->output.empty());
+}
+
+TEST_F(
+    MessageDispatchTest,
+    NormalCompletionDiscardsLateCancelHandleAndCopies
+)
+{
+    unsigned cancelled = 0;
+    std::shared_ptr<RequestExecution> execution;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto complete)
+        {
+            execution = request->execution;
+            wire::Envelope reply;
+            reply.mutable_login_response()->set_accepted(true);
+            complete(reply);
+            execution->setCancellation([&] { ++cancelled; });
+            complete(std::move(reply));
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(503);
+    request.mutable_login_request();
+    receive(request);
+    EXPECT_TRUE(response().login_response().accepted());
+    EXPECT_EQ(cancelled, 0);
+    runtime->transportClosed();
+    deadlines[0]();
+    EXPECT_EQ(cancelled, 0);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    CancellationRegistrationRacingDeadlineSettlesOnce
+)
+{
+    std::shared_ptr<RequestExecution> execution;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto) { execution = request->execution; },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    std::atomic<unsigned> cancelled{0};
+    for (unsigned round = 0; round != 16; ++round)
+    {
+        wire::Envelope request;
+        request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+        request.set_request_id(600 + round);
+        request.mutable_login_request();
+        receive(request);
+        std::barrier gate(2);
+        std::thread worker(
+            [&, accepted = execution]
+            {
+                gate.arrive_and_wait();
+                accepted->setCancellation([&] { ++cancelled; });
+            }
+        );
+        gate.arrive_and_wait();
+        deadlines.back()();
+        worker.join();
+        EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+        EXPECT_EQ(cancelled.load(), round + 1);
+        transport->output.clear();
+    }
+}
+
+TEST_F(
+    MessageDispatchTest,
+    LateOwnerPostSuppressesActionWithoutTimerDelivery
+)
+{
+    std::shared_ptr<RequestExecution> execution;
+    unsigned mutations = 0, cancelled = 0;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto)
+        {
+            execution = request->execution;
+            execution->setCancellation([&] { ++cancelled; });
+        },
+        MessageRouteOptions{false, std::chrono::milliseconds(5)}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(700);
+    request.mutable_login_request();
+    receive(request);
+    std::thread worker(
+        [&]
+        {
+            execution->completeOnOwner(
+                [&]() -> MessageReply
+                {
+                    ++mutations;
+                    return wire::Envelope{};
+                }
+            );
+        }
+    );
+    worker.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(posts.size(), 1);
+    posts[0]();
+    EXPECT_EQ(response().error().code(), wire::ERR_TIMEOUT);
+    EXPECT_EQ(mutations, 0);
+    EXPECT_EQ(cancelled, 1);
+}
+
+TEST_F(
+    MessageDispatchTest,
+    OwnerActionDrainWaitsUntilAcceptedReplyEnqueues
+)
+{
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_LOGIN_REQUEST,
+        [&](auto request, auto)
+        {
+            request->execution->completeOnOwner(
+                [&]() -> MessageReply
+                {
+                    runtime->shutdown();
+                    EXPECT_EQ(transport->shutdownCalls, 0);
+                    wire::Envelope reply;
+                    reply.mutable_login_response()->set_accepted(
+                        true
+                    );
+                    return reply;
+                }
+            );
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry);
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_LOGIN_REQUEST);
+    request.set_request_id(701);
+    request.mutable_login_request();
+    receive(request);
+    EXPECT_TRUE(response().login_response().accepted());
+    EXPECT_EQ(transport->shutdownCalls, 1);
+    EXPECT_EQ(transport->outputAtShutdown, transport->output);
+}
+TEST_F(
+    MessageDispatchTest,
+    QuiesceRejectsNewRequestsWhileAcceptedCompletionFinishes
+)
+{
+    std::atomic<bool> ready{true};
+    int calls = 0;
+    RequestCompletion pending;
+    auto registry = std::make_shared<MessageRegistry>();
+    registry->registerHandler(
+        wire::MSG_PING,
+        [&](auto, auto completion)
+        {
+            ++calls;
+            pending = std::move(completion);
+        },
+        MessageRouteOptions{false}
+    );
+    start(registry, {}, [&](auto) { return ready.load(); });
+    wire::Envelope request;
+    request.set_msg_id(wire::MSG_PING);
+    request.set_request_id(1);
+    request.mutable_ping()->set_nonce(17);
+    receive(request);
+    EXPECT_TRUE(transport->output.empty());
+    ready = false;
+    request.set_request_id(2);
+    receive(request);
+    EXPECT_EQ(calls, 1);
+    ASSERT_TRUE(response().has_error());
+    EXPECT_EQ(response().error().code(), wire::ERR_UNAVAILABLE);
+    transport->output.clear();
+    wire::Envelope success;
+    success.mutable_pong()->set_nonce(17);
+    pending(success);
+    auto queued = std::move(posts);
+    posts.clear();
+    for (auto& task : queued)
+        task();
+    EXPECT_TRUE(response().has_pong());
+    EXPECT_EQ(response().request_id(), 1);
+    EXPECT_TRUE(runtime->connected());
+    ready = true;
+    transport->output.clear();
+    request.set_request_id(3);
+    receive(request);
+    EXPECT_EQ(calls, 2);
+    pending(std::move(success));
+    queued = std::move(posts);
+    posts.clear();
+    for (auto& task : queued)
+        task();
+    EXPECT_EQ(response().request_id(), 3);
+}
+
+} // namespace

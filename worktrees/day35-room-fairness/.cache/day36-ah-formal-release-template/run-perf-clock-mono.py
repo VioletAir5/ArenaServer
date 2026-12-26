@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Draft: unchanged formal supervisor plus owned-target perf/read-only clock observers.
+No offline decode is run. Root must authorize this diagnostic separately.
+"""
+from pathlib import Path
+import argparse,datetime,hashlib,json,os,selectors,signal,subprocess,sys,time,traceback
+C=Path(__file__).resolve().parent
+sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+a=argparse.ArgumentParser();a.add_argument('--commit',required=True);a.add_argument('--build-dir',required=True,type=Path);args=a.parse_args()
+plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text());observer=json.loads((C/'observerplan-mono.json').read_text())
+assert args.commit==plan['target_commit']==built['source_commit']
+assert built['status']=='BUILT_NOT_RUN' and built['profile']=='formal' and built['plan_sha']==sha(C/'plan.json')
+assert sha(built['ELF'])==built['ELF_sha']
+for p,v in plan['prepared_files'].items():assert sha(C/p)==v,p
+assert sha(observer['perf_path'])==observer['perf_sha']
+assert sha(C/'clock-sidecar.py')==observer['clock_sidecar_sha']
+assert sha(C/'run-perf-clock-mono.py')==observer['wrapper_sha']
+O=C/('perf-clock-mono-launch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
+E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False}
+perf=clock=supervisor=None;native=None;perf_id=clock_id=None;perf_log=clock_log=None
+
+def save():(O/'evidence.json').write_text(json.dumps(E,indent=2)+'\n')
+def info(pid):
+ try:
+  p=Path('/proc',str(pid));stat=(p/'stat').read_text();f=stat[stat.rindex(')')+2:].split();status=(p/'status').read_text().splitlines()
+  return {'pid':pid,'tgid':int(next(s.split()[1] for s in status if s.startswith('Tgid:'))),'pgid':int(f[2]),'sid':int(f[3]),'starttoken':int(f[19]),'exe':str((p/'exe').resolve())}
+ except (FileNotFoundError,ProcessLookupError):return None
+def same(x):
+ n=info(x['pid']);return bool(n and n['tgid']==x['tgid'] and n['starttoken']==x['starttoken'])
+def own(p,role):
+ x=info(p.pid);assert x and x['pid']==x['tgid']==x['pgid']==x['sid']==p.pid
+ x['role']=role;E['owned_children'].append(x);return x
+
+def start_observers(message):
+ global native,perf,clock,perf_id,clock_id,perf_log,clock_log
+ assert native is None
+ assert message['pid']==message['tgid']
+ n=info(message['pid']);assert n and n['pid']==n['tgid']==message['pid'] and n['pgid']==n['sid']==n['pid']
+ assert n['exe']==str(Path(built['ELF']).resolve())
+ # The only attach PID comes from THIS Popen supervisor's newly-created native.
+ native={**n,'role':'native_owned_by_this_supervisor'};E['owned_children'].append(native)
+ E['native_RUNNING_message']=message;E['native_identity_verified_mono_ns']=time.monotonic_ns()
+ argv=[observer['perf_path'],'record','--clockid','mono','-e','cpu-clock:u','-F','99','--call-graph','dwarf,8192','-m','64','--max-size=256M','-o',str(O/'perf.data'),'-p',str(n['pid'])]
+ assert same(native)
+ perf_log=(O/'perf-record.log').open('w');before=time.monotonic_ns()
+ perf=subprocess.Popen(argv,stdout=perf_log,stderr=subprocess.STDOUT,start_new_session=True)
+ perf_id=own(perf,'owned_perf_recorder');after=time.monotonic_ns()
+ E.update(perf_argv=argv,perf_start_bracket_ns=[before,after])
+ side=[sys.executable,str(C/'clock-sidecar.py'),'--pid',str(n['pid']),'--starttoken',str(n['starttoken']),'--out',str(O/'timex.csv'),'--max-seconds','310','--interval','0.5']
+ clock_log=(O/'clock-sidecar.log').open('w');clock=subprocess.Popen(side,stdout=clock_log,stderr=subprocess.STDOUT,start_new_session=True)
+ clock_id=own(clock,'owned_clock_sidecar');E['sidecar_argv']=side;save()
+
+def observe_recorder():
+ if perf and perf.poll() is not None and 'perf_observed_exit_mono_ns' not in E:
+  E['perf_observed_exit_mono_ns']=time.monotonic_ns();E['perf_rc']=perf.returncode
+  if native and same(native):
+   E['profile_partial']=True;E['profile_partial_reason']='recorder_exited_while_native_still_alive; cap_or_failure; inspect raw recorder log'
+  save()
+try:
+ argv=[sys.executable,str(C/'supervise-formal.py'),'--commit',args.commit,'--profile','formal','--build-dir',str(build)]
+ with (O/'supervisor-output.log').open('w') as log:
+  supervisor=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,start_new_session=True)
+  sid=own(supervisor,'owned_formal_supervisor');E['supervisor_argv']=argv;save()
+  selector=selectors.DefaultSelector();selector.register(supervisor.stdout,selectors.EVENT_READ)
+  while True:
+   observe_recorder()
+   ready=selector.select(.25)
+   if not ready:
+    if supervisor.poll() is not None:break
+    continue
+   line=supervisor.stdout.readline()
+   if not line:
+    if supervisor.poll() is not None:break
+    continue
+   log.write(line);log.flush();print(line,end='',flush=True)
+   try:m=json.loads(line)
+   except ValueError:continue
+   if m.get('status')=='RUNNING':
+    try:start_observers(m)
+    except Exception as error:E['observer_gaps'].append('observer_start:'+repr(error));E['profile_partial']=True;save()
+   if 'out' in m and m.get('status') not in ['RUNNING']:
+    E['supervised_out']=m['out']
+  selector.close();E['supervisor_rc']=supervisor.wait()
+ if native:E['native_gone_after_supervisor']=not same(native)
+ if perf:
+  try:E['perf_rc']=perf.wait(timeout=3)
+  except subprocess.TimeoutExpired:
+   if same(perf_id):
+    E['perf_signal']={'signal':'SIGINT','pid':perf.pid,'verified_starttoken':perf_id['starttoken'],'mono_ns':time.monotonic_ns()}
+    os.kill(perf.pid,signal.SIGINT)
+   try:E['perf_rc']=perf.wait(timeout=3)
+   except subprocess.TimeoutExpired:E['observer_gaps'].append('owned_perf_did_not_exit_after_SIGINT')
+  E.setdefault('perf_observed_exit_mono_ns',time.monotonic_ns())
+  if E.get('perf_rc') not in [0,-signal.SIGINT,130]:E['observer_gaps'].append('perf_rc:'+str(E.get('perf_rc')))
+ else:E['observer_gaps'].append('no_perf_recorder_started')
+ if clock:
+  try:E['sidecar_rc']=clock.wait(timeout=3)
+  except subprocess.TimeoutExpired:E['observer_gaps'].append('clock_sidecar_exit_timeout')
+ if (O/'perf.data').exists():
+  E['perf_data_bytes']=(O/'perf.data').stat().st_size
+  if not 0<E['perf_data_bytes']<=260*1024*1024:E['observer_gaps'].append('perf_data_outside_accept_size')
+ if 'supervised_out' in E:
+  se=json.loads((Path(E['supervised_out'])/'evidence.json').read_text());E['original_supervisor_status']=se.get('status');E['original_result']=se.get('result');E['original_hot_final']=se.get('hot_final');E['original_forced']=se.get('forced')
+  E['automatic_instance']=se.get('automatic_instance')
+  E['original_cohort_capture']=se.get('capture');E['original_hot_capture']=se.get('hot_capture')
+  if E['automatic_instance']:
+   E['declared_measurement_MONO_ns']={k:E['automatic_instance'][k] for k in ['warm_start_ns','T0_ns','T1_ns']}
+   E['measurement_clock_source']='native AUTOMATIC_INSTANCE; capture records retained separately; perf mapping pending actualclock verification'
+ E['owned_identities_gone']={x['role']:not same(x) for x in E['owned_children']}
+ if not all(E['owned_identities_gone'].values()):E['observer_gaps'].append('owned_identity_still_alive')
+ E['status']='PROFILE_DIAGNOSTIC_TERMINAL_ORIGINAL_GATES_PRESERVED'
+except Exception as error:
+ E.update(status='OBSERVER_WRAPPER_GAP_PRESERVED',error=repr(error));(O/'error.log').write_text(traceback.format_exc())
+finally:
+ # Never signal the business native or its supervisor here.
+ # Only bounded observer cleanup, with exact owned identity checks.
+ if perf and perf.poll() is None and perf_id and same(perf_id):
+  E['perf_cleanup_signal']={'signal':'SIGINT','pid':perf.pid,'starttoken':perf_id['starttoken']};os.kill(perf.pid,signal.SIGINT)
+  try:perf.wait(timeout=3)
+  except subprocess.TimeoutExpired:E['observer_gaps'].append('perf_cleanup_pending_Root_attention')
+ if clock and clock.poll() is None and clock_id and same(clock_id):
+  E['clock_cleanup_signal']={'signal':'SIGTERM','pid':clock.pid,'starttoken':clock_id['starttoken']};os.kill(clock.pid,signal.SIGTERM)
+  try:clock.wait(timeout=3)
+  except subprocess.TimeoutExpired:E['observer_gaps'].append('clock_cleanup_pending_Root_attention')
+ if perf_log:perf_log.close()
+ if clock_log:clock_log.close()
+ E['final_owned_gone']={x['role']:not same(x) for x in E['owned_children']};save()
+ print(json.dumps({'status':E['status'],'out':str(O),'supervisor_rc':E.get('supervisor_rc'),'profile_partial':E['profile_partial'],'observer_gaps':E['observer_gaps'],'final_owned_gone':E['final_owned_gone']}),flush=True)
+raise SystemExit(E.get('supervisor_rc',1) or (1 if E['observer_gaps'] else 0))

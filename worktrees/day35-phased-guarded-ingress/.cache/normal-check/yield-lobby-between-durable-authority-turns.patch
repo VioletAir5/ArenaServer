@@ -1,0 +1,88 @@
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -3595,8 +3595,6 @@
+                             batch->jobs[i],
+                             std::move(batch->replies[i])
+                         );
+-                    // The next pump can synchronously prepare another
+-                    // batch.
+                     self->completedTiming(
+                         *batch,
+                         callbackAt,
+@@ -3618,7 +3616,9 @@
+                         error == Error::InvalidState)
+                         self->fail();
+                 }
+-                self->pump();
++                // Yield the shared Lobby strand after this durable turn.
++                // The existing wake flag coalesces the next transaction.
++                self->resume();
+             }
+         );
+         if (!accepted)
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -29,6 +29,8 @@
+ 
+ #include <boost/asio/io_context.hpp>
+ #include <boost/crc.hpp>
++#include <boost/asio/post.hpp>
++#include <boost/asio/strand.hpp>
+ #include <gtest/gtest.h>
+ 
+ #include "lobby/AckLatencyHistogram.h"
+@@ -5342,6 +5344,54 @@
+     EXPECT_FALSE(archiver->stats().failed);
+     closeArchiver();
+ }
++TEST_F(LobbyAuthorityTest, DurableCompletionLetsTheLobbyOwnerRunBeforeTheNextBuild)
++{
++    auto parent = boost::asio::make_strand(context);
++    authority = std::make_unique<Authority>(parent, config);
++    ASSERT_TRUE(until([&] { return authority->ready(); }));
++
++    struct Order
++    {
++        bool lobbyRan{false};
++        std::uint64_t firstRevision{0};
++        std::optional<Result> second;
++    };
++    const auto order = std::make_shared<Order>();
++    auto first = authority->submit(
++        [](Authority::WorkingState& work, auto complete)
++        {
++            work.meta.set_ticket_next(10);
++            work.meta.set_ticket_last(20);
++            complete(pong(1));
++        },
++        Authority::Clock::now() + 3s,
++        [this, parent, order](Result result)
++        {
++            EXPECT_TRUE(result);
++            if (!result)
++                return;
++            order->firstRevision = result->committed->revision;
++            boost::asio::post(parent, [order] { order->lobbyRan = true; });
++            auto queued = authority->submit(
++                [order](Authority::WorkingState& work, auto complete)
++                {
++                    work.meta.set_ticket_next(11);
++                    complete(pong(order->lobbyRan ? 2 : 0));
++                },
++                Authority::Clock::now() + 3s,
++                [order](Result next) { order->second.emplace(std::move(next)); }
++            );
++            EXPECT_TRUE(queued);
++        }
++    );
++    ASSERT_TRUE(first);
++    ASSERT_TRUE(until([&] { return order->second.has_value(); }));
++    const auto& next = **order->second;
++    ASSERT_TRUE(next.reply);
++    EXPECT_EQ(next.reply->request_id(), 2u);
++    EXPECT_EQ(next.committed->revision, order->firstRevision + 1);
++}
++
+ TEST_F(
+     LobbyAuthorityTest,
+     QueuedWakeCannotConsumeTheSameDurableReceiptBeforeItsPreparedNotification

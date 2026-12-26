@@ -1,0 +1,34 @@
+from pathlib import Path
+import json,hashlib,subprocess,difflib
+root=Path.cwd();cache=root/'.cache/room-delta';green=cache/'green';sha=lambda data:hashlib.sha256(data).hexdigest()
+p=green/'services/lobby/src/LobbyAuthority.cpp';s=p.read_text();old='std::min(config.maxPending, config.directoryLimits.maxCommands / 2)';assert s.count(old)==1;s=s.replace(old,'std::min(config.maxPending, config.directoryLimits.maxCommands)',1)
+s=s.replace('    std::size_t pendingRoomBytes{0};','    /// Mutex-protected encoded-payload credit through completion delivery.\n    std::size_t pendingRoomBytes{0};',1)
+p.write_text(s)
+p=green/'services/lobby/include/lobby/LobbyAuthority.h';s=p.read_text();s=s.replace('''        // Declared before the public references that borrow this owner.
+''','''        /// Declared before the public references that borrow this owner.
+''',1)
+s=s.replace('        const CoreCheckpoint& core;','        /// Exact validated domain values shared by room-only publications.\n        const CoreCheckpoint& core;',1)
+s=s.replace('        const arena::lobby_meta::Metadata& meta;','        /// Read-only even through a const Snapshot: never a mutable reference.\n        const arena::lobby_meta::Metadata& meta;',1)
+s=s.replace('''        std::size_t commands{0}, bytes{0};''','''        /// Maximum returned RoomDirectoryCommand count, not Worker operations.
+        std::size_t commands{0};
+        /// Maximum encoded command strings and Reply Envelope bytes. No
+        /// arbitrary callable capture or journal framing is introspected.
+        std::size_t bytes{0};''',1)
+s=s.replace('''        std::vector<RoomDirectoryCommand> commands;
+        Reply reply;''','''        /// Bounded Apply, PruneReceipts or ArchivePublish outputs only.
+        std::vector<RoomDirectoryCommand> commands;
+        /// Delivered with the actual committed Snapshot after physical ACK.
+        Reply reply;''',1);p.write_text(s)
+# Keep reviewed docs and original runtime-RED tests identical modulo style.
+for name in ('shared/include/persistence/AtomicJournal.h','shared/src/persistence/AtomicJournal.cpp','tests/shared/persistence/AtomicJournalTest.cpp'):
+ (green/name).write_bytes((root/name).read_bytes())
+owned=json.loads((cache/'base-manifest.json').read_text())['source'];manifest={};patch=[]
+for name in owned:
+ p=green/name
+ formatted=subprocess.run(['/usr/bin/clang-format-14','--style=file:/home/wzt/ArenaServer/.clang-format','--assume-filename='+str(root/name)],input=p.read_text(),text=True,capture_output=True,check=True).stdout
+ p.write_text(formatted);before=(root/name).read_text();manifest[name]=dict(red_sha256=sha((root/name).read_bytes()),green_sha256=sha(p.read_bytes()))
+ patch.extend(difflib.unified_diff(before.splitlines(True),formatted.splitlines(True),fromfile='a/'+name,tofile='b/'+name))
+(cache/'green.patch').write_text(''.join(patch));(cache/'green-manifest.json').write_text(json.dumps(dict(base='aa2c3b855edd466be59e82a6e9ba69b353c61ff9',stage='prepared cache only; not applied/compiled/tested',files=manifest),indent=2)+'\n')
+summary=dict(status='UNCOMPILED CACHE CANDIDATE; ROOT REVIEW BEFORE APPLY/BUILD',base='aa2c3b8',files=8,source_red_still_frozen=all(sha((root/name).read_bytes())==row['red_sha256'] for name,row in manifest.items()),semantic_changes=['private shared<constDomainBacking> + const core/meta refs; explicit safe copy and move retain source domain; assignments deleted','Full path retains every existing validation, then encode stores actual bytes and clears FrozenSnapshot mutable alias before admission; bootstrap full recovery similarly clears last mutable alias','new typed jobs use same control FIFO, whole pending credit through delivery; public whitelist Apply(nonfinal)/Prune/Archive only; generic atTick never inferred pure','pending maintenance alwaysfull, including emptyQueue.lastNow; expiry/queued/legacy conservativefull; private already-maintained cutoff continuation only shares the domain','bounded typed FIFO prefix obeys existing maxPending/maxCommands/maxRecordBytes/maxPendingBytes, stops at generic barrier and defers same-room suffix for fresh ACK base; no physical thresholds raised','same real nonempty WAL for empty/noop plan via old stored core anchor; exact whole-write provenance/revision plus existing namespace proof before publication','Co normal nonfinal Apply and Prune split to typed; release/retire/Finished and all other controls full; existing one-room/isolated/maxBatch kept, known producer payload over-reserved','Snapshot/core domain reuse does not skip full validMetadata, migration plan, Room projection verification, WAL proof or actual completeScheduling per room/ordinal'],budget_units={'commands':'number of RoomDirectoryCommand outputs, unrelated to Worker257operation round cap','bytes':'returned encoded payload strings + Reply Envelope; Apply owner/checkpoint/reply/replay strings, Archive referenced group original key/value bytes+digests. WAL payload framing/room route serialization independently bounded by unchanged journal/RoomMigration limits. No arbitrary std::function capture introspection claimed.','producer':'Co over-reserves using known retained route/payload capacity plus fixed reply allowance; output greater than declaration fails Capacity; queue reservation held through callback delivery and refunded on pre-admit cancel/stop.'},new_tests=['3 runtime RED Authority cases retained','Snapshot copy/move const-domain lifetime','encoded output underdeclaration','queued/inflight byte credit and cancellation refund','typed FIFO/generic barrier/same-room separation','pending maintenance/emptyQueue lastNow','existing managed durable-settlement test extended with public FinishedApply rejection','real held Execute RPC preserves qualified cutoff Core/meta backing'],expected_registered_counts={'AtomicJournalTest':25,'LobbyAuthorityTest':33,'RoomCoordinator':20},proof_unchanged='completeScheduling original body/per-room pending ordinal application is untouched; future histogram scope remains Root-owned',known_limits=['Not compiled/tested yet; no GREEN claim','Full validMetadata/projectImages/migration map copy and Co schedule remain; no100x/SLO promise','ArchiveStore pointer/controller/Reader integration remains Root Stage3; default null planner cannot publish archive receipt','Record post badalloc fallback precision injection gap from prior Co slice is unchanged, not claimed covered'])
+(cache/'green-review.json').write_text(json.dumps(summary,indent=2)+'\n')
+print(json.dumps(dict(stage=summary['status'],source_red_still_frozen=summary['source_red_still_frozen'],patch_bytes=(cache/'green.patch').stat().st_size,files=manifest,expected_registered_counts=summary['expected_registered_counts'])))

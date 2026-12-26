@@ -1,0 +1,101 @@
+--- a/shared/src/rpc/Client.cpp
++++ b/shared/src/rpc/Client.cpp
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
++#include <cstdio>
+ #include <limits>
+ #include <mutex>
+ #include <set>
+@@ -160,6 +161,8 @@
+         , version(request.protocol_version())
+         , completion(std::move(completion))
+     {
++        traceSelected = request.method() == "room.retire" && (requestId == 1 || requestId % 64 == 0);
++        traceWireDeadline = request.deadline_unix_ms();
+         const auto size = static_cast<std::uint32_t>(
+             request.ByteSizeLong()
+         );
+@@ -187,6 +190,16 @@
+         arena::security::eraseSecret(inbound);
+     }
+ 
++    void trace(const char* stage, int status = -1) const noexcept
++    {
++        if (!traceSelected) return;
++        std::fprintf(stderr, "[TEST-DIAG] path stage=native.%s rpc=%llu mono_ns=%lld deadline_ns=%lld realtime_ms=%lld wire_deadline_ms=%llu status=%d\n", stage,
++            static_cast<unsigned long long>(requestId),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count()),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),
++            static_cast<unsigned long long>(traceWireDeadline), status);
++    }
+     void cancel()
+     {
+         if (cancelRequested.exchange(true))
+@@ -231,6 +244,7 @@
+ 
+     void start()
+     {
++        trace("start");
+         advance(
+             [this]
+             {
+@@ -250,6 +264,7 @@
+                     endpoint,
+                     [self = shared_from_this()](auto error)
+                     {
++                        self->trace("connect", error.value());
+                         self->advance(
+                             [&]
+                             {
+@@ -270,6 +285,7 @@
+                                     ),
+                                     [self](auto error, std::size_t)
+                                     {
++                                        self->trace("request_written", error.value());
+                                         self->advance(
+                                             [&]
+                                             {
+@@ -298,6 +314,7 @@
+             boost::asio::buffer(header),
+             [self = shared_from_this()](auto error, std::size_t)
+             {
++                self->trace("response_header", error.value());
+                 self->advance(
+                     [&]
+                     {
+@@ -329,6 +346,7 @@
+             boost::asio::buffer(inbound),
+             [self = shared_from_this()](auto error, std::size_t)
+             {
++                self->trace("response_body", error.value());
+                 self->advance(
+                     [&]
+                     {
+@@ -421,6 +439,7 @@
+         auto callback = std::move(completion);
+         try
+         {
++            trace("callback", static_cast<int>(response.status()));
+             callback(std::move(response));
+         }
+         catch (...)
+@@ -451,6 +470,8 @@
+     std::atomic<bool> cancelRequested{false};
+     /// Only the strand observes transport progress and completion.
+     bool sent{false}, finished{false};
++    bool traceSelected{false};
++    std::uint64_t traceWireDeadline{0};
+ };
+ } // namespace detail
+ 
+@@ -588,6 +609,7 @@
+         std::move(completion)
+     );
+     owner->operations.emplace(id, operation);
++    operation->trace("admitted");
+     try
+     {
+         boost::asio::post(

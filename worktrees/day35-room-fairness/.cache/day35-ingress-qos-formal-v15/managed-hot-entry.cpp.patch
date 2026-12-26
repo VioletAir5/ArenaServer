@@ -1,0 +1,37 @@
+--- v14/managed-hot-entry.cpp
++++ v15/managed-hot-entry.cpp
+@@ -262,6 +262,7 @@
+                "authority_journal_counter_available,coordinator_rejected,"
+                "worker_a_dropped,worker_b_dropped,authority_journal_conflicts,"
+                "authority_journal_rejected,authority_journal_io_failures,"
++               "authority_ingress_qos_rejected,authority_ingress_qos_activated,"
+                "coordinator_queued_data_actions,coordinator_queued_control_actions\n";
+     }
+     void sample(const char* phase)
+@@ -306,6 +307,8 @@
+                 << observedAuthority.journal.conflicts << ','
+                 << observedAuthority.journal.rejected << ','
+                 << observedAuthority.journal.ioFailures << ','
++                << observedAuthority.ingressQosRejected << ','
++                << observedAuthority.ingressQosActivated << ','
+                 << observedCoordinator.queuedDataActions << ','
+                 << observedCoordinator.queuedControlActions << '\n';
+         samples.flush();
+@@ -1302,6 +1305,8 @@
+                   << " authority_journal_conflicts=" << au.journal.conflicts
+                   << " authority_journal_rejected=" << au.journal.rejected
+                   << " authority_journal_io_failures=" << au.journal.ioFailures
++                  << " authority_ingress_qos_rejected=" << au.ingressQosRejected
++                  << " authority_ingress_qos_activated=" << au.ingressQosActivated
+                   << " counters_are_hot_business_classifications=0"
+                   << std::endl;
+         std::cout << "OWNERS_BARRIER proven=1 authority_wal_closed="
+@@ -1541,6 +1546,8 @@
+                   << (finalAuthorityObserved ? finalAuthority.journal.rejected : 0)
+                   << " authority_journal_io_failures="
+                   << (finalAuthorityObserved ? finalAuthority.journal.ioFailures : 0)
++                  << " authority_ingress_qos_rejected=" << (finalAuthorityObserved ? finalAuthority.ingressQosRejected : 0)
++                  << " authority_ingress_qos_activated=" << (finalAuthorityObserved ? finalAuthority.ingressQosActivated : 0)
+                   << " counters_are_hot_business_classifications=0"
+                   << std::endl;
+         a.reset();

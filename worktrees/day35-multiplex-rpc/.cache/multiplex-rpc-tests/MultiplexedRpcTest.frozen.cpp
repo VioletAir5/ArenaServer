@@ -1,0 +1,440 @@
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <gtest/gtest.h>
+
+#include "rpc/MultiplexedClient.h"
+#include "rpc/MultiplexedServer.h"
+
+namespace arena::internal_rpc
+{
+namespace
+{
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Tcp = boost::asio::ip::tcp;
+
+arena::rpc::Response success(std::string payload)
+{
+    arena::rpc::Response result;
+    result.set_status(arena::rpc::OK);
+    result.set_payload(std::move(payload));
+    return result;
+}
+
+struct ReceivedCall
+{
+    arena::rpc::Request request;
+    Context context;
+    Clock::time_point entered;
+};
+
+/** @brief Keeps one authenticated native pair and all business
+ * completions alive through drain. */
+struct NativePair
+{
+    boost::asio::io_context io;
+    std::vector<ReceivedCall> received;
+    std::vector<arena::rpc::Response> replies;
+    std::vector<Server::Completion> held;
+    std::size_t cancellationSignals{0};
+    std::unique_ptr<MultiplexedClient> client;
+    std::unique_ptr<MultiplexedServer> server;
+
+    explicit NativePair(std::size_t maxServerActive = 4)
+    {
+        Tcp::acceptor listener(
+            io,
+            {boost::asio::ip::address_v4::loopback(), 0}
+        );
+        Tcp::socket front(io), back(io);
+        front.connect(listener.local_endpoint());
+        listener.accept(back);
+        listener.close();
+        const MultiplexedChannel::Limits limits{4096, 32, 131488};
+        Server::Config config;
+        config.service = "auth";
+        config.callerTokens = {{"lobby", std::string(32, 's')}};
+        config.maxActive = maxServerActive;
+        config.maxFrame = 4096;
+        config.maxBudget = 1000ms;
+        Server::Handlers handlers{
+            {"auth.echo",
+             [this](auto request, Context context, auto complete)
+                 -> Server::Cancellation
+             {
+                 received.push_back(
+                     {std::move(request),
+                      std::move(context),
+                      Clock::now()}
+                 );
+                 const auto payload = received.back().request.payload(
+                 );
+                 if (payload.starts_with("held/"))
+                 {
+                     held.push_back(std::move(complete));
+                     return [this] { ++cancellationSignals; };
+                 }
+                 complete(success(payload));
+                 return {};
+             }}};
+        client = std::make_unique<MultiplexedClient>(
+            std::move(front),
+            MultiplexedClient::Config{8, limits}
+        );
+        server = std::make_unique<MultiplexedServer>(
+            std::move(back),
+            std::move(config),
+            std::move(handlers),
+            limits
+        );
+        client->start();
+        server->start();
+        io.poll();
+    }
+
+    bool until(
+        const std::function<bool()>& predicate,
+        std::chrono::milliseconds timeout = 2s
+    )
+    {
+        const auto end = Clock::now() + timeout;
+        while (!predicate() && Clock::now() < end)
+        {
+            io.restart();
+            io.run_for(1ms);
+        }
+        return predicate();
+    }
+
+    std::expected<std::function<void()>, arena::rpc::Status> call(
+        std::string payload,
+        std::string correlation,
+        Clock::time_point deadline,
+        std::chrono::milliseconds timeout = 1000ms
+    )
+    {
+        arena::rpc::Request request;
+        request.set_protocol_version(protocolVersion);
+        request.set_method("auth.echo");
+        request.set_service_token(std::string(32, 's'));
+        request.set_caller_service("lobby");
+        request.set_target_service("auth");
+        request.add_service_path("gateway");
+        request.add_service_path("lobby");
+        request.set_payload(std::move(payload));
+        Options options;
+        options.timeout = timeout;
+        options.context = Context{
+            deadline,
+            std::move(correlation),
+            {"gateway", "lobby"}};
+        return client->call(
+            std::move(request),
+            std::move(options),
+            [this](arena::rpc::Response reply)
+            { replies.push_back(std::move(reply)); }
+        );
+    }
+
+    void release(std::size_t index, std::string payload)
+    {
+        ASSERT_LT(index, held.size());
+        ASSERT_TRUE(held[index]);
+        auto complete = std::move(held[index]);
+        complete(success(std::move(payload)));
+    }
+
+    void stopAndDrain()
+    {
+        client->stop();
+        server->stop();
+        // Cancellation retires a response, but only real Completion
+        // ends business ownership.
+        for (auto& completion : held)
+            if (completion)
+            {
+                auto complete = std::move(completion);
+                complete(success("normal-teardown"));
+            }
+        EXPECT_TRUE(until(
+            [this] {
+                return client->stats().stopped &&
+                       server->stats().stopped;
+            }
+        ));
+        EXPECT_EQ(client->stats().active, 0u);
+        EXPECT_EQ(server->stats().active, 0u);
+    }
+
+    ~NativePair()
+    {
+        stopAndDrain();
+        client.reset();
+        server.reset();
+        io.restart();
+        io.poll();
+    }
+};
+} // namespace
+
+TEST(
+    MultiplexedRpc,
+    AuthenticatedCallsKeepTheirContextAndCompleteOutOfOrder
+)
+{
+    NativePair pair;
+    const auto parentDeadline = Clock::now() + 800ms;
+    const auto first = pair.call(
+        "held/first",
+        "multiplex-first",
+        parentDeadline
+    );
+    const auto second = pair.call(
+        "second",
+        "multiplex-second",
+        parentDeadline
+    );
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.received.size() == 2 &&
+                   pair.replies.size() == 1 &&
+                   pair.server->stats().active == 1 &&
+                   pair.server->stats().completed == 1;
+        }
+    ));
+    EXPECT_EQ(pair.received[0].request.payload(), "held/first");
+    EXPECT_EQ(pair.received[1].request.payload(), "second");
+    const auto firstId = pair.received[0].request.request_id();
+    const auto secondId = pair.received[1].request.request_id();
+    EXPECT_NE(firstId, 0u);
+    EXPECT_NE(secondId, 0u);
+    EXPECT_NE(firstId, secondId);
+    for (const auto& call : pair.received)
+    {
+        EXPECT_TRUE(call.request.service_token().empty());
+        EXPECT_EQ(call.request.protocol_version(), protocolVersion);
+        EXPECT_EQ(call.request.caller_service(), "lobby");
+        EXPECT_EQ(call.request.target_service(), "auth");
+        EXPECT_EQ(
+            call.context.correlationId,
+            call.request.correlation_id()
+        );
+        EXPECT_EQ(
+            call.context.servicePath,
+            (std::vector<std::string>{"gateway", "lobby", "auth"})
+        );
+        EXPECT_GT(call.context.deadline, call.entered);
+        // The absolute wire clock is millisecond-granular; it cannot
+        // grant a fresh full second.
+        EXPECT_LE(call.context.deadline, parentDeadline + 5ms);
+        EXPECT_LE(call.context.deadline - call.entered, 805ms);
+    }
+    EXPECT_EQ(pair.replies[0].status(), arena::rpc::OK);
+    EXPECT_EQ(pair.replies[0].request_id(), secondId);
+    EXPECT_EQ(pair.replies[0].correlation_id(), "multiplex-second");
+    EXPECT_EQ(pair.replies[0].protocol_version(), protocolVersion);
+    EXPECT_EQ(pair.replies[0].payload(), "second");
+    EXPECT_EQ(pair.server->stats().active, 1u);
+    EXPECT_EQ(pair.server->stats().completed, 1u);
+
+    pair.release(0, "first-released");
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.replies.size() == 2 &&
+                   pair.server->stats().active == 0;
+        }
+    ));
+    EXPECT_EQ(pair.replies[1].status(), arena::rpc::OK);
+    EXPECT_EQ(pair.replies[1].request_id(), firstId);
+    EXPECT_EQ(pair.replies[1].correlation_id(), "multiplex-first");
+    EXPECT_EQ(pair.replies[1].protocol_version(), protocolVersion);
+    EXPECT_EQ(pair.replies[1].payload(), "first-released");
+    EXPECT_EQ(pair.server->stats().accepted, 2u);
+    EXPECT_EQ(pair.server->stats().completed, 2u);
+    EXPECT_EQ(pair.server->stats().cancelled, 0u);
+    pair.stopAndDrain();
+    EXPECT_EQ(pair.replies.size(), 2u);
+}
+
+TEST(
+    MultiplexedRpc,
+    CancelledCallRetainsServerCapacityWhileAnotherCallSucceeds
+)
+{
+    NativePair pair(2);
+    auto cancelled = pair.call(
+        "held/cancelled",
+        "cancelled-call",
+        Clock::now() + 1s
+    );
+    ASSERT_TRUE(cancelled);
+    ASSERT_TRUE(pair.until([&] { return pair.held.size() == 1; }));
+    (*cancelled)();
+    (*cancelled)();
+    const auto independent = pair.call(
+        "independent",
+        "independent-call",
+        Clock::now() + 1s
+    );
+    ASSERT_TRUE(independent);
+    ASSERT_TRUE(pair.until(
+        [&] {
+            return pair.replies.size() == 2 &&
+                   pair.cancellationSignals == 1;
+        }
+    ));
+    std::size_t cancelledReplies = 0, successfulReplies = 0;
+    for (const auto& reply : pair.replies)
+        if (reply.correlation_id() == "cancelled-call")
+        {
+            ++cancelledReplies;
+            EXPECT_EQ(reply.status(), arena::rpc::CANCELLED);
+        }
+        else
+        {
+            ++successfulReplies;
+            EXPECT_EQ(reply.correlation_id(), "independent-call");
+            EXPECT_EQ(reply.status(), arena::rpc::OK);
+            EXPECT_EQ(reply.payload(), "independent");
+        }
+    EXPECT_EQ(cancelledReplies, 1u);
+    EXPECT_EQ(successfulReplies, 1u);
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.server->stats().completed == 1 &&
+                   pair.server->stats().active == 1;
+        }
+    ));
+    EXPECT_EQ(pair.server->stats().active, 1u);
+
+    const auto occupied = pair.call(
+        "held/second",
+        "second-held-call",
+        Clock::now() + 1s
+    );
+    ASSERT_TRUE(occupied);
+    ASSERT_TRUE(pair.until([&] { return pair.held.size() == 2; }));
+    EXPECT_EQ(pair.server->stats().active, 2u);
+    const auto full = pair.call(
+        "capacity-probe",
+        "capacity-probe",
+        Clock::now() + 1s
+    );
+    ASSERT_TRUE(full);
+    ASSERT_TRUE(pair.until([&] { return pair.replies.size() == 3; }));
+    EXPECT_EQ(pair.replies.back().correlation_id(), "capacity-probe");
+    EXPECT_EQ(pair.replies.back().status(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(pair.received.size(), 3u);
+    EXPECT_EQ(pair.server->stats().accepted, 3u);
+    EXPECT_EQ(pair.server->stats().active, 2u);
+
+    pair.release(0, "cancelled-business-ended");
+    ASSERT_TRUE(
+        pair.until([&] { return pair.server->stats().active == 1; })
+    );
+    EXPECT_EQ(pair.replies.size(), 3u);
+    pair.release(1, "second-released");
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.replies.size() == 4 &&
+                   pair.server->stats().active == 0;
+        }
+    ));
+    EXPECT_EQ(
+        pair.replies.back().correlation_id(),
+        "second-held-call"
+    );
+    EXPECT_EQ(pair.replies.back().status(), arena::rpc::OK);
+    EXPECT_EQ(pair.replies.back().payload(), "second-released");
+    EXPECT_EQ(pair.server->stats().completed, 3u);
+    EXPECT_EQ(pair.server->stats().cancelled, 1u);
+    pair.stopAndDrain();
+    EXPECT_EQ(pair.replies.size(), 4u);
+    EXPECT_EQ(pair.cancellationSignals, 1u);
+}
+
+TEST(
+    MultiplexedRpc,
+    BusinessDeadlineRetainsCapacityUntilActualCompletion
+)
+{
+    NativePair pair(1);
+    const auto expired = pair.call(
+        "held/deadline",
+        "deadline-call",
+        Clock::now() + 500ms,
+        40ms
+    );
+    ASSERT_TRUE(expired);
+    ASSERT_TRUE(pair.until([&] { return pair.held.size() == 1; }));
+    EXPECT_LE(
+        pair.received[0].context.deadline - pair.received[0].entered,
+        45ms
+    );
+    ASSERT_TRUE(pair.until(
+        [&] {
+            return pair.replies.size() == 1 &&
+                   pair.cancellationSignals == 1;
+        }
+    ));
+    EXPECT_EQ(
+        pair.replies[0].status(),
+        arena::rpc::DEADLINE_EXCEEDED
+    );
+    EXPECT_EQ(pair.replies[0].correlation_id(), "deadline-call");
+    EXPECT_EQ(pair.server->stats().active, 1u);
+    EXPECT_EQ(pair.server->stats().completed, 0u);
+    const auto full = pair.call(
+        "capacity-probe",
+        "still-full",
+        Clock::now() + 1s
+    );
+    ASSERT_TRUE(full);
+    ASSERT_TRUE(pair.until([&] { return pair.replies.size() == 2; }));
+    EXPECT_EQ(pair.replies.back().status(), arena::rpc::OVERLOADED);
+    EXPECT_EQ(pair.received.size(), 1u);
+    pair.release(0, "deadline-business-ended");
+    ASSERT_TRUE(
+        pair.until([&] { return pair.server->stats().active == 0; })
+    );
+    EXPECT_EQ(pair.replies.size(), 2u);
+
+    const auto recovered = pair.call(
+        "after-deadline",
+        "after-deadline",
+        Clock::now() + 1s
+    );
+    ASSERT_TRUE(recovered);
+    ASSERT_TRUE(pair.until(
+        [&]
+        {
+            return pair.replies.size() == 3 &&
+                   pair.server->stats().active == 0;
+        }
+    ));
+    EXPECT_EQ(pair.replies.back().status(), arena::rpc::OK);
+    EXPECT_EQ(pair.replies.back().correlation_id(), "after-deadline");
+    EXPECT_EQ(pair.replies.back().payload(), "after-deadline");
+    EXPECT_EQ(pair.server->stats().accepted, 2u);
+    EXPECT_EQ(pair.server->stats().completed, 2u);
+    EXPECT_EQ(pair.server->stats().cancelled, 1u);
+    pair.stopAndDrain();
+    EXPECT_EQ(pair.replies.size(), 3u);
+}
+} // namespace arena::internal_rpc

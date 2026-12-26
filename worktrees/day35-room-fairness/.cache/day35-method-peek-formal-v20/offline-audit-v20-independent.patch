@@ -1,0 +1,28 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-peek-formal-v20/offline-audit-v20.py.template
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-peek-formal-v20/offline-audit-v20-independent.py
+@@ -4,8 +4,8 @@
+ import argparse,csv,hashlib,json,statistics,subprocess
+ ROOT=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+ BASE=Path(__file__).resolve().parent
+-COMMIT = None  # Bind only after the actual jointly tested source commit.
+-BINDINGS=BASE/'offline-audit-bindings.json'
++COMMIT = '4d47b622a4c196221d6cfcce172e9095d4a0d26c'  # Actual tested committed source; terminal run remains unbound.
++BINDINGS=BASE/'offline-audit-v20-independent-bindings.json'
+ DEPLOYMENT=BASE/'explicit-deployment.json'
+ def sha(p):
+     digest=hashlib.sha256()
+@@ -32,11 +32,12 @@
+ ap=argparse.ArgumentParser();ap.add_argument('--run',type=Path);ap.add_argument('--clock-run',type=Path);ap.add_argument('--bindings',type=Path,default=BINDINGS);ap.add_argument('--execute-offline-audit',action='store_true');args=ap.parse_args()
+ if not args.execute_offline_audit:raise SystemExit('PREPARED_NOT_EXECUTED: explicit offline grant and --execute-offline-audit required')
+ binding=json.loads(args.bindings.read_text());assert binding['source_commit']==COMMIT
+-assert all(binding.get(k) for k in ['build','build_evidence_sha256','ELF','ELF_sha256','run','clock_run','outer_launch']), 'Actual terminal bindings required; no future artifacts inferred'
++assert all(binding.get(k) for k in ['build','build_evidence_sha256','ELF','ELF_sha256','run','clock_run','outer_launch','native_evidence_sha256','clock_evidence_sha256','outer_launch_sha256']), 'Actual terminal paths AND allthree terminal hashes required; no future artifacts inferred'
+ BUILD=Path(binding['build']).resolve();BUILD_SHA=binding['build_evidence_sha256'];DEFAULT_RUN=Path(binding['run']).resolve();DEFAULT_CLOCK=Path(binding['clock_run']).resolve()
+ run=args.run.resolve() if args.run else DEFAULT_RUN;clock=args.clock_run.resolve() if args.clock_run else DEFAULT_CLOCK
+ assert run==DEFAULT_RUN and clock==DEFAULT_CLOCK and run.parent==clock.parent==BUILD.parent==BASE
+-out=run/'offline-v20-audit.json';assert not out.exists(),'Never overwrite prior audit'
++out=run/'offline-v20-independent-audit.json';assert not out.exists(),'Never overwrite prior audit'
++assert sha(run/'evidence.json')==binding['native_evidence_sha256'] and sha(clock/'evidence.json')==binding['clock_evidence_sha256'] and sha(binding['outer_launch'])==binding['outer_launch_sha256'],'Bound terminal evidence drift'
+ e=json.loads((run/'evidence.json').read_text());w=json.loads((clock/'evidence.json').read_text())
+ assert e.get('native_exit') is not None and not e.get('raw_files_may_still_grow') and e.get('all_processes_gone') and e.get('all_threads_gone') and e.get('group_gone'),'Terminal native required before reading raw'
+ assert w.get('status')!='SUPERVISOR_RUNNING' and w.get('all_owned_gone'),'Terminal observers required'

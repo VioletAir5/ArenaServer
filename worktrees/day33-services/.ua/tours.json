@@ -1,0 +1,193 @@
+{
+  "sourceCommit": "9d1a2f0073cbc0bd2fd6642486a9485ab6699e8c",
+  "language": "zh-CN",
+  "interaction": "每次只阅读一个导览步骤，展示 nodeIds 对应的真实源码片段，解释后先等待学习者回答 languageLesson 的预测问题；根据回答追问或给提示，再继续下一步。每主题结束记录理解盲区并回指文件与符号，可设计最小单测或 GDB 实验，未经明确要求不运行耗时实验。",
+  "topics": [
+    {
+      "id": "gateway",
+      "title": "网关、会话与房间owner",
+      "steps": [
+        {
+          "order": 1,
+          "title": "工程入口与实际边界",
+          "description": "从构建和术语进入项目，区分当前Gateway与独立Storage进程。Auth、Match和Room业务目前仍由Gateway装配，设计文档中的目标进程不等于当前部署。",
+          "nodeIds": [
+            "document:CONTEXT.md",
+            "config:CMakeLists.txt",
+            "file:services/gateway/app/main.cpp"
+          ]
+        },
+        {
+          "order": 2,
+          "title": "连接owner与字节流",
+          "description": "入口选择epoll或Asio TCP/WS后，由连接owner接收字节并管理关闭及回调寿命。长度帧与Envelope把分片、粘包和协议错误收敛成有界消息，再交给请求分发。",
+          "nodeIds": [
+            "file:services/gateway/src/net/ConnectionHost.cpp",
+            "file:services/gateway/src/net/TcpConnection.cpp",
+            "file:services/gateway/src/net/FrameProtocol.cpp",
+            "file:shared/src/protocol/EnvelopeCodec.cpp"
+          ]
+        },
+        {
+          "order": 3,
+          "title": "请求期限与异步完成",
+          "description": "RequestDispatcher为每次请求ID使用分配generation和绝对deadline。RequestExecution只投递拥有值的lazy action，owner重新校验后才允许认证绑定等副作用；超时、断连和drain沿同一取消边界退役。",
+          "nodeIds": [
+            "file:services/gateway/src/net/RequestDispatcher.cpp",
+            "file:services/gateway/src/net/RequestExecution.cpp",
+            "file:services/gateway/src/net/MessageRegistry.cpp"
+          ]
+        },
+        {
+          "order": 4,
+          "title": "持久适配器与运行模式",
+          "description": "PersistentStorage已在生产main的显式Storage模式接线，以独立RPC及磁盘/KDF worker保护连接owner。它预取持久ID并传播原请求期限；文件账户与内存对局模式仍是可选运行路径。",
+          "nodeIds": [
+            "file:services/gateway/src/net/PersistentStorage.cpp",
+            "file:services/gateway/include/net/PersistentStorage.h",
+            "file:services/gateway/app/main.cpp"
+          ]
+        },
+        {
+          "order": 5,
+          "title": "登录、presence与grace",
+          "description": "接着追踪canonical账户查询、KDF和owner安装session，再看online registry如何维护替换连接及断线grace。当前在线会话与epoch仍为进程本地权威，随机初始身份不能替代未来跨进程持久fencing。",
+          "nodeIds": [
+            "file:services/gateway/src/net/LoginHandler.cpp",
+            "file:services/gateway/src/net/OnlineRegistry.cpp",
+            "file:services/gateway/src/net/OnlineRegistryMaintenance.cpp"
+          ]
+        },
+        {
+          "order": 6,
+          "title": "票据、评分窗口与分房",
+          "description": "已登录玩家以幂等票据入队，等待越久评分窗口越宽。配对后冻结初始MMR并由管理owner原子建立双方room绑定；持久模式ID不足会立即拒绝，不在owner线程等待数据库。",
+          "nodeIds": [
+            "file:services/match/src/MatchQueue.cpp",
+            "file:services/gateway/src/net/MatchmakingService.cpp",
+            "file:domain/include/arena/domain/Ticket.h"
+          ]
+        },
+        {
+          "order": 7,
+          "title": "单owner对局与冻结终局",
+          "description": "分房之后，RoomService通过mailbox驱动20Hz的RoomActor，输入序号和成员版本保护确定性状态。终局进入Settling后冻结checksum、控制输入与时间；只有匹配的持久COMMIT确认才发布Finished并释放绑定。",
+          "nodeIds": [
+            "file:services/gateway/src/net/RoomService.cpp",
+            "file:services/room/src/RoomActor.cpp",
+            "file:services/gateway/src/net/RoomHandler.cpp"
+          ]
+        },
+        {
+          "order": 8,
+          "title": "回放与终局崩溃恢复",
+          "description": "Room回放记录初始快照和有序输入，离线工具定位首个checksum差异tick。持久适配器另以fsync、原子rename及目录同步保存终局spool，重启继续同一身份和剩余预算；尚未落盘的准入和活动Room不属于此恢复保证。",
+          "nodeIds": [
+            "file:services/room/src/ReplayRecorder.cpp",
+            "file:services/room/app/ReplayMain.cpp",
+            "file:services/gateway/src/net/PersistentStorage.cpp",
+            "file:tests/storage/PersistentGatewayTest.py"
+          ]
+        }
+      ],
+      "stepOrders": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    {
+      "id": "storage",
+      "title": "RPC、事务与持久化闭环",
+      "steps": [
+        {
+          "order": 9,
+          "title": "跨语言RPC与worker容量",
+          "description": "Gateway经原生Client调用Python StorageService，protobuf明确账户、结果、结算和持久ID消息。双方传播correlation、deadline与取消；有界Worker直到真实SQL和取消清理结束才释放容量，libpq14远端网络取消仍无硬时限保证。",
+          "nodeIds": [
+            "schema:shared/proto/rpc.proto",
+            "schema:shared/proto/storage.proto",
+            "file:shared/src/rpc/Client.cpp",
+            "file:shared/runtime/rpc.py",
+            "file:services/storage/worker.py"
+          ]
+        },
+        {
+          "order": 10,
+          "title": "池、事务边界与仓储",
+          "description": "Database.run拥有checkout、完整事务重试、COMMIT和归还，Repository只在UoW内可用，业务代码通过DTO操作而不拼SQL。相同match的结果保存首先获取事务级单bigint advisory lock，消除父行创建和复合索引终态更新之间的锁环；SERIALIZABLE旧快照仍需完整重试。",
+          "nodeIds": [
+            "file:services/storage/database.py",
+            "file:services/storage/repositories.py",
+            "file:services/storage/transactions.py",
+            "file:services/storage/server.py"
+          ]
+        },
+        {
+          "order": 11,
+          "title": "数据库约束与迁移",
+          "description": "有序up/down迁移为账户、玩家、库存、对局、结算和outbox建立PK、FK、unique与check。第五版追加终局last_dx/dy控制字段，已有迁移保持不可变，结果事实与实时checksum输入一致。",
+          "nodeIds": [
+            "file:services/storage/migrate.py",
+            "table:services/storage/migrations/001_initial.up.sql:migration",
+            "table:services/storage/migrations/005_result_controls.up.sql:migration",
+            "file:services/storage/fixtures/seed.sql"
+          ]
+        },
+        {
+          "order": 12,
+          "title": "资产、结算与outbox",
+          "description": "资产转移用有序库存锁和幂等收据保护守恒，只在预算内重试40001/40P01。结算同一事务写库存、ledger及outbox，运行期OutboxPump通过租约fencing和消费收据承受至少一次投递，并在关闭数据库池前join。",
+          "nodeIds": [
+            "file:services/storage/assets.py",
+            "file:services/storage/settlement.py",
+            "file:services/storage/outbox.py",
+            "file:services/storage/server.py"
+          ]
+        },
+        {
+          "order": 13,
+          "title": "Redis投影与故障回源",
+          "description": "数据库提交之后，Redis只承担TTL会话投影、排行榜和可丢弃缓存。singleflight、负缓存、随机TTL和token bucket限制故障回源；其失败不能把未确认事务变成成功，也不取代数据库权威。",
+          "nodeIds": [
+            "file:services/storage/redis_store.py",
+            "file:services/storage/cache.py",
+            "file:tests/storage/RedisCacheTest.py"
+          ]
+        }
+      ],
+      "stepOrders": [
+        9,
+        10,
+        11,
+        12,
+        13
+      ]
+    },
+    {
+      "id": "acceptance",
+      "title": "真实故障验收与边界",
+      "steps": [
+        {
+          "order": 14,
+          "title": "可重复故障与正常验收",
+          "description": "最后从真实Repository、RPC及生产TCP/WS验收核对断库、池满、COMMIT失败和终局恢复。报告中checkout与idle transaction归零只对应已测边界；活动Room恢复、独立Auth/Lobby和后续64天工程仍未完成。",
+          "nodeIds": [
+            "file:tests/storage/RepositoryBoundaryTest.py",
+            "file:tests/storage/StorageRpcTest.py",
+            "file:tests/storage/PersistentGatewayTest.py",
+            "file:tests/room/FullJourneyIntegrationTest.py"
+          ]
+        }
+      ],
+      "stepOrders": [
+        14
+      ]
+    }
+  ]
+}

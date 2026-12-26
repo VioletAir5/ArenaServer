@@ -1,0 +1,84 @@
+--- before
++++ after
+@@ -4373,6 +4373,13 @@
+     s.proxyB = b.port();
+     s.reload();
+     s.openCoordinator(128);
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return stats.ready && stats.healthyWorkers == 2;
++        }
++    ));
+     s.elapsed += 50;
+     s.authority->requestTick();
+     s.coordinator->wake();
+@@ -4383,6 +4390,28 @@
+         },
+         10s
+     ));
++    std::set<RoomIdentity> heldRooms;
++    for (const auto* proxy : {&a, &b})
++        for (const auto& peer : proxy->heldMatching)
++        {
++            arena::rpc::Response response;
++            arena::room::ExecuteReply reply;
++            ASSERT_TRUE(response.ParseFromString(peer->response));
++            ASSERT_EQ(response.status(), arena::rpc::OK);
++            ASSERT_TRUE(reply.ParseFromString(response.payload()));
++            const RoomIdentity id{
++                reply.image().room_id(),
++                reply.image().incarnation()};
++            ASSERT_NE(
++                std::find(rooms.begin(), rooms.begin() + 128, id),
++                rooms.begin() + 128
++            );
++            ASSERT_TRUE(heldRooms.insert(id).second)
++                << "duplicate held room=" << id.room;
++        }
++    ASSERT_EQ(heldRooms.size(), 128u);
++    ASSERT_TRUE(s.coordinator->stats().ready);
++    ASSERT_EQ(s.coordinator->stats().healthyWorkers, 2u);
+     const auto adminRoom = rooms.back();
+     const auto before = s.authority->snapshot();
+     const auto* admin = before->directory->find(adminRoom);
+@@ -4414,7 +4443,37 @@
+         [adminResult](auto result)
+         { adminResult->emplace(std::move(result)); }
+     ));
+-    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++    const auto adminDiagnostic = [&]
++    {
++        const auto co = s.coordinator->stats();
++        const auto ah = s.authority->stats();
++        const std::string
++            status = !adminResult->has_value() ? "pending"
++                     : adminResult->value()
++                         ? "OK"
++                         : std::to_string(static_cast<int>(
++                               adminResult->value().error()
++                           ));
++        return "admin=" + status +
++               " ready=" + std::to_string(co.ready) +
++               " healthy=" + std::to_string(co.healthyWorkers) +
++               " wal=" + std::to_string(co.walInflight) +
++               " data=" + std::to_string(co.queuedDataActions) +
++               " control=" + std::to_string(co.queuedControlActions) +
++               " rpc=" + std::to_string(co.rpcInflight) +
++               " rejected=" + std::to_string(co.rejected) +
++               " ah_pending=" + std::to_string(ah.pending) +
++               " ah_failed=" + std::to_string(ah.failed);
++    };
++    const bool adminSettled = s.until(
++        [&] {
++            return lobbySyncEntered.load() ||
++                   adminResult->has_value();
++        }
++    );
++    RecordProperty("admin_wal_gate_diagnostic", adminDiagnostic());
++    ASSERT_TRUE(adminSettled && lobbySyncEntered.load())
++        << adminDiagnostic();
+     ASSERT_EQ(s.coordinator->stats().walInflight, 1u);
+     a.releaseAllMatching();
+     b.releaseAllMatching();

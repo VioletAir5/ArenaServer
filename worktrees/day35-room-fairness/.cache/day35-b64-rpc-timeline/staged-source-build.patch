@@ -1,0 +1,47 @@
+--- before-staged-source-build.py
++++ build.py
+@@ -107,7 +107,7 @@
+     for path,h in before.items():assert sha(path)==h,('Input changed during metadata preparation',path)
+     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
+     shutil.copy2(PLAN,HERE/('plan.before-prepare-'+stamp+'.json'))
+-    P.update(prepared_protected_inputs=before,prepared_dependency_allowlist=sorted(all_deps|set(P['private_source_pins'])),prepared_at=stamp,
++    P.update(prepared_protected_inputs=before,prepared_dependency_allowlist=sorted(all_deps),prepared_at=stamp,
+              state='HASH_PREPARED_PRIVATE_DIAGNOSTIC_NOT_BUILT_NOT_RUN')
+     save_json(PLAN,P);print(json.dumps({'state':P['state'],'plan_sha256':sha(PLAN),'protected_count':len(before)}))
+     raise SystemExit(0)
+@@ -145,12 +145,25 @@
+     assert rc==0 and not row.get('timeout') and row['pid_gone'] and not row['remaining_group'],row
+ def expand(argv):return [v.replace('<OUT>',str(out)) for v in argv]
+ try:
+-    save();actual_dependencies={};allow=set(P['prepared_dependency_allowlist'])
++    save()
++    stage=out/'derived-sources'/'leaf'
++    stage.mkdir(parents=True)
++    assert not (out/'services').exists(), 'Quoted relative include could shadow original Test headers'
++    staged={}
++    for path,h in P['private_source_pins'].items():
++        target=stage/pathlib.Path(path).name
++        shutil.copyfile(path,target)
++        assert sha(target)==h, ('Staged source differs',str(target))
++        staged[str(target)]=h
++    assert len(staged)==3
++    e['staged_source_pins']=staged
++    actual_dependencies={}
++    allow=set(P['prepared_dependency_allowlist'])|set(staged)
+     for name,row in O['compiles'].items():
+         run('compile-'+name,expand(row['private_argv']),row['cwd'],180)
+         e['actual_current_compile_executions']+=1
+         dep=out/(name+'.d');found=deps(dep)
+-        assert str(HERE/'Timeline.h') in found and str(HERE/name) in found
++        assert str(stage/'Timeline.h') in found and str(stage/name) in found
+         assert set(found)<=allow,('New uncovered dependency',sorted(set(found)-allow))
+         actual_dependencies[str(dep)]={'sha256':sha(dep),'files':{p:sha(p) for p in found}}
+         protected_check()
+@@ -173,6 +186,7 @@
+     for dep,record in actual_dependencies.items():
+         assert sha(dep)==record['sha256']
+         for path,h in record['files'].items():assert sha(path)==h
++    for path,h in staged.items():assert sha(path)==h, ('Staged source drift',path)
+     protected_check();assert sha(PLAN)==e['plan_sha256']
+     e.update(status='BUILT_DIAGNOSTIC_NOT_RUN',ELF=str(out/'arena_b64_timeline_tests'),ELF_sha256=sha(out/'arena_b64_timeline_tests'),
+              actual_dependencies=actual_dependencies,map_LOAD_SHA=loads,protected_inputs_stable=True,

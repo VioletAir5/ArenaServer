@@ -1,0 +1,169 @@
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -15,11 +15,13 @@
+ #include <iostream>
+ #include <latch>
+ #include <limits>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <set>
+ #include <stdexcept>
++#include <string_view>
+ #include <thread>
+ #include <type_traits>
+ #include <utility>
+@@ -5767,3 +5769,152 @@
+     RecordProperty("exact_gap_injection", "not performed");
+     coordinator.reset();
+ }
++
++TEST(
++    RoomJobIndex, BorrowedLookupPreservesOwnedOrderingAndRetryIdentity
++)
++{
++    using Key = service::lobby::detail::RoomJobKey;
++    using View = service::lobby::detail::RoomJobKeyView;
++    using Less = service::lobby::detail::RoomJobKeyLess;
++    using Lane = service::lobby::detail::RoomJobLane;
++    const auto max = std::numeric_limits<std::uint64_t>::max();
++    const std::vector<std::string> owners{
++        "",
++        "worker:old",
++        "worker:new",
++        std::string(2048, 'u'),
++        std::string("worker:a\0tail", 13),
++        std::string("worker:a\0other", 14)};
++    std::vector<Key> keys;
++    for (const auto& owner : owners)
++        for (const auto lane : {Lane::Data, Lane::Control})
++        {
++            keys.push_back({{7, 3}, owner, 1, lane});
++            keys.push_back({{7, 3}, owner, max, lane});
++            keys.push_back({{7, max}, owner, 1, lane});
++            keys.push_back({{max, 3}, owner, 1, lane});
++        }
++    const auto view = [](const Key& key) {
++        return View{key.room, key.owner, key.epoch, key.lane};
++    };
++    Less less;
++    for (const auto& left : keys)
++        for (const auto& right : keys)
++        {
++            const bool expected = left < right;
++            EXPECT_EQ(less(left, view(right)), expected);
++            EXPECT_EQ(less(view(left), right), expected);
++            EXPECT_EQ(less(view(left), view(right)), expected);
++        }
++    std::map<Key, std::size_t> owned;
++    std::map<Key, std::size_t, Less> borrowed;
++    for (std::size_t index = 0; index != keys.size(); ++index)
++    {
++        owned.emplace(keys[index], index);
++        borrowed.emplace(keys[index], index);
++    }
++    keys.push_back({{8, 3}, "absent", 2, Lane::Data});
++    keys.push_back(
++        {{7, 3},
++         std::string("worker:a\0absent", 15),
++         2,
++         Lane::Control}
++    );
++    for (const auto& key : keys)
++    {
++        // The view is a length-qualified slice, not a C string.
++        const std::string storage = "[" + key.owner + "]";
++        const View query{
++            key.room,
++            std::string_view(storage).substr(1, key.owner.size()),
++            key.epoch,
++            key.lane};
++        const auto expected = owned.find(Key{
++            query.room,
++            std::string(query.owner),
++            query.epoch,
++            query.lane});
++        const auto actual = borrowed.find(query);
++        ASSERT_EQ(actual == borrowed.end(), expected == owned.end());
++        if (actual != borrowed.end())
++        {
++            EXPECT_EQ(actual->first, expected->first);
++            EXPECT_EQ(actual->second, expected->second);
++        }
++    }
++}
++
++TEST(
++    RoomJobIndex,
++    BorrowedQueriesDoNotRetainStorageOrReleaseAnotherGeneration
++)
++{
++    using Index = service::lobby::detail::RoomJobIndex;
++    using Key = Index::Key;
++    using View = service::lobby::detail::RoomJobKeyView;
++    using Lane = Index::Lane;
++    const RoomIdentity room{7, 3}, reincarnated{7, 4};
++    const Key old{
++        room,
++        std::string("worker:old\0uuid", 15),
++        1,
++        Lane::Data};
++    const Key next{room, std::string(2048, 'n'), 2, Lane::Data};
++    const Key control{room, "worker:control", 1, Lane::Control};
++    Index jobs;
++    ASSERT_TRUE(jobs.insert(1, old));
++    ASSERT_TRUE(jobs.insert(2, next));
++    ASSERT_TRUE(jobs.insert(3, control));
++    const auto* stable = jobs.find(2);
++    ASSERT_NE(stable, nullptr);
++    {
++        std::string transient = next.owner;
++        EXPECT_TRUE(jobs.contains(View{room, transient, 2, Lane::Data}
++        ));
++        transient.assign("not-an-owner");
++        EXPECT_FALSE(
++            jobs.contains(View{room, transient, 2, Lane::Data})
++        );
++    }
++    EXPECT_TRUE(jobs.contains(next));
++    EXPECT_TRUE(
++        jobs.contains(View{room, "another-owner", 999, Lane::Control})
++    );
++    EXPECT_FALSE(jobs.contains(
++        View{reincarnated, control.owner, 1, Lane::Control}
++    ));
++    EXPECT_FALSE(
++        jobs.insert(4, {room, "replacement", 999, Lane::Control})
++    );
++    ASSERT_TRUE(jobs.insert(
++        4,
++        {reincarnated, "replacement", 999, Lane::Control}
++    ));
++    EXPECT_FALSE(jobs.release(1, reincarnated));
++    EXPECT_TRUE(
++        jobs.contains(View{room, old.owner, old.epoch, old.lane})
++    );
++    ASSERT_TRUE(jobs.release(1, room));
++    EXPECT_FALSE(jobs.release(1, room));
++    EXPECT_FALSE(
++        jobs.contains(View{room, old.owner, old.epoch, old.lane})
++    );
++    EXPECT_TRUE(
++        jobs.contains(View{room, next.owner, next.epoch, next.lane})
++    );
++    EXPECT_EQ(jobs.find(2), stable);
++    EXPECT_EQ(*stable, next);
++    ASSERT_TRUE(jobs.release(3, room));
++    ASSERT_TRUE(
++        jobs.insert(5, {room, "replacement", 999, Lane::Control})
++    );
++    EXPECT_FALSE(jobs.release(3, room));
++    EXPECT_TRUE(jobs.contains(
++        View{room, control.owner, control.epoch, Lane::Control}
++    ));
++    ASSERT_TRUE(jobs.release(2, room));
++    ASSERT_TRUE(jobs.release(4, reincarnated));
++    ASSERT_TRUE(jobs.release(5, room));
++    EXPECT_TRUE(jobs.empty());
++}

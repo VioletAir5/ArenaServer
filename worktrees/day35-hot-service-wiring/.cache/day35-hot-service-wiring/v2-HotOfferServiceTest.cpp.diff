@@ -1,0 +1,169 @@
+--- v1/tests/lobby/HotOfferServiceTest.cpp
++++ v2/tests/lobby/HotOfferServiceTest.cpp
+@@ -23,6 +23,8 @@
+ #include <boost/asio/io_context.hpp>
+ #include <gtest/gtest.h>
+ 
++#include "../../services/lobby/src/HotOfferAudit.h"
++#include "../../services/lobby/src/HotReceiptSweep.h"
+ #include "lobby/LobbyService.h"
+ #include "lobby/ReplayArchive.h"
+ #include "room/RoomWire.h"
+@@ -861,29 +863,151 @@
+ } // namespace
+ 
+ TEST(
++    HotOfferService,
++    ReceiptSweepRestartsAtZeroAndVisitsSwapRemovedTailOnce
++)
++{
++    using Audit = detail::HotOfferAudit;
++    using Receipt = Audit::Receipt;
++    static_assert(
++        sizeof(detail::HotReceiptSweep) == 2 * sizeof(std::size_t)
++    );
++    Audit audit;
++    constexpr RoomIdentity room{71, 8};
++    constexpr std::int64_t start = 1'000'000'000;
++    const auto identity = Audit::Identity::make(
++        room,
++        101,
++        201,
++        301,
++        401,
++        "0123456789abcdef0123456789abcdef"
++    );
++    ASSERT_TRUE(identity);
++    ASSERT_TRUE(audit.begin(*identity, start));
++    const auto admit = [&](std::uint64_t sequence)
++    {
++        const auto token = audit.prepare(
++            *identity,
++            sequence,
++            sequence % 2 ? 1 : -1,
++            0
++        );
++        const auto due = start +
++                         static_cast<std::int64_t>(sequence - 1) *
++                             10'000;
++        audit.finishOffer(token, due, due);
++        audit.completeIngress(
++            token,
++            {Audit::Completion::WalAdmitted,
++             Audit::ApiError::InvalidState,
++             room,
++             900 + sequence}
++        );
++    };
++    for (std::uint64_t sequence = 1; sequence <= 5; ++sequence)
++        admit(sequence);
++    ASSERT_EQ(audit.awaitingCount(), 5u);
++    detail::HotReceiptSweep sweep;
++    sweep.begin(audit.awaitingCount());
++    // Three budget-one turns leave the old publication cursor at
++    // position three.
++    for (std::size_t turn = 0; turn < 3; ++turn)
++    {
++        const auto position = sweep.next(audit.awaitingCount());
++        ASSERT_TRUE(position);
++        const auto selected = audit.awaiting(*position);
++        ASSERT_TRUE(selected);
++        const auto before = audit.awaitingCount();
++        audit.observeReceipt(
++            selected->token,
++            selected->room,
++            selected->operationSequence,
++            Receipt::Pending
++        );
++        sweep.observed(before, audit.awaitingCount());
++    }
++    // A changed publication starts a new sweep; terminal removals use
++    // the actual audit list.
++    sweep.begin(audit.awaitingCount());
++    std::array<std::size_t, 6> visits{};
++    for (std::size_t turn = 0; turn < 5; ++turn)
++    {
++        const auto position = sweep.next(audit.awaitingCount());
++        ASSERT_TRUE(position);
++        const auto selected = audit.awaiting(*position);
++        ASSERT_TRUE(selected);
++        const auto sequence = selected->operationSequence - 900;
++        ASSERT_GE(sequence, 1u);
++        ASSERT_LE(sequence, 5u);
++        ++visits[sequence];
++        const auto before = audit.awaitingCount();
++        audit.observeReceipt(
++            selected->token,
++            selected->room,
++            selected->operationSequence,
++            sequence == 1 || sequence == 3 ? Receipt::Applied
++                                           : Receipt::Pending
++        );
++        sweep.observed(before, audit.awaitingCount());
++    }
++    EXPECT_EQ(visits, (std::array<std::size_t, 6>{0, 1, 1, 1, 1, 1}));
++    EXPECT_FALSE(sweep.pending());
++    EXPECT_FALSE(sweep.next(audit.awaitingCount()));
++    EXPECT_EQ(audit.counts().applied, 2u);
++    EXPECT_EQ(audit.awaitingCount(), 3u);
++    // New WAL admission also restarts the same bounded sweep and can
++    // resolve every tail.
++    admit(6);
++    sweep.begin(audit.awaitingCount());
++    for (std::size_t turn = 0; turn < 4; ++turn)
++    {
++        const auto position = sweep.next(audit.awaitingCount());
++        ASSERT_TRUE(position);
++        const auto selected = audit.awaiting(*position);
++        ASSERT_TRUE(selected);
++        const auto before = audit.awaitingCount();
++        audit.observeReceipt(
++            selected->token,
++            selected->room,
++            selected->operationSequence,
++            Receipt::Applied
++        );
++        sweep.observed(before, audit.awaitingCount());
++    }
++    EXPECT_EQ(audit.counts().applied, 6u);
++    EXPECT_EQ(audit.awaitingCount(), 0u);
++    EXPECT_FALSE(sweep.pending());
++    sweep.begin(0);
++    EXPECT_FALSE(sweep.next(0));
++    EXPECT_EQ(audit.errors(), 0u);
++    EXPECT_TRUE(audit.conservation());
++}
++
++TEST(
+     HotOfferService, OptInValidationAndDefaultOffDoNotExposeAnObserver
+ )
+ {
+     static_assert(sizeof(HotOfferReport) <= 1024);
+-    boost::asio::io_context io;
+-    LobbyService::Config invalid;
++    Harness h;
++    auto invalid = h.config;
++    invalid.normalAckObservation = false;
+     invalid.hotOfferObservation = true;
+     EXPECT_THROW(
+-        LobbyService(io.get_executor(), invalid),
++        LobbyService(h.io.get_executor(), invalid),
+         std::invalid_argument
+     );
+     invalid.normalAckObservation = true;
+     invalid.hotOfferPollBudget = 0;
+     EXPECT_THROW(
+-        LobbyService(io.get_executor(), invalid),
++        LobbyService(h.io.get_executor(), invalid),
+         std::invalid_argument
+     );
+     invalid.hotOfferPollBudget = 2049;
+     EXPECT_THROW(
+-        LobbyService(io.get_executor(), invalid),
++        LobbyService(h.io.get_executor(), invalid),
+         std::invalid_argument
+     );
+-    Harness h;
+     h.config.normalAckObservation = false;
+     h.config.hotOfferObservation = false;
+     h.start();

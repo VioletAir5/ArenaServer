@@ -1,0 +1,14 @@
+import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import{pathToFileURL}from'node:url';
+const main='\\\\wsl.localhost\\Ubuntu\\home\\wzt\\ArenaServer';
+const root=path.join(main,'.cache','worktrees','day35-room-fairness');
+const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
+const saved={};for(const rel of ['.ua/knowledge-graph.json','.ua/config.json'])saved[rel]=hash(fs.readFileSync(path.join(main,rel)));
+const graph=JSON.parse(fs.readFileSync(path.join(main,'.ua','knowledge-graph.json'),'utf8'));
+const core=await import(pathToFileURL('C:/Users/wuzhitao/Documents/Codex/tools/Understand-Anything-codex/understand-anything-plugin/packages/core/dist/index.js').href);
+const parser=new core.TreeSitterPlugin(core.builtinLanguageConfigs.filter(c=>c.treeSitter));await parser.init();
+const rel='services/lobby/src/LobbyAuthority.cpp';const source=fs.readFileSync(path.join(root,rel),'utf8');
+const evidence=parser.analyzeFileStrict(rel,source);
+const after={};for(const rel of Object.keys(saved))after[rel]=hash(fs.readFileSync(path.join(main,rel)));
+const report={operation:'Understand strict-parser synchronization preflight at naturally committed clean Worker health and boundary-check slice; no graph publication',sourceCommit:'df73a625f68218f2e3057e1bd12a027e792e34dc',baselineCommit:graph.project.gitCommitHash,scope:['services/lobby','services/room/worker','tests/lobby','tests/room'],file:rel,sourceSha256:hash(source),strictStatus:evidence.status,evidence,preservedBefore:saved,preservedAfter:after,baselinePreserved:JSON.stringify(saved)===JSON.stringify(after),status:evidence.status==='failed'?'failed/pending':'preflight-only/pending',limitations:['A successful single-file probe would not prove a current whole-project graph.','Existing main graph/config are never modified by this preflight.','No strict parse failure is treated as evidence that a present symbol was deleted.']};
+fs.writeFileSync(path.join(root,'.cache','day35-integration','graph-preflight-df73a62.json'),JSON.stringify(report,null,2)+'\n');
+console.log(JSON.stringify({sourceCommit:report.sourceCommit,baselineCommit:report.baselineCommit,strictStatus:report.strictStatus,baselinePreserved:report.baselinePreserved,status:report.status,evidenceKeys:Object.keys(evidence)}));

@@ -1,0 +1,292 @@
+using HotAudit = detail::HotOfferAudit;
+/** @brief Owns one audit without retaining Service, Jobs or snapshots. */
+struct HotOfferControl
+{
+    HotAudit audit;
+    std::optional<HotOfferReport> report;
+    HotOfferIdentity identity;
+    std::uint64_t otherPlayer{0};
+    std::atomic<bool> pending{false}, reportReady{false};
+    std::atomic<std::uint64_t> cancelledCommand{0}, physicalCaptures{0}, peakCaptures{0};
+    std::atomic<bool> captureOverflow{false};
+    std::uint64_t nextCommand{0};
+    bool begun{false}, stopped{false}, finalized{false}, walClosed{false};
+    std::chrono::steady_clock::time_point start{}, end{};
+    std::weak_ptr<const RoomRouteRecord> record;
+    std::uint64_t lastWal{0}, turns{0}, lookups{0}, skips{0}, changes{0}, callExceptions{0};
+    std::size_t cursor{0}, remaining{0};
+    std::string key;
+    wire::Envelope decoded;
+
+    static void add(std::uint64_t& value, HotAudit& audit) noexcept
+    {
+        if (value == UINT64_MAX)
+            audit.exception();
+        else
+            ++value;
+    }
+    HotOfferStatus status() const noexcept
+    {
+        HotOfferStatus result;
+        result.enabled = true;
+        result.begun = begun;
+        result.stopRequested = stopped;
+        result.finalized = finalized;
+        result.authorityWalClosed = walClosed;
+        result.auditResolved = !audit.counts().callbacksPending && !audit.liveSlots() && !audit.awaitingCount();
+        result.conservation = audit.conservation();
+        result.originalHotGate = audit.originalHotGate() && !captureOverflow.load(std::memory_order_acquire);
+        result.start = start;
+        result.end = end;
+        result.observerErrors = audit.errors();
+        const auto& value = audit.counts();
+        auto& counts = result.counts;
+        counts.offered = value.offered;
+        counts.uniqueOffered = value.uniqueOffered;
+        counts.apiAccepted = value.apiAccepted;
+        counts.apiRejected = value.apiRejected;
+        counts.confirmedInWindow = value.confirmedInWindow;
+        counts.boundaryUnknown = value.boundaryUnknown;
+        counts.outsideWindow = value.outsideWindow;
+        counts.binBoundaryUnknown = value.binBoundaryUnknown;
+        counts.walAdmitted = value.walAdmitted;
+        counts.ingressRejected = value.ingressRejected;
+        counts.completionRejected = value.completionRejected;
+        counts.outcomeUnknown = value.outcomeUnknown;
+        counts.unknown = value.unknown;
+        counts.unknownReceipts = value.unknownReceipts;
+        counts.applied = value.applied;
+        counts.gap = value.gap;
+        counts.duplicate = value.duplicate;
+        counts.stale = value.stale;
+        counts.conflict = value.conflict;
+        counts.notMember = value.notMember;
+        counts.invalid = value.invalid;
+        counts.domainReject = value.domainReject;
+        counts.workerOverload = value.workerOverload;
+        counts.malformedReceipt = value.malformedReceipt;
+        counts.callbacksPending = value.callbacksPending;
+        counts.peakPending = value.peakPending;
+        counts.auditOverflow = value.auditOverflow;
+        counts.unresolved = value.unresolved;
+        counts.generatorMissed = value.generatorMissed;
+        counts.maxOfferLatenessNanos = value.maxOfferLatenessNanos;
+        counts.lastOfferedMono = value.lastOfferedMono;
+        counts.apiErrors = value.apiErrors;
+        counts.completionErrors = value.completionErrors;
+        counts.preAhFailures = value.preAhFailures;
+        result.physicalCaptures = physicalCaptures.load(std::memory_order_acquire);
+        result.peakPhysicalCaptures = peakCaptures.load(std::memory_order_acquire);
+        result.pollTurns = turns;
+        result.receiptLookups = lookups;
+        result.unchangedSkips = skips;
+        result.recordChanges = changes;
+        result.exceptionalApiCalls = callExceptions;
+        return result;
+    }
+    bool selected(const arena::lobby::ExecuteRequest& request) const noexcept
+    {
+        if (!begun || !request.has_message() ||
+            (!request.message().has_room_input_request() && !request.message().has_room_ready_request()))
+            return false;
+        return request.player_id() == identity.player || request.player_id() == otherPlayer ||
+               (request.connection_id() == identity.externalConnection &&
+                request.gateway_instance() == std::string_view(identity.gateway.data(), identity.gatewayLength));
+    }
+    HotAudit::Token prepare(const LobbyAuthority::RoomIngress& intent) noexcept
+    {
+        HotAudit::Identity actual;
+        actual.room = {identity.room.room, intent.actorIncarnation};
+        actual.player = intent.player;
+        actual.externalConnection = intent.externalConnection;
+        actual.sessionEpoch = intent.sessionEpoch;
+        actual.membershipEpoch = intent.membershipEpoch;
+        actual.member = intent.player == otherPlayer ? 1 : 0;
+        if (intent.gatewayInstance.size() <= actual.gateway.size())
+        {
+            actual.gatewayLength = static_cast<std::uint16_t>(intent.gatewayInstance.size());
+            std::copy(intent.gatewayInstance.begin(), intent.gatewayInstance.end(), actual.gateway.begin());
+        }
+        return audit.prepare(actual, intent.sequence, intent.dx, intent.dy);
+    }
+    void committed(HotAudit::Token token, const std::expected<LobbyAuthority::IngressCommit, LobbyAuthority::Error>& value) noexcept
+    {
+        if (!value)
+        {
+            audit.completeIngress(token, {HotAudit::Completion::Failed, value.error()});
+            return;
+        }
+        if (!value->commit.reply)
+        {
+            audit.completeIngress(token, {HotAudit::Completion::IngressRejected});
+            return;
+        }
+        audit.completeIngress(token, {HotAudit::Completion::WalAdmitted, LobbyAuthority::Error::InvalidState,
+                                     value->receipt ? value->receipt->room : RoomIdentity{},
+                                     value->receipt ? value->receipt->sequence : 0});
+    }
+    HotAudit::Receipt classify(const RoomReceipt& receipt)
+    {
+        if (!receipt.applied)
+            return HotAudit::Receipt::Pending;
+        if (receipt.response.size() > 32 * 1024 ||
+            !decoded.ParseFromString(receipt.response))
+            return HotAudit::Receipt::Malformed;
+        if (decoded.has_room_input_response())
+        {
+            switch (decoded.room_input_response().result())
+            {
+            case wire::ROOM_INPUT_APPLIED: return HotAudit::Receipt::Applied;
+            case wire::ROOM_INPUT_GAP: return HotAudit::Receipt::Gap;
+            case wire::ROOM_INPUT_DUPLICATE: return HotAudit::Receipt::Duplicate;
+            case wire::ROOM_INPUT_STALE: return HotAudit::Receipt::Stale;
+            case wire::ROOM_INPUT_CONFLICT: return HotAudit::Receipt::Conflict;
+            case wire::ROOM_INPUT_NOT_MEMBER: return HotAudit::Receipt::NotMember;
+            case wire::ROOM_INPUT_INVALID: return HotAudit::Receipt::Invalid;
+            default: return HotAudit::Receipt::Malformed;
+            }
+        }
+        if (decoded.has_error())
+            return decoded.error().code() == wire::ERR_UNAVAILABLE
+                       ? HotAudit::Receipt::WorkerOverload : HotAudit::Receipt::DomainReject;
+        return HotAudit::Receipt::Malformed;
+    }
+    /** @brief Scans bounded independent WAL selectors, never public Job state. */
+    void poll(const std::shared_ptr<const Snapshot>& snapshot, std::size_t budget) noexcept
+    {
+        if (!begun || finalized || !snapshot || !snapshot->directory || !audit.awaitingCount())
+            return;
+        try
+        {
+            add(turns, audit);
+            auto current = snapshot->directory->weakRecord(identity.room);
+            const bool changed = record.owner_before(current) || current.owner_before(record);
+            const auto wal = audit.counts().walAdmitted;
+            if (changed || wal != lastWal)
+            {
+                if (changed)
+                    add(changes, audit);
+                record = current;
+                lastWal = wal;
+                remaining = audit.awaitingCount();
+            }
+            if (!remaining)
+            {
+                add(skips, audit);
+                return;
+            }
+            const auto* route = snapshot->directory->find(identity.room);
+            for (std::size_t checked = 0; checked < budget && remaining && audit.awaitingCount(); ++checked)
+            {
+                cursor %= audit.awaitingCount();
+                const auto selected = audit.awaiting(cursor);
+                if (!selected)
+                {
+                    audit.exception();
+                    return;
+                }
+                --remaining;
+                auto result = HotAudit::Receipt::Missing;
+                if (route)
+                {
+                    std::array<char, 20> digits{};
+                    const auto encoded = std::to_chars(digits.data(), digits.data() + digits.size(), selected->operationSequence);
+                    if (encoded.ec != std::errc{})
+                    {
+                        audit.exception();
+                        return;
+                    }
+                    key.assign(digits.data(), encoded.ptr);
+                    const auto found = route->receipts.find(key);
+                    add(lookups, audit);
+                    if (found != route->receipts.end())
+                    {
+                        if (found->second.sequence != selected->operationSequence)
+                        {
+                            audit.exception();
+                            return;
+                        }
+                        result = classify(found->second);
+                    }
+                }
+                const auto count = audit.awaitingCount();
+                audit.observeReceipt(selected->token, selected->room, selected->operationSequence, result);
+                if (audit.awaitingCount() == count)
+                    ++cursor;
+            }
+        }
+        catch (...)
+        {
+            audit.exception(); // Observation must not fail business polling.
+        }
+    }
+    void finalize(const LobbyAuthority::Stats& source) noexcept
+    {
+        if (!begun || finalized || physicalCaptures.load(std::memory_order_acquire) ||
+            !source.stopped || source.writeInFlight || source.pending || source.roomPending ||
+            !source.journal.closed || !source.journal.writerStopped || source.journal.pending ||
+            source.journal.deliveryFailures || source.journal.reclaimPending)
+            return;
+        walClosed = true;
+        if (source.callbackFailures || captureOverflow.load(std::memory_order_acquire))
+            audit.exception();
+        audit.producerDone();
+        audit.stop();
+        audit.finalize(true);
+        finalized = true;
+        const auto view = audit.exportFinal();
+        if (!view)
+            return;
+        report.emplace(HotOfferReport{status(), identity, view->uniqueness,
+                                     view->offersPer10ms, view->apiAcceptedPer10ms});
+        reportReady.store(true, std::memory_order_release);
+    }
+};
+static_assert(sizeof(HotOfferReport) <= 1024);
+// Layout only: parser, allocator, commands and framework tails require accounting.
+static_assert(sizeof(HotOfferControl) < 1024 * 1024);
+
+/** @brief Counts every physical completion copy, including its destructor tail.
+ * It owns no Service. Declaring it first makes charged callback payloads die
+ * before this lease releases; no owner post or audit mutation occurs here.
+ */
+struct HotCaptureLease
+{
+    std::shared_ptr<HotOfferControl> control;
+    HotCaptureLease() = default;
+    explicit HotCaptureLease(std::shared_ptr<HotOfferControl> value) noexcept : control(std::move(value))
+    {
+        acquire();
+    }
+    HotCaptureLease(const HotCaptureLease& other) noexcept : control(other.control)
+    {
+        acquire();
+    }
+    HotCaptureLease(HotCaptureLease&& other) noexcept : control(std::move(other.control)) {}
+    HotCaptureLease& operator=(const HotCaptureLease&) = delete;
+    HotCaptureLease& operator=(HotCaptureLease&&) = delete;
+    ~HotCaptureLease()
+    {
+        if (control)
+            control->physicalCaptures.fetch_sub(1, std::memory_order_release);
+    }
+private:
+    void acquire() noexcept
+    {
+        if (!control)
+            return;
+        auto previous = control->physicalCaptures.load(std::memory_order_relaxed);
+        while (previous != UINT64_MAX && !control->physicalCaptures.compare_exchange_weak(
+                   previous, previous + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        if (previous == UINT64_MAX)
+        {
+            control->captureOverflow.store(true, std::memory_order_release);
+            control.reset();
+            return;
+        }
+        const auto current = previous + 1;
+        auto peak = control->peakCaptures.load(std::memory_order_relaxed);
+        while (peak < current && !control->peakCaptures.compare_exchange_weak(
+                   peak, current, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+};

@@ -1,0 +1,84 @@
+--- immutable832/managed-hot-entry.cpp
++++ diagnostic/managed-hot-entry.cpp
+@@ -1485,9 +1485,81 @@
+             observer.end
+         );
+         if (!observer.armed)
++        {
++            // [DIAG-V17-ARM] Failure-only snapshots cannot change the arm decision.
++            try
++            {
++                const auto afterArm = Mono::now();
++                const auto au = authority ? authority->stats() : Authority::Stats{};
++                const auto co = coordinator ? coordinator->stats() : RoomCoordinator::Stats{};
++                const auto wa = a ? a->stats() : service::room::RoomWorker::Stats{};
++                const auto wb = b ? b->stats() : service::room::RoomWorker::Stats{};
++                std::cout << "DIAG-V17-ARM diagnostic_not_slo=1 before_arm_mono_ns=null"
++                          << " after_arm_mono_ns="
++                          << std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                 afterArm.time_since_epoch()).count()
++                          << " fixed_start_mono_ns="
++                          << std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                 observer.start.time_since_epoch()).count()
++                          << " fixed_end_mono_ns="
++                          << std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                 observer.end.time_since_epoch()).count()
++                          << " warm_rooms=" << observer.cohort->warmRooms()
++                          << " expected_warm_rooms=" << Rooms
++                          << " callbacks=" << observer.callbacks
++                          << " collector_errors=" << observer.cohort->errors()
++                          << " observer_invalid=" << observer.invalid
++                          << " histogram_count=" << observer.histogram.sampleCount
++                          << " owner_generation=" << ownerGeneration
++                          << " authority_available=" << bool(authority)
++                          << " authority_pending=" << au.pending
++                          << " authority_room_pending=" << au.roomPending
++                          << " authority_write=" << au.writeInFlight
++                          << " authority_failed=" << au.failed
++                          << " auto_due=" << au.autoDue
++                          << " auto_admitted=" << au.autoAdmitted
++                          << " auto_applied=" << au.autoApplied
++                          << " auto_debt=" << au.pendingAutoDebt
++                          << " auto_observation_errors=" << au.autoAckObservationFailures
++                          << " coordinator_available=" << bool(coordinator)
++                          << " coordinator_ready=" << co.ready
++                          << " coordinator_jobs=" << co.inflight
++                          << " coordinator_rpc=" << co.rpcInflight
++                          << " coordinator_wal=" << co.walInflight
++                          << " coordinator_rejected=" << co.rejected
++                          << " queued_data=" << co.queuedDataActions
++                          << " queued_control=" << co.queuedControlActions
++                          << " data_credit_bytes=" << co.dataBytes
++                          << " data_credit_peak=" << co.dataBytesPeak
++                          << " data_byte_rejected=" << co.dataByteRejected
++                          << " worker_a_available=" << bool(a)
++                          << " worker_a_jobs=" << wa.activeJobs
++                          << " worker_a_computing=" << wa.computing
++                          << " worker_a_bytes=" << wa.pendingBytes
++                          << " worker_a_operations=" << wa.pendingOperations
++                          << " worker_a_dropped=" << wa.dropped
++                          << " worker_a_rpc=" << wa.rpcActive
++                          << " worker_a_peers=" << wa.rpcPeers
++                          << " worker_a_journal=" << wa.journalPending
++                          << " worker_b_available=" << bool(b)
++                          << " worker_b_jobs=" << wb.activeJobs
++                          << " worker_b_computing=" << wb.computing
++                          << " worker_b_bytes=" << wb.pendingBytes
++                          << " worker_b_operations=" << wb.pendingOperations
++                          << " worker_b_dropped=" << wb.dropped
++                          << " worker_b_rpc=" << wb.rpcActive
++                          << " worker_b_peers=" << wb.rpcPeers
++                          << " worker_b_journal=" << wb.journalPending
++                          << " snapshots_are_sequential=1" << std::endl;
++            }
++            catch (...)
++            {
++                // Preserve the original failure even if optional diagnostics cannot allocate.
++            }
+             throw std::runtime_error(
+                 "real automatic warmup could not arm before fixed T0"
+             );
++        }
+         sample("armed");
+         startHot(observer);
+         const auto tailGuard = observer.end + 30s;

@@ -1,0 +1,87 @@
+--- base377/Client.cpp
++++ cache-only/Client-clock-status.cpp
+@@ -23,6 +23,28 @@
+ #include <boost/asio/write.hpp>
+ 
+ #include "security/SecureErase.h"
++
++#include <fstream>
++namespace {
++struct Day35NativeSample { unsigned kind=0,method=0,status=0,sent=0; std::int64_t start=0,now=0,budget=0,wireDeadline=0,wall=0; };
++constexpr unsigned Day35NativeMaximum=65536;
++Day35NativeSample day35NativeSamples[Day35NativeMaximum];
++std::atomic<unsigned> day35NativeCount{0};
++unsigned day35NativeMethod(std::string_view name){
++ if(name=="health.ready")return 0;if(name=="room.create")return 1;if(name=="room.activate")return 2;if(name=="room.execute")return 3;if(name=="room.stage")return 4;if(name=="room.freeze")return 5;if(name=="room.retire")return 6;return 7;
++}
++void day35NativeRecord(bool remote,unsigned method,arena::rpc::Status status,bool sent,std::chrono::steady_clock::time_point start,std::chrono::steady_clock::time_point deadline,std::uint64_t wire){
++ auto index=day35NativeCount.fetch_add(1,std::memory_order_relaxed);if(index>=Day35NativeMaximum)return;
++ auto now=std::chrono::steady_clock::now();auto wall=std::chrono::system_clock::now();
++ day35NativeSamples[index]={unsigned(remote),method,unsigned(status),unsigned(sent),std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count(),std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-start).count(),static_cast<std::int64_t>(wire),std::chrono::duration_cast<std::chrono::nanoseconds>(wall.time_since_epoch()).count()};
++}
++}
++extern "C" void day35_reset_native_samples(){day35NativeCount.store(0,std::memory_order_relaxed);}
++extern "C" void day35_dump_native_samples(const char* filename){
++ const char* names[]={"health.ready","room.create","room.activate","room.execute","room.stage","room.freeze","room.retire","other"};
++ std::ofstream out(filename);out<<"boundary,method,status,sent,call_start_mono_ns,complete_mono_ns,original_mono_budget_ns,wire_deadline_unix_ms,observed_wall_ns\n";
++ for(unsigned i=0;i<std::min(day35NativeCount.load(),Day35NativeMaximum);++i){const auto& v=day35NativeSamples[i];out<<(v.kind?"remote_response":"local_finish")<<','<<names[v.method]<<','<<arena::rpc::Status_Name(static_cast<arena::rpc::Status>(v.status))<<','<<v.sent<<','<<v.start<<','<<v.now<<','<<v.budget<<','<<v.wireDeadline<<','<<v.wall<<'\n';}
++}
+ 
+ namespace arena::internal_rpc
+ {
+@@ -147,7 +169,8 @@
+         const arena::rpc::Request& request,
+         Tcp::endpoint target,
+         Clock::time_point deadline,
+-        Client::Completion completion
++        Client::Completion completion,
++        Clock::time_point diagnosticAdmittedAt
+     )
+         : state(owner)
+         , executor(owner->executor)
+@@ -160,6 +183,9 @@
+         , version(request.protocol_version())
+         , completion(std::move(completion))
+     {
++        diagnosticStart = diagnosticAdmittedAt;
++        diagnosticMethod = day35NativeMethod(request.method());
++        diagnosticWireDeadline = request.deadline_unix_ms();
+         const auto size = static_cast<std::uint32_t>(
+             request.ByteSizeLong()
+         );
+@@ -373,6 +399,7 @@
+                             response.status() ==
+                                 arena::rpc::CALL_CYCLE)
+                             response.set_retryable(false);
++                        day35NativeRecord(true, self->diagnosticMethod, response.status(), self->sent, self->diagnosticStart, self->deadline, self->diagnosticWireDeadline);
+                         self->complete(std::move(response));
+                     }
+                 );
+@@ -399,6 +426,7 @@
+         response.set_status(status);
+         response.set_protocol_version(version);
+         response.set_retryable(retryable);
++        day35NativeRecord(false, diagnosticMethod, status, sent, diagnosticStart, deadline, diagnosticWireDeadline);
+         complete(std::move(response));
+     }
+ 
+@@ -451,6 +479,9 @@
+     std::atomic<bool> cancelRequested{false};
+     /// Only the strand observes transport progress and completion.
+     bool sent{false}, finished{false};
++    Clock::time_point diagnosticStart;
++    unsigned diagnosticMethod{0};
++    std::uint64_t diagnosticWireDeadline{0};
+ };
+ } // namespace detail
+ 
+@@ -585,7 +616,8 @@
+         request,
+         endpoint,
+         deadline,
+-        std::move(completion)
++        std::move(completion),
++        now
+     );
+     owner->operations.emplace(id, operation);
+     try

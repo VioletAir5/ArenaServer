@@ -1,0 +1,55 @@
+--- a/tests/lobby/NormalAckOperationsServerTest.cpp
++++ b/tests/lobby/NormalAckOperationsServerTest.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include <boost/asio/io_context.hpp>
+ #include <boost/asio/ip/tcp.hpp>
++#include <boost/asio/steady_timer.hpp>
+ #include <boost/asio/write.hpp>
+ #include <gtest/gtest.h>
+ 
+@@ -150,6 +151,29 @@
+ protected:
+     void SetUp() override
+     {
++        // io_context keeps reactor descriptors until its own
++        // destruction. Initialize both reactors before counting
++        // fixture-owned resources.
++        for (auto* context : {&io, &serviceIo})
++        {
++            {
++                Tcp::acceptor listener(
++                    *context,
++                    Tcp::endpoint(
++                        boost::asio::ip::address_v4::loopback(),
++                        0
++                    )
++                );
++                boost::asio::steady_timer timer(*context);
++                timer.expires_after(1s);
++                timer.async_wait(
++                    [](const boost::system::error_code&) {}
++                );
++                timer.cancel();
++            }
++            context->restart();
++            context->poll();
++        }
+         fdBaseline = entries("/proc/self/fd");
+         threadBaseline = entries("/proc/self/task");
+         root = privateRoot();
+@@ -170,6 +194,14 @@
+         settings.normalAckObservation = true;
+         settings.authority.journal.directory = root / "lobby";
+         settings.authority.bootId = "normal-operations-unit";
++        settings.authority.wallNow = []
++        {
++            return std::chrono::duration_cast<std::chrono::seconds>(
++                       std::chrono::system_clock::now()
++                           .time_since_epoch()
++            )
++                .count();
++        };
+         settings.authority.rooms.externalTicks = true;
+         settings.authority.rooms.externalSettlement = true;
+         settings.auth.endpoint = {

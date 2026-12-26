@@ -1,0 +1,20 @@
+--- failed/helper341198.cpp
++++ corrected/managed-hot-entry.cpp
+@@ -1647,12 +1647,12 @@
+                  "room_ingress_at_tick=1 generic_control_flood=0 "
+                  "typed_public_room_ingress=1 hot_transport_lease_ms=1000 "
+                  "coordinator_max_batch="
+-              << productionCoordinatorMaxBatch()
++              << deploymentCapacity().batch
+               << " historical_v5_max_batch=128 coordinator_max_inflight="
+-              << componentCoordinatorInflight()
+-              << " coordinator_data_action_cap=" << 2 * componentCoordinatorInflight()
+-              << " coordinator_control_action_cap=" << componentCoordinatorInflight()
+-              << " coordinator_total_action_cap=" << 3 * componentCoordinatorInflight()
++              << deploymentCapacity().inflight
++              << " coordinator_data_action_cap=" << 2 * deploymentCapacity().inflight
++              << " coordinator_control_action_cap=" << deploymentCapacity().inflight
++              << " coordinator_total_action_cap=" << 3 * deploymentCapacity().inflight
+               << " historical_shared_action_cap=256 "
+                  "production_max_batch_equivalent=1 "
+                  "component_counters_are_hot_business_classifications=0 "

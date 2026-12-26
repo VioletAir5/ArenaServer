@@ -1,0 +1,445 @@
+diff --git a/services/gateway/app/main.cpp b/services/gateway/app/main.cpp
+index 1361098..af7d053 100644
+--- a/services/gateway/app/main.cpp
++++ b/services/gateway/app/main.cpp
+@@ -9,7 +9,6 @@
+ #include <array>
+ #include <atomic>
+ #include <cerrno>
+-#include <charconv>
+ #include <chrono>
+ #include <csignal>
+ #include <cstdint>
+@@ -38,14 +37,13 @@
+ #include "net/ITcpServer.h"
+ #include "net/InetAddress.h"
+ #include "net/PacketEcho.h"
+-#include "net/PacketRatePolicy.h"
+-#include "net/PacketTypePolicy.h"
+ #include "net/PreLoginHandshake.h"
+ #include "net/RemoteLobbyRoutes.h"
+ #include "net/TcpServer.h"
+ #include "net/WebSocketServer.h"
+ #include "os/FileDescriptor.h"
+ 
++#include "StartupLimits.h"
+ #include "runtime/RuntimeConfig.h"
+ #include "runtime/RuntimeControl.h"
+ 
+@@ -53,37 +51,8 @@ using namespace service::gateway;
+ 
+ namespace
+ {
+-std::size_t positiveLimit(const char* name, std::size_t fallback)
+-{
+-    const auto* configured = std::getenv(name);
+-    if (!configured)
+-        return fallback;
+-    const std::string_view text(configured);
+-    std::size_t result = 0;
+-    const auto parsed = std::from_chars(
+-        text.data(),
+-        text.data() + text.size(),
+-        result
+-    );
+-    if (parsed.ec != std::errc{} ||
+-        parsed.ptr != text.data() + text.size() || result == 0)
+-        throw std::invalid_argument(
+-            std::string(name) + " must be a positive integer"
+-        );
+-    return result;
+-}
+-
+-std::size_t boundedLimit(
+-    const char* name, std::size_t fallback, std::size_t maximum
+-)
+-{
+-    const auto result = positiveLimit(name, fallback);
+-    if (result > maximum)
+-        throw std::invalid_argument(
+-            std::string(name) + " exceeds its upper bound"
+-        );
+-    return result;
+-}
++using app::boundedLimit;
++using app::positiveLimit;
+ 
+ /** @brief Validates an explicitly configured TCP or WebSocket port.
+  */
+@@ -390,6 +359,16 @@ try
+                      "[raw|packet|handshake] [ws-origin]\n";
+         return 2;
+     }
++    app::PacketRateLimits packetRateLimits;
++    try
++    {
++        packetRateLimits = app::packetRateLimits();
++    }
++    catch (const std::exception& error)
++    {
++        std::cerr << error.what() << '\n';
++        return 2;
++    }
+     // Block reactor-owned signals before persistence/control workers
+     // inherit masks.
+     std::optional<ShutdownSignalMask> signalMask;
+@@ -440,14 +419,8 @@ try
+     }
+     PacketPolicyFactory packetPolicies;
+     if (protocol == "handshake")
+-        packetPolicies =
+-            [](PacketPolicyChain& policies, const ConnectionContext&)
+-        {
+-            policies.add<PacketRatePolicy>(200.0, 100.0);
+-            policies.add<PacketTypePolicy>(
+-                std::vector<std::uint16_t>{1}
+-            );
+-        };
++        packetPolicies = app::handshakePacketPolicies(packetRateLimits
++        );
+     ConnectionHandlerFactory handlerFactory;
+     if (protocol == "packet")
+     {
+diff --git a/tests/gateway/net/ApplicationLifecycleIntegrationTest.py b/tests/gateway/net/ApplicationLifecycleIntegrationTest.py
+index ecc9597..37a6140 100644
+--- a/tests/gateway/net/ApplicationLifecycleIntegrationTest.py
++++ b/tests/gateway/net/ApplicationLifecycleIntegrationTest.py
+@@ -111,12 +111,21 @@ def invalid_configuration(binary):
+         "ARENA_MAX_CONNECTIONS_PER_IP": ("0", "", " 2"),
+         "ARENA_TCP_PORT": ("0", "65536", "-1", "abc"),
+         "ARENA_WS_PORT": ("0", "65536", "2.5"),
++        "ARENA_PACKET_RATE_CAPACITY": (
++            "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
++        "ARENA_PACKET_RATE_PER_SECOND": (
++            "", "0", "-1", "1.5", "nan", "inf", "1000001", "18446744073709551616"),
+     }
+     for key, values in invalid.items():
+         for value in values:
+-            with application(binary, "epoll", **{key: value}) as (process, log, _, _):
++            with application(binary, "epoll", **{key: value}) as (process, log, tcp_port, ws_port):
+                 assert process.wait(timeout=5) == 2, (key, value, contents(log))
+-                assert key in contents(log), contents(log)
++                output = contents(log)
++                assert key in output, output
++                assert "GATEWAY_READY" not in output, output
++                for port in (tcp_port, ws_port):
++                    with socket.socket() as probe:
++                        probe.bind(("127.0.0.1", port))
+     with application(binary, "asio", "handshake", ARENA_TCP_PORT="12345",
+                      ARENA_WS_PORT="12345") as (process, log, _, _):
+         assert process.wait(timeout=5) == 2, contents(log)
+diff --git a/tests/gateway/net/PacketPolicyTest.cpp b/tests/gateway/net/PacketPolicyTest.cpp
+index 7c2db08..aed0f92 100644
+--- a/tests/gateway/net/PacketPolicyTest.cpp
++++ b/tests/gateway/net/PacketPolicyTest.cpp
+@@ -1,10 +1,13 @@
+ #include <limits>
++#include <map>
++#include <string>
+ 
+ #include "net/FrameProtocol.h"
+ #include "net/PacketEcho.h"
+ #include "net/PacketRatePolicy.h"
+ #include "net/PacketTypePolicy.h"
+ 
++#include "../../../services/gateway/app/StartupLimits.h"
+ #include "ProtocolTestHarness.h"
+ 
+ namespace
+@@ -211,6 +214,165 @@ TEST(
+     );
+ }
+ 
++TEST_F(
++    PacketPolicyTest,
++    StartupPolicyUsesFrozenBudgetAndIndependentBuckets
++)
++{
++    std::map<std::string, std::string> values{
++        {"ARENA_PACKET_RATE_CAPACITY", "3"},
++        {"ARENA_PACKET_RATE_PER_SECOND", "4"}};
++    const auto lookup = [&](const char* name) -> const char*
++    {
++        const auto found = values.find(name);
++        return found == values.end() ? nullptr
++                                     : found->second.c_str();
++    };
++    auto limits = app::packetRateLimits(lookup);
++    PacketRatePolicy::Clock::time_point now{};
++    const auto factory = app::handshakePacketPolicies(
++        limits,
++        [&] { return now; }
++    );
++    values["ARENA_PACKET_RATE_CAPACITY"] = "999";
++    limits.capacity = 999;
++    PacketPolicyChain first, second;
++    factory(first, *context);
++    factory(second, *context);
++    for (unsigned index = 0; index < 3; ++index)
++        EXPECT_EQ(
++            first.inspect(*context, {1, {}}),
++            PacketDecision::Continue
++        );
++    EXPECT_EQ(
++        first.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++    now += std::chrono::milliseconds(125);
++    EXPECT_EQ(
++        first.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++    now += std::chrono::milliseconds(125);
++    EXPECT_EQ(
++        first.inspect(*context, {1, {}}),
++        PacketDecision::Continue
++    );
++    EXPECT_EQ(
++        first.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++    for (unsigned index = 0; index < 3; ++index)
++        EXPECT_EQ(
++            second.inspect(*context, {1, {}}),
++            PacketDecision::Continue
++        );
++    EXPECT_EQ(
++        second.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++    now += std::chrono::seconds(10);
++    for (unsigned index = 0; index < 3; ++index)
++        EXPECT_EQ(
++            first.inspect(*context, {1, {}}),
++            PacketDecision::Continue
++        );
++    EXPECT_EQ(
++        first.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++}
++
++TEST_F(PacketPolicyTest, DefaultStartupPolicyRetainsBurstAndRefill)
++{
++    const auto limits = app::packetRateLimits(
++        [](const char*) -> const char* { return nullptr; }
++    );
++    PacketRatePolicy::Clock::time_point now{};
++    PacketPolicyChain policies;
++    app::handshakePacketPolicies(limits, [&] { return now; })(
++        policies,
++        *context
++    );
++    for (unsigned index = 0; index < 200; ++index)
++        ASSERT_EQ(
++            policies.inspect(*context, {1, {}}),
++            PacketDecision::Continue
++        );
++    EXPECT_EQ(
++        policies.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++    now += std::chrono::milliseconds(5);
++    EXPECT_EQ(
++        policies.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++    now += std::chrono::milliseconds(5);
++    EXPECT_EQ(
++        policies.inspect(*context, {1, {}}),
++        PacketDecision::Continue
++    );
++}
++
++TEST_F(PacketPolicyTest, MaximumStartupPolicyStillHasAFiniteBurst)
++{
++    const auto limits = app::packetRateLimits([](const char*)
++                                              { return "1000000"; });
++    PacketPolicyChain policies;
++    app::handshakePacketPolicies(
++        limits,
++        [] { return PacketRatePolicy::Clock::time_point{}; }
++    )(policies, *context);
++    for (unsigned index = 0; index < 1000000; ++index)
++        ASSERT_EQ(
++            policies.inspect(*context, {1, {}}),
++            PacketDecision::Continue
++        );
++    EXPECT_EQ(
++        policies.inspect(*context, {1, {}}),
++        PacketDecision::Close
++    );
++}
++
++TEST(
++    PacketRatePolicyConfigurationTest,
++    StartupRejectsInvalidOrUnboundedValues
++)
++{
++    for (const auto name :
++         {"ARENA_PACKET_RATE_CAPACITY",
++          "ARENA_PACKET_RATE_PER_SECOND"})
++        for (const auto value :
++             {"",
++              "0",
++              "-1",
++              "+1",
++              "1.5",
++              "1e6",
++              "nan",
++              "NaN",
++              "inf",
++              "Infinity",
++              " 2",
++              "2 ",
++              "1000001",
++              "18446744073709551616"})
++        {
++            SCOPED_TRACE(std::string(name) + "=" + value);
++            EXPECT_THROW(
++                app::packetRateLimits(
++                    [&](const char* key) -> const char* {
++                        return std::string_view(key) == name
++                                   ? value
++                                   : nullptr;
++                    }
++                ),
++                std::invalid_argument
++            );
++        }
++}
++
+ TEST(PacketPolicyChainTest, SealedChainRejectsReconfiguration)
+ {
+     PacketPolicyChain chain;
+--- /dev/null
++++ b/services/gateway/app/StartupLimits.h
+@@ -0,0 +1,128 @@
++/** @file
++ * @brief Validates immutable Gateway startup limits before I/O
++ * resources exist.
++ */
++#pragma once
++
++#include <charconv>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++#include "net/PacketRatePolicy.h"
++#include "net/PacketTypePolicy.h"
++
++namespace service::gateway::app
++{
++/** @brief Reads one positive decimal startup value without accepting
++ * suffixes.
++ * @param[in] name Environment variable name used in diagnostics.
++ * @param[in] fallback Value used only when the variable is absent.
++ * @param[in] lookup Startup environment reader, replaceable in
++ * deterministic tests.
++ */
++template <class Getenv = decltype(&std::getenv)>
++std::size_t positiveLimit(
++    const char* name,
++    std::size_t fallback,
++    Getenv lookup = std::getenv
++)
++{
++    const auto* configured = lookup(name);
++    if (!configured)
++        return fallback;
++    const std::string_view text(configured);
++    std::size_t result = 0;
++    const auto parsed = std::from_chars(
++        text.data(),
++        text.data() + text.size(),
++        result
++    );
++    if (parsed.ec != std::errc{} ||
++        parsed.ptr != text.data() + text.size() || result == 0)
++        throw std::invalid_argument(
++            std::string(name) + " must be a positive integer"
++        );
++    return result;
++}
++
++/** @brief Applies an inclusive finite ceiling to a positive startup
++ * value. */
++template <class Getenv = decltype(&std::getenv)>
++std::size_t boundedLimit(
++    const char* name,
++    std::size_t fallback,
++    std::size_t maximum,
++    Getenv lookup = std::getenv
++)
++{
++    const auto result = positiveLimit(name, fallback, lookup);
++    if (result > maximum)
++        throw std::invalid_argument(
++            std::string(name) + " exceeds its upper bound"
++        );
++    return result;
++}
++
++/** @brief Owns the finite per-connection packet budget selected at
++ * startup. */
++struct PacketRateLimits
++{
++    /// Maximum accumulated complete-frame tokens for one protocol
++    /// instance.
++    std::size_t capacity{200};
++    /// Complete-frame token refill rate per second.
++    std::size_t packetsPerSecond{100};
++};
++
++/** @brief Freezes both packet limits before any worker or listener is
++ * created. */
++template <class Getenv = decltype(&std::getenv)>
++PacketRateLimits packetRateLimits(Getenv lookup = std::getenv)
++{
++    return {
++        boundedLimit(
++            "ARENA_PACKET_RATE_CAPACITY",
++            200,
++            1000000,
++            lookup
++        ),
++        boundedLimit(
++            "ARENA_PACKET_RATE_PER_SECOND",
++            100,
++            1000000,
++            lookup
++        )};
++}
++
++/** @brief Builds independent finite buckets from the immutable
++ * startup values.
++ * @param[in] limits Validated positive startup values.
++ * @param[in] now Monotonic clock used by each fresh per-connection
++ * bucket.
++ */
++inline PacketPolicyFactory handshakePacketPolicies(
++    PacketRateLimits limits,
++    PacketRatePolicy::Now now = PacketRatePolicy::Clock::now
++)
++{
++    return [limits,
++            now = std::move(now
++            )](PacketPolicyChain& policies, const ConnectionContext&)
++    {
++        policies.add<PacketRatePolicy>(
++            static_cast<double>(limits.capacity),
++            static_cast<double>(limits.packetsPerSecond),
++            PacketDecision::Close,
++            now
++        );
++        policies.add<PacketTypePolicy>(std::vector<std::uint16_t>{1});
++    };
++}
++} // namespace service::gateway::app

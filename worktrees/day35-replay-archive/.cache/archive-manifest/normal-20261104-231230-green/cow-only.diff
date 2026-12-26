@@ -1,0 +1,181 @@
+--- prior/services/lobby/include/lobby/RoomDirectory.h
++++ cow/services/lobby/include/lobby/RoomDirectory.h
+@@ -226,8 +226,9 @@
+     }
+     std::size_t size() const noexcept;
+     const RoomRouteRecord* find(RoomIdentity) const noexcept;
+-    /** @brief Returns only committed archive metadata, not verified
+-     * file data. */
++    /** @brief Borrows committed archive metadata while this directory
++     * is retained. File contents and chain durability are not
++     * verified by this observation. */
+     const RoomArchiveHead* archive(RoomIdentity) const noexcept;
+     /** @brief Reports whether full recovery/export needs an archive
+      * file view. */
+@@ -249,7 +250,10 @@
+         m_rooms;
+     /// One fixed-size head per room lifetime; no growing file list is
+     /// retained.
+-    std::map<RoomIdentity, RoomArchiveHead> m_archives;
++    using ArchiveHeads = std::map<RoomIdentity, RoomArchiveHead>;
++    /// Immutable shared heads; ordinary room candidates do not copy
++    /// this map.
++    std::shared_ptr<const ArchiveHeads> m_archives;
+     /// Exact persisted replay-key count, including retired room
+     /// history.
+     std::size_t m_replayRecords{0};
+--- prior/services/lobby/include/lobby/RoomMigration.h
++++ cow/services/lobby/include/lobby/RoomMigration.h
+@@ -179,7 +179,8 @@
+         std::string bootId,
+         const ReplayArchiveStore* archiveStore = nullptr
+     );
+-    /** @brief Recovers committed routes; unknown schema or boot
++    /** @brief Recovers committed routes and archive metadata only.
++     * Archive files are not read or verified; unknown schema or boot
+      * mismatch fails closed. */
+     std::expected<std::shared_ptr<const RoomDirectory>, Error>
+     load(const AtomicJournal&) const;
+@@ -204,8 +205,8 @@
+ private:
+     RoomDirectoryLimits m_limits;
+     std::string m_boot;
+-    /// Borrowed through this planner lifetime; never consulted after
+-    /// WAL ACK.
++    /// Borrowed through this planner lifetime. publish() never
++    /// consults it.
+     const ReplayArchiveStore* m_archiveStore;
+ };
+ } // namespace service::lobby--- prior/services/lobby/src/RoomDirectory.cpp
++++ cow/services/lobby/src/RoomDirectory.cpp
+@@ -27,12 +27,14 @@
+ const RoomArchiveHead*
+ RoomDirectory::archive(RoomIdentity id) const noexcept
+ {
+-    const auto found = m_archives.find(id);
+-    return found == m_archives.end() ? nullptr : &found->second;
++    if (!m_archives)
++        return nullptr;
++    const auto found = m_archives->find(id);
++    return found == m_archives->end() ? nullptr : &found->second;
+ }
+ bool RoomDirectory::hasArchives() const noexcept
+ {
+-    return !m_archives.empty();
++    return m_archives && !m_archives->empty();
+ }
+ std::vector<RoomIdentity> RoomDirectory::ids() const
+ {
+--- prior/services/lobby/src/RoomMigration.cpp
++++ cow/services/lobby/src/RoomMigration.cpp
+@@ -516,6 +516,8 @@
+     try
+     {
+         auto out = std::shared_ptr<RoomDirectory>(new RoomDirectory);
++        auto archives = std::make_shared<
++            RoomDirectory::ArchiveHeads>();
+         if (store.stats().poisoned)
+             return std::unexpected(Error::NotDurable);
+         out->m_boot = m_boot;
+@@ -591,10 +593,9 @@
+                 if (!decodeArchiveHead(bytes, head) ||
+                     key != archiveKey(head.identity))
+                     return std::unexpected(Error::Invalid);
+-                if (out->m_archives.size() >= m_limits.maxRooms)
++                if (archives->size() >= m_limits.maxRooms)
+                     return std::unexpected(Error::Capacity);
+-                if (!out->m_archives
+-                         .emplace(head.identity, std::move(head))
++                if (!archives->emplace(head.identity, std::move(head))
+                          .second)
+                     return std::unexpected(Error::Invalid);
+             }
+@@ -614,13 +615,15 @@
+         for (const auto& [id, spans] : extents)
+             if (!out->m_rooms.contains(id))
+                 return std::unexpected(Error::Invalid);
+-        for (const auto& [id, head] : out->m_archives)
++        for (const auto& [id, head] : *archives)
+         {
+             const auto* room = out->find(id);
+             if (!room || head.initialTick != room->initialTick ||
+                 head.archivedThrough >= room->image.tick)
+                 return std::unexpected(Error::Invalid);
+         }
++        if (!archives->empty())
++            out->m_archives = std::move(archives);
+         for (const auto& [id, room] : out->m_rooms)
+         {
+             auto& spans = extents[id];
+@@ -669,6 +672,9 @@
+             new RoomDirectory(base)
+         );
+         std::map<std::string, std::optional<std::string>> writes;
++        // Detach at most once, only after a real archive mutation
++        // passes all gates.
++        std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
+         const auto reject =
+             [](Error error) -> std::expected<void, Error>
+         { return std::unexpected(error); };
+@@ -799,18 +805,23 @@
+                         };
+                         if (!validArchiveHead(head))
+                             return reject(Error::Invalid);
+-                        const auto current = next->m_archives.find(
+-                            id
+-                        );
++                        const auto* current = next->archive(id);
++                        if (archiveChanges)
++                        {
++                            const auto found = archiveChanges->find(
++                                id
++                            );
++                            current = found == archiveChanges->end()
++                                          ? nullptr
++                                          : &found->second;
++                        }
+                         // An exact repeated publication no longer has
+                         // inline source keys.
+-                        if (current != next->m_archives.end() &&
+-                            current->second == head)
++                        if (current && *current == head)
+                             return {};
+-                        if (current == next->m_archives.end()
+-                                ? c.priorHead.has_value()
+-                                : (!c.priorHead ||
+-                                   current->second != *c.priorHead))
++                        if (current ? (!c.priorHead ||
++                                       *current != *c.priorHead)
++                                    : c.priorHead.has_value())
+                             return reject(Error::Conflict);
+                         const auto* canonicalRoom = base.find(id);
+                         if (!canonicalRoom ||
+@@ -866,7 +877,18 @@
+                         }
+                         // All source checks precede this command's
+                         // first mutation.
+-                        next->m_archives.insert_or_assign(id, head);
++                        if (!archiveChanges)
++                            archiveChanges =
++                                next->m_archives
++                                    ? std::make_shared<
++                                          RoomDirectory::
++                                              ArchiveHeads>(
++                                          *next->m_archives
++                                      )
++                                    : std::make_shared<
++                                          RoomDirectory::
++                                              ArchiveHeads>();
++                        archiveChanges->insert_or_assign(id, head);
+                         writes.insert_or_assign(
+                             archiveKey(id),
+                             encodeArchiveHead(head)
+@@ -1345,6 +1367,8 @@
+                 writes.erase(roomKey(id));
+             next->m_rooms[id] = std::move(room);
+         }
++        if (archiveChanges)
++            next->m_archives = std::move(archiveChanges);
+         Candidate candidate;
+         candidate.m_expected = base.revision();
+         if (!writes.empty())

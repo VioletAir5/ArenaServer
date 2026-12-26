@@ -1,0 +1,59 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -1695,13 +1695,21 @@
+                         adopt(image, std::move(*owner));
+                 }
+         }
+-        const auto ids = snapshot->directory->ids();
+-        auto start = routeAfter ? std::upper_bound(
+-                                      ids.begin(),
+-                                      ids.end(),
+-                                      *routeAfter
+-                                  )
+-                                : ids.begin();
++        std::erase_if(
++            installed,
++            [&](const auto& entry)
++            {
++                const auto* route = snapshot->directory->find(
++                    entry.first
++                );
++                return !route || route->lifecycle ==
++                                     RoomRouteLifecycle::Retired;
++            }
++        );
++        // The coherent authority view indexes Active and Closing routes only.
++        // Values still come from this pass's directory and live worker probes.
++        const auto& ids = snapshot->roomImages;
++        auto start = routeAfter ? ids.upper_bound(*routeAfter) : ids.begin();
+         if (start == ids.end())
+             start = ids.begin();
+         if (ids.empty())
+@@ -1709,7 +1717,7 @@
+         auto current = start;
+         do
+         {
+-            const auto id = *current;
++            const auto id = current->first;
+             if (++current == ids.end())
+                 current = ids.begin();
+             const auto* route = snapshot->directory->find(id);
+@@ -1788,17 +1796,7 @@
+                 run(*route, snapshot->revision);
+             }
+         } while (current != start);
+-        std::erase_if(
+-            installed,
+-            [&](const auto& entry)
+-            {
+-                const auto* route = snapshot->directory->find(
+-                    entry.first
+-                );
+-                return !route || route->lifecycle ==
+-                                     RoomRouteLifecycle::Retired;
+-            }
+-        );
++
+     }
+     using HintKey = std::pair<RoomIdentity, std::string>;
+     struct Hint

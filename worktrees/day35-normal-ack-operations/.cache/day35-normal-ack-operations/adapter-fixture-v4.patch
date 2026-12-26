@@ -1,0 +1,10 @@
+--- a/tests/lobby/NormalAckOperationsServerTest.cpp
++++ b/tests/lobby/NormalAckOperationsServerTest.cpp
+@@ -454,6 +454,7 @@
+ {
+     auto wrongRole = request();
+     wrongRole.set_caller_service("gateway");
++    wrongRole.set_service_path(0, "gateway");
+     EXPECT_EQ(
+         call(std::move(wrongRole)).status(),
+         rpc::UNAUTHENTICATED

@@ -1,0 +1,1204 @@
+--- a/services/lobby/src/OnlineRegistry.cpp
++++ b/services/lobby/src/OnlineRegistry.cpp
+@@ -46,415 +46,17 @@
+            left.connectionId == right.connectionId &&
+            left.epoch == right.epoch;
+ }
+-} // namespace
+-
+-struct OnlineRegistry::State
+-{
+-    struct Entry
+-    {
+-        OnlineSnapshot snapshot;
+-        SessionBinding binding;
+-        std::int64_t expiresAt;
+-        std::function<std::int64_t()> wallNow;
+-        std::shared_ptr<SessionLease> active;
+-    };
+-
+-    struct Room
+-    {
+-        /// Live and detached members, pruned independently of the
+-        /// cohort.
+-        std::unordered_set<std::uint64_t> players;
+-        /// Immutable allocation survives expiry until its owner
+-        /// retires it.
+-        std::optional<ManagedRoom> managed;
+-    };
+-
+-    // Declare this before the transaction lock. Its destructor runs
+-    // only after that lock is released, including early returns and
+-    // exceptions.
+-    struct Kicks
+-    {
+-        std::vector<std::shared_ptr<SessionLease>> leases;
+-        ~Kicks()
+-        {
+-            for (const auto& lease : leases)
+-            {
+-                try
+-                {
+-                    lease->m_kick();
+-                }
+-                catch (...)
+-                {
+-                    // A committed replacement/expiry cannot be undone
+-                    // by an unavailable or already closed connection
+-                    // mailbox.
+-                }
+-            }
+-        }
+-    };
+-
+-    explicit State(OnlineRegistryConfig configured)
+-        : config(std::move(configured))
+-    {
+-    }
+-
+-    bool expired(
+-        const Entry& entry, std::chrono::steady_clock::time_point now
+-    ) const
+-    {
+-        return entry.wallNow() >= entry.expiresAt ||
+-               (entry.snapshot.graceDeadline &&
+-                now >= *entry.snapshot.graceDeadline);
+-    }
+-
+-    void removeRoom(Entry& entry)
+-    {
+-        if (!entry.snapshot.roomId)
+-            return;
+-        const auto found = rooms.find(entry.snapshot.roomId->value());
+-        if (found != rooms.end())
+-        {
+-            found->second.players.erase(
+-                entry.snapshot.playerId.value()
+-            );
+-            if (found->second.players.empty() &&
+-                !found->second.managed)
+-                rooms.erase(found);
+-        }
+-        entry.snapshot.roomId.reset();
+-    }
+-
+-    std::size_t
+-    prune(std::chrono::steady_clock::time_point now, Kicks& kicks)
+-    {
+-        std::size_t removed = 0;
+-        for (auto found = players.begin(); found != players.end();)
+-        {
+-            if (!expired(found->second, now))
+-            {
+-                ++found;
+-                continue;
+-            }
+-            if (found->second.active)
+-            {
+-                kicks.leases.push_back(found->second.active);
+-                found->second.active->m_valid.store(
+-                    false,
+-                    std::memory_order_release
+-                );
+-            }
+-            removeRoom(found->second);
+-            found = players.erase(found);
+-            ++removed;
+-        }
+-        return removed;
+-    }
+-
+-    bool prunePlayer(
+-        std::uint64_t player,
+-        std::chrono::steady_clock::time_point now,
+-        Kicks& kicks
+-    )
+-    {
+-        const auto found = players.find(player);
+-        if (found == players.end() || !expired(found->second, now))
+-            return false;
+-        if (found->second.active)
+-        {
+-            kicks.leases.push_back(found->second.active);
+-            found->second.active->m_valid.store(
+-                false,
+-                std::memory_order_release
+-            );
+-        }
+-        removeRoom(found->second);
+-        players.erase(found);
+-        return true;
+-    }
+-
+-    void pruneRoom(
+-        arena::domain::RoomId room,
+-        std::chrono::steady_clock::time_point now,
+-        Kicks& kicks
+-    )
+-    {
+-        const auto found = rooms.find(room.value());
+-        if (found == rooms.end())
+-            return;
+-        // The bounded copy survives removal of the last member/room.
+-        // Never scan unrelated players on a room request.
+-        const std::vector<std::uint64_t> members(
+-            found->second.players.begin(),
+-            found->second.players.end()
+-        );
+-        for (const auto player : members)
+-            prunePlayer(player, now, kicks);
+-    }
+-
+-    Entry* current(SessionBinding binding)
+-    {
+-        const auto found = players.find(binding.playerId.value());
+-        if (stopped || found == players.end() ||
+-            !sameBinding(found->second.binding, binding) ||
+-            found->second.snapshot.presence != Presence::Online ||
+-            !found->second.active || !found->second.active->current())
+-            return nullptr;
+-        return &found->second;
+-    }
+-
+-    Entry* prepare(
+-        SessionBinding binding,
+-        std::chrono::steady_clock::time_point now,
+-        Kicks& kicks
+-    )
+-    {
+-        prunePlayer(binding.playerId.value(), now, kicks);
+-        auto* entry = current(binding);
+-        if (!entry)
+-            return nullptr;
+-        const auto room = entry->snapshot.roomId;
+-        if (room)
+-            pruneRoom(*room, now, kicks);
+-        // Clock dependencies can advance between checks. Room pruning
+-        // may have erased this player, so no previous pointer
+-        // survives.
+-        prunePlayer(binding.playerId.value(), now, kicks);
+-        return current(binding);
+-    }
+-
+-    std::vector<OnlineSnapshot>
+-    members(arena::domain::RoomId room) const
+-    {
+-        std::vector<OnlineSnapshot> result;
+-        const auto found = rooms.find(room.value());
+-        if (found == rooms.end())
+-            return result;
+-        result.reserve(found->second.players.size());
+-        for (const auto player : found->second.players)
+-            result.push_back(players.at(player).snapshot);
+-        std::sort(
+-            result.begin(),
+-            result.end(),
+-            [](const auto& left, const auto& right)
+-            { return left.playerId.value() < right.playerId.value(); }
+-        );
+-        return result;
+-    }
+-
+-    OnlineState view(const Entry& entry) const
+-    {
+-        return OnlineState{
+-            entry.snapshot,
+-            entry.snapshot.roomId ? members(*entry.snapshot.roomId)
+-                                  : std::vector<OnlineSnapshot>{}
+-        };
+-    }
+-
+-    const OnlineRegistryConfig config;
+-    mutable std::mutex mutex;
+-    std::unordered_map<std::uint64_t, Entry> players;
+-    std::unordered_map<std::uint64_t, Room> rooms;
+-    std::uint64_t epoch{0};
+-    std::uint64_t sessionId{0};
+-    bool stopped{false};
+-};
+-
+-SessionLease::SessionLease(
+-    SessionBinding bindingValue,
+-    std::int64_t expires,
+-    std::function<std::int64_t()> now,
+-    std::function<void()> kick,
+-    std::weak_ptr<OnlineRegistry> directory
++/** @brief Validates recovery values without constructing leases or
++ * invoking hooks. */
++std::expected<void, RegistryRecoveryError> validateRegistryCheckpoint(
++    const RegistryCheckpoint& checkpoint,
++    const OnlineRegistryConfig& config,
++    bool hasWallClock,
++    bool hasKickFactory
+ )
+-    : binding(bindingValue)
+-    , m_expiresAt(expires)
+-    , m_now(std::move(now))
+-    , m_kick(std::move(kick))
+-    , m_directory(std::move(directory))
+-{
+-}
+-
+-bool SessionLease::current() const
+-{
+-    return m_valid.load(std::memory_order_acquire) &&
+-           m_now() < m_expiresAt;
+-}
+-
+-void SessionLease::release() noexcept
+-{
+-    // Revoke with presence and grace under the same authority lock so
+-    // a checkpoint cannot capture an Online entry with an already
+-    // revoked lease.
+-    if (auto directory = m_directory.lock())
+-        directory->detach(binding);
+-    // A replaced or retired directory may no longer own this binding.
+-    m_valid.store(false, std::memory_order_release);
+-}
+-
+-OnlineRegistry::OnlineRegistry(std::size_t maximum)
+-    : OnlineRegistry(withMaximum(maximum))
+-{
+-}
+-
+-OnlineRegistry::OnlineRegistry(
+-    OnlineRegistryConfig config, RestoreTag
+-)
+-    : m_state(std::make_unique<State>(std::move(config)))
+-{
+-    if (!validConfiguration(m_state->config))
+-        throw std::invalid_argument(
+-            "invalid online registry limits or clock"
+-        );
+-}
+-
+-OnlineRegistry::OnlineRegistry(OnlineRegistryConfig config)
+-    : OnlineRegistry(std::move(config), RestoreTag{})
+-{
+-    std::uint64_t seeds[2]{};
+-    if (RAND_bytes(
+-            reinterpret_cast<unsigned char*>(seeds),
+-            sizeof(seeds)
+-        ) != 1)
+-        throw std::runtime_error(
+-            "online registry entropy unavailable"
+-        );
+-    // Reserve growth space while avoiding deterministic identity
+-    // reuse after restart. This remains a process-local authority.
+-    m_state->epoch = seeds[0] & ((std::uint64_t{1} << 63) - 1);
+-    m_state->sessionId = seeds[1] & ((std::uint64_t{1} << 63) - 1);
+-}
+-
+-OnlineRegistry::~OnlineRegistry() noexcept
+-{
+-    shutdown();
+-}
+-
+-std::expected<SessionGrant, service::auth::AuthError>
+-OnlineRegistry::install(
+-    arena::domain::PlayerId player,
+-    std::uint64_t connection,
+-    std::optional<service::auth::TokenClaims> resume,
+-    const service::auth::JwtTokens& tokens,
+-    std::function<void()> kick
+-)
+-{
+-    return installWith(
+-        player,
+-        connection,
+-        std::move(resume),
+-        [&tokens, player](std::uint64_t epoch)
+-        { return tokens.issue(player, epoch); },
+-        tokens.clock(),
+-        std::move(kick)
+-    );
+-}
+-
+-std::expected<SessionGrant, service::auth::AuthError>
+-OnlineRegistry::installVerified(
+-    service::auth::IssuedToken token,
+-    std::uint64_t connection,
+-    std::optional<service::auth::TokenClaims> resume,
+-    std::function<std::int64_t()> wallNow,
+-    std::function<void()> kick
+-)
+-{
+-    const auto player = token.claims.playerId;
+-    const auto epoch = token.claims.epoch;
+-    if (!epoch || token.encoded.empty() ||
+-        token.encoded.size() > 4096 || !wallNow ||
+-        token.claims.expiresAt <= wallNow())
+-        return std::unexpected(
+-            service::auth::AuthError::InvalidCredentials
+-        );
+-    return installWith(
+-        player,
+-        connection,
+-        std::move(resume),
+-        [token = std::move(token)](std::uint64_t) mutable
+-            -> std::expected<
+-                service::auth::IssuedToken,
+-                service::auth::AuthError>
+-        { return std::move(token); },
+-        std::move(wallNow),
+-        std::move(kick),
+-        epoch
+-    );
+-}
+-
+-std::uint64_t OnlineRegistry::epochWatermark() const
+-{
+-    std::lock_guard lock(m_state->mutex);
+-    return m_state->epoch;
+-}
+-
+-RegistryCheckpoint OnlineRegistry::checkpoint() const
+-{
+-    std::lock_guard lock(m_state->mutex);
+-    RegistryCheckpoint result;
+-    result.epochWatermark = m_state->epoch;
+-    result.sessionWatermark = m_state->sessionId;
+-    result.stopped = m_state->stopped;
+-    result.entries.reserve(m_state->players.size());
+-    for (const auto& [id, entry] : m_state->players)
+-    {
+-        (void)id;
+-        result.entries.push_back(
+-            {entry.snapshot,
+-             entry.binding,
+-             entry.expiresAt,
+-             entry.active && entry.active->m_valid.load(
+-                                 std::memory_order_acquire
+-                             )}
+-        );
+-    }
+-    std::sort(
+-        result.entries.begin(),
+-        result.entries.end(),
+-        [](const auto& left, const auto& right)
+-        {
+-            return left.snapshot.playerId.value() <
+-                   right.snapshot.playerId.value();
+-        }
+-    );
+-    result.rooms.reserve(m_state->rooms.size());
+-    for (const auto& [id, room] : m_state->rooms)
+-    {
+-        RegistryRoomCheckpoint saved{
+-            arena::domain::RoomId{id},
+-            {},
+-            room.managed
+-        };
+-        saved.players.reserve(room.players.size());
+-        for (const auto player : room.players)
+-            saved.players.emplace_back(player);
+-        std::sort(
+-            saved.players.begin(),
+-            saved.players.end(),
+-            [](const auto& left, const auto& right)
+-            { return left.value() < right.value(); }
+-        );
+-        result.rooms.push_back(std::move(saved));
+-    }
+-    std::sort(
+-        result.rooms.begin(),
+-        result.rooms.end(),
+-        [](const auto& left, const auto& right)
+-        { return left.roomId.value() < right.roomId.value(); }
+-    );
+-    return result;
+-}
+-
+-std::expected<std::shared_ptr<OnlineRegistry>, RegistryRecoveryError>
+-OnlineRegistry::restore(
+-    const RegistryCheckpoint& checkpoint,
+-    OnlineRegistryConfig config,
+-    std::function<std::int64_t()> wallNow,
+-    KickFactory kickFactory
+-)
+-try
+ {
+     using Error = RegistryRecoveryError;
+-    if (!validConfiguration(config) || !wallNow)
++    if (!validConfiguration(config) || !hasWallClock)
+         return std::unexpected(Error::Configuration);
+     if (checkpoint.entries.size() > config.maxPlayers ||
+         checkpoint.rooms.size() > config.maxRooms)
+@@ -493,7 +95,7 @@
+                 snapshot.graceDeadline || !entry.leaseValid ||
+                 !connections.insert(snapshot.connectionId).second)
+                 return std::unexpected(Error::Entry);
+-            if (!kickFactory)
++            if (!hasKickFactory)
+                 return std::unexpected(Error::Callback);
+             break;
+         case Presence::Detached:
+@@ -596,6 +198,447 @@
+         if (entry->snapshot.roomId.has_value() !=
+             indexedPlayers.contains(player))
+             return std::unexpected(Error::Room);
++
++    return {};
++}
++} // namespace
++
++struct OnlineRegistry::State
++{
++    struct Entry
++    {
++        OnlineSnapshot snapshot;
++        SessionBinding binding;
++        std::int64_t expiresAt;
++        std::function<std::int64_t()> wallNow;
++        std::shared_ptr<SessionLease> active;
++    };
++
++    struct Room
++    {
++        /// Live and detached members, pruned independently of the
++        /// cohort.
++        std::unordered_set<std::uint64_t> players;
++        /// Immutable allocation survives expiry until its owner
++        /// retires it.
++        std::optional<ManagedRoom> managed;
++    };
++
++    // Declare this before the transaction lock. Its destructor runs
++    // only after that lock is released, including early returns and
++    // exceptions.
++    struct Kicks
++    {
++        std::vector<std::shared_ptr<SessionLease>> leases;
++        ~Kicks()
++        {
++            for (const auto& lease : leases)
++            {
++                try
++                {
++                    lease->m_kick();
++                }
++                catch (...)
++                {
++                    // A committed replacement/expiry cannot be undone
++                    // by an unavailable or already closed connection
++                    // mailbox.
++                }
++            }
++        }
++    };
++
++    explicit State(OnlineRegistryConfig configured)
++        : config(std::move(configured))
++    {
++    }
++
++    bool expired(
++        const Entry& entry, std::chrono::steady_clock::time_point now
++    ) const
++    {
++        return entry.wallNow() >= entry.expiresAt ||
++               (entry.snapshot.graceDeadline &&
++                now >= *entry.snapshot.graceDeadline);
++    }
++
++    void removeRoom(Entry& entry)
++    {
++        if (!entry.snapshot.roomId)
++            return;
++        const auto found = rooms.find(entry.snapshot.roomId->value());
++        if (found != rooms.end())
++        {
++            found->second.players.erase(
++                entry.snapshot.playerId.value()
++            );
++            if (found->second.players.empty() &&
++                !found->second.managed)
++                rooms.erase(found);
++        }
++        entry.snapshot.roomId.reset();
++    }
++
++    std::size_t
++    prune(std::chrono::steady_clock::time_point now, Kicks& kicks)
++    {
++        std::size_t removed = 0;
++        for (auto found = players.begin(); found != players.end();)
++        {
++            if (!expired(found->second, now))
++            {
++                ++found;
++                continue;
++            }
++            if (found->second.active)
++            {
++                kicks.leases.push_back(found->second.active);
++                found->second.active->m_valid.store(
++                    false,
++                    std::memory_order_release
++                );
++            }
++            removeRoom(found->second);
++            found = players.erase(found);
++            ++removed;
++        }
++        return removed;
++    }
++
++    bool prunePlayer(
++        std::uint64_t player,
++        std::chrono::steady_clock::time_point now,
++        Kicks& kicks
++    )
++    {
++        const auto found = players.find(player);
++        if (found == players.end() || !expired(found->second, now))
++            return false;
++        if (found->second.active)
++        {
++            kicks.leases.push_back(found->second.active);
++            found->second.active->m_valid.store(
++                false,
++                std::memory_order_release
++            );
++        }
++        removeRoom(found->second);
++        players.erase(found);
++        return true;
++    }
++
++    void pruneRoom(
++        arena::domain::RoomId room,
++        std::chrono::steady_clock::time_point now,
++        Kicks& kicks
++    )
++    {
++        const auto found = rooms.find(room.value());
++        if (found == rooms.end())
++            return;
++        // The bounded copy survives removal of the last member/room.
++        // Never scan unrelated players on a room request.
++        const std::vector<std::uint64_t> members(
++            found->second.players.begin(),
++            found->second.players.end()
++        );
++        for (const auto player : members)
++            prunePlayer(player, now, kicks);
++    }
++
++    Entry* current(SessionBinding binding)
++    {
++        const auto found = players.find(binding.playerId.value());
++        if (stopped || found == players.end() ||
++            !sameBinding(found->second.binding, binding) ||
++            found->second.snapshot.presence != Presence::Online ||
++            !found->second.active || !found->second.active->current())
++            return nullptr;
++        return &found->second;
++    }
++
++    Entry* prepare(
++        SessionBinding binding,
++        std::chrono::steady_clock::time_point now,
++        Kicks& kicks
++    )
++    {
++        prunePlayer(binding.playerId.value(), now, kicks);
++        auto* entry = current(binding);
++        if (!entry)
++            return nullptr;
++        const auto room = entry->snapshot.roomId;
++        if (room)
++            pruneRoom(*room, now, kicks);
++        // Clock dependencies can advance between checks. Room pruning
++        // may have erased this player, so no previous pointer
++        // survives.
++        prunePlayer(binding.playerId.value(), now, kicks);
++        return current(binding);
++    }
++
++    std::vector<OnlineSnapshot>
++    members(arena::domain::RoomId room) const
++    {
++        std::vector<OnlineSnapshot> result;
++        const auto found = rooms.find(room.value());
++        if (found == rooms.end())
++            return result;
++        result.reserve(found->second.players.size());
++        for (const auto player : found->second.players)
++            result.push_back(players.at(player).snapshot);
++        std::sort(
++            result.begin(),
++            result.end(),
++            [](const auto& left, const auto& right)
++            { return left.playerId.value() < right.playerId.value(); }
++        );
++        return result;
++    }
++
++    OnlineState view(const Entry& entry) const
++    {
++        return OnlineState{
++            entry.snapshot,
++            entry.snapshot.roomId ? members(*entry.snapshot.roomId)
++                                  : std::vector<OnlineSnapshot>{}
++        };
++    }
++
++    const OnlineRegistryConfig config;
++    mutable std::mutex mutex;
++    std::unordered_map<std::uint64_t, Entry> players;
++    std::unordered_map<std::uint64_t, Room> rooms;
++    std::uint64_t epoch{0};
++    std::uint64_t sessionId{0};
++    bool stopped{false};
++};
++
++SessionLease::SessionLease(
++    SessionBinding bindingValue,
++    std::int64_t expires,
++    std::function<std::int64_t()> now,
++    std::function<void()> kick,
++    std::weak_ptr<OnlineRegistry> directory
++)
++    : binding(bindingValue)
++    , m_expiresAt(expires)
++    , m_now(std::move(now))
++    , m_kick(std::move(kick))
++    , m_directory(std::move(directory))
++{
++}
++
++bool SessionLease::current() const
++{
++    return m_valid.load(std::memory_order_acquire) &&
++           m_now() < m_expiresAt;
++}
++
++void SessionLease::release() noexcept
++{
++    // Revoke with presence and grace under the same authority lock so
++    // a checkpoint cannot capture an Online entry with an already
++    // revoked lease.
++    if (auto directory = m_directory.lock())
++        directory->detach(binding);
++    // A replaced or retired directory may no longer own this binding.
++    m_valid.store(false, std::memory_order_release);
++}
++
++OnlineRegistry::OnlineRegistry(std::size_t maximum)
++    : OnlineRegistry(withMaximum(maximum))
++{
++}
++
++OnlineRegistry::OnlineRegistry(
++    OnlineRegistryConfig config, RestoreTag
++)
++    : m_state(std::make_unique<State>(std::move(config)))
++{
++    if (!validConfiguration(m_state->config))
++        throw std::invalid_argument(
++            "invalid online registry limits or clock"
++        );
++}
++
++OnlineRegistry::OnlineRegistry(OnlineRegistryConfig config)
++    : OnlineRegistry(std::move(config), RestoreTag{})
++{
++    std::uint64_t seeds[2]{};
++    if (RAND_bytes(
++            reinterpret_cast<unsigned char*>(seeds),
++            sizeof(seeds)
++        ) != 1)
++        throw std::runtime_error(
++            "online registry entropy unavailable"
++        );
++    // Reserve growth space while avoiding deterministic identity
++    // reuse after restart. This remains a process-local authority.
++    m_state->epoch = seeds[0] & ((std::uint64_t{1} << 63) - 1);
++    m_state->sessionId = seeds[1] & ((std::uint64_t{1} << 63) - 1);
++}
++
++OnlineRegistry::~OnlineRegistry() noexcept
++{
++    shutdown();
++}
++
++std::expected<SessionGrant, service::auth::AuthError>
++OnlineRegistry::install(
++    arena::domain::PlayerId player,
++    std::uint64_t connection,
++    std::optional<service::auth::TokenClaims> resume,
++    const service::auth::JwtTokens& tokens,
++    std::function<void()> kick
++)
++{
++    return installWith(
++        player,
++        connection,
++        std::move(resume),
++        [&tokens, player](std::uint64_t epoch)
++        { return tokens.issue(player, epoch); },
++        tokens.clock(),
++        std::move(kick)
++    );
++}
++
++std::expected<SessionGrant, service::auth::AuthError>
++OnlineRegistry::installVerified(
++    service::auth::IssuedToken token,
++    std::uint64_t connection,
++    std::optional<service::auth::TokenClaims> resume,
++    std::function<std::int64_t()> wallNow,
++    std::function<void()> kick
++)
++{
++    const auto player = token.claims.playerId;
++    const auto epoch = token.claims.epoch;
++    if (!epoch || token.encoded.empty() ||
++        token.encoded.size() > 4096 || !wallNow ||
++        token.claims.expiresAt <= wallNow())
++        return std::unexpected(
++            service::auth::AuthError::InvalidCredentials
++        );
++    return installWith(
++        player,
++        connection,
++        std::move(resume),
++        [token = std::move(token)](std::uint64_t) mutable
++            -> std::expected<
++                service::auth::IssuedToken,
++                service::auth::AuthError>
++        { return std::move(token); },
++        std::move(wallNow),
++        std::move(kick),
++        epoch
++    );
++}
++
++std::uint64_t OnlineRegistry::epochWatermark() const
++{
++    std::lock_guard lock(m_state->mutex);
++    return m_state->epoch;
++}
++
++RegistryCheckpoint OnlineRegistry::checkpoint() const
++{
++    std::lock_guard lock(m_state->mutex);
++    RegistryCheckpoint result;
++    result.epochWatermark = m_state->epoch;
++    result.sessionWatermark = m_state->sessionId;
++    result.stopped = m_state->stopped;
++    result.entries.reserve(m_state->players.size());
++    for (const auto& [id, entry] : m_state->players)
++    {
++        (void)id;
++        result.entries.push_back(
++            {entry.snapshot,
++             entry.binding,
++             entry.expiresAt,
++             entry.active && entry.active->m_valid.load(
++                                 std::memory_order_acquire
++                             )}
++        );
++    }
++    std::sort(
++        result.entries.begin(),
++        result.entries.end(),
++        [](const auto& left, const auto& right)
++        {
++            return left.snapshot.playerId.value() <
++                   right.snapshot.playerId.value();
++        }
++    );
++    result.rooms.reserve(m_state->rooms.size());
++    for (const auto& [id, room] : m_state->rooms)
++    {
++        RegistryRoomCheckpoint saved{
++            arena::domain::RoomId{id},
++            {},
++            room.managed
++        };
++        saved.players.reserve(room.players.size());
++        for (const auto player : room.players)
++            saved.players.emplace_back(player);
++        std::sort(
++            saved.players.begin(),
++            saved.players.end(),
++            [](const auto& left, const auto& right)
++            { return left.value() < right.value(); }
++        );
++        result.rooms.push_back(std::move(saved));
++    }
++    std::sort(
++        result.rooms.begin(),
++        result.rooms.end(),
++        [](const auto& left, const auto& right)
++        { return left.roomId.value() < right.roomId.value(); }
++    );
++    return result;
++}
++
++std::expected<void, RegistryRecoveryError>
++OnlineRegistry::validateCheckpoint(
++    const RegistryCheckpoint& checkpoint,
++    const OnlineRegistryConfig& config
++) noexcept
++try
++{
++    return validateRegistryCheckpoint(checkpoint, config, true, true);
++}
++catch (const std::bad_alloc&)
++{
++    return std::unexpected(RegistryRecoveryError::Allocation);
++}
++catch (const std::length_error&)
++{
++    return std::unexpected(RegistryRecoveryError::Allocation);
++}
++catch (...)
++{
++    return std::unexpected(RegistryRecoveryError::Entry);
++}
++
++std::expected<std::shared_ptr<OnlineRegistry>, RegistryRecoveryError>
++OnlineRegistry::restore(
++    const RegistryCheckpoint& checkpoint,
++    OnlineRegistryConfig config,
++    std::function<std::int64_t()> wallNow,
++    KickFactory kickFactory
++)
++try
++{
++    using Error = RegistryRecoveryError;
++    const auto valid = validateRegistryCheckpoint(
++        checkpoint,
++        config,
++        bool(wallNow),
++        bool(kickFactory)
++    );
++    if (!valid)
++        return std::unexpected(valid.error());
+ 
+     // Prepare leases off-directory: a failed factory/allocation
+     // leaves the candidate empty, so its destructor cannot emit
+--- a/services/lobby/include/lobby/OnlineRegistry.h
++++ b/services/lobby/include/lobby/OnlineRegistry.h
+@@ -302,6 +302,15 @@
+     RegistryCheckpoint checkpoint() const;
+     using KickFactory = std::function<
+         std::function<void()>(SessionBinding)>;
++    /** @brief Checks recovery data and configured capacities without
++     * building leases, reading clocks, or invoking callbacks. Runtime
++     * callback availability is checked separately by restore().
++     * Scratch allocation failures are typed.
++     */
++    static std::expected<void, RegistryRecoveryError>
++    validateCheckpoint(
++        const RegistryCheckpoint&, const OnlineRegistryConfig&
++    ) noexcept;
+     /** @brief Builds an isolated authority from a complete validated
+      * checkpoint.
+      *
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -1011,6 +1011,87 @@
+     {
+     }
+ 
++    /** @brief Shares the exact queue restoration configuration and
++     * eligibility. */
++    std::unique_ptr<service::match::MatchQueue> makeQueue(
++        const service::match::QueueCheckpoint* checkpoint,
++        std::shared_ptr<OnlineRegistry> registry,
++        const std::shared_ptr<WorkingState::Auxiliary>& auxiliary
++    )
++    {
++        auto queueConfig = config.queue;
++        queueConfig.ticketIdSource =
++            [auxiliary]() -> std::optional<std::uint64_t>
++        {
++            const auto value = auxiliary->meta.ticket_next();
++            if (!value || value > auxiliary->meta.ticket_last() ||
++                value >= idCeiling)
++                return {};
++            auxiliary->meta.set_ticket_next(value + 1);
++            return value;
++        };
++        auto eligibility = [registry = std::move(registry)](
++                               auto player,
++                               auto session
++                           )
++        {
++            const auto current = registry->snapshot(player);
++            if (!current || current->sessionId != session ||
++                current->roomId)
++                return service::match::Availability::Gone;
++            return current->presence == Presence::Online
++                       ? service::match::Availability::Ready
++                       : service::match::Availability::Paused;
++        };
++        if (!checkpoint)
++            return std::make_unique<service::match::MatchQueue>(
++                queueConfig,
++                std::move(eligibility)
++            );
++        auto queue = service::match::MatchQueue::restore(
++            *checkpoint,
++            std::move(queueConfig),
++            std::move(eligibility)
++        );
++        if (!queue)
++            throw std::invalid_argument("invalid queue checkpoint");
++        return std::move(*queue);
++    }
++    /** @brief Proves frozen recovery values without constructing a
++     * second registry. */
++    void validateFrozen(
++        const Snapshot& saved, const WorkingState& candidate
++    )
++    {
++        auto registryConfig = config.registry;
++        registryConfig.now = [auxiliary = candidate.m_aux]
++        { return auxiliary->now; };
++        if (!OnlineRegistry::validateCheckpoint(
++                saved.core.registry,
++                registryConfig
++            ))
++            throw std::invalid_argument(
++                "invalid registry checkpoint"
++            );
++        // Queue restoration still checks its complete FSM and
++        // accounting rules.
++        auto validatedQueue = makeQueue(
++            &saved.core.queue,
++            candidate.online,
++            candidate.m_aux
++        );
++        if (!samePolicy(
++                saved.core.rooms.policy,
++                emptyLegacy(config.rooms, candidate.now).policy
++            ))
++            throw std::invalid_argument(
++                "passive legacy room policy changed"
++            );
++        if (!splitLegacyRooms(saved.core.rooms))
++            throw std::invalid_argument(
++                "invalid passive legacy room checkpoint"
++            );
++    }
+     std::unique_ptr<WorkingState> working(
+         std::shared_ptr<const Snapshot> source,
+         const WorkingState::Auxiliary* frozen = nullptr
+@@ -1063,44 +1144,11 @@
+                 candidate->online->epochWatermark()
+             );
+         }
+-        auto queueConfig = config.queue;
+-        queueConfig.ticketIdSource =
+-            [aux]() -> std::optional<std::uint64_t>
+-        {
+-            const auto value = aux->meta.ticket_next();
+-            if (!value || value > aux->meta.ticket_last() ||
+-                value >= idCeiling)
+-                return {};
+-            aux->meta.set_ticket_next(value + 1);
+-            return value;
+-        };
+-        auto eligibility =
+-            [registry = candidate->online](auto player, auto session)
+-        {
+-            const auto current = registry->snapshot(player);
+-            if (!current || current->sessionId != session ||
+-                current->roomId)
+-                return service::match::Availability::Gone;
+-            return current->presence == Presence::Online
+-                       ? service::match::Availability::Ready
+-                       : service::match::Availability::Paused;
+-        };
+-        if (source)
+-        {
+-            auto queue = service::match::MatchQueue::restore(
+-                source->core.queue,
+-                queueConfig,
+-                eligibility
+-            );
+-            if (!queue)
+-                throw std::invalid_argument(
+-                    "invalid queue checkpoint"
+-                );
+-            candidate->queue = std::move(*queue);
+-        }
+-        else
+-            candidate->queue = std::make_unique<
+-                service::match::MatchQueue>(queueConfig, eligibility);
++        candidate->queue = makeQueue(
++            source ? &source->core.queue : nullptr,
++            candidate->online,
++            aux
++        );
+         candidate->legacyRooms = source ? source->core.rooms
+                                         : emptyLegacy(
+                                               config.rooms,
+@@ -1921,7 +1969,7 @@
+                     );
+             }
+         }
+-        auto validated = working(result, candidate.m_aux.get());
++        validateFrozen(*result, candidate);
+         return result;
+     }
+     std::vector<AtomicJournal::Mutation>
+--- a/tests/lobby/OnlineRegistryRecoveryTest.cpp
++++ b/tests/lobby/OnlineRegistryRecoveryTest.cpp
+@@ -216,6 +216,10 @@
+             std::vector<service::lobby::SessionBinding>>();
+         const auto before = describe(online->checkpoint());
+         const auto liveBefore = liveEffects->size();
++        const auto valid = service::lobby::OnlineRegistry::
++            validateCheckpoint(saved, configuration());
++        ASSERT_FALSE(valid);
++        EXPECT_EQ(valid.error(), expected);
+         auto result = service::lobby::OnlineRegistry::restore(
+             saved,
+             configuration(),
+@@ -1006,3 +1010,102 @@
+     );
+ }
+ } // namespace
++
++TEST_F(
++    OnlineRegistryRecoveryTest,
++    PureCheckpointValidationPreservesExpiredValuesAndLeavesCallbackChecksToRestore
++)
++{
++    auto alice = login(1), bob = login(2);
++    ASSERT_TRUE(online->joinRoom(alice.lease->binding, RoomId{99}));
++    ASSERT_TRUE(online->joinRoom(bob.lease->binding, RoomId{99}));
++    bob.lease->release();
++    wall = 1300;
++    steady = 500;
++    const auto saved = online->checkpoint();
++    const auto before = describe(saved);
++    const auto effectsBefore = liveEffects->size();
++    rejectClock = true;
++    const auto
++        valid = service::lobby::OnlineRegistry::validateCheckpoint(
++            saved,
++            configuration()
++        );
++    EXPECT_TRUE(valid);
++    EXPECT_EQ(describe(saved), before);
++    EXPECT_EQ(describe(online->checkpoint()), before);
++    EXPECT_EQ(liveEffects->size(), effectsBefore);
++    unsigned calls = 0;
++    auto restored = service::lobby::OnlineRegistry::restore(
++        saved,
++        configuration(),
++        wallClock(),
++        [&calls](auto) -> std::function<void()>
++        {
++            ++calls;
++            throw std::runtime_error("unavailable callback factory");
++        }
++    );
++    EXPECT_FALSE(restored);
++    if (!restored)
++        EXPECT_EQ(
++            restored.error(),
++            service::lobby::RegistryRecoveryError::Callback
++        );
++    EXPECT_EQ(calls, 1u);
++    EXPECT_EQ(liveEffects->size(), effectsBefore);
++    rejectClock = false;
++    auto limited = configuration();
++    limited.maxRoomMembers = 1;
++    const auto
++        capacity = service::lobby::OnlineRegistry::validateCheckpoint(
++            saved,
++            limited
++        );
++    ASSERT_FALSE(capacity);
++    EXPECT_EQ(
++        capacity.error(),
++        service::lobby::RegistryRecoveryError::Capacity
++    );
++    limited = configuration();
++    limited.now = {};
++    const auto configurationError = service::lobby::OnlineRegistry::
++        validateCheckpoint(saved, limited);
++    ASSERT_FALSE(configurationError);
++    EXPECT_EQ(
++        configurationError.error(),
++        service::lobby::RegistryRecoveryError::Configuration
++    );
++}
++TEST_F(
++    OnlineRegistryRecoveryTest,
++    RestoreRetainsCallbackErrorPriorityBeforeLaterMalformedEntry
++)
++{
++    auto alice = login(1), bob = login(2);
++    auto saved = online->checkpoint();
++    saved.entries[1].snapshot.epoch = saved.entries[0].snapshot.epoch;
++    const auto
++        data = service::lobby::OnlineRegistry::validateCheckpoint(
++            saved,
++            configuration()
++        );
++    ASSERT_FALSE(data);
++    EXPECT_EQ(
++        data.error(),
++        service::lobby::RegistryRecoveryError::Identity
++    );
++    const auto restored = service::lobby::OnlineRegistry::restore(
++        saved,
++        configuration(),
++        wallClock(),
++        {}
++    );
++    ASSERT_FALSE(restored);
++    EXPECT_EQ(
++        restored.error(),
++        service::lobby::RegistryRecoveryError::Callback
++    );
++    EXPECT_TRUE(alice.lease->current());
++    EXPECT_TRUE(bob.lease->current());
++}
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -1915,3 +1915,35 @@
+     );
+ }
+ } // namespace
++
++TEST_F(
++    LobbyAuthorityTest,
++    FrozenValidationRejectsForeignQueuePolicyWithoutPublishing
++)
++{
++    open();
++    const auto before = authority->snapshot();
++    const auto original = bytes(directory / "authority.wal");
++    auto invalid = submit(
++        [this](auto& candidate, auto capture)
++        {
++            auto foreign = config.queue;
++            foreign.expansionInterval += 1ms;
++            foreign.ticketIdSource =
++                []() -> std::optional<std::uint64_t> { return {}; };
++            candidate
++                .queue = std::make_unique<service::match::MatchQueue>(
++                std::move(foreign),
++                [](auto, auto)
++                { return service::match::Availability::Gone; }
++            );
++            capture(pong());
++        }
++    );
++    auto result = await(invalid);
++    ASSERT_FALSE(result);
++    EXPECT_EQ(result.error(), Authority::Error::InvalidState);
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_EQ(bytes(directory / "authority.wal"), original);
++    EXPECT_TRUE(authority->stats().ready);
++}

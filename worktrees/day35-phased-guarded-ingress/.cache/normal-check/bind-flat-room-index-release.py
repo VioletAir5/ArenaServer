@@ -1,0 +1,42 @@
+from pathlib import Path
+import subprocess as s, xml.etree.ElementTree as ET, hashlib,json
+n=Path(__file__).resolve().parent
+sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+read=lambda p:json.loads(Path(p).read_bytes())
+def put(p,x): Path(p).write_text(json.dumps(x,indent=2,ensure_ascii=False)+'\n')
+head=s.check_output(['git','rev-parse','HEAD'],text=True).strip()
+assert not s.check_output(['git','status','--porcelain'],text=True)
+pointer=read(n/'latest-release.json')
+assert sha(pointer['evidence'])==pointer['sha256']
+prior=read(pointer['evidence'])
+assert s.check_output(['git','rev-parse','HEAD^'],text=True).strip()==prior['source_commit']
+e={**prior,'source_commit':head,'unchanged_release_evidence':pointer}
+e['ELFs']={rel:sha(Path(e['view'])/rel) for rel in prior['ELFs']}
+changed={r for r in e['ELFs'] if e['ELFs'][r]!=prior['ELFs'][r]}
+assert changed=={'services/lobby/ArenaLobby','tests/lobby/arena_lobby_service_tests','tests/lobby/arena_lobby_authority_tests','tests/lobby/arena_lobby_room_coordinator_tests','tests/lobby/arena_room_migration_tests'}, changed
+reports=sorted(n.glob('arena_*-flat-room-index.xml'))
+assert len(reports)==8
+totals=[ET.parse(p).getroot().attrib for p in reports]
+assert all(not int(row['failures']) and not int(row['disabled']) for row in totals)
+e['positive_report_sha256']={str(p):sha(p) for p in reports}
+e['normal_test_total']=sum(int(row['tests']) for row in totals)
+assert e['normal_test_total']==87
+gateway=n/'gateway-deadline-batch-positive.xml'
+integration=n/'gateway-deadline-batch-integration.xml'
+for path,count in ((gateway,55),(integration,9)):
+    checked=ET.parse(path).getroot().attrib
+    assert int(checked['tests'])==count and not int(checked['failures'])
+    e['positive_report_sha256'][str(path)]=sha(path)
+    e['normal_test_total']+=count
+e['focused_gateway_test_sha256']=sha(gateway)
+rp=n/f'release-evidence-{head[:12]}.json'
+put(rp,e)
+put(n/'latest-release.json',{'evidence':str(rp),'sha256':sha(rp)})
+g=read(n/'graph-preflight-gateway-deadline-batch-input.json')
+def changes(*args):
+ output=s.check_output(['git','diff','--name-status','--no-renames',*args],text=True)
+ return [dict(zip(('status','path'),line.split('\t',1))) for line in output.splitlines()]
+fresh=[f['path'] for f in changes(prior['source_commit'],head)]
+g.update(targetCommit=head,priorCommit=prior['source_commit'],priorReportSha256=sha(n/'graph-preflight-gateway-deadline-batch.json'),freshFiles=fresh,sourcePins={p:sha(p) for p in fresh},ordinaryValidation=e['positive_report_sha256'],changedFiles=changes(g['baselineCommit'],head),operationDescription='Strict incremental preflight for Lobby immutable ordered room and projection indexes')
+put(n/'graph-preflight-flat-room-index-input.json',g)
+print(head,e['normal_test_total'],sha(rp))

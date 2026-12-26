@@ -1,0 +1,10 @@
+feat(lobby): add durable room handoff foundations
+
+Add quiescent per-room aggregates, a bounded route/epoch/inbox handoff
+model, and atomic versioned journal checkpoints without raising capacity.
+Keep publication behind the existing single-writer CAS and real sync ACK.
+
+This checkpoint does not wire production Room workers or claim the real
+1000-room migration gate. Document the remaining integration boundary.
+
+Validation: 88 focused tests, 12 C++ formatter checks, and diff checks.

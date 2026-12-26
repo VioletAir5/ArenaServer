@@ -1,0 +1,189 @@
+--- v1/tests/lobby/PublicProducerControl.py
++++ v2/tests/lobby/PublicProducerControl.py
+@@ -262,9 +262,10 @@
+         self.process = self.identity = self.controller = self.takeover = self.binding = None
+         self.control = self.child_control = self.cohort = None
+         self.log_fd = None
++        self.log_close_failed = False
+         self.log_path = config.root / "logs/public-producer.log"
+         self._files = {}
+-        self.started = self.go_attempted = self.closed = self.reaped = False
++        self.started = self.go_attempted = self.finish_attempted = self.closed = self.reaped = False
+         self.eof = self.parent_retired = False
+         self.evidence = {"scope": "PUBLIC transport only; actual AH acceptance is separate"}
+ 
+@@ -438,8 +439,8 @@
+         expected, seen, missing, warm_rooms, collector, lifecycle, observer = struct.unpack_from("!7Q", normal_reply, 104)
+         warm, start, end, tail = struct.unpack_from("!4Q", normal_reply, 160)
+         require(not any(normal_reply[100:104]) and not any(normal_reply[192:]) and flags <= 63 and
+-                flags & 3 == 3 and not flags & 24 and expected == 1_200_000 and seen <= expected and
+-                missing == expected - seen and warm_rooms <= 1000 and not (collector or lifecycle or observer) and
++                flags & 7 == 7 and not flags & 24 and expected == 1_200_000 and seen <= expected and
++                missing == expected - seen and warm_rooms == 1000 and not (collector or lifecycle or observer) and
+                 0 <= warm <= I64 - 100 * SECOND and start == warm + 10 * SECOND and
+                 end == start + 60 * SECOND and tail == end + 30 * SECOND and tail <= self.deadline,
+                 "NORMAL original schedule is not usable")
+@@ -494,12 +495,21 @@
+         require(not failures, "producer control close incomplete; owners retained")
+ 
+     def _close_log(self):
+-        if self.log_fd is not None:
+-            os.close(self.log_fd)
+-            self.log_fd = None
++        descriptor, self.log_fd = self.log_fd, None
++        if descriptor is not None:
++            try:
++                # Linux may release this FD even when close reports an error.
++                # Exchange first; never retry a raw integer that may be reused.
++                os.close(descriptor)
++            except OSError:
++                self.log_close_failed = True
++                self.evidence["log_close_failed"] = True
++                raise
+ 
+     def finish(self):
+         require(self.binding is not None and not self.closed, "producer has no single GO to finish")
++        require(not self.finish_attempted, "producer RESULT may be consumed only once")
++        self.finish_attempted = True
+         raw = self._read_exact(8192, self.deadline)
+         result = decode_result(raw, self.binding)
+         received = self._now()
+@@ -539,7 +549,7 @@
+         """Normal cleanup; uncertain identity never authorizes a signal or fixture stop."""
+         if self.closed:
+             return
+-        failures = []
++        failures = ["producer log close previously failed"] if self.log_close_failed else []
+         try:
+             self._close_controls()
+         except Exception:
+--- v1/tests/lobby/PublicProducerControlTest.py
++++ v2/tests/lobby/PublicProducerControlTest.py
+@@ -1,5 +1,6 @@
+ """Pure producer wire/ownership tests; real socket and Popen constructors are denied."""
+ from dataclasses import replace
++import errno
+ import hashlib
+ import os
+ from pathlib import Path
+@@ -35,8 +36,8 @@
+     struct.pack_into("!HB", raw, 8, 1, 1)
+     raw[16:32], raw[32:64] = NONCE, SOURCE
+     struct.pack_into("!QQIIQ", raw, 64, lobby.pid, lobby.birth, 1000, 1200, 50_000_000)
+-    struct.pack_into("!I", raw, 96, 3)
+-    struct.pack_into("!7Q", raw, 104, 1_200_000, 0, 1_200_000, 0, 0, 0, 0)
++    struct.pack_into("!I", raw, 96, 7)
++    struct.pack_into("!7Q", raw, 104, 1_200_000, 0, 1_200_000, 1000, 0, 0, 0)
+     struct.pack_into("!4Q", raw, 160, start - 10 * S, start, start + 60 * S, start + 90 * S)
+     return bytes(raw)
+ 
+@@ -145,7 +146,7 @@
+ 
+ class PublicProducerControlTest(unittest.TestCase):
+     def setUp(self):
+-        for module, name in ((socket, "socket"), (subprocess, "Popen")):
++        for module, name in ((socket, "socket"), (subprocess, "Popen"), (os, "kill"), (os, "killpg")):
+             guard = patch.object(module, name, side_effect=AssertionError("real constructor denied"))
+             guard.start()
+             self.addCleanup(guard.stop)
+@@ -401,12 +402,20 @@
+         self.assertEqual(self.process.signals, [])
+         self.owner.close()
+ 
+-    def test_eof_before_result_and_extra_after_result_are_errors(self):
++    def test_eof_before_result_cannot_be_retried_into_a_later_success(self):
+         binding = self.begin()
+         self.now[0] = 73 * S
+         self.parent_control.incoming.extend(literal_result(binding)[:17])
+         with self.assertRaisesRegex(control.ProducerError, "before complete frame"):
+             self.owner.finish()
++        self.parent_control.incoming = bytearray(literal_result(binding))
++        with self.assertRaisesRegex(control.ProducerError, "only once"):
++            self.owner.finish()
++        self.assertFalse(self.owner.closed)
++
++    def test_extra_after_fixed_result_is_a_protocol_failure(self):
++        binding = self.begin()
++        self.now[0] = 73 * S
+         self.parent_control.incoming = bytearray(literal_result(binding) + b"x")
+         with self.assertRaisesRegex(control.ProducerError, "after fixed RESULT"):
+             self.owner.finish()
+@@ -541,5 +550,78 @@
+         self.assertFalse(self.owner.reaped)
+ 
+ 
++    def test_go_requires_actual_normal_armed_and_all_1000_warm_rooms(self):
++        self.owner.start(self.cohort, 101)
++        original = literal_normal(self.lobby)
++        for flags, warm_rooms in ((3, 1000), (7, 0), (7, 999)):
++            wrong = bytearray(original)
++            struct.pack_into("!I", wrong, 96, flags)
++            struct.pack_into("!Q", wrong, 128, warm_rooms)
++            with self.subTest(flags=flags, warm=warm_rooms), self.assertRaises(control.ProducerError):
++                self.owner.send_go(bytes(wrong), self.lobby, self.room)
++        self.assertFalse(self.owner.go_attempted)
++        self.assertEqual(self.parent_control.written, b"")
++        # cohortComplete bit32 is absent until all1.2M final ACKs; not a GO condition.
++        self.owner.send_go(original, self.lobby, self.room)
++        self.assertTrue(self.owner.go_attempted)
++
++    def test_go_rejects_normal_collector_lifecycle_and_observer_errors(self):
++        self.owner.start(self.cohort, 101)
++        for offset in (136, 144, 152):
++            wrong = bytearray(literal_normal(self.lobby))
++            struct.pack_into("!Q", wrong, offset, 1)
++            with self.subTest(offset=offset), self.assertRaises(control.ProducerError):
++                self.owner.send_go(bytes(wrong), self.lobby, self.room)
++        self.assertFalse(self.owner.go_attempted)
++        self.assertEqual(self.parent_control.written, b"")
++
++    def test_go_late_status_validation_cannot_send_after_original_t0(self):
++        self.owner.start(self.cohort, 101)
++        inspect = self.owner._inspect
++        def late(pid):
++            if pid == self.lobby.pid:
++                self.now[0] = 12 * S
++            return inspect(pid)
++        self.owner._inspect = late
++        with self.assertRaisesRegex(control.ProducerError, "late or rebased"):
++            self.owner.send_go(literal_normal(self.lobby), self.lobby, self.room)
++        self.assertFalse(self.owner.go_attempted)
++        self.assertEqual(self.parent_control.written, b"")
++
++    def log_close_reuse(self, error):
++        self.owner.start(self.cohort, 101)
++        owned = self.owner.log_fd
++        close = os.close
++        calls, reused = [], []
++        def release_then_error(descriptor):
++            calls.append(descriptor)
++            self.assertIsNone(self.owner.log_fd)
++            close(descriptor)
++            replacement = os.open(self.private / "logs/reused", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++            reused.append(replacement)
++            self.assertEqual(replacement, owned)
++            raise OSError(error, "injected Linux close result")
++        try:
++            with patch.object(control.os, "close", side_effect=release_then_error):
++                with self.assertRaisesRegex(control.ProducerError, "log close incomplete"):
++                    self.owner.close()
++                self.assertIsNone(self.owner.log_fd)
++                self.assertTrue(self.owner.log_close_failed)
++                self.assertFalse(self.owner.closed)
++                with self.assertRaisesRegex(control.ProducerError, "previously failed"):
++                    self.owner.close()
++                self.assertEqual(calls, [owned])
++                self.assertEqual(os.fstat(reused[0]).st_mode & 0o7777, 0o600)
++        finally:
++            for descriptor in reused:
++                close(descriptor)
++
++    def test_log_close_eio_released_reused_fd_is_never_retried(self):
++        self.log_close_reuse(errno.EIO)
++
++    def test_log_close_eintr_released_reused_fd_is_never_retried(self):
++        self.log_close_reuse(errno.EINTR)
++
++
+ if __name__ == "__main__":
+     unittest.main()

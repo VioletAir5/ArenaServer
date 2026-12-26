@@ -1,0 +1,553 @@
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index 826a700..211eddb 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -2094,7 +2094,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             );
+         }
+     }
+-    bool scheduledCutoffWork(const Snapshot& source) const
++    bool scheduledCutoffWork(
++        const Snapshot& source, bool allowPendingApply = false
++    ) const
+     {
+         for (const auto& [id, cell] : schedules)
+         {
+@@ -2102,7 +2104,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             if (route && cell.blockedRevision != source.revision &&
+                 (cell.manualTarget > route->admittedTick ||
+                  cell.observedDue > cell.admitted) &&
+-                !pendingTick(*route))
++                (!pendingTick(*route) ||
++                 (allowPendingApply && cell.pending &&
++                  cell.observedDue > cell.admitted)))
+                 return true;
+         }
+         return false;
+@@ -2114,12 +2118,23 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         for (const auto& admitted : batch.scheduled)
+         {
+             const auto found = schedules.find(admitted.room);
+-            if (found == schedules.end() || found->second.pending ||
++            if (found == schedules.end() ||
+                 found->second.admitted == UINT64_MAX ||
+                 admitted.ordinal != found->second.admitted + 1)
+                 return false;
+-            found->second.admitted = admitted.ordinal;
+-            found->second.pending = admitted;
++            // A combined Apply must durably finish the old cutoff
++            // before this room can acquire its next pending ordinal.
++            if (found->second.pending)
++            {
++                const auto* route = batch.snapshot->directory->find(
++                    admitted.room
++                );
++                if (!route ||
++                    route->image.logicalTick <
++                        found->second.pending->logical ||
++                    acknowledged < found->second.pending->due)
++                    return false;
++            }
+         }
+         std::uint64_t applied = 0, maximumLag = 0, lastDue = 0;
+         std::uint64_t observationFailures = 0;
+@@ -2178,6 +2193,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 cell.pending.reset();
+             }
+         }
++        // New cutoffs remain pending even when their predecessor's
++        // Apply and their own acceptance shared this physical ACK.
++        for (const auto& admitted : batch.scheduled)
++        {
++            auto& cell = schedules.find(admitted.room)->second;
++            cell.admitted = admitted.ordinal;
++            cell.pending = admitted;
++        }
+         if (batch.cutoffAfter)
+             cutoffAfter = batch.cutoffAfter;
+         maintenanceCommitted = std::max(
+@@ -2440,7 +2463,81 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                                 );
+             if (manualPending)
+                 continue;
++            const RoomApply* applied = nullptr;
++            bool changed = false, acceptedHere = false;
++            std::vector<const RoomOperation*> pending;
++            for (const auto& change :
++                 std::span(roomChanges).first(prefix))
++                std::visit(
++                    [&](const auto& value)
++                    {
++                        using T = std::decay_t<decltype(value)>;
++                        if (value.room != id)
++                            return;
++                        if constexpr (std::is_same_v<
++                                          T,
++                                          RoomArchivePublish>)
++                            return;
++                        else if constexpr (std::is_same_v<
++                                               T,
++                                               RoomApply>)
++                        {
++                            changed = changed || applied;
++                            applied = &value;
++                        }
++                        else if constexpr (std::is_same_v<
++                                               T,
++                                               RoomAccept>)
++                        {
++                            acceptedHere = true;
++                            pending.push_back(&value.operation);
++                        }
++                        else
++                            changed = true;
++                    },
++                    change
++                );
+             const auto* route = admittedRoute;
++            if (applied && !changed)
++            {
++                const auto* planned = seeded.find(id);
++                // Only a validated ordinary Apply can consume the
++                // outstanding cutoff. Preserve every ownership fence
++                // and use its actual remaining inbox, including late
++                // Ready/Input commands, for the already-due
++                // successor.
++                if (!cell.pending || !cell.firstDue ||
++                    cell.pending->ordinal != cell.admitted ||
++                    cell.pending->logical !=
++                        admittedRoute->admittedTick ||
++                    cell.pending->due !=
++                        dueAt(*cell.firstDue, cell.admitted) ||
++                    cell.observedDue <= cell.admitted ||
++                    admittedRoute->lifecycle !=
++                        RoomRouteLifecycle::Active ||
++                    !pendingTick(*admittedRoute) || !planned ||
++                    planned->lifecycle != admittedRoute->lifecycle ||
++                    planned->owner != admittedRoute->owner ||
++                    planned->ownerEpoch !=
++                        admittedRoute->ownerEpoch ||
++                    planned->handoff != admittedRoute->handoff ||
++                    planned->admittedTick !=
++                        admittedRoute->admittedTick ||
++                    planned->image.logicalTick !=
++                        planned->admittedTick ||
++                    admittedRoute->image.logicalTick == UINT64_MAX ||
++                    planned->image.logicalTick !=
++                        admittedRoute->image.logicalTick + 1 ||
++                    pendingTick(*planned))
++                    continue;
++                // Mixed same-room Accept/Apply ordering is left to
++                // the original following-turn path.
++                if (acceptedHere)
++                    continue;
++                route = planned;
++            }
++            else if (changed || applied)
++                continue;
+             if (route->lifecycle == RoomRouteLifecycle::Retired ||
+                 route->admittedTick == UINT64_MAX ||
+                 route->nextSequence == UINT64_MAX ||
+@@ -2460,40 +2557,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 route->inbox.front().operation.kind ==
+                     RoomIngressKind::Tick)
+                 continue;
+-            bool hasTick = false, changed = false;
+-            std::vector<const RoomOperation*> pending;
++            // This scratch only gathers authorization callers;
++            // actual input ordering remains in the validated plan.
+             for (const auto& ingress : route->inbox)
+                 pending.push_back(&ingress.operation);
+-            // Generated suffix entries belong to rooms already
+-            // visited.
+-            for (const auto& change :
+-                 std::span(roomChanges).first(prefix))
+-            {
+-                if (const auto* accepted = std::get_if<RoomAccept>(
+-                        &change
+-                    ))
+-                {
+-                    if (accepted->room == id)
+-                        pending.push_back(&accepted->operation);
+-                }
+-                else
+-                    std::visit(
+-                        [&](const auto& value)
+-                        {
+-                            using T = std::decay_t<decltype(value)>;
+-                            if constexpr (!std::is_same_v<
+-                                              T,
+-                                              RoomArchivePublish>)
+-                                changed = changed || value.room == id;
+-                        },
+-                        change
+-                    );
+-            }
+-            // A same-batch owner/lifecycle/image transition gets its
+-            // next cutoff from the following owner turn, after its
+-            // actual route is committed.
+-            if (changed ||
+-                pending.size() >= config.directoryLimits.maxInbox ||
++            bool hasTick = false;
++            if (pending.size() >= config.directoryLimits.maxInbox ||
+                 route->receipts.size() + pending.size() -
+                         route->inbox.size() >=
+                     config.directoryLimits.maxReceipts)
+@@ -3949,7 +4018,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     // Do not jump ahead of a due ingress prefix.
+                     // The control reservation and maintenance debt
+                     // still belong to their original lanes.
+-                    shareCutoffs = !eligibleJobs && cutoffWork;
++                    shareCutoffs = !eligibleJobs && schedulingOpen &&
++                                   scheduledCutoffWork(*source, true);
+                 }
+             }
+         }
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index 25d2303..f9e86d2 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -3017,6 +3017,343 @@ TEST_F(LobbyAuthorityTest, DisjointApplyAndCutoffShareOneDurableWrite)
+     EXPECT_EQ(*authority->snapshot()->directory->find(due), dueRoute);
+ }
+ 
++class SameRoomTickBatchTest : public LobbyAuthorityTest
++{
++protected:
++    std::shared_ptr<AutoAckCapture>
++        capture = std::make_shared<AutoAckCapture>();
++
++    RoomIdentity start(bool managed)
++    {
++        config.onAutoAck = [observer = capture](const auto& value)
++        { observer->observe(value); };
++        open();
++        const auto id = managed ? match() : manual();
++        close();
++        config.autoTicks = true;
++        milliseconds = 777;
++        open();
++        capture->owner = authority.get();
++        if (!until(
++                [&]
++                {
++                    const auto stats = authority->stats();
++                    return stats.autoAdmitted == 1 &&
++                           !stats.writeInFlight &&
++                           authority->snapshot()
++                                   ->directory->find(id)
++                                   ->admittedTick == 1;
++                }
++            ))
++            throw std::runtime_error("first real cutoff missing");
++        return id;
++    }
++
++    Pending blockedRound(
++        std::vector<RoomDirectoryCommand> changes,
++        const std::shared_ptr<int>& nextWal
++    )
++    {
++        Pending pending{
++            std::make_shared<std::optional<Result>>(),
++            {}};
++        holdWal();
++        auto accepted = authority->submit(
++            [changes = std::move(changes)](auto& work, auto complete)
++            {
++                work.roomChanges.insert(
++                    work.roomChanges.end(),
++                    changes.begin(),
++                    changes.end()
++                );
++                complete(pong());
++            },
++            Authority::Clock::now() + 3s,
++            [this,
++             result = pending.result,
++             next = std::weak_ptr<int>(nextWal)](Result value)
++            {
++                if (value && !next.expired())
++                    holdWal();
++                result->emplace(std::move(value));
++            },
++            true
++        );
++        if (!accepted)
++            throw std::runtime_error("round barrier rejected");
++        pending.cancel = std::move(*accepted);
++        authority->requestTick();
++        if (!until([] { return syncHeld.load(); }) ||
++            !until([&] { return authority->stats().autoDue >= 2; }))
++            throw std::runtime_error("original successor due missing"
++            );
++        return pending;
++    }
++
++    Pending
++    queuedApply(const RoomApply& apply, bool stopAfterAck = false)
++    {
++        Pending pending{
++            std::make_shared<std::optional<Result>>(),
++            {}};
++        auto accepted = authority->submitRooms(
++            {1, config.journal.maxRecordBytes},
++            [apply](const auto&, auto, auto) {
++                return Authority::RoomDelta{{apply}, pong()};
++            },
++            Authority::Clock::now() + 3s,
++            [this, result = pending.result, stopAfterAck](Result value
++            )
++            {
++                if (stopAfterAck)
++                    authority->stop();
++                result->emplace(std::move(value));
++            }
++        );
++        if (!accepted)
++            throw std::runtime_error("typed Apply rejected");
++        pending.cancel = std::move(*accepted);
++        return pending;
++    }
++};
++
++TEST_F(
++    SameRoomTickBatchTest,
++    LateReadyTailAndDueSuccessorShareWalButAcknowledgeIndependently
++)
++{
++    const auto id = start(true);
++    const auto firstApply = prepareAcceptedCutoff(id);
++    auto a = workerCommand(
++        id,
++        service::room::RuntimeCommandKind::Ready,
++        7
++    );
++    auto b = workerCommand(
++        id,
++        service::room::RuntimeCommandKind::Ready,
++        8
++    );
++    a.ready = b.ready = true;
++    const auto firstReady = service::room::wire::encodeCommand(a);
++    const auto secondReady = service::room::wire::encodeCommand(b);
++    ASSERT_TRUE(firstReady);
++    ASSERT_TRUE(secondReady);
++    const auto epoch = authority->snapshot()
++                           ->directory->find(id)
++                           ->ownerEpoch;
++    const auto nextWal = std::make_shared<int>(0);
++    auto barrier = blockedRound(
++        {RoomAccept{
++             id,
++             epoch,
++             {"late-ready/7",
++              RoomIngressKind::Ready,
++              0,
++              *firstReady}},
++         RoomAccept{
++             id,
++             epoch,
++             {"late-ready/8",
++              RoomIngressKind::Ready,
++              0,
++              *secondReady}}},
++        nextWal
++    );
++    // The cutoff clock is the once-frozen domain clock, independently
++    // of the original real-steady schedule and its accumulated debt.
++    milliseconds = 888;
++    wall += 17;
++    auto pending = queuedApply(firstApply);
++    unblockSync();
++    const auto prior = await(barrier);
++    ASSERT_TRUE(prior);
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(authority->snapshot(), prior->committed);
++    EXPECT_FALSE(pending.result->has_value());
++    EXPECT_EQ(capture->count, 0u);
++    EXPECT_EQ(authority->stats().autoApplied, 0u);
++    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
++    unblockSync();
++    const auto combined = await(pending);
++    ASSERT_TRUE(combined);
++    ASSERT_EQ(
++        combined->committed->revision,
++        prior->committed->revision + 1
++    );
++    const auto* route = combined->committed->directory->find(id);
++    ASSERT_TRUE(route);
++    EXPECT_EQ(route->image, firstApply.image);
++    EXPECT_EQ(route->admittedTick, 2u);
++    ASSERT_EQ(route->inbox.size(), 3u);
++    EXPECT_EQ(route->inbox[0].operation.id, "late-ready/7");
++    EXPECT_EQ(route->inbox[1].operation.id, "late-ready/8");
++    EXPECT_EQ(route->inbox[2].operation.id, "tick/2");
++    EXPECT_EQ(route->inbox[2].sequence, route->nextSequence - 1);
++    const auto cutoff = service::room::wire::decodeCutoff(
++        route->inbox[2].operation.payload
++    );
++    ASSERT_TRUE(cutoff);
++    EXPECT_EQ(cutoff->nowNanos, 888'000'000);
++    EXPECT_EQ(
++        cutoff->wallMillis,
++        static_cast<std::uint64_t>(wall.load()) * 1000
++    );
++    EXPECT_TRUE(route->receipts.at("tick/1").applied);
++    EXPECT_FALSE(route->receipts.at("tick/2").applied);
++    ASSERT_EQ(capture->count, 1u);
++    EXPECT_FALSE(capture->invalid);
++    EXPECT_EQ(capture->observations[0].ordinal, 1u);
++    EXPECT_EQ(
++        capture->observations[0].due,
++        capture->observations[0].firstDue
++    );
++    EXPECT_EQ(capture->revisions[0], combined->committed->revision);
++    EXPECT_EQ(capture->logical[0], 1u);
++    EXPECT_EQ(authority->stats().autoAdmitted, 2u);
++    EXPECT_EQ(authority->stats().autoApplied, 1u);
++
++    // Execute the actual successor cutoff, including both late Ready
++    // commands; only this second successful WAL may acknowledge it.
++    ASSERT_TRUE(until([&]
++                      { return !authority->stats().writeInFlight; }));
++    const auto beforeSecond = authority->snapshot();
++    const auto secondApply = prepareAcceptedCutoff(id);
++    holdWal();
++    Pending second{std::make_shared<std::optional<Result>>(), {}};
++    auto admitted = authority->submit(
++        [secondApply](auto& work, auto complete)
++        {
++            work.roomChanges.push_back(secondApply);
++            complete(pong());
++        },
++        Authority::Clock::now() + 3s,
++        [this, result = second.result](Result value)
++        {
++            authority->stop();
++            result->emplace(std::move(value));
++        }
++    );
++    ASSERT_TRUE(admitted);
++    second.cancel = std::move(*admitted);
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(capture->count, 1u);
++    EXPECT_EQ(authority->snapshot(), beforeSecond);
++    EXPECT_FALSE(second.result->has_value());
++    unblockSync();
++    const auto final = await(second);
++    ASSERT_TRUE(final);
++    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
++    ASSERT_EQ(capture->count, 2u);
++    EXPECT_FALSE(capture->invalid);
++    EXPECT_EQ(capture->observations[1].ordinal, 2u);
++    EXPECT_EQ(
++        capture->observations[1].firstDue,
++        capture->observations[0].firstDue
++    );
++    EXPECT_EQ(
++        capture->observations[1].due,
++        capture->observations[0].due + 50ms
++    );
++    EXPECT_GE(
++        capture->observations[1].acknowledged,
++        capture->observations[0].acknowledged
++    );
++    EXPECT_EQ(capture->revisions[1], final->committed->revision);
++    EXPECT_EQ(capture->logical[1], 2u);
++    const auto expected = *final->committed->directory->find(id);
++    EXPECT_EQ(expected.image, secondApply.image);
++    EXPECT_TRUE(expected.inbox.empty());
++    EXPECT_EQ(expected.admittedTick, 2u);
++    EXPECT_TRUE(expected.receipts.at("late-ready/7").applied);
++    EXPECT_TRUE(expected.receipts.at("late-ready/8").applied);
++    EXPECT_TRUE(expected.receipts.at("tick/2").applied);
++    EXPECT_EQ(authority->stats().autoApplied, 2u);
++    EXPECT_EQ(authority->stats().autoAckObservationFailures, 0u);
++    close();
++    config.autoTicks = false;
++    open();
++    EXPECT_EQ(*authority->snapshot()->directory->find(id), expected);
++    EXPECT_EQ(capture->count, 2u);
++}
++
++TEST_F(
++    SameRoomTickBatchTest,
++    FullCommandFrameCommitsApplyWithoutAdmittingAnotherTick
++)
++{
++    config.directoryLimits.maxCommands = 1;
++    const auto id = start(false);
++    const auto apply = prepareAcceptedCutoff(id);
++    const auto nextWal = std::make_shared<int>(0);
++    auto barrier = blockedRound({RoomPruneReceipts{id}}, nextWal);
++    auto pending = queuedApply(apply, true);
++    unblockSync();
++    const auto prior = await(barrier);
++    ASSERT_TRUE(prior);
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(capture->count, 0u);
++    unblockSync();
++    const auto ack = await(pending);
++    ASSERT_TRUE(ack);
++    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
++    EXPECT_EQ(
++        ack->committed->revision,
++        prior->committed->revision + 1
++    );
++    const auto* route = ack->committed->directory->find(id);
++    ASSERT_TRUE(route);
++    EXPECT_EQ(route->image, apply.image);
++    EXPECT_EQ(route->admittedTick, 1u);
++    EXPECT_TRUE(route->inbox.empty());
++    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
++    EXPECT_EQ(authority->stats().autoApplied, 1u);
++    ASSERT_EQ(capture->count, 1u);
++    EXPECT_EQ(capture->observations[0].ordinal, 1u);
++    EXPECT_EQ(
++        capture->observations[0].due,
++        capture->observations[0].firstDue
++    );
++}
++
++TEST_F(
++    SameRoomTickBatchTest,
++    CancelledPreparedApplyDoesNotConsumeTheDueSuccessor
++)
++{
++    const auto id = start(false);
++    const auto apply = prepareAcceptedCutoff(id);
++    const std::shared_ptr<int> nextWal;
++    auto barrier = blockedRound({RoomPruneReceipts{id}}, nextWal);
++    Pending cancelled{std::make_shared<std::optional<Result>>(), {}};
++    auto accepted = authority->submitRooms(
++        {1, config.journal.maxRecordBytes},
++        [apply, &cancelled](const auto&, auto, auto)
++        {
++            cancelled.cancel();
++            return Authority::RoomDelta{{apply}, pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [result = cancelled.result](Result value)
++        { result->emplace(std::move(value)); }
++    );
++    ASSERT_TRUE(accepted);
++    cancelled.cancel = std::move(*accepted);
++    unblockSync();
++    const auto prior = await(barrier);
++    ASSERT_TRUE(prior);
++    const auto aborted = await(cancelled);
++    ASSERT_FALSE(aborted);
++    EXPECT_EQ(aborted.error(), Authority::Error::Cancelled);
++    EXPECT_EQ(
++        *authority->snapshot()->directory->find(id),
++        *prior->committed->directory->find(id)
++    );
++    EXPECT_EQ(capture->count, 0u);
++    EXPECT_EQ(authority->stats().autoAdmitted, 1u);
++    EXPECT_EQ(authority->stats().autoApplied, 0u);
++}
++
+ TEST_F(
+     LobbyAuthorityTest,
+     CutoffSamplesCurrentAuthorizationAfterMembershipChanges

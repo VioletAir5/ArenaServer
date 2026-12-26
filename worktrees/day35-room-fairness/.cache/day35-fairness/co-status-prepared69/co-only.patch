@@ -1,0 +1,322 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <array>
++#include <cstdio>
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -36,6 +38,53 @@
+ using Image = service::room::RuntimeImage;
+ using Work = Authority::WorkingState;
+ using Mono = std::chrono::steady_clock;
++
++enum CoPhase { OtherRpc, ActivateRpc, ExecuteRpc, PreExecute, ProposalValues,
++    ReplayDecode, ReplayEncode, ApplyFence, ApplyPrefix, ActionMutation,
++    AuthoritySubmit, ActionQueue, DoneData, DoneControl, Handler, CoPhaseCount };
++enum CoEvent { Attempt, Admitted, ImmediateError, DeliveredOk, DeliveredError,
++    Rejected, Success, Thrown, Stopped, CoEventCount };
++constexpr const char* coPhaseName[] = {"rpc.other","rpc.activate","rpc.execute",
++    "execute.pre","proposal.values","replay.decode","replay.encode","apply.fence",
++    "apply.prefix","action.mutation","authority.submit","action.queue",
++    "done.data","done.control","handler"};
++constexpr const char* coEventName[] = {"attempt","admitted","immediate.error",
++    "delivered.ok","delivered.error","rejected","success","throw","stopped"};
++std::array<std::array<std::array<std::array<std::atomic<std::uint64_t>,32>,
++    CoEventCount>,CoPhaseCount>,2> coTraceCounts{};
++std::atomic<bool> coTraceTeardown{false};
++void coTrace(CoPhase phase, CoEvent event, RoomIdentity room, int status,
++    bool stopping=false, std::int64_t elapsed=-1, std::int64_t queue=-1,
++    std::uint64_t a=0, std::uint64_t b=0) noexcept
++{
++    const unsigned stop=stopping || coTraceTeardown.load(std::memory_order_relaxed);
++    const unsigned bucket=status>=0 && status<31 ? status : 31;
++    const auto n=coTraceCounts[stop][phase][event][bucket].fetch_add(
++        1,std::memory_order_relaxed)+1;
++    if(n!=1 && n%64) return;
++    std::fprintf(stderr,"[DEBUG-day35-co] phase=%s event=%s status=%d stop=%u count=%llu room=%llu inc=%llu elapsed_ns=%lld queue_ns=%lld a=%llu b=%llu mono_ns=%lld\n",
++        coPhaseName[phase],coEventName[event],status,stop,
++        static_cast<unsigned long long>(n),static_cast<unsigned long long>(room.room),
++        static_cast<unsigned long long>(room.incarnation),
++        static_cast<long long>(elapsed),static_cast<long long>(queue),
++        static_cast<unsigned long long>(a),static_cast<unsigned long long>(b),
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++            Mono::now().time_since_epoch()).count()));
++}
++void coDump(const char* boundary) noexcept
++{
++    std::fprintf(stderr,"[DEBUG-day35-co] boundary=%s mono_ns=%lld\n",boundary,
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++            Mono::now().time_since_epoch()).count()));
++    for(unsigned stop=0;stop!=2;++stop)
++        for(unsigned p=0;p<CoPhaseCount;++p)
++            for(unsigned e=0;e<CoEventCount;++e)
++                for(unsigned s=0;s!=32;++s)
++                    if(auto n=coTraceCounts[stop][p][e][s].load(std::memory_order_relaxed))
++                        std::fprintf(stderr,"[DEBUG-day35-co] total boundary=%s phase=%s event=%s status_bucket=%u stop=%u count=%llu\n",
++                            boundary,coPhaseName[p],coEventName[e],s,stop,
++                            static_cast<unsigned long long>(n));
++}
+ constexpr std::int64_t migrationBudget = 8'000'000'000LL;
+ std::int64_t nanos(Clock::time_point value)
+ {
+@@ -437,6 +486,8 @@
+         if (found == running.end() || found->second.room != id)
+             return;
+         const auto key = found->second;
++        coTrace(key.lane == Lane::Data ? DoneData : DoneControl,
++            success ? Success : Rejected, id, arena::rpc::OK, stopping.load());
+         running.erase(found);
+         if (!success)
+         {
+@@ -456,7 +507,8 @@
+     /** @brief Keeps the physical RPC loan until its owner
+      * continuation executes. */
+     template <class Reply, class Start, class Completion>
+-    void rpc(RoomIdentity id, Start start, Completion completion)
++    void rpc(RoomIdentity id, Start start, Completion completion,
++             CoPhase tracePhase = OtherRpc)
+     {
+         auto handler = std::make_shared<Completion>(
+             std::move(completion)
+@@ -464,19 +516,29 @@
+         ++transports;
+         auto self = shared_from_this();
+         const auto token = currentJob;
+-        auto received = [self, id, handler, token](
++        const auto traceStarted = Mono::now();
++        coTrace(tracePhase, Attempt, id, arena::rpc::OK, stopping.load());
++        auto received = [self, id, handler, token, tracePhase, traceStarted](
+                             RoomClient::Result<Reply> result
+                         ) mutable
+         {
++            const auto traceReceived = Mono::now();
+             boost::asio::post(
+                 self->strand,
+                 [self,
+                  id,
+                  handler,
+                  token,
++                 tracePhase, traceStarted, traceReceived,
+                  result = std::move(result)]() mutable
+                 {
+                     JobScope scope(*self, token);
++                    const auto traceOwner = Mono::now();
++                    coTrace(tracePhase, result ? DeliveredOk : DeliveredError, id,
++                        static_cast<int>(result ? arena::rpc::OK : result.error()),
++                        self->stopping.load(),
++                        std::chrono::duration_cast<std::chrono::nanoseconds>(traceOwner-traceStarted).count(),
++                        std::chrono::duration_cast<std::chrono::nanoseconds>(traceOwner-traceReceived).count());
+                     --self->transports;
+                     try
+                     {
+@@ -484,6 +546,7 @@
+                     }
+                     catch (...)
+                     {
++                        coTrace(Handler, Thrown, id, arena::rpc::INTERNAL, self->stopping.load());
+                         self->done(id);
+                     }
+                     self->pass();
+@@ -499,12 +562,15 @@
+         }
+         catch (...)
+         {
++            coTrace(tracePhase, Thrown, id, arena::rpc::INTERNAL, stopping.load());
+             // Match an admission rejection so private completion
+             // accounting drains.
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
+         if (!admitted)
+         {
++            coTrace(tracePhase, ImmediateError, id, static_cast<int>(admitted.error()), stopping.load(),
++                std::chrono::duration_cast<std::chrono::nanoseconds>(Mono::now()-traceStarted).count());
+             --transports;
+             try
+             {
+@@ -514,9 +580,11 @@
+             }
+             catch (...)
+             {
++                coTrace(Handler, Thrown, id, arena::rpc::INTERNAL, stopping.load());
+                 done(id);
+             }
+         }
++        else coTrace(tracePhase, Admitted, id, arena::rpc::OK, stopping.load());
+     }
+     void enqueue(std::shared_ptr<Action> action)
+     {
+@@ -537,6 +605,8 @@
+         }
+         if (actions.size() >= 2 * config.maxInflight)
+         {
++            coTrace(ActionQueue, ImmediateError, action->room, arena::rpc::OVERLOADED,
++                stopping.load(), -1, -1, actions.size(), 2 * config.maxInflight);
+             action->complete(false, arena::rpc::OVERLOADED);
+             return;
+         }
+@@ -571,6 +641,8 @@
+         {
+             auto item = std::move(actions.front());
+             actions.pop_front();
++            coTrace(ActionQueue, Rejected, item->room, arena::rpc::OVERLOADED,
++                stopping.load(), -1, -1, item->cost, config.maxBatch);
+             item->complete(false, arena::rpc::OVERLOADED);
+             return;
+         }
+@@ -579,13 +651,19 @@
+             false
+         );
+         writing = true;
++        coTrace(AuthoritySubmit, Attempt, batch->front()->room, arena::rpc::OK,
++            stopping.load(), -1, -1, batch->size(), cost);
+         auto submitted = authority.submit(
+             [batch, accepted](Work& work, Authority::Capture capture)
+             {
+                 for (std::size_t index = 0; index < batch->size();
+                      ++index)
++                {
+                     (*accepted)[index] = (*batch)[index]->mutate(work
+                     );
++                    coTrace(ActionMutation, (*accepted)[index] ? Success : Rejected,
++                        (*batch)[index]->room, arena::rpc::OK, false, -1, -1, work.base->revision);
++                }
+                 arena::protocol::Envelope reply;
+                 reply.set_msg_id(arena::protocol::MSG_PONG);
+                 reply.mutable_pong();
+@@ -594,6 +672,10 @@
+             deadline,
+             [self = shared_from_this(), batch, accepted](auto result)
+             {
++                coTrace(AuthoritySubmit, result ? DeliveredOk : DeliveredError,
++                    batch->front()->room,
++                    static_cast<int>(result ? arena::rpc::OK : authorityStatus(result.error())),
++                    self->stopping.load(), -1, -1, batch->size());
+                 boost::asio::post(
+                     self->strand,
+                     [self,
+@@ -629,6 +711,9 @@
+         );
+         if (!submitted)
+         {
++            coTrace(AuthoritySubmit, ImmediateError, batch->front()->room,
++                static_cast<int>(authorityStatus(submitted.error())), stopping.load(),
++                -1, -1, batch->size());
+             writing = false;
+             for (const auto& item : *batch)
+                 item->complete(
+@@ -636,6 +721,8 @@
+                     authorityStatus(submitted.error())
+                 );
+         }
++        else coTrace(AuthoritySubmit, Admitted, batch->front()->room,
++                     arena::rpc::OK, stopping.load(), -1, -1, batch->size());
+     }
+     void change(
+         RoomRouteRecord route,
+@@ -1237,7 +1324,7 @@
+                     route.owner,
+                     route.ownerEpoch};
+                 self->execute(std::move(route));
+-            }
++            }, ActivateRpc
+         );
+     }
+     void execute(RoomRouteRecord route)
+@@ -1271,6 +1358,8 @@
+                            1;
+         if (count > rw::kMaxOperations)
+         {
++            coTrace(PreExecute, Rejected, id, arena::rpc::INVALID_ARGUMENT,
++                stopping.load(), -1, -1, count, rw::kMaxOperations);
+             done(id);
+             return;
+         }
+@@ -1293,6 +1382,8 @@
+                 );
+                 if (!command)
+                 {
++                    coTrace(PreExecute, Rejected, id, arena::rpc::INVALID_ARGUMENT,
++                        stopping.load(), -1, -1, index, 0);
+                     done(id);
+                     return;
+                 }
+@@ -1321,7 +1412,7 @@
+                     count,
+                     std::move(*result)
+                 );
+-            }
++            }, ExecuteRpc
+         );
+     }
+     void proposal(
+@@ -1336,6 +1427,8 @@
+         if (!image ||
+             reply.results_size() != static_cast<int>(commands.size()))
+         {
++            coTrace(ProposalValues, Rejected, id, arena::rpc::INVALID_ARGUMENT,
++                stopping.load(), -1, -1, reply.results_size(), commands.size());
+             done(id);
+             return;
+         }
+@@ -1363,6 +1456,7 @@
+             auto previous = rw::decodeImage(before.image.checkpoint);
+             if (!tick || !previous)
+             {
++                coTrace(ReplayDecode, Rejected, id, arena::rpc::INVALID_ARGUMENT, stopping.load());
+                 done(id);
+                 return;
+             }
+@@ -1371,6 +1465,7 @@
+             );
+             if (!segment)
+             {
++                coTrace(ReplayEncode, Rejected, id, arena::rpc::INVALID_ARGUMENT, stopping.load());
+                 done(id);
+                 return;
+             }
+@@ -1403,10 +1498,18 @@
+                  !terminal(current->handoff->phase) &&
+                  current->handoff->phase !=
+                      RoomMigrationPhase::Preparing))
++            {
++                coTrace(ApplyFence, Rejected, before.identity, arena::rpc::CONFLICT,
++                    false, -1, -1, current ? current->image.cursor : 0, before.image.cursor);
+                 return false;
++            }
+             for (std::size_t index = 0; index < count; ++index)
+                 if (current->inbox[index] != before.inbox[index])
++                {
++                    coTrace(ApplyPrefix, Rejected, before.identity, arena::rpc::CONFLICT,
++                        false, -1, -1, index, count);
+                     return false;
++                }
+             if (release)
+             {
+                 if (!image.managed)
+@@ -2160,4 +2263,22 @@
+     {
+     }
+ }
+-} // namespace service::lobby+} // namespace service::lobby
++extern "C" void arena_day35_co_trace_reset()
++{
++    for(auto& stop:service::lobby::coTraceCounts)
++        for(auto& phase:stop) for(auto& event:phase) for(auto& count:event)
++            count.store(0,std::memory_order_relaxed);
++    service::lobby::coTraceTeardown.store(false,std::memory_order_relaxed);
++    std::fprintf(stderr,"[DEBUG-day35-co] boundary=warmup-reset mono_ns=%lld\n",
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count()));
++}
++extern "C" void arena_day35_co_trace_dump(const char* boundary)
++{
++    service::lobby::coDump(boundary);
++}
++extern "C" void arena_day35_co_trace_stop()
++{
++    service::lobby::coTraceTeardown.store(true,std::memory_order_relaxed);
++}

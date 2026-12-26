@@ -1,0 +1,227 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <array>
++#include <cstdio>
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -36,6 +38,20 @@
+ using Image = service::room::RuntimeImage;
+ using Work = Authority::WorkingState;
+ using Mono = std::chrono::steady_clock;
++enum TraceFailure { ActivateRpc, ExecuteRpc, ProposalValues, ReplayDecode, ReplayEncode, ApplyFence, ApplyPrefix, ActionReject, AuthorityFailure, HandlerThrow, FailureKindCount };
++constexpr const char* traceFailureNames[] = {"activate.rpc", "execute.rpc", "proposal.values", "replay.decode", "replay.encode", "apply.fence", "apply.prefix", "action.reject", "authority.failure", "handler.throw"};
++std::array<std::array<std::atomic<std::uint64_t>, 32>, FailureKindCount> traceFailureCounts{};
++void traceFailure(TraceFailure kind, RoomIdentity id, int status, std::uint64_t a = 0, std::uint64_t b = 0) noexcept
++{
++    const auto bucket = status >= 0 && status < 31 ? status : 31;
++    const auto count = traceFailureCounts[kind][bucket].fetch_add(1, std::memory_order_relaxed) + 1;
++    if (count != 1 && count % 64) return;
++    std::fprintf(stderr, "[TEST-DIAG] co_failure phase=%s status=%d count=%llu room=%llu inc=%llu a=%llu b=%llu mono_ns=%lld realtime_ms=%lld\n",
++        traceFailureNames[kind], status, static_cast<unsigned long long>(count), static_cast<unsigned long long>(id.room), static_cast<unsigned long long>(id.incarnation), static_cast<unsigned long long>(a), static_cast<unsigned long long>(b),
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(Mono::now().time_since_epoch()).count()),
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
++}
++
+ constexpr std::int64_t migrationBudget = 8'000'000'000LL;
+ std::int64_t nanos(Clock::time_point value)
+ {
+@@ -334,6 +350,10 @@
+     }
+     ~State()
+     {
++        for (std::size_t kind = 0; kind < FailureKindCount; ++kind)
++            for (std::size_t status = 0; status < 32; ++status)
++                if (const auto count = traceFailureCounts[kind][status].load(std::memory_order_relaxed))
++                    std::fprintf(stderr, "[TEST-DIAG] co_failure_final phase=%s status_bucket=%zu count=%llu\n", traceFailureNames[kind], status, static_cast<unsigned long long>(count));
+         if (!config.client.token.empty())
+             OPENSSL_cleanse(
+                 config.client.token.data(),
+@@ -468,15 +488,20 @@
+                             RoomClient::Result<Reply> result
+                         ) mutable
+         {
++            const auto traceReceived = Mono::now();
+             boost::asio::post(
+                 self->strand,
+                 [self,
+                  id,
+                  handler,
+                  token,
++                 traceReceived,
+                  result = std::move(result)]() mutable
+                 {
+                     JobScope scope(*self, token);
++                    self->traceRpcReceived = traceReceived;
++                    self->traceRpcOwner = Mono::now();
++                    self->traceDeliveryValid = true;
+                     --self->transports;
+                     try
+                     {
+@@ -484,6 +509,7 @@
+                     }
+                     catch (...)
+                     {
++                        traceFailure(HandlerThrow, id, -1);
+                         self->done(id);
+                     }
+                     self->pass();
+@@ -505,6 +531,7 @@
+         }
+         if (!admitted)
+         {
++            traceDeliveryValid = false;
+             --transports;
+             try
+             {
+@@ -584,8 +611,11 @@
+             {
+                 for (std::size_t index = 0; index < batch->size();
+                      ++index)
++                {
+                     (*accepted)[index] = (*batch)[index]->mutate(work
+                     );
++                    if (!(*accepted)[index]) traceFailure(ActionReject, (*batch)[index]->room, -1, work.base->revision);
++                }
+                 arena::protocol::Envelope reply;
+                 reply.set_msg_id(arena::protocol::MSG_PONG);
+                 reply.mutable_pong();
+@@ -594,6 +624,7 @@
+             deadline,
+             [self = shared_from_this(), batch, accepted](auto result)
+             {
++                if (!result) traceFailure(AuthorityFailure, batch->empty() ? RoomIdentity{} : batch->front()->room, static_cast<int>(authorityStatus(result.error())), batch->size());
+                 boost::asio::post(
+                     self->strand,
+                     [self,
+@@ -1218,6 +1249,7 @@
+             [self = shared_from_this(),
+              route = std::move(route)](auto result) mutable
+             {
++                if (!result) traceFailure(ActivateRpc, route.identity, static_cast<int>(result.error()), route.ownerEpoch);
+                 if (!result || self->stopping.load())
+                 {
+                     self->done(route.identity);
+@@ -1310,6 +1342,7 @@
+              commands = std::move(commands),
+              count](auto result) mutable
+             {
++                if (!result) traceFailure(ExecuteRpc, route.identity, static_cast<int>(result.error()), route.ownerEpoch);
+                 if (!result || self->stopping.load())
+                 {
+                     self->done(route.identity);
+@@ -1336,6 +1369,7 @@
+         if (!image ||
+             reply.results_size() != static_cast<int>(commands.size()))
+         {
++            traceFailure(ProposalValues, id, -1, reply.results_size(), commands.size());
+             done(id);
+             return;
+         }
+@@ -1363,6 +1397,7 @@
+             auto previous = rw::decodeImage(before.image.checkpoint);
+             if (!tick || !previous)
+             {
++                traceFailure(ReplayDecode, id, -1);
+                 done(id);
+                 return;
+             }
+@@ -1371,6 +1406,7 @@
+             );
+             if (!segment)
+             {
++                traceFailure(ReplayEncode, id, -1);
+                 done(id);
+                 return;
+             }
+@@ -1403,10 +1439,16 @@
+                  !terminal(current->handoff->phase) &&
+                  current->handoff->phase !=
+                      RoomMigrationPhase::Preparing))
++            {
++                traceFailure(ApplyFence, before.identity, -1, current ? current->image.cursor : 0, before.image.cursor);
+                 return false;
++            }
+             for (std::size_t index = 0; index < count; ++index)
+                 if (current->inbox[index] != before.inbox[index])
++                {
++                    traceFailure(ApplyPrefix, before.identity, -1, index, count);
+                     return false;
++                }
+             if (release)
+             {
+                 if (!image.managed)
+@@ -1762,6 +1804,11 @@
+             }
+         } while (current != start);
+     }
++    // Cache-only trace state; never changes admission or scheduling.
++    std::uint64_t traceHintSent{0}, traceHintCompleted{0};
++    Mono::time_point traceRpcReceived{}, traceRpcOwner{};
++    bool traceDeliveryValid{false};
++    std::optional<std::pair<std::uint64_t, Mono::time_point>> traceHintRefill;
+     using HintKey = std::pair<RoomIdentity, std::string>;
+     struct Hint
+     {
+@@ -1876,6 +1923,26 @@
+             ++hint.attempts;
+             ++hintTransports;
+             const auto expected = std::pair{hint.epoch, hint.retire};
++            // Cache-only tracing, sampled by real dispatch/completion count.
++            const auto traceOrdinal = ++traceHintSent;
++            const auto traceStarted = Mono::now();
++            if (traceHintRefill)
++            {
++                std::fprintf(stderr,
++                    "[TEST-DIAG] hint_refill completed=%llu next=%llu delay_ns=%lld inflight=%zu pending=%zu\n",
++                    static_cast<unsigned long long>(traceHintRefill->first),
++                    static_cast<unsigned long long>(traceOrdinal),
++                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceStarted - traceHintRefill->second).count()),
++                    hintTransports, pendingHints.size());
++                traceHintRefill.reset();
++            }
++            if (traceOrdinal == 1 || traceOrdinal % 64 == 0)
++                std::fprintf(stderr,
++                    "[TEST-DIAG] hint_dispatch sent=%llu mono_ns=%lld room=%llu inflight=%zu pending=%zu\n",
++                    static_cast<unsigned long long>(traceOrdinal),
++                    static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceStarted.time_since_epoch()).count()),
++                    static_cast<unsigned long long>(key.first.room),
++                    hintTransports, pendingHints.size());
+             rpc<pb::CacheReceipt>(
+                 {},
+                 [&](auto cb)
+@@ -1891,10 +1958,28 @@
+                                              std::move(cb)
+                                          );
+                 },
+-                [self = shared_from_this(), key, expected](auto result
+-                )
++                [self = shared_from_this(), key, expected,
++                 traceOrdinal, traceStarted](auto result)
+                 {
+                     --self->hintTransports;
++                    const auto traceCompleted = ++self->traceHintCompleted;
++                    if (traceOrdinal == 1 || traceOrdinal % 64 == 0)
++                    {
++                        const auto traceNow = Mono::now();
++                        std::fprintf(stderr, "[TEST-DIAG] co_delivery sent=%llu room=%llu received_ns=%lld owner_ns=%lld queue_ns=%lld\n", static_cast<unsigned long long>(traceOrdinal), static_cast<unsigned long long>(key.first.room),
++                            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(self->traceRpcReceived.time_since_epoch()).count()),
++                            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(self->traceRpcOwner.time_since_epoch()).count()),
++                            self->traceDeliveryValid ? static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(self->traceRpcOwner - self->traceRpcReceived).count()) : -1LL);
++                        self->traceHintRefill = std::pair{traceCompleted, traceNow};
++                        std::fprintf(stderr,
++                            "[TEST-DIAG] hint_complete completed=%llu sent=%llu mono_ns=%lld rpc_owner_ns=%lld status=%d inflight=%zu pending=%zu\n",
++                            static_cast<unsigned long long>(traceCompleted),
++                            static_cast<unsigned long long>(traceOrdinal),
++                            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceNow.time_since_epoch()).count()),
++                            static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceNow - traceStarted).count()),
++                            static_cast<int>(result ? arena::rpc::OK : result.error()),
++                            self->hintTransports, self->pendingHints.size());
++                    }
+                     const auto found = self->hints.find(key);
+                     if (found == self->hints.end())
+                         return;

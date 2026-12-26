@@ -1,0 +1,251 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-capacity-plan/services/lobby/src/RoomCoordinator.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-wiring/.cache/normal-ack-wiring/native-cap-preflight-diagnostic/RoomCoordinator.diagnostic.cpp
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cstdint>
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -27,6 +28,64 @@
+ #include "lobby/LegacyRoomImport.h"
+ #include "lobby/Protocol.h"
+ #include "room/RoomWire.h"
++
++// Cache-only unscored counters, absent from production source/API.
++namespace day35_preflight_diagnostic
++{
++enum Counter : std::size_t
++{
++    PassRuns,
++    RequestPassCalls,
++    DataRunLogicalFull,
++    DataRunPhysicalFull,
++    ActivateEncodeAtEffectiveCap,
++    StageEncodeAtEffectiveCap,
++    DataSyncOverloaded,
++    StageSyncOverloaded,
++    DataSyncOtherRejected,
++    StageSyncOtherRejected,
++    PeakDataLogical,
++    PeakDataPhysical,
++    Count
++};
++static_assert(Count == 12);
++std::array<std::atomic<std::uint64_t>, Count> counters{};
++void add(Counter counter) noexcept
++{
++    counters[counter].fetch_add(1, std::memory_order_relaxed);
++}
++void peak(Counter counter, std::uint64_t value) noexcept
++{
++    auto old = counters[counter].load(std::memory_order_relaxed);
++    while (old < value && !counters[counter].compare_exchange_weak(
++                              old,
++                              value,
++                              std::memory_order_relaxed
++                          ))
++    {
++    }
++}
++void observeData(const arena::internal_rpc::Client::Stats& value
++) noexcept
++{
++    peak(PeakDataLogical, value.inflight);
++    peak(PeakDataPhysical, value.physicalCalls);
++}
++} // namespace day35_preflight_diagnostic
++extern "C" void arena_day35_preflight_reset() noexcept
++{
++    for (auto& value : day35_preflight_diagnostic::counters)
++        value.store(0, std::memory_order_relaxed);
++}
++extern "C" void arena_day35_preflight_read(std::uint64_t* output
++) noexcept
++{
++    for (std::size_t index = 0;
++         index != day35_preflight_diagnostic::Count;
++         ++index)
++        output[index] = day35_preflight_diagnostic::counters[index]
++                            .load(std::memory_order_relaxed);
++}
+ 
+ namespace service::lobby
+ {
+@@ -1131,6 +1190,11 @@
+         Completion completion)
+     {
+         const auto token = currentJob;
++        const auto* diagnosticKey = running.find(token);
++        const bool diagnosticData = diagnosticKey &&
++                                    diagnosticKey->lane == Lane::Data;
++        constexpr bool
++            diagnosticStage = std::is_same_v<Reply, pb::StageReceipt>;
+         const auto foundLoan = dataLoans.find(token);
+         const auto loan = foundLoan == dataLoans.end()
+                               ? std::shared_ptr<
+@@ -1282,8 +1346,26 @@
+         {
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
++        if (diagnosticData)
++            day35_preflight_diagnostic::observeData(client.stats());
+         if (!admitted)
+         {
++            if (diagnosticData)
++                day35_preflight_diagnostic::add(
++                    admitted.error() == arena::rpc::OVERLOADED
++                        ? day35_preflight_diagnostic::
++                              DataSyncOverloaded
++                        : day35_preflight_diagnostic::
++                              DataSyncOtherRejected
++                );
++            if constexpr (diagnosticStage)
++                day35_preflight_diagnostic::add(
++                    admitted.error() == arena::rpc::OVERLOADED
++                        ? day35_preflight_diagnostic::
++                              StageSyncOverloaded
++                        : day35_preflight_diagnostic::
++                              StageSyncOtherRejected
++                );
+             // Synthetic and real results use the same
+             // claim-before-write gate.
+             received(RoomClient::Result<Reply>(
+@@ -2327,6 +2409,27 @@
+         RpcAdmission admission,
+         bool active)
+     {
++        const auto diagnostic = client.stats();
++        day35_preflight_diagnostic::observeData(diagnostic);
++        const bool logicalFull = diagnostic.inflight >=
++                                 config.client.maxInflight;
++        const bool physicalFull = diagnostic.physicalCalls >=
++                                  config.client.maxInflight;
++        if (logicalFull)
++            day35_preflight_diagnostic::add(
++                day35_preflight_diagnostic::DataRunLogicalFull
++            );
++        if (physicalFull)
++            day35_preflight_diagnostic::add(
++                day35_preflight_diagnostic::DataRunPhysicalFull
++            );
++        if (!active &&
++            (logicalFull || (config.client.cache.maxIdleConnections &&
++                             physicalFull)))
++            day35_preflight_diagnostic::add(
++                day35_preflight_diagnostic::
++                    ActivateEncodeAtEffectiveCap
++            );
+         const auto id = route.identity;
+         if (active)
+         {
+@@ -2695,6 +2798,15 @@
+                 deferRpc(id);
+                 return;
+             }
++            const auto diagnostic = controlClient.stats();
++            if (diagnostic.inflight >= config.client.maxInflight ||
++                (config.client.cache.maxIdleConnections &&
++                 diagnostic.physicalCalls >= config.client.maxInflight
++                ))
++                day35_preflight_diagnostic::add(
++                    day35_preflight_diagnostic::
++                        StageEncodeAtEffectiveCap
++                );
+             pb::StageRequest request;
+             request.set_version(1);
+             request.set_worker_id(h.target);
+@@ -3276,6 +3388,9 @@
+      */
+     void requestPass(bool external = false) noexcept
+     {
++        day35_preflight_diagnostic::add(
++            day35_preflight_diagnostic::RequestPassCalls
++        );
+         {
+             std::lock_guard lock(mutex);
+             if (counts.stopped || (external && stopping.load()) ||
+@@ -3317,6 +3432,9 @@
+         }
+         if (passing)
+             return;
++        day35_preflight_diagnostic::add(
++            day35_preflight_diagnostic::PassRuns
++        );
+         passing = true;
+         /** @brief Keeps callback-driven fallback from reentering this
+          * pass. */
+
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-wiring/tests/lobby/LobbyServiceTest.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-wiring/.cache/normal-ack-wiring/native-cap-preflight-diagnostic/LobbyServiceTest.diagnostic.cpp
+@@ -7,9 +7,11 @@
+ #include <atomic>
+ #include <cerrno>
+ #include <condition_variable>
++#include <cstdint>
+ #include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
++#include <iostream>
+ #include <iterator>
+ #include <map>
+ #include <mutex>
+@@ -29,6 +31,10 @@
+ #include "room/RoomWorker.h"
+ #include "rpc/Server.h"
+ #include "security/SecureErase.h"
++
++// Cache-only bridge between these two diagnostic translation units.
++extern "C" void arena_day35_preflight_reset() noexcept;
++extern "C" void arena_day35_preflight_read(std::uint64_t*) noexcept;
+ 
+ namespace
+ {
+@@ -1575,9 +1581,43 @@
+     EXPECT_EQ(frozen.tailDeadline - frozen.end, 30s);
+     // This Debug seam test closes early after genuine NORMAL ACKs.
+     // Full warm-all and latency gates belong to the Release workload.
+-    ASSERT_TRUE(
+-        h.until([&] { return normalAckStatus(h).warmRooms > 0; }, 8s)
+-    );
++    arena_day35_preflight_reset();
++    const auto diagnosticBegin = Clock::now();
++    const bool diagnosticWarm = h.until(
++        [&] { return normalAckStatus(h).warmRooms > 0; },
++        8s
++    );
++    std::array<std::uint64_t, 12> diagnostic{};
++    arena_day35_preflight_read(diagnostic.data());
++    const auto diagnosticEnd = Clock::now();
++    static constexpr std::array<const char*, 12> diagnosticNames{
++        "pass_runs",
++        "request_pass_calls",
++        "data_run_logical_full",
++        "data_run_physical_full",
++        "activate_encode_at_effective_cap",
++        "stage_encode_at_effective_cap",
++        "data_sync_overloaded",
++        "stage_sync_overloaded",
++        "data_sync_other_rejected",
++        "stage_sync_other_rejected",
++        "peak_data_logical",
++        "peak_data_physical"};
++    std::cerr << "PREFLIGHT_DIAG begin_ns="
++              << std::chrono::duration_cast<std::chrono::nanoseconds>(
++                     diagnosticBegin.time_since_epoch()
++                 )
++                     .count()
++              << " end_ns="
++              << std::chrono::duration_cast<std::chrono::nanoseconds>(
++                     diagnosticEnd.time_since_epoch()
++                 )
++                     .count();
++    for (std::size_t index = 0; index != diagnostic.size(); ++index)
++        std::cerr << ' ' << diagnosticNames[index] << '='
++                  << diagnostic[index];
++    std::cerr << '\n';
++    ASSERT_TRUE(diagnosticWarm);
+     const auto warmed = normalAckStatus(h);
+     EXPECT_GT(warmed.warmRooms, 0u);
+     EXPECT_LE(warmed.warmRooms, NormalAckManifest::roomCount);

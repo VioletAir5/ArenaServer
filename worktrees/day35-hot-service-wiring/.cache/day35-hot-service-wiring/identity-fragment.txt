@@ -1,0 +1,48 @@
+struct HotPrepared
+{
+    HotAudit::Identity identity;
+    std::uint64_t otherPlayer;
+};
+std::int64_t hotNanos(Clock::time_point value) noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(value.time_since_epoch()).count();
+}
+/** @brief Copies member0 from current Playing registry/transport proof. */
+std::optional<HotPrepared> prepareHotIdentity(
+    const Snapshot& snapshot, RoomIdentity hot, std::int64_t now, std::int64_t wall
+)
+{
+    const auto found = snapshot.roomImages.find(hot);
+    if (!snapshot.directory || found == snapshot.roomImages.end() || !found->second->managed ||
+        found->second->managed->phase != service::room::RuntimePhase::Playing ||
+        found->second->actor.incarnation != hot.incarnation)
+        return std::nullopt;
+    const auto* route = snapshot.directory->find(hot);
+    if (!route || route->lifecycle != RoomRouteLifecycle::Active)
+        return std::nullopt;
+    const auto& members = found->second->managed->allocation.members;
+    const auto& member = members[0];
+    const auto entry = std::find_if(snapshot.core.registry.entries.begin(), snapshot.core.registry.entries.end(),
+        [&](const auto& value) { return value.snapshot.playerId == member.playerId; });
+    if (entry == snapshot.core.registry.entries.end() || entry->snapshot.presence != Presence::Online ||
+        !entry->leaseValid || !entry->snapshot.roomId || entry->snapshot.roomId->value() != hot.room ||
+        entry->snapshot.sessionId != member.sessionId || entry->snapshot.roomEpoch != member.epoch ||
+        entry->binding.playerId != member.playerId || entry->binding.epoch != entry->snapshot.epoch ||
+        entry->binding.connectionId != entry->snapshot.connectionId)
+        return std::nullopt;
+    std::optional<HotPrepared> prepared;
+    for (const auto& transport : snapshot.meta.transports())
+    {
+        if (transport.player_id() != member.playerId.value() || transport.epoch() != entry->snapshot.epoch ||
+            transport.handle() != entry->binding.connectionId)
+            continue;
+        if (prepared || transport.token_expires_at_unix() <= wall || transport.lease_deadline_nanos() <= now)
+            return std::nullopt;
+        const auto identity = HotAudit::Identity::make(hot, member.playerId.value(), transport.connection_id(),
+            entry->snapshot.epoch, member.epoch, transport.gateway_instance());
+        if (!identity)
+            return std::nullopt;
+        prepared.emplace(HotPrepared{*identity, members[1].playerId.value()});
+    }
+    return prepared;
+}

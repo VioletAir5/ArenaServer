@@ -1,0 +1,24 @@
+--- original-ade60ba5
++++ absolute-seven-paths
+@@ -41,7 +41,7 @@
+ def stable():
+  verify(plan['immutable_files']);assert sha(__file__)==e['runner_sha'];assert sha(c/'plan.json')==e['plan_sha'];assert not os.environ.get('LD_PRELOAD'),'No replacement clocks/libraries'
+  assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=r,text=True).strip()==plan['source_commit'];assert not subprocess.check_output(['git','status','--porcelain'],cwd=r,text=True).strip()
+- verify({str(r/p):v for p,v in parent['source_hashes'].items()});verify(parent['artifacts']);verify(parent['new_archive_hashes'])
++ verify({str(r/p):v for p,v in parent['source_hashes'].items()});verify(parent['artifacts']);verify(actual_archives)
+  for group in ['dependencies','DSOs','artifacts']:verify(built[group])
+  verify({str(r/p):v for p,v in bridgeplan['actual_source_sha256'].items()})
+ 
+@@ -95,10 +95,11 @@
+  (o/'sync-analysis.json').write_text(json.dumps(summary,indent=2)+'\n');return summary
+ try:
+  verify(plan['immutable_files']);parent=json.loads(Path(plan['parent_evidence']).read_text());built=json.loads(Path(plan['build_evidence']).read_text());untraced=json.loads(Path(plan['untraced_evidence']).read_text());bridgeplan=json.loads(Path(plan['bridge_plan']).read_text())
++ actual_archives=bridgeplan['current_f0ba_new_archives'];assert len(actual_archives)==7 and all(Path(p).is_absolute() for p in actual_archives);assert actual_archives==built['current_f0ba_map_proof']['seven_correct_ABI_archive_extractions'];assert len({Path(p).name for p in actual_archives})==7 and {Path(p).name:v for p,v in actual_archives.items()}==parent['new_archive_hashes'];e['actual_archive_paths']=actual_archives
+  assert parent['source_commit']==plan['source_commit'] and 'terminal' in parent['stage'].lower() and not parent['forced'] and parent['pid_gone'] and parent['physical_closed'];assert len(parent['artifacts'])==1217 and len(parent['new_archive_hashes'])==7 and len(parent['source_hashes'])==326
+  assert built['state']=='BUILT_NOT_RUN' and built['source_commit']==plan['source_commit'] and len(built['artifacts'])==4 and len(built['dependencies'])==1082 and len(built['DSOs'])==10;assert built['ELF']==plan['ELF']
+  assert untraced['state']=='REAL_BRIDGE_PASS_NOT_FORMAL_SLO' and untraced['native_exit']==0 and untraced['physical_closed'] and untraced['source_and_artifacts_stable'];assert built['parent_evidence_sha']==untraced['parent_evidence_sha']==sha(plan['parent_evidence']);stable()
+- e['inheritance']={'parent_artifacts':1217,'parent_sources':326,'correct_ABI_archives':7,'bridge_artifacts':4,'actual_bridge_dependencies':1082,'DSOs':10};e['before']={**parent['artifacts'],**parent['new_archive_hashes'],**built['artifacts'],**built['dependencies'],**built['DSOs']};verify(e['before']);e['strace_version_metadata']=plan['strace_version_metadata'];state=o/'state';state.mkdir();prefix=o/'sync.trace';av=['/usr/bin/strace','-ff','-yy','-T','-e','trace=fdatasync,fsync','-o',str(prefix),'--',built['ELF'],str(state)]
++ e['inheritance']={'parent_artifacts':1217,'parent_sources':326,'correct_ABI_archives':7,'bridge_artifacts':4,'actual_bridge_dependencies':1082,'DSOs':10};e['before']={**parent['artifacts'],**actual_archives,**built['artifacts'],**built['dependencies'],**built['DSOs']};verify(e['before']);e['strace_version_metadata']=plan['strace_version_metadata'];state=o/'state';state.mkdir();prefix=o/'sync.trace';av=['/usr/bin/strace','-ff','-yy','-T','-e','trace=fdatasync,fsync','-o',str(prefix),'--',built['ELF'],str(state)]
+  with (c/'one-shot.claim').open('x') as claim:claim.write(str(o)+'\n')
+  e['command']=av;e['fd_before']=len(list(Path('/proc/self/fd').iterdir()));e['threads_before']=len(list(Path('/proc/self/task').iterdir()));e['state']='TRACED_BRIDGE_RUNNING';save()
+  with (o/'bridge.log').open('w') as stdout,(o/'strace.stderr').open('w') as stderr,(o/'raw-clocks.csv').open('w',newline='') as cf:

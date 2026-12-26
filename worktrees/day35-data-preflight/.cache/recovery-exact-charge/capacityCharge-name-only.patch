@@ -1,0 +1,13 @@
+--- frozen0db8
++++ nameCorrectedFormatted
+@@ -329,8 +329,8 @@
+ )
+ {
+     auto tracked = previousStateBytes;
+-    const auto charge = [](const auto& row
+-                        ) -> std::optional<std::size_t>
++    const auto capacityCharge = [](const auto& row
++                                ) -> std::optional<std::size_t>
+     {
+         const auto key = row.first.capacity();
+         const auto value = row.second.capacity();

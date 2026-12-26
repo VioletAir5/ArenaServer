@@ -1,0 +1,23 @@
+feat(room): execute fenced room ticks in dedicated workers
+
+Move deterministic Room computation into independent native workers while Lobby
+remains the canonical publisher of images, ordered inputs and owner epochs.
+Drive durable create, migration, recovery and retirement with exact incarnation,
+worker UUID, epoch and base-image checks. Reuse AtomicJournal infrastructure and
+preserve legacy import plus complete replay export and checksum verification.
+
+Keep worker recovery unready until old-instance image cleanup is synced, preserve
+lightweight fences, and qualify readiness probes by configuration generation.
+Bound cancellation, physical I/O lifetime and cleanup across real service restarts.
+
+Fix acceptance robots that exceeded the production packet budget or attempted
+Gateway admission before its recovered dependency was observable. Keep production
+limits, business assertions and original deadlines; readiness, resume and retry
+reconciliation share the existing eight-second recovery budget.
+
+Validation: 1068/1068 ordinary Debug/UBSan CTest cases passed with RPC and PostgreSQL
+enabled and no skipped or disabled tests. Source and binary hashes stayed stable.
+1000 real Room migrations verified every replay with zero lost/double-applied
+controls (P99 559.6ms); all 12 phase/victim crash pairs passed the ten-second bound.
+The full 90-restart, 6000-tick settlement gate passed. A final JSON LF-only cleanup
+preserved parsed content and its architecture checks were rerun.

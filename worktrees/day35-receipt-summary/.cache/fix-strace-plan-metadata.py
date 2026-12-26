@@ -1,0 +1,2 @@
+from pathlib import Path
+p=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-receipt-summary/.cache/prepare-strace-plan.py');s=p.read_text();s=s.replace('hashlib.sha256(p.read_bytes()).hexdigest()','hashlib.sha256(Path(p).read_bytes()).hexdigest()');s=s.replace('assert s.count(old)==1;s=s.replace(old,new,1);runner.write_text(s);ast.parse(s)','assert s.count(old)==1 or s.count(new)==1;s=s.replace(old,new,1);runner.write_text(s);ast.parse(s)');p.write_text(s)

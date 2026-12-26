@@ -1,0 +1,937 @@
+diff --git a/services/lobby/include/lobby/LobbyAuthority.h b/services/lobby/include/lobby/LobbyAuthority.h
+index 0f847e2..9c9a1f9 100644
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -128,6 +128,26 @@ public:
+     /// external effects, or escaping references to WorkingState.
+     /// Capture must occur once before freeze.
+     using Mutation = std::function<void(WorkingState&, Capture)>;
++    /** @brief Bounds returned directory commands and encoded payload
++     * bytes. These units are not Worker mailbox operations. Encoded
++     * bytes include opaque command payloads and the returned
++     * Envelope, not arbitrary std::function captures or journal
++     * framing.
++     */
++    struct RoomBudget
++    {
++        std::size_t commands{0}, bytes{0};
++    };
++    struct RoomDelta
++    {
++        std::vector<RoomDirectoryCommand> commands;
++        Reply reply;
++    };
++    /// Builds only Apply, PruneReceipts or ArchivePublish values from
++    /// the current immutable view and the candidate's once-frozen
++    /// clocks.
++    using RoomBuilder = std::function<
++        RoomDelta(const Snapshot&, Clock::time_point, std::int64_t)>;
+     enum class Error
+     {
+         Cancelled,
+@@ -182,6 +202,17 @@ public:
+         Completion,
+         bool atTick = false
+     );
++    /** @brief Admits bounded room-local work with the same
++     * cancellation and physical completion contract as submit(). This
++     * entry cannot authorize public inputs or change
++     * membership/retirement state.
++     */
++    std::expected<Cancellation, Error> submitRooms(
++        RoomBudget,
++        RoomBuilder,
++        Clock::time_point deadline,
++        Completion
++    );
+     /** @brief Coalesces one logical round over the currently eligible
+      * rooms, including in manual mode. Finite WAL batches continue
+      * that round; an already pending tick satisfies its room target.
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index b6fe77a..f4bded3 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -3065,6 +3065,52 @@ catch (const std::bad_alloc&)
+ {
+     return std::unexpected(Error::Capacity);
+ }
++std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
++LobbyAuthority::submitRooms(
++    RoomBudget budget,
++    RoomBuilder builder,
++    Clock::time_point deadline,
++    Completion completion
++)
++{
++    if (!builder || !completion || !budget.commands || !budget.bytes)
++        return std::unexpected(Error::InvalidState);
++    if (budget.commands >
++            m_state->config.directoryLimits.maxCommands ||
++        budget.bytes > m_state->config.journal.maxRecordBytes)
++        return std::unexpected(Error::Capacity);
++    // The first implementation deliberately uses the existing full
++    // transaction so the immutable-domain regression is
++    // runtime-sensitive.
++    return submit(
++        [budget,
++         builder = std::move(builder
++         )](WorkingState& work, Capture capture)
++        {
++            auto delta = builder(*work.base, work.now, work.wallNow);
++            if (delta.commands.size() > budget.commands)
++                throw std::bad_alloc();
++            for (const auto& command : delta.commands)
++                if (!std::holds_alternative<RoomApply>(command) &&
++                    !std::holds_alternative<RoomPruneReceipts>(command
++                    ) &&
++                    !std::holds_alternative<RoomArchivePublish>(
++                        command
++                    ))
++                    throw std::invalid_argument(
++                        "not a public room-local command"
++                    );
++            work.roomChanges.insert(
++                work.roomChanges.end(),
++                std::make_move_iterator(delta.commands.begin()),
++                std::make_move_iterator(delta.commands.end())
++            );
++            capture(std::move(delta.reply));
++        },
++        deadline,
++        std::move(completion)
++    );
++}
+ void LobbyAuthority::requestTick() noexcept
+ {
+     const auto state = m_state;
+diff --git a/shared/include/persistence/AtomicJournal.h b/shared/include/persistence/AtomicJournal.h
+index aa807b7..f1c54a8 100644
+--- a/shared/include/persistence/AtomicJournal.h
++++ b/shared/include/persistence/AtomicJournal.h
+@@ -111,6 +111,17 @@ public:
+             std::string_view prefix,
+             std::span<const Mutation> expected
+         ) const noexcept;
++        /** @brief Verifies the exact published whole-keyspace
++         * transition. Unexpected changed puts/deletes in any
++         * namespace fail. As with the namespace proof, unchanged
++         * writes are permitted and a copied/recovered target cannot
++         * borrow another object's proof. The sorted, unique expected
++         * set and admitted writes bound the cost; this method does
++         * not allocate or scan retained values.
++         */
++        bool verifiesTransition(
++            const Snapshot& base, std::span<const Mutation> expected
++        ) const noexcept;
+ 
+     private:
+         friend struct AtomicJournal::State;
+diff --git a/shared/src/persistence/AtomicJournal.cpp b/shared/src/persistence/AtomicJournal.cpp
+index a1250f2..601cf7d 100644
+--- a/shared/src/persistence/AtomicJournal.cpp
++++ b/shared/src/persistence/AtomicJournal.cpp
+@@ -152,7 +152,9 @@ bool syncDirectory(int descriptor)
+  * touching bytes. */
+ struct stat inspect(int descriptor)
+ {
+-    struct stat result{};
++    struct stat result
++    {
++    };
+     if (descriptor < 0 || ::fstat(descriptor, &result) != 0 ||
+         !S_ISREG(result.st_mode) || result.st_nlink != 1 ||
+         result.st_uid != ::geteuid() || (result.st_mode & 0077))
+@@ -360,11 +362,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+     State(boost::asio::any_io_executor executor, Config value)
+         : config(std::move(value))
+         , strand(boost::asio::make_strand(executor))
+-        , work(
+-              boost::asio::make_work_guard(
+-                  strand.get_inner_executor()
+-              )
+-          )
++        , work(boost::asio::make_work_guard(strand.get_inner_executor(
++          )))
+     {
+         if (!executor || config.directory.empty() ||
+             config.maxBytes < 128 ||
+@@ -382,39 +381,33 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+                 "invalid atomic journal limits"
+             );
+         std::filesystem::create_directories(config.directory);
+-        directory = FileDescriptor(
+-            ::open(
+-                config.directory.c_str(),
+-                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+-            )
+-        );
+-        struct stat directoryInfo{};
++        directory = FileDescriptor(::open(
++            config.directory.c_str(),
++            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
++        ));
++        struct stat directoryInfo
++        {
++        };
+         if (!directory.valid() ||
+             ::fstat(directory.get(), &directoryInfo) != 0 ||
+             directoryInfo.st_uid != ::geteuid() ||
+             (directoryInfo.st_mode & 0022))
+             invalidJournal();
+-        lock = FileDescriptor(
+-            ::openat(
+-                directory.get(),
+-                ".authority.lock",
+-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+-                    O_NONBLOCK,
+-                0600
+-            )
+-        );
++        lock = FileDescriptor(::openat(
++            directory.get(),
++            ".authority.lock",
++            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
++            0600
++        ));
+         inspect(lock.get());
+         if (::flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
+             invalidJournal();
+-        journal = FileDescriptor(
+-            ::openat(
+-                directory.get(),
+-                "authority.wal",
+-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+-                    O_NONBLOCK,
+-                0600
+-            )
+-        );
++        journal = FileDescriptor(::openat(
++            directory.get(),
++            "authority.wal",
++            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
++            0600
++        ));
+         auto before = inspect(journal.get());
+         if (before.st_size < 0 ||
+             static_cast<std::uintmax_t>(before.st_size) >
+@@ -460,9 +453,8 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+             current->revision = get64(
+                 std::string_view(bytes).substr(12)
+             );
+-            checkpointFrames = get32(
+-                std::string_view(bytes).substr(20)
+-            );
++            checkpointFrames = get32(std::string_view(bytes).substr(20
++            ));
+             if (!current->revision ||
+                 checkpointFrames > config.maxKeys)
+                 invalidJournal();
+@@ -494,21 +486,19 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+             if (checksum(std::string_view(bytes).substr(0, 20)) !=
+                 get32(std::string_view(bytes).substr(20)))
+                 invalidJournal();
+-            const auto length = get32(
+-                std::string_view(bytes).substr(4)
+-            );
++            const auto length = get32(std::string_view(bytes).substr(4
++            ));
+             const auto revision = get64(
+                 std::string_view(bytes).substr(8)
+             );
+-            const auto crc = get32(
+-                std::string_view(bytes).substr(16)
++            const auto crc = get32(std::string_view(bytes).substr(16)
+             );
+             if (!length || length > config.maxRecordBytes ||
+                 (checkpointFrames
+                      ? revision != current->revision
+                      : (current->revision ==
+-                            std::numeric_limits<
+-                                std::uint64_t>::max() ||
++                            std::numeric_limits<std::uint64_t>::max(
++                            ) ||
+                         revision != current->revision + 1)))
+                 invalidJournal();
+             if (length > remaining - frameHeaderBytes)
+@@ -573,15 +563,12 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+      */
+     bool replaceJournal(std::string_view bytes)
+     {
+-        FileDescriptor replacement(
+-            ::openat(
+-                directory.get(),
+-                ".authority.compact",
+-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+-                    O_NONBLOCK,
+-                0600
+-            )
+-        );
++        FileDescriptor replacement(::openat(
++            directory.get(),
++            ".authority.compact",
++            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
++            0600
++        ));
+         try
+         {
+             inspect(replacement.get());
+@@ -625,8 +612,7 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+             if (counts.poisoned)
+                 return std::unexpected(Error::Unavailable);
+         }
+-        const auto current = published.load(
+-            std::memory_order_acquire
++        const auto current = published.load(std::memory_order_acquire
+         );
+         if (current->revision != job.expected)
+         {
+@@ -797,6 +783,55 @@ struct AtomicJournal::State : std::enable_shared_from_this<State>
+     std::thread writer;
+ };
+ 
++bool AtomicJournal::Snapshot::verifiesTransition(
++    const Snapshot& base, std::span<const Mutation> expected
++) const noexcept
++{
++    if (this == &base)
++        return expected.empty();
++    if (base.revision == std::numeric_limits<std::uint64_t>::max() ||
++        revision != base.revision + 1 ||
++        m_predecessor.lock().get() != &base ||
++        m_identity.lock().get() != this)
++        return false;
++    for (std::size_t i = 0; i < expected.size(); ++i)
++    {
++        const auto& mutation = expected[i];
++        if (mutation.key.empty() ||
++            (i && !(expected[i - 1].key < mutation.key)))
++            return false;
++        const auto value = values.find(mutation.key);
++        if (mutation.value ? value == values.end() ||
++                                 value->second != *mutation.value
++                           : value != values.end())
++            return false;
++    }
++    for (const auto& actual : m_writes)
++    {
++        const auto planned = std::lower_bound(
++            expected.begin(),
++            expected.end(),
++            actual.key,
++            [](const auto& mutation, const auto& key)
++            { return mutation.key < key; }
++        );
++        if (planned != expected.end() && planned->key == actual.key)
++        {
++            if (actual.value != planned->value)
++                return false;
++        }
++        else
++        {
++            const auto before = base.values.find(actual.key);
++            if (actual.value ? before == base.values.end() ||
++                                   before->second != *actual.value
++                             : before != base.values.end())
++                return false;
++        }
++    }
++    return true;
++}
++
+ bool AtomicJournal::Snapshot::verifiesNamespaceTransition(
+     const Snapshot& base,
+     std::string_view prefix,
+@@ -855,14 +890,12 @@ bool AtomicJournal::Snapshot::verifiesNamespaceTransition(
+ AtomicJournal::AtomicJournal(
+     boost::asio::any_io_executor executor, Config config
+ )
+-    : m_state(
+-          std::make_shared<State>(
+-              std::move(executor), std::move(config)
+-          )
+-      )
++    : m_state(std::make_shared<State>(
++          std::move(executor), std::move(config)
++      ))
+ {
+-    m_state->writer = std::thread([state = m_state]
+-                                  { state->run(); });
++    m_state->writer = std::thread([state = m_state] { state->run(); }
++    );
+ }
+ 
+ AtomicJournal::~AtomicJournal() noexcept
+@@ -948,14 +981,11 @@ bool AtomicJournal::commit(
+     }
+     try
+     {
+-        state->queue.push_back(
+-            State::Job{
+-                expectedRevision,
+-                std::move(mutations),
+-                std::move(completion),
+-                charge
+-            }
+-        );
++        state->queue.push_back(State::Job{
++            expectedRevision,
++            std::move(mutations),
++            std::move(completion),
++            charge});
+     }
+     catch (...)
+     {
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index e020421..5e49c56 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -16,11 +16,13 @@
+ #include <mutex>
+ #include <optional>
+ #include <random>
++#include <set>
+ #include <stdexcept>
+ #include <thread>
+ #include <vector>
+ 
+ #include <boost/asio/io_context.hpp>
++#include <boost/crc.hpp>
+ #include <gtest/gtest.h>
+ 
+ #include "lobby/LegacyRoomImport.h"
+@@ -97,6 +99,69 @@ std::string bytes(const std::filesystem::path& path)
+     std::ifstream file(path, std::ios::binary);
+     return {std::istreambuf_iterator<char>(file), {}};
+ }
++std::set<std::string> lastWalKeys(const std::filesystem::path& path)
++{
++    const auto file = bytes(path);
++    std::string_view data(file);
++    const auto number = [](std::string_view value)
++    {
++        if (value.size() < 4)
++            throw std::runtime_error("short WAL number");
++        std::uint32_t result = 0;
++        for (unsigned char c : value.substr(0, 4))
++            result = (result << 8) | c;
++        return result;
++    };
++    const auto crc = [](std::string_view value)
++    {
++        boost::crc_32_type result;
++        result.process_bytes(value.data(), value.size());
++        return result.checksum();
++    };
++    if (data.size() < 16 || data.substr(0, 8) != "ARLOBBY1" ||
++        number(data.substr(8)) != 1 ||
++        crc(data.substr(0, 12)) != number(data.substr(12)))
++        throw std::runtime_error("unexpected test WAL header");
++    data.remove_prefix(16);
++    std::set<std::string> keys;
++    while (!data.empty())
++    {
++        if (data.size() < 24 || data.substr(0, 4) != "KVTX" ||
++            crc(data.substr(0, 20)) != number(data.substr(20)))
++            throw std::runtime_error("invalid test WAL frame");
++        const auto length = number(data.substr(4));
++        if (length > data.size() - 24)
++            throw std::runtime_error("short test WAL frame");
++        auto payload = data.substr(24, length);
++        if (crc(payload) != number(data.substr(16)))
++            throw std::runtime_error("test WAL CRC mismatch");
++        const auto count = number(payload);
++        payload.remove_prefix(4);
++        if (!count || count > 65536)
++            throw std::runtime_error("invalid test WAL count");
++        keys.clear();
++        for (std::uint32_t i = 0; i < count; ++i)
++        {
++            if (payload.size() < 9)
++                throw std::runtime_error("short test WAL mutation");
++            const auto tag = static_cast<unsigned char>(payload[0]);
++            const auto key = number(payload.substr(1)),
++                       value = number(payload.substr(5));
++            payload.remove_prefix(9);
++            if (tag > 1 || !key || key > 256 || (!tag && value) ||
++                key > payload.size() ||
++                value > payload.size() - key ||
++                !keys.emplace(payload.substr(0, key)).second)
++                throw std::runtime_error("invalid test WAL mutation");
++            payload.remove_prefix(key + value);
++        }
++        if (!payload.empty())
++            throw std::runtime_error("trailing test WAL payload");
++        data.remove_prefix(24 + length);
++    }
++    return keys;
++}
++
+ struct Pending
+ {
+     std::shared_ptr<std::optional<Result>> result;
+@@ -869,6 +934,133 @@ TEST_F(
+     );
+ }
+ 
++TEST_F(LobbyAuthorityTest, RoomOnlyNoopRetainsDomainAfterRealSync)
++{
++    open();
++    const auto id = manual();
++    const auto before = authority->snapshot();
++    const auto core = encodeCoreCheckpoint(before->core).value();
++    const auto meta = before->meta.SerializeAsString();
++    {
++        std::lock_guard lock(syncMutex);
++        releaseSync = false;
++        syncHeld = false;
++        holdNextSync = true;
++    }
++    Pending pending{std::make_shared<std::optional<Result>>(), {}};
++    auto admitted = authority->submitRooms(
++        {1, 1024},
++        [id](const auto&, auto, auto) {
++            return Authority::RoomDelta{
++                {RoomPruneReceipts{id}},
++                pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [result = pending.result](Result value)
++        { result->emplace(std::move(value)); }
++    );
++    ASSERT_TRUE(admitted);
++    pending.cancel = std::move(*admitted);
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_FALSE(pending.result->has_value());
++    EXPECT_EQ(authority->snapshot(), before);
++    pending.cancel();
++    unblockSync();
++    auto committed = await(pending);
++    ASSERT_TRUE(committed);
++    const auto next = committed->committed;
++    EXPECT_EQ(next->revision, before->revision + 1);
++    EXPECT_EQ(next->directory->revision(), next->revision);
++    EXPECT_EQ(&next->core, &before->core);
++    EXPECT_EQ(&next->meta, &before->meta);
++    EXPECT_EQ(encodeCoreCheckpoint(next->core).value(), core);
++    EXPECT_EQ(next->meta.SerializeAsString(), meta);
++    close();
++    open();
++    EXPECT_EQ(authority->snapshot()->revision, next->revision);
++    EXPECT_EQ(
++        encodeCoreCheckpoint(authority->snapshot()->core).value(),
++        core
++    );
++    EXPECT_EQ(authority->snapshot()->meta.SerializeAsString(), meta);
++}
++
++TEST_F(LobbyAuthorityTest, RoomOnlyPruneDoesNotRewriteUnchangedDomain)
++{
++    open();
++    const auto id = manual();
++    authority->requestTick();
++    ASSERT_TRUE(until(
++        [&]
++        {
++            const auto view = authority->snapshot();
++            const auto* route = view->directory->find(id);
++            return route && !route->inbox.empty();
++        }
++    ));
++    auto applied = applyAcceptedCutoff(id);
++    ASSERT_TRUE(await(applied));
++    const auto before = authority->snapshot();
++    ASSERT_FALSE(before->directory->find(id)->receipts.empty());
++    milliseconds = 11001;
++    Pending pending{std::make_shared<std::optional<Result>>(), {}};
++    auto admitted = authority->submitRooms(
++        {1, 1024},
++        [id](const auto&, auto, auto) {
++            return Authority::RoomDelta{
++                {RoomPruneReceipts{id}},
++                pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [result = pending.result](Result value)
++        { result->emplace(std::move(value)); }
++    );
++    ASSERT_TRUE(admitted);
++    auto pruned = await(pending);
++    ASSERT_TRUE(pruned);
++    EXPECT_TRUE(
++        pruned->committed->directory->find(id)->receipts.empty()
++    );
++    EXPECT_EQ(pruned->committed->revision, before->revision + 1);
++    const auto keys = lastWalKeys(directory / "authority.wal");
++    EXPECT_FALSE(keys.contains("authority/core"));
++    EXPECT_FALSE(keys.contains("authority/meta"));
++    EXPECT_TRUE(std::any_of(
++        keys.begin(),
++        keys.end(),
++        [](const auto& key)
++        { return key.starts_with("room-directory/"); }
++    ));
++}
++
++TEST_F(LobbyAuthorityTest, RoomOnlyEntryCannotAdmitPublicIngress)
++{
++    open();
++    const auto id = manual();
++    const auto before = authority->snapshot();
++    Pending pending{std::make_shared<std::optional<Result>>(), {}};
++    auto admitted = authority->submitRooms(
++        {1, 1024},
++        [id](const auto&, auto, auto)
++        {
++            return Authority::RoomDelta{
++                {RoomAccept{
++                    id,
++                    1,
++                    {"bypass", RoomIngressKind::Input, 0, "x"}}},
++                pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [result = pending.result](Result value)
++        { result->emplace(std::move(value)); }
++    );
++    ASSERT_TRUE(admitted);
++    auto rejected = await(pending);
++    ASSERT_FALSE(rejected);
++    EXPECT_EQ(rejected.error(), Authority::Error::InvalidState);
++    EXPECT_EQ(authority->snapshot(), before);
++}
++
+ TEST_F(
+     LobbyAuthorityTest,
+     PhysicalSyncHoldsPublicationAndCancellationAfterAdmissionStillCommits
+diff --git a/tests/shared/persistence/AtomicJournalTest.cpp b/tests/shared/persistence/AtomicJournalTest.cpp
+index b7a5ee9..0e55c55 100644
+--- a/tests/shared/persistence/AtomicJournalTest.cpp
++++ b/tests/shared/persistence/AtomicJournalTest.cpp
+@@ -118,7 +118,9 @@ extern "C" int __wrap_fdatasync(int descriptor)
+ extern "C" int __real_fsync(int descriptor);
+ extern "C" int __wrap_fsync(int descriptor)
+ {
+-    struct stat info{};
++    struct stat info
++    {
++    };
+     if (failNextDirectorySync.load() &&
+         ::fstat(descriptor, &info) == 0 && S_ISDIR(info.st_mode) &&
+         failNextDirectorySync.exchange(false))
+@@ -229,11 +231,9 @@ bool reapChild(pid_t child, int& status)
+ struct Harness
+ {
+     explicit Harness(Store::Config config)
+-        : store(
+-              std::make_unique<Store>(
+-                  io.get_executor(), std::move(config)
+-              )
+-          )
++        : store(std::make_unique<Store>(
++              io.get_executor(), std::move(config)
++          ))
+         , runner([this] { io.run(); })
+     {
+     }
+@@ -257,8 +257,7 @@ struct Harness
+                 std::move(mutations),
+                 [result](auto value) { result->set_value(value); }
+             ))
+-            throw std::runtime_error(
+-                "journal test admission rejected"
++            throw std::runtime_error("journal test admission rejected"
+             );
+         if (future.wait_for(3s) != std::future_status::ready)
+             throw std::runtime_error(
+@@ -286,6 +285,108 @@ struct HeldWalSync
+     }
+ };
+ 
++TEST(AtomicJournalTest, WholeProofRejectsForeignChangedNamespaces)
++{
++    Directory directory;
++    Harness owner({directory.root});
++    ASSERT_TRUE(owner.commit(
++        0,
++        {{"authority/core", "stable"},
++         {"room-directory/a", "old"},
++         {"unknown/removed", "old"}}
++    ));
++    const auto base = owner.store->snapshot();
++    ASSERT_TRUE(owner.commit(
++        base->revision,
++        {{"authority/core", "changed"},
++         {"room-directory/a", "new"},
++         {"unknown/added", "new"},
++         {"unknown/removed", std::nullopt}}
++    ));
++    const auto current = owner.store->snapshot();
++    const std::vector<Store::Mutation> room{
++        {"room-directory/a", "new"}};
++    EXPECT_TRUE(current->verifiesNamespaceTransition(
++        *base,
++        "room-directory/",
++        room
++    ));
++    EXPECT_FALSE(current->verifiesTransition(*base, room));
++    const std::vector<Store::Mutation> complete{
++        {"authority/core", "changed"},
++        {"room-directory/a", "new"},
++        {"unknown/added", "new"},
++        {"unknown/removed", std::nullopt}};
++    EXPECT_TRUE(current->verifiesTransition(*base, complete));
++    EXPECT_FALSE(current->verifiesTransition(*base, {}));
++}
++
++TEST(
++    AtomicJournalTest, WholeProofRequiresActualIdentityAndPredecessor
++)
++{
++    Directory directory;
++    Harness owner({directory.root});
++    ASSERT_TRUE(owner.commit(0, {{"key", "old"}}));
++    const auto base = owner.store->snapshot();
++    const std::vector<Store::Mutation> expected{{"key", "new"}};
++    ASSERT_TRUE(owner.commit(base->revision, expected));
++    const auto current = owner.store->snapshot();
++    ASSERT_TRUE(current->verifiesTransition(*base, expected));
++    Store::Snapshot copied = *current;
++    EXPECT_FALSE(copied.verifiesTransition(*base, expected));
++    copied.values["foreign"] = "forged";
++    EXPECT_FALSE(copied.verifiesTransition(*base, expected));
++    Store::Snapshot detached{base->revision, base->values};
++    EXPECT_FALSE(current->verifiesTransition(detached, expected));
++    detached.revision = UINT64_MAX;
++    EXPECT_FALSE(current->verifiesTransition(detached, expected));
++    const std::vector<Store::Mutation> duplicate{
++        {"key", "new"},
++        {"key", "new"}};
++    const std::vector<Store::Mutation> unsorted{
++        {"key", "new"},
++        {"a", std::nullopt}};
++    const std::vector<Store::Mutation> emptyKey{{"", std::nullopt}};
++    EXPECT_FALSE(current->verifiesTransition(*base, duplicate));
++    EXPECT_FALSE(current->verifiesTransition(*base, unsorted));
++    EXPECT_FALSE(current->verifiesTransition(*base, emptyKey));
++}
++
++TEST(AtomicJournalTest, WholeProofNoopStillWaitsForPhysicalSync)
++{
++    Directory directory;
++    Harness owner({directory.root});
++    const std::vector<Store::Mutation> anchor{
++        {"authority/core", "stable"}};
++    ASSERT_TRUE(owner.commit(0, anchor));
++    auto base = owner.store->snapshot();
++    const std::weak_ptr<const Store::Snapshot> weak = base;
++    auto result = std::make_shared<std::promise<Store::Result>>();
++    auto delivered = result->get_future();
++    HeldWalSync held;
++    ASSERT_TRUE(owner.store->commit(
++        base->revision,
++        anchor,
++        [result](auto value) { result->set_value(value); }
++    ));
++    ASSERT_TRUE(until([] { return walSyncHeld.load(); }));
++    EXPECT_EQ(owner.store->snapshot(), base);
++    EXPECT_FALSE(base->verifiesTransition(*base, anchor));
++    EXPECT_TRUE(base->verifiesTransition(*base, {}));
++    EXPECT_EQ(delivered.wait_for(0ms), std::future_status::timeout);
++    releaseWalSync = true;
++    ASSERT_EQ(delivered.wait_for(3s), std::future_status::ready);
++    ASSERT_TRUE(delivered.get());
++    const auto current = owner.store->snapshot();
++    EXPECT_EQ(current->revision, base->revision + 1);
++    EXPECT_TRUE(current->verifiesTransition(*base, anchor));
++    EXPECT_TRUE(current->verifiesTransition(*base, {}));
++    EXPECT_FALSE(current->verifiesTransition(*current, anchor));
++    base.reset();
++    EXPECT_TRUE(until([&] { return weak.expired(); }));
++}
++
+ TEST(
+     AtomicJournalTest,
+     NamespaceProofWaitsForRealSyncAndDoesNotRetainItsBase
+@@ -300,8 +401,7 @@ TEST(
+     const std::weak_ptr<const Store::Snapshot> weak = base;
+     const std::vector<Store::Mutation> expected{
+         {"room/a", "new"},
+-        {"room/b", "added"}
+-    };
++        {"room/b", "added"}};
+     auto result = std::make_shared<std::promise<Store::Result>>();
+     auto delivered = result->get_future();
+     HeldWalSync held;
+@@ -316,8 +416,7 @@ TEST(
+     EXPECT_FALSE(
+         base->verifiesNamespaceTransition(*base, "room/", expected)
+     );
+-    EXPECT_TRUE(
+-        base->verifiesNamespaceTransition(*base, "room/", {})
++    EXPECT_TRUE(base->verifiesNamespaceTransition(*base, "room/", {})
+     );
+     releaseWalSync = true;
+     ASSERT_EQ(delivered.wait_for(3s), std::future_status::ready);
+@@ -388,8 +487,7 @@ TEST(
+     );
+     auto added = *acknowledged;
+     added.values.emplace("room/forged", "not-acknowledged");
+-    EXPECT_FALSE(
+-        added.verifiesNamespaceTransition(*base, "room/", {})
++    EXPECT_FALSE(added.verifiesNamespaceTransition(*base, "room/", {})
+     );
+     auto deleted = *acknowledged;
+     deleted.values.erase("room/existing");
+@@ -422,13 +520,11 @@ TEST(
+          {"roomish/a", "outside"}}
+     ));
+     const auto same = owner.store->snapshot();
+-    EXPECT_TRUE(
+-        same->verifiesNamespaceTransition(*base, "room/", {})
++    EXPECT_TRUE(same->verifiesNamespaceTransition(*base, "room/", {})
+     );
+     const std::vector<Store::Mutation> noop{
+         {"room/a", "one"},
+-        {"room/missing", std::nullopt}
+-    };
++        {"room/missing", std::nullopt}};
+     EXPECT_TRUE(
+         same->verifiesNamespaceTransition(*base, "room/", noop)
+     );
+@@ -438,12 +534,10 @@ TEST(
+     const std::vector<Store::Mutation> foreign{{"core/a", "other"}};
+     const std::vector<Store::Mutation> duplicates{
+         {"room/a", "one"},
+-        {"room/a", "one"}
+-    };
++        {"room/a", "one"}};
+     const std::vector<Store::Mutation> unsorted{
+         {"room/b", "two"},
+-        {"room/a", "one"}
+-    };
++        {"room/a", "one"}};
+     EXPECT_FALSE(
+         same->verifiesNamespaceTransition(*base, "room/", foreign)
+     );
+@@ -463,27 +557,22 @@ TEST(
+     const std::vector<Store::Mutation> complete{
+         {"room/a", "changed"},
+         {"room/b", std::nullopt},
+-        {"room/c", "new"}
+-    };
++        {"room/c", "new"}};
+     EXPECT_TRUE(
+         changed->verifiesNamespaceTransition(*same, "room/", complete)
+     );
+     const std::vector<Store::Mutation> onlyChanged{
+-        {"room/a", "changed"}
+-    };
++        {"room/a", "changed"}};
+     const std::vector<Store::Mutation> missingDelete{
+         {"room/a", "changed"},
+-        {"room/c", "new"}
+-    };
++        {"room/c", "new"}};
+     const std::vector<Store::Mutation> missingAdd{
+         {"room/a", "changed"},
+-        {"room/b", std::nullopt}
+-    };
++        {"room/b", std::nullopt}};
+     const std::vector<Store::Mutation> wrongValue{
+         {"room/a", "wrong"},
+         {"room/b", std::nullopt},
+-        {"room/c", "new"}
+-    };
++        {"room/c", "new"}};
+     EXPECT_FALSE(changed->verifiesNamespaceTransition(
+         *same,
+         "room/",
+@@ -599,8 +688,7 @@ TEST(
+     Directory directory;
+     std::shared_ptr<const Store::Snapshot> base;
+     const std::vector<Store::Mutation> uncertain{
+-        {"room/a", "uncertain"}
+-    };
++        {"room/a", "uncertain"}};
+     {
+         Harness owner({directory.root});
+         ASSERT_TRUE(owner.commit(0, {{"room/a", "one"}}));
+@@ -661,8 +749,8 @@ TEST(
+             [](auto) {}
+         ));
+         owner.store->stop();
+-        ASSERT_TRUE(until([&]
+-                          { return owner.store->stats().closed; }));
++        ASSERT_TRUE(until([&] { return owner.store->stats().closed; })
++        );
+         EXPECT_EQ(owner.store->stats().pending, 0);
+         EXPECT_EQ(owner.store->stats().pendingBytes, 0);
+     }
+@@ -844,8 +932,7 @@ TEST(
+                 {{"data", std::string(80, '0')}}
+             ));
+         ASSERT_TRUE(owner.commit(3, {{"data", std::nullopt}}));
+-        ASSERT_TRUE(
+-            owner.commit(4, {{"again", std::string(80, 'x')}})
++        ASSERT_TRUE(owner.commit(4, {{"again", std::string(80, 'x')}})
+         );
+         EXPECT_GT(owner.store->stats().compactions, 0);
+     }
+@@ -900,11 +987,9 @@ TEST(
+     std::shared_ptr<const Store::Snapshot> old;
+     {
+         Harness owner(config);
+-        ASSERT_TRUE(
+-            owner.commit(0, {{"left", std::string(80, 'a')}})
++        ASSERT_TRUE(owner.commit(0, {{"left", std::string(80, 'a')}})
+         );
+-        ASSERT_TRUE(
+-            owner.commit(1, {{"right", std::string(80, 'b')}})
++        ASSERT_TRUE(owner.commit(1, {{"right", std::string(80, 'b')}})
+         );
+         ASSERT_TRUE(
+             owner.commit(2, {{"stable", std::string(80, 'c')}})
+@@ -973,9 +1058,8 @@ TEST(
+         EXPECT_EQ(*next, 2);
+         EXPECT_EQ(old->values.at("session/42"), "epoch-1");
+         EXPECT_TRUE(old->values.contains("room/7"));
+-        EXPECT_FALSE(
+-            owner.store->snapshot()->values.contains("room/7")
+-        );
++        EXPECT_FALSE(owner.store->snapshot()->values.contains("room/7"
++        ));
+     }
+     {
+         Harness restored({directory.root});
+@@ -998,8 +1082,8 @@ TEST(AtomicJournalTest, ConcurrentCompareAndSwapHasExactlyOneWinner)
+     std::atomic<unsigned> rejected{0};
+     for (unsigned index = 0; index < results.size(); ++index)
+     {
+-        auto
+-            promise = std::make_shared<std::promise<Store::Result>>();
++        auto promise = std::make_shared<std::promise<Store::Result>>(
++        );
+         results[index] = promise->get_future();
+         callers.emplace_back(
+             [&, index, promise]
+@@ -1108,8 +1192,7 @@ TEST(
+     retained.reserve(8192);
+     std::vector<Store::Mutation> reserved;
+     reserved.push_back({"x", std::move(retained)});
+-    EXPECT_FALSE(
+-        owner.store->commit(0, std::move(reserved), callback)
++    EXPECT_FALSE(owner.store->commit(0, std::move(reserved), callback)
+     );
+     EXPECT_EQ(unexpected, 0);
+     ASSERT_TRUE(owner.commit(0, {{"a", "12345678"}}));
+@@ -1294,8 +1377,8 @@ TEST(
+         EXPECT_FALSE(
+             owner.store->commit(0, {{"other", "x"}}, [](auto) {})
+         );
+-        EXPECT_TRUE(until([&]
+-                          { return owner.store->stats().closed; }));
++        EXPECT_TRUE(until([&] { return owner.store->stats().closed; })
++        );
+         EXPECT_EQ(owner.store->stats().ioFailures, 1);
+     }
+     EXPECT_EQ(injectedSyncFailures.load(), before + 1);

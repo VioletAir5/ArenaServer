@@ -1,0 +1,192 @@
+{
+  "sourceCommit": "b51956d9053cf06b0daa23b552409441b8603bc8",
+  "language": "zh-CN",
+  "interaction": "每次只阅读一个导览步骤，展示 nodeIds 对应的真实源码片段，解释后先等待学习者回答 languageLesson 的预测问题；根据回答追问或给提示，再继续下一步。每主题结束记录理解盲区并回指文件与符号，可设计最小单测或 GDB 实验，未经明确要求不运行耗时实验。",
+  "topics": [
+    {
+      "id": "gateway",
+      "title": "当前四服务与权威运行链",
+      "steps": [
+        {
+          "order": 1,
+          "title": "四服务运行全景",
+          "description": "先用当前服务说明和总构建入口建立全景：客户端经Gateway到Lobby，认证继续到Auth与Storage，Lobby也直接调用Storage，最终持久事实在PostgreSQL。Gateway管理物理连接，Lobby拥有会话、匹配与房间，Auth负责密码与JWT，Storage拥有SQL。Match和Room目前是Lobby使用的本地库，独立Room workers、分片及复制HA仍是后续能力。",
+          "nodeIds": [
+            "document:services/gateway/README.md",
+            "document:services/lobby/README.md",
+            "config:CMakeLists.txt"
+          ]
+        },
+        {
+          "order": 2,
+          "title": "显式启动与独立恢复",
+          "description": "沿着这个全景看四个真实进程如何启动：launcher按Storage、Auth、Lobby、Gateway的实际health.ready顺序接纳，每个角色只得到必需凭据。stack_ready之后单角色退出只消耗该角色整个supervisor生命周期的有限重启预算，健康恢复不会重置它，旁观PID保持不变。operator停止仍须逆序等待所有当前和历史子进程退出；这套监督机制不等于复制故障切换。",
+          "nodeIds": [
+            "file:tools/runtime/RunServices.py",
+            "file:services/gateway/app/main.cpp",
+            "file:services/lobby/app/main.cpp",
+            "file:services/auth/app/main.cpp",
+            "file:services/storage/server.py"
+          ]
+        },
+        {
+          "order": 3,
+          "title": "领域身份与合法状态",
+          "description": "进入具体请求前，先认清Player、Session、Ticket等强类型ID以及带revision的合法状态转换。这里的领域模型提供词汇与校验，不自动创建网络会话；Session.h中的Gateway归属只是当前运行时未消费的静态标签，实际在线权威由后面的Lobby Registry持有。恢复构造必须验证快照状态在指定revision可达，不能通过任意重置状态绕过生命周期。",
+          "nodeIds": [
+            "file:domain/include/arena/domain/Identity.h",
+            "file:domain/include/arena/domain/Entity.h",
+            "file:domain/include/arena/domain/Session.h",
+            "file:domain/include/arena/domain/Ticket.h",
+            "file:shared/include/state/OwnedStateMachine.h"
+          ],
+          "languageLesson": "C++强类型ID阻止不同身份域混传；expectedRevision同时拒绝陈旧命令，固定owner线程负责串行修改状态。"
+        },
+        {
+          "order": 4,
+          "title": "监听、准入与传输",
+          "description": "接着从客户端连接走进Gateway：ITcpServer统一管理接口，epoll TcpServer、AsioTcpServer与WebSocketServer各自负责监听、移交和物理停止。生产认证handshake使用Asio TCP与WebSocket，共享同一个按真实peer IP和全局容量计费的AdmissionController。准入lease覆盖worker移交和未完成升级，最后的owner清理才归还额度，工厂失败也必须回收FD与预留。",
+          "nodeIds": [
+            "file:services/gateway/include/net/ITcpServer.h",
+            "file:services/gateway/include/net/AdmissionController.h",
+            "file:services/gateway/src/net/TcpServer.cpp",
+            "file:services/gateway/src/net/AsioTcpServer.cpp",
+            "file:services/gateway/src/net/WebSocketServer.cpp"
+          ]
+        },
+        {
+          "order": 5,
+          "title": "连接宿主与线程边界",
+          "description": "传输收到字节后，由ConnectionHost组合ITransport、协议、上下文及流控，协议只通过ConnectionChannel操作连接。会话投影和连接状态归创建它的owner修改，外部完成通过有界poster返回owner，关闭时先封住投递入口再退役回调和I/O。OwnerScheduler把Asio与epoll的入队、绝对定时和取消统一起来，因此业务不必持有某一种事件循环。",
+          "nodeIds": [
+            "file:services/gateway/include/net/ITransport.h",
+            "file:services/gateway/include/net/ConnectionChannel.h",
+            "file:services/gateway/src/net/ConnectionHost.cpp",
+            "file:services/gateway/include/net/ConnectionContext.h",
+            "file:shared/include/runtime/OwnerScheduler.h"
+          ],
+          "languageLesson": "shared_ptr只管理寿命，不让任意线程都能修改对象；weak引用与owner回投共同保证最终释放和回调执行的线程边界。"
+        },
+        {
+          "order": 6,
+          "title": "分帧、路由与一次完成",
+          "description": "沿输入继续向内，PacketCodec先重组完整二进制帧，ArenaProtocol才解析Envelope并检查消息方向与载荷。封存的MessageRegistry决定认证要求，RequestDispatcher管理有限挂起请求、关联ID、deadline和恰好一次终结，成功及错误都经同一个公共回复编码入口。拆包次数不消耗包令牌，已排空或关闭的连接也不能继续执行同批后续帧。",
+          "nodeIds": [
+            "file:shared/src/protocol/PacketCodec.cpp",
+            "schema:shared/proto/envelope.proto",
+            "file:services/gateway/src/net/ArenaProtocol.cpp",
+            "file:services/gateway/include/net/MessageRegistry.h",
+            "file:services/gateway/src/net/RequestDispatcher.cpp"
+          ],
+          "languageLesson": "Protobuf字段号和oneof载荷编号是持久wire契约；新增字段可以由旧客户端作为unknown保留，不能复用已退役tag。"
+        },
+        {
+          "order": 7,
+          "title": "远程调用与被动投影",
+          "description": "路由层除本地Ping外，把登录、匹配、房间输入和结算等请求交给LobbyClient，Gateway不在本地重建业务权威。内部RPC携带固定caller/target、完整调用路径、关联ID和继承的deadline，并捕获单次route快照，缺路由时没有fallback或自动transport重试。登录完成先准备拥有值，再由RequestExecution的owner fence决定能否安装被动投影；迟成功需条件detach，取消本地等待不证明远端耐久变更已回滚。",
+          "nodeIds": [
+            "file:services/gateway/src/net/RemoteLobbyRoutes.cpp",
+            "file:services/gateway/src/net/LobbyClient.cpp",
+            "file:services/gateway/src/net/RequestExecution.cpp",
+            "schema:shared/proto/rpc.proto",
+            "schema:shared/proto/lobby.proto"
+          ]
+        },
+        {
+          "order": 8,
+          "title": "认证候选与在线权威",
+          "description": "现在跟随登录跨过进程边界：Auth经Storage查账号，在有限工作池执行真实密码校验和JWT签验，只返回签名身份候选。LobbyService完成代次校验后才把候选交给OnlineRegistry安装，稳定SID、transport epoch、原始grace期限和双向房间索引都属于Lobby。JWT恢复保留逻辑session及房间，旧连接的迟关闭或旧epoch命令不能覆盖新绑定，下一步再看这些决定何时可对外确认。",
+          "nodeIds": [
+            "file:services/auth/src/AuthService.cpp",
+            "file:services/auth/src/PasswordDigest.cpp",
+            "file:services/auth/src/JwtTokens.cpp",
+            "file:services/lobby/src/OnlineRegistry.cpp",
+            "file:services/lobby/src/LobbyService.cpp"
+          ]
+        },
+        {
+          "order": 9,
+          "title": "先耐久再发布",
+          "description": "LobbyAuthority把上一节的安装及业务变更放在隔离candidate中：从完整Registry、Queue、Room快照恢复，冻结时钟并收集回复和副作用。核心checkpoint、boot/epoch/ID水位、transport租约、幂等回执、结算预算和回放段在同一WAL批次提交，只有fdatasync确认后才发布新状态、回复或撤销效果。当前journal是有限本地存储，没有复制HA或自动压缩，单调期限恢复要求同一Linux boot，不能用fresh login替代原状态恢复。",
+          "nodeIds": [
+            "file:services/lobby/src/LobbyAuthority.cpp",
+            "file:services/lobby/src/DurableStateStore.cpp",
+            "file:services/lobby/src/AuthorityCodec.cpp",
+            "schema:services/lobby/proto/lobby_state.proto",
+            "schema:services/lobby/proto/authority_meta.proto"
+          ]
+        },
+        {
+          "order": 10,
+          "title": "幂等排队与等待扩窗",
+          "description": "在上述耐久边界内，MatchmakingService把外部命令送到管理owner，MatchQueue确保每玩家最多一个active ticket，同一逻辑加入重放原结果。匹配质量由Storage提供的规范MMR及双方随等待扩大的窗口决定，断连保留等待期限但暂停可匹配资格，超时与历史保留分别回收。reservation、双向assignment和可信开房回调协作，开房失败要同时回滚cohort绑定与队列分配，等待与MMR差可由指标观察。",
+          "nodeIds": [
+            "file:services/lobby/src/MatchmakingService.cpp",
+            "file:services/match/src/MatchQueue.cpp",
+            "file:domain/include/arena/domain/Ticket.h"
+          ]
+        },
+        {
+          "order": 11,
+          "title": "房间owner与20Hz截点",
+          "description": "配对进入RoomService后，并发输入先进入有限mailbox，由同一owner在50毫秒截点统一处理roster、ready、控制和阶段转换。RoomActor按规范顺序处理带incarnation、成员epoch与连续序号的输入尝试，使用纯整数状态和版本化checksum，使实时执行与回放可比较。Room与Battle领域FSM约束ready、开局、结束和中止；当前房间仍由Lobby本地owner执行，tick计算中不塞同步磁盘或RPC，公开ACK还受上一节WAL发布边界约束。",
+          "nodeIds": [
+            "file:services/lobby/src/RoomService.cpp",
+            "file:services/room/src/RoomActor.cpp",
+            "file:domain/include/arena/domain/Room.h",
+            "file:domain/include/arena/domain/Battle.h"
+          ]
+        },
+        {
+          "order": 12,
+          "title": "回放归档与首次分歧",
+          "description": "房间初始快照及各截点的规范输入尝试和checksum被保存为耐久回放段，ReplayArchive要求完整配置与checkpoint链连续。停止Lobby后，导出工具在独占journal锁下把这些段拼成原arena格式，既有replay CLI重用同一模拟规则验证每个tick并定位首个desync。ReplayToolTest用100局真实生成日志比对25600个tick，并分别损坏输入、checkpoint和期望checksum来验证定位及格式、I/O错误边界。",
+          "nodeIds": [
+            "file:services/lobby/src/ReplayArchive.cpp",
+            "file:services/lobby/tools/ReplayExport.cpp",
+            "file:services/room/src/ReplayFile.cpp",
+            "file:services/room/app/ReplayMain.cpp",
+            "file:tests/room/ReplayToolTest.py"
+          ]
+        },
+        {
+          "order": 13,
+          "title": "仓储与事务失败边界",
+          "description": "回到Auth查号和对局持久化共用的Storage边界，业务只拿事务范围内的Account/Match Repository，SQL与连接由Database/UoW持有。迁移里的PK、FK、unique和check维护持久身份及完整roster；回调结束就撤销repository能力，池获取和SQL等待都有有限预算。serialization或deadlock释放锁后才以full jitter重试整个新事务，COMMIT发送后丢确认属于unknown而不自动重放，真实满池、断库、提交与清理故障测试检查最终贷款和事务零残留。",
+          "nodeIds": [
+            "file:services/storage/database.py",
+            "file:services/storage/repositories.py",
+            "file:services/storage/transactions.py",
+            "table:services/storage/migrations/001_initial.up.sql",
+            "file:tests/storage/RepositoryBoundaryTest.py"
+          ],
+          "languageLesson": "Python对象仍被引用不代表事务能力仍有效；scoped session同时检查owner线程和撤销状态，防止cursor或连接逃出业务回调。"
+        },
+        {
+          "order": 14,
+          "title": "结算、资产与Outbox",
+          "description": "沿房间终局到Storage，结算把不可变结果、奖励账本、库存增量和outbox放在同一事务确认，转账也按完整UUID请求内容去重。投递handler在事务外执行，lease token围栏和消费回执允许事件重投而不二次增资；Redis的session、排行榜与单飞缓存均是可丢弃投影。Lobby还必须把Storage确认写回自身WAL，才暴露Finished并释放成员，重启不能刷新已经消耗的结算预算。",
+          "nodeIds": [
+            "file:services/storage/settlement.py",
+            "file:services/storage/assets.py",
+            "file:services/storage/outbox.py",
+            "file:services/storage/redis_store.py",
+            "file:services/storage/cache.py"
+          ]
+        },
+        {
+          "order": 15,
+          "title": "边界检查与真实验收",
+          "description": "最后用boundary policy与lint回看源码可见的模块、SQL和RPC依赖，再把前面各段合成真实进程验收。FullJourney检查双机器人、grace及逐tick回放，ServiceRestart检查独立重启工作负载，SupervisedProcess使用生产launcher核对Auth恢复、旁观PID和最终FD/池关闭。可执行fixture的supervisor单测只证明编排契约，不能替代这些真实服务路径；是否通过应读取对应本轮报告，而不是从图谱或已实现测试名推断。",
+          "nodeIds": [
+            "config:tools/architecture/boundary_policy.json",
+            "file:tools/architecture/boundary_lint.py",
+            "file:tests/room/FullJourneyIntegrationTest.py",
+            "file:tests/lobby/ServiceRestartAcceptanceTest.py",
+            "file:tests/lobby/SupervisedProcessIntegrationTest.py"
+          ]
+        }
+      ]
+    }
+  ]
+}

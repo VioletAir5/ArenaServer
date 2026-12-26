@@ -1,0 +1,30 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-fairness/current-native-baseline-20261104-201532/native-baseline.cpp
++++ native-profile.cpp
+@@ -13,6 +13,8 @@
+ #include <thread>
+ #include <vector>
+ #include <unistd.h>
++#include <sys/prctl.h>
++#include <cstdio>
+ #include <boost/asio/io_context.hpp>
+ #include "lobby/RoomCoordinator.h"
+ #include "room/RoomWorker.h"
+@@ -91,8 +93,8 @@
+  bool allStarted(){auto view=authority->snapshot();for(std::size_t i=0;i<Rooms;++i){auto f=view->roomImages.find(id(i));if(f==view->roomImages.end()||f->second->actor.tick<1||f->second->actor.players.size()!=1)return false;}return true;}
+  bool drained(){const auto au=authority->stats();const auto co=coordinator->stats();return !au.pending&&!au.writeInFlight&&!co.inflight&&!co.rpcInflight&&!co.walInflight&&!a->stats().activeJobs&&!b->stats().activeJobs&&!a->stats().journalPending&&!b->stats().journalPending;}
+  void warmup(){
+- auto deadline=Mono::now()+45s;auto due=Mono::now()+50ms;std::size_t requests=0;
+- while(!allStarted()&&Mono::now()<deadline){auto now=Mono::now();if(now>=due){authority->requestTick();coordinator->wake();++requests;due+=50ms;}io.restart();io.run_for(5ms);}
++ auto deadline=Mono::now()+45s;auto due=Mono::now()+50ms;auto debugDue=Mono::now()+1s;std::size_t requests=0;
++ while(!allStarted()&&Mono::now()<deadline){auto now=Mono::now();if(now>=due){authority->requestTick();coordinator->wake();++requests;due+=50ms;}if(now>=debugDue){std::cout<<"[DEBUG-day35-profile] mono_ns="<<monoNanos()<<std::endl;debugState();sample("warmup_1s");debugDue=now+1s;}io.restart();io.run_for(5ms);}
+  if(!allStarted()){debugState();throw std::runtime_error("real initial cutoffs did not warm all1000 rooms");}
+  if(!until([&]{return drained();},30s))throw std::runtime_error("warmup physical work did not drain");
+  auto stableUntil=Mono::now()+100ms;while(Mono::now()<stableUntil){io.restart();io.run_for(5ms);if(!drained())stableUntil=Mono::now()+100ms;}sample("warmup_done");std::cout<<"WARMUP requests="<<requests<<" revision="<<authority->snapshot()->revision<<std::endl;
+@@ -124,6 +126,7 @@
+  ~Harness(){if(!physicallyClosed)close();}
+ };
+ int main(int argc,char** argv){
++ if(prctl(PR_SET_PTRACER,PR_SET_PTRACER_ANY,0,0,0)!=0){perror("diagnostic fixture prctl");return 70;}
+  if(argc!=2)return 64;std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
+  std::cout<<"PROCESS pid="<<getpid()<<" fd_before="<<before<<" owner_now_ns="<<ownerNanos()<<" mono_now_ns="<<monoNanos()<<std::endl;
+  {Harness h(output);try{h.open();h.bootstrap();h.warmup();result=h.measure();ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();peakFD=h.peakFD;peakRSS=h.peakRSS;}

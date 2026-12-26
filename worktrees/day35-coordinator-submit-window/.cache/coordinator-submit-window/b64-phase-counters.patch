@@ -1,0 +1,96 @@
+--- before
++++ after
+@@ -4462,6 +4462,36 @@
+     const auto warmStats = s.coordinator->stats();
+     const auto warmActivations = a.activations.size() +
+                                  b.activations.size();
++    const auto warmAExecuteOK = a.executions,
++               warmBExecuteOK = b.executions;
++    const auto warmAStages = a.stages.size(),
++               warmBStages = b.stages.size();
++    const auto warmAActivations = a.activations.size(),
++               warmBActivations = b.activations.size();
++    RecordProperty(
++        "warmup_proxy_a_execute_OK_replies",
++        std::to_string(warmAExecuteOK)
++    );
++    RecordProperty(
++        "warmup_proxy_b_execute_OK_replies",
++        std::to_string(warmBExecuteOK)
++    );
++    RecordProperty(
++        "warmup_proxy_a_stage_parsed_requests",
++        std::to_string(warmAStages)
++    );
++    RecordProperty(
++        "warmup_proxy_b_stage_parsed_requests",
++        std::to_string(warmBStages)
++    );
++    RecordProperty(
++        "warmup_proxy_a_activate_parsed_requests",
++        std::to_string(warmAActivations)
++    );
++    RecordProperty(
++        "warmup_proxy_b_activate_parsed_requests",
++        std::to_string(warmBActivations)
++    );
+     RecordProperty(
+         "warmup_rejected_unknown_origin",
+         std::to_string(warmStats.rejected)
+@@ -4743,6 +4773,56 @@
+             warmActivations
+         )
+     );
++    // The existing Execute proxy counter excludes non-OK replies;
++    // these are successful-response witnesses, not all attempts or
++    // an explanation of the separate Coordinator reject counter.
++    const auto executeOKDelta = (a.executions - warmAExecuteOK) +
++                                (b.executions - warmBExecuteOK);
++    const auto stageDelta = (a.stages.size() - warmAStages) +
++                            (b.stages.size() - warmBStages);
++    const auto activateDelta = (a.activations.size() -
++                                warmAActivations) +
++                               (b.activations.size() -
++                                warmBActivations);
++    RecordProperty(
++        "measured_proxy_a_execute_OK_replies_delta",
++        std::to_string(a.executions - warmAExecuteOK)
++    );
++    RecordProperty(
++        "measured_proxy_b_execute_OK_replies_delta",
++        std::to_string(b.executions - warmBExecuteOK)
++    );
++    RecordProperty(
++        "measured_proxy_execute_OK_replies_delta",
++        std::to_string(executeOKDelta)
++    );
++    RecordProperty(
++        "measured_proxy_a_stage_parsed_requests_delta",
++        std::to_string(a.stages.size() - warmAStages)
++    );
++    RecordProperty(
++        "measured_proxy_b_stage_parsed_requests_delta",
++        std::to_string(b.stages.size() - warmBStages)
++    );
++    RecordProperty(
++        "measured_proxy_stage_parsed_requests_delta",
++        std::to_string(stageDelta)
++    );
++    RecordProperty(
++        "measured_proxy_a_activate_parsed_requests_delta",
++        std::to_string(a.activations.size() - warmAActivations)
++    );
++    RecordProperty(
++        "measured_proxy_b_activate_parsed_requests_delta",
++        std::to_string(b.activations.size() - warmBActivations)
++    );
++    RecordProperty(
++        "measured_proxy_activate_parsed_requests_delta",
++        std::to_string(activateDelta)
++    );
++    EXPECT_EQ(executeOKDelta, 128u);
++    EXPECT_EQ(stageDelta, 0u);
++    EXPECT_EQ(activateDelta, 0u);
+     EXPECT_EQ(measured.rejected, warmStats.rejected);
+     EXPECT_EQ(measured.applied - warmStats.applied, 128u);
+     EXPECT_EQ(

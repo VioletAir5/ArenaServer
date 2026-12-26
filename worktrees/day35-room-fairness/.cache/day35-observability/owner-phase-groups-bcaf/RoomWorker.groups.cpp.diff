@@ -1,0 +1,56 @@
+--- SOURCE/services/room/worker/src/RoomWorker.cpp@bcaf
++++ CACHE/RoomWorker.groups.cpp
+@@ -1,3 +1,8 @@
++#include "PhaseTiming.hpp"
++extern "C" std::uint64_t day35_worker_owner_groups_variant_marker() noexcept
++{
++    return 0xd350d00000000001ULL;
++}
+ /** @file
+  * @brief Runs authenticated Room proposals and durable,
+  * non-authoritative cache loans.
+@@ -1202,6 +1207,8 @@
+      * owner. */
+     void completeComputation(const std::shared_ptr<Job>& job) noexcept
+     {
++        ::arena::day35_phase::OwnerScope day35OwnerScope{
++            ::arena::day35_phase::OwnerGroup::WorkerOwner};
+         if (!job->computation->ready.load(std::memory_order_acquire))
+         {
+             completionFailed.store(true);
+@@ -1293,6 +1300,8 @@
+      * use separate loans. */
+     void pump() noexcept
+     {
++        ::arena::day35_phase::OwnerScope day35OwnerScope{
++            ::arena::day35_phase::OwnerGroup::WorkerOwner};
+         pumpControl();
+         if (stopping.load())
+             drainMailboxes();
+@@ -1439,6 +1448,8 @@
+         Server::Completion completion
+     )
+     {
++        ::arena::day35_phase::OwnerScope day35OwnerScope{
++            ::arena::day35_phase::OwnerGroup::WorkerOwner};
+         auto cancelled = std::make_shared<std::atomic<bool>>(false);
+         auto job = std::make_shared<Job>(Job{
+             std::move(request),
+@@ -1540,6 +1551,8 @@
+                 strand,
+                 [self = shared_from_this(), job]
+                 {
++                    ::arena::day35_phase::OwnerScope day35OwnerScope{
++                        ::arena::day35_phase::OwnerGroup::WorkerOwner};
+                     try
+                     {
+                         if (job->operations)
+@@ -1597,6 +1610,8 @@
+     }
+     arena::rpc::Response health(const arena::rpc::Request& request)
+     {
++        ::arena::day35_phase::OwnerScope day35OwnerScope{
++            ::arena::day35_phase::OwnerGroup::WorkerOwner};
+         check(request.payload().empty());
+         const auto state = observe();
+         pb::HealthReply p;

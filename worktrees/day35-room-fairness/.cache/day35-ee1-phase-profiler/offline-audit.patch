@@ -1,0 +1,77 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ingress-batch-lookup-formal-v13/offline-audit.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ee1-phase-profiler/offline-audit.py
+@@ -5,10 +5,10 @@
+ ROOT=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+ BASE=Path(__file__).resolve().parent
+ COMMIT='ee1ef5b19c94d7eaa0058d1145df98eff12c94db'
+-BUILD=BASE/'build-20261107-092230-969742'
+-BUILD_SHA='25cd2bd459a0d438e2b7f9ddc80e6628faf156af9944316a419c205e114cfb18'
+-DEFAULT_RUN=BASE/'supervised-formal-v13-20261107-012300'
+-DEFAULT_CLOCK=BASE/'clock-launch-v13-20261107-012300'
++BUILD=BASE/'build-20261107-092907-179037'
++BUILD_SHA='5e85d409996923b3f2a7ca47f167b3736848b7535d06c4c5dbee321d99eb73e3'
++DEFAULT_RUN=BASE/'supervised-diagnostic-ee1-20261107-013052'
++DEFAULT_CLOCK=BASE/'clock-launch-ee1-diagnostic-20261107-013052'
+ def sha(p):
+     digest=hashlib.sha256()
+     with Path(p).open('rb') as f:
+@@ -34,10 +34,11 @@
+ ap=argparse.ArgumentParser();ap.add_argument('--run',type=Path,default=DEFAULT_RUN);ap.add_argument('--clock-run',type=Path,default=DEFAULT_CLOCK);ap.add_argument('--execute-offline-audit',action='store_true');args=ap.parse_args()
+ if not args.execute_offline_audit:raise SystemExit('PREPARED_NOT_EXECUTED: explicit offline grant and --execute-offline-audit required')
+ run=args.run.resolve();clock=args.clock_run.resolve();assert run==DEFAULT_RUN and clock==DEFAULT_CLOCK
+-out=run/'offline-v13-audit.json';assert not out.exists(),'Never overwrite prior audit'
++out=run/'offline-ee1-diagnostic-audit.json';assert not out.exists(),'Never overwrite prior audit'
+ e=json.loads((run/'evidence.json').read_text());w=json.loads((clock/'evidence.json').read_text())
+ assert e.get('native_exit') is not None and not e.get('raw_files_may_still_grow') and e.get('all_processes_gone') and e.get('all_threads_gone') and e.get('group_gone'),'Terminal native required before reading raw'
+ assert w.get('status')!='SUPERVISOR_RUNNING' and w.get('all_owned_gone'),'Terminal observers required'
++assert e['native_identity']['pid']==75556 and e['native_identity']['starttoken']==4450662,'Actual diagnostic identity binding'
+ inputs=[run/'evidence.json',clock/'evidence.json',run/'native.log',run/'trace.stderr.log',run/'clocks.csv',run/'state/resources.csv',clock/'timex.csv',clock/'supervisor-output.log',clock/'sidecar-output.log']
+ input_before={str(p):sha(p) for p in inputs};checks={};issues=[]
+ def check(k,value):
+@@ -45,7 +46,8 @@
+     if not value:issues.append(k)
+ source_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();clean=not subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=ROOT,text=True).strip()
+ check('source_current_ee1_clean',source_head==COMMIT==e['source_commit']==w['source_commit'] and clean)
+-built=json.loads((BUILD/'evidence.json').read_text());check('actual_successful_build_binding',sha(BUILD/'evidence.json')==BUILD_SHA==e.get('actual_build_evidence_sha') and built['source_commit']==COMMIT and built['status']=='BUILT_NOT_RUN' and built['ELF_sha']==e.get('actual_ELF_sha') and sha(built['ELF'])==built['ELF_sha'])
++built=json.loads((BUILD/'evidence.json').read_text());check('actual_three_TU_build_and_owned_cleanup',built.get('fresh_TU_count')==3 and not built.get('business_run') and not built.get('forced') and len(built.get('commands',[]))==10 and all(x.get('rc')==0 and x.get('pid_gone') and not x.get('group_remaining') for x in built.get('commands',[])))
++check('actual_successful_build_binding',sha(BUILD/'evidence.json')==BUILD_SHA==e.get('actual_build_evidence_sha') and built['source_commit']==COMMIT and built['status']=='BUILT_NOT_RUN' and built['ELF_sha']==e.get('actual_ELF_sha') and sha(built['ELF'])==built['ELF_sha'])
+ pin_sets=[e.get(k) for k in ['actual_hashes_before','tracked_hashes_before','actual_hashes_after','tracked_hashes_after']];pins=pin_sets[1] or {};check('four_pin_snapshots_agree',all(v==pins for v in pin_sets))
+ mismatches=[]
+ for path,expected in pins.items():
+@@ -122,12 +124,33 @@
+     previous=parameters
+ check('mode0_sidecar_identity_terminal',bool(snap) and all(int(x['pid'])==int(x['tgid'])==native['pid'] and int(x['starttoken'])==native['starttoken'] and int(x['errno'])==0 and int(x['requested_modes'])==0 and int(x['mono_after_ns'])>=int(x['mono_before_ns']) for x in snap) and len(term)==1 and term[0]['reason']=='identity_gone' and w.get('sidecar_rc')==0)
+ clock_analysis={'clock_sample_count':len(points),'all_adjacent_pairs_scanned':max(0,len(points)-1),'full_span':span(points),'within_original_window_sample_count':sum(t0<=x['mono']<t1 for x in points),'within_original_window_span':span([x for x in points if t0<=x['mono']<t1]),'realtime_backward_step_count':len(backs),'realtime_backward_steps':backs,'large_REALTIME_vs_MONO_discontinuity_threshold_ns':100000000,'large_REALTIME_vs_MONO_discontinuities':steps,'max_MONO_sample_gap_ns':max(mono_gaps,default=None),'min_REALTIME_adjacent_gap_ns':min(rt_gaps,default=None),'max_REALTIME_adjacent_gap_ns':max(rt_gaps,default=None),'local_RAW_over_MONO_min_max_median':[min(ratios),max(ratios),statistics.median(ratios)] if ratios else None,'timex_snapshot_count':len(snap),'tick_us_values':sorted({int(x['tick_us']) for x in snap}),'freq_ppm_range':[min(float(x['freq_ppm']) for x in snap),max(float(x['freq_ppm']) for x in snap)] if snap else None,'rate_parameter_changes':changes,'sidecar_terminal':term,'interpretation':'Actual measured clock evolution only. 100ms discontinuity candidates do not exclude smaller forward adjustments. Bracket endpoints bound association; no system settings changed and no causal performance comparison claimed.'}
++# Independent protocol/footer audit only. C3 performs the separate strict span/cohort analysis.
++trace_tag='[DEBUG-DAY35-EE1] ';trace_headers=[];trace_footers=[];journals=[];trace_rows=0;trace_protocol_issues=[]
++with (run/'trace.stderr.log').open(errors='replace') as source:
++    for line in source:
++        if not line.startswith(trace_tag):continue
++        body=line[len(trace_tag):].rstrip()
++        if body.startswith('D35_ROW '):trace_rows+=1
++        elif body.startswith('D35_TRACE_HEADER '):trace_headers.append(parsed(body))
++        elif body.startswith('D35_TRACE_FOOTER '):trace_footers.append(parsed(body))
++        elif body.startswith('D35_JOURNAL '):
++            fields=body.split(maxsplit=8)
++            if len(fields)!=9 or not all(x.isdecimal() for x in fields[1:8]):trace_protocol_issues.append('journal_schema');continue
++            item=dict(zip(['journal_id','api_address','state_address','closed','conflicts','rejected','io_failures'],map(int,fields[1:8])));item['directory']=fields[8];journals.append(item)
++        else:trace_protocol_issues.append('unknown_tagged_marker')
++header=trace_headers[0] if len(trace_headers)==1 else {};footer=trace_footers[0] if len(trace_footers)==1 else {}
++check('schema3_trace_present_header_and_row_count',bool(trace_rows) and len(trace_headers)==1 and len(trace_footers)==1 and header.get('schema')==footer.get('schema')==3 and header.get('row_fields')==15 and header.get('numeric_fields')==13 and header.get('capacity')==524288 and 0<header.get('memory_bytes',0)<=67108864 and footer.get('rows')==trace_rows and not trace_protocol_issues)
++check('schema3_footer_zero_errors_and_owned_identity',all(footer.get(k)==0 for k in ['overflow','errors','unready','unclosed','link_collision']) and footer.get('helper_barrier_hook')=='UNAVAILABLE' and footer.get('external_barrier_required')==1 and footer.get('pid')==footer.get('tid')==e['native_identity']['pid'])
++check('all_private_journal_instances_closed_unique',bool(journals) and len({x['journal_id'] for x in journals})==len(journals) and all(x['closed']==1 for x in journals))
++check('recorded_diagnostic_completeness_agrees',e.get('trace_diagnostic_complete') is True and (e.get('trace_diagnostic') or {}).get('row_count')==trace_rows)
++trace_diagnostic={'tag':trace_tag.strip(),'schema':3,'row_count':trace_rows,'header':header,'footer':footer,'journals':journals,'protocol_issues':trace_protocol_issues,'span43_44_45_are_diagnostic_only':True,'strict_span_and_common_cohort_analysis':'Separate C3 analyzer; this audit does not infer CPU cost or redefine native SLO gates.'}
++
+ input_after={str(p):sha(p) for p in inputs};check('original_inputs_unchanged',input_before==input_after)
+ closure={'native_exit':e.get('native_exit'),'supervisor_exit':w.get('supervisor_rc'),'sidecar_exit':w.get('sidecar_rc'),'all_recorded_birth_identities':identities,'live_owned_ID_or_PGID':live,'observer_gaps':w.get('observer_gaps'),'supervisor_FD_before_after':[e.get('fd_before'),e.get('fd_after')],'supervisor_threads_before_after':[e.get('threads_before'),e.get('threads_after')],'native_FD_before_after':[result.get('fd_before'),result.get('fd_after')],'native_threads_before_after':[result.get('threads_before'),result.get('threads_after')],'forced':e.get('forced'),'signals_sent':e.get('signals_sent'),'scope_limit':e.get('identity_scope_limit')}
+-status='OFFLINE_V13_AUDIT_COMPLETE_ORIGINAL_GATES_PRESERVED' if all(checks.values()) else 'OFFLINE_V13_AUDIT_GAPS_PRESERVED'
+-audit={'status':status,'formal_slo':False,'source_commit':COMMIT,'tracked_worktree_clean':clean,'run':str(run),'checks':checks,'issues':issues,'input_sha256':input_before,'audit_script_sha256':sha(__file__),'pins':{'actual_count':len(pins),'independently_rehashed_count':len(pins),'mismatches':mismatches,'four_recorded_snapshots_equal':checks['four_pin_snapshots_agree']},'normal':normal,'original_gate_observations':gates,'native_original_gates_met':e.get('native_original_gates_met'),'independently_reconstructed_strict_gates_met':strict,'hot_conservation':{**conservation,'raw':hot,'raw_errors':raw.get('HOT_FINAL_ERROR')},'co_measure_vs_close':co,'resources':resources,'queue_depth':queue,'barriers':{'OWNERS_BARRIER':owners,'PHYSICAL_BARRIER':physical},'closure':closure,'clock_analysis':clock_analysis,'native_error_lines':errors,'acceptance':'Original strict gate remains authoritative; no selected cohort means P99 unavailable. Aggregate normal callbacks are not selected samples. This is one component PID/twoWorkerobjects/internalRPC, not publicGateway/multiprocess acceptance.'}
++status='OFFLINE_EE1_DIAGNOSTIC_AUDIT_COMPLETE_ORIGINAL_GATES_PRESERVED' if all(checks.values()) else 'OFFLINE_EE1_DIAGNOSTIC_AUDIT_GAPS_PRESERVED'
++audit={'status':status,'formal_slo':False,'source_commit':COMMIT,'tracked_worktree_clean':clean,'run':str(run),'checks':checks,'issues':issues,'input_sha256':input_before,'audit_script_sha256':sha(__file__),'pins':{'actual_count':len(pins),'independently_rehashed_count':len(pins),'mismatches':mismatches,'four_recorded_snapshots_equal':checks['four_pin_snapshots_agree']},'normal':normal,'original_gate_observations':gates,'native_original_gates_met':e.get('native_original_gates_met'),'independently_reconstructed_strict_gates_met':strict,'hot_conservation':{**conservation,'raw':hot,'raw_errors':raw.get('HOT_FINAL_ERROR')},'co_measure_vs_close':co,'resources':resources,'queue_depth':queue,'barriers':{'OWNERS_BARRIER':owners,'PHYSICAL_BARRIER':physical},'closure':closure,'clock_analysis':clock_analysis,'native_error_lines':errors,'trace_diagnostic':trace_diagnostic,'diagnostic_completeness_is_separate_from_original_SLO_gate':True,'acceptance':'Original strict gate remains authoritative; no selected cohort means P99 unavailable. Aggregate normal callbacks are not selected samples. This is one component PID/twoWorkerobjects/internalRPC, not publicGateway/multiprocess acceptance.'}
+ out.write_text(json.dumps(audit,indent=2)+'\n')
+-summary={'status':'DAY35_ORIGINAL_HARD_ACCEPTANCE_NOT_PASSED' if not strict else 'COMPONENT_NATIVE_GATES_MET_PRODUCTION_SCOPE_PENDING','source_commit':COMMIT,'normal':normal,'hot':hot,'resources':resources,'queue_depth':queue,'Co_public_counters':co,'cleanup':closure,'native_original_gates_met':e.get('native_original_gates_met'),'independent_audit_checks_pass':all(checks.values()),'audit':str(out),'audit_sha256':sha(out),'clock_caveat':clock_analysis['interpretation'],'scope':'Single component PID/twoRoomWorkerobjects/internalRPC; publicGateway connection peak unavailable. All sampled resource maxima are lower bounds. No causal comparison to prior instrumented/uninstrumented runs.'}
++summary={'status':'DAY35_ORIGINAL_HARD_ACCEPTANCE_NOT_PASSED' if not strict else 'COMPONENT_NATIVE_GATES_MET_PRODUCTION_SCOPE_PENDING','source_commit':COMMIT,'normal':normal,'hot':hot,'resources':resources,'queue_depth':queue,'Co_public_counters':co,'cleanup':closure,'native_original_gates_met':e.get('native_original_gates_met'),'independent_audit_checks_pass':all(checks.values()),'trace_diagnostic':trace_diagnostic,'diagnostic_completeness_is_separate_from_original_SLO_gate':True,'audit':str(out),'audit_sha256':sha(out),'clock_caveat':clock_analysis['interpretation'],'scope':'Single component PID/twoRoomWorkerobjects/internalRPC; publicGateway connection peak unavailable. All sampled resource maxima are lower bounds. No causal comparison to prior instrumented/uninstrumented runs.'}
+ summary_path=run/'summary.json'
+ if summary_path.exists():summary_path=run/'summary.offline-audit.json'
+ assert not summary_path.exists(),'Never overwrite prior summary'

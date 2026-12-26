@@ -1,0 +1,1554 @@
+diff --git a/services/lobby/CMakeLists.txt b/services/lobby/CMakeLists.txt
+index 8d814ce..4285969 100644
+--- a/services/lobby/CMakeLists.txt
++++ b/services/lobby/CMakeLists.txt
+@@ -63,7 +63,8 @@ target_link_libraries(arena_lobby_service PUBLIC arena_lobby_authority arena_lob
+ target_compile_options(arena_lobby_service PRIVATE -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+ 
+-add_executable(ArenaLobby app/main.cpp)
++add_executable(ArenaLobby app/main.cpp
++    app/NormalAckOperations.cpp app/NormalAckOperationsServer.cpp)
+ target_link_libraries(ArenaLobby PRIVATE arena_lobby_service)
+ target_compile_options(ArenaLobby PRIVATE -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+diff --git a/services/lobby/app/main.cpp b/services/lobby/app/main.cpp
+index a7f04f0..24cae3d 100644
+--- a/services/lobby/app/main.cpp
++++ b/services/lobby/app/main.cpp
+@@ -24,6 +24,7 @@
+ #include <google/protobuf/util/json_util.h>
+ 
+ #include "../src/RoomCapacityPlan.h"
++#include "NormalAckOperationsServer.h"
+ #include "lobby/LobbyService.h"
+ #include "room/RoomWire.h"
+ #include "rpc/Server.h"
+@@ -256,6 +257,60 @@ struct ServiceLifetime
+         }
+     }
+ };
++/** @brief Drains both inbound listeners before the earlier Service
++ * guard. Stack declaration order keeps every referenced owner alive
++ * on exception.
++ */
++struct InboundLifetime
++{
++    boost::asio::io_context& io;
++    Server& business;
++    std::unique_ptr<service::lobby::app::NormalAckOperationsServer>&
++        operations;
++    Service& service;
++    boost::asio::signal_set& signals;
++    boost::asio::steady_timer& poll;
++    bool& stopping;
++    bool stopped() const noexcept
++    {
++        return business.stats().stopped &&
++               (!operations || (operations->stats().stopped &&
++                                !operations->commandPending()));
++    }
++    ~InboundLifetime()
++    {
++        stopping = true;
++        boost::system::error_code ignored;
++        signals.cancel(ignored);
++        poll.cancel(ignored);
++        business.stop();
++        if (operations)
++            operations->stop();
++        while (!stopped())
++        {
++            if (io.stopped())
++                io.restart();
++            io.run_for(5ms);
++        }
++        service.stop();
++        while (!service.stats().stopped)
++        {
++            if (io.stopped())
++                io.restart();
++            io.run_for(5ms);
++        }
++        // A ready waitStopped callback may have rearmed the poll
++        // timer during drain. Fence it again before its stack owners
++        // retire.
++        signals.cancel(ignored);
++        poll.cancel(ignored);
++        // Retire canceled main-loop handlers while their referenced
++        // signal, timer and std::function owners still exist.
++        if (io.stopped())
++            io.restart();
++        io.poll();
++    }
++};
+ } // namespace
+ 
+ int main()
+@@ -293,6 +348,18 @@ try
+         128,
+         1024
+     );
++    const auto normalAckConfig = []
++    {
++        try
++        {
++            return service::lobby::app::normalAckOperationsConfig();
++        }
++        catch (const std::invalid_argument& error)
++        {
++            std::cerr << error.what() << '\n';
++            throw;
++        }
++    }();
+     service::lobby::RoomClient::Config roomStartup;
+     roomStartup.cache.maxIdleConnections = startupSetting(
+         "ARENA_ROOM_RPC_IDLE_CONNECTIONS",
+@@ -344,6 +411,12 @@ try
+         7105,
+         65535
+     );
++    if (normalAckConfig && normalAckConfig->port &&
++        (normalAckConfig->port == port ||
++         normalAckConfig->port == healthPort))
++        throw std::invalid_argument(
++            "invalid ARENA_NORMAL_ACK_OPERATIONS_PORT"
++        );
+     if (!authPort || !storagePort || (port && port == healthPort))
+         throw std::invalid_argument(
+             "invalid Lobby listener/dependency port"
+@@ -365,6 +438,7 @@ try
+                                    ? std::getenv("ARENA_NODE_ID")
+                                    : "lobby";
+     Service::Config config;
++    config.normalAckObservation = normalAckConfig.has_value();
+     config.authority.journal.directory = required(
+         "ARENA_LOBBY_STATE_DIR"
+     );
+@@ -501,10 +575,18 @@ try
+         std::move(gatewayToken)
+     );
+     if (!operationsToken.empty())
+-        rpcConfig.callerTokens.emplace(
+-            "operations",
+-            std::move(operationsToken)
+-        );
++    {
++        if (normalAckConfig)
++            rpcConfig.callerTokens.emplace(
++                "operations",
++                operationsToken
++            );
++        else
++            rpcConfig.callerTokens.emplace(
++                "operations",
++                std::move(operationsToken)
++            );
++    }
+     rpcConfig.maxActive = maxJobs + 1;
+     rpcConfig.admission =
+         [weakControl, weakService](const auto& request)
+@@ -849,15 +931,43 @@ try
+         std::move(rpcConfig),
+         std::move(handlers)
+     );
++    std::unique_ptr<service::lobby::app::NormalAckOperationsServer>
++        normalOperations;
+     boost::asio::signal_set signals(io, SIGINT, SIGTERM, SIGHUP);
+     boost::asio::steady_timer poll(io);
+     bool stopping = false;
+     std::function<void()> waitSignal, waitStopped;
++    // This guard is declared after every referenced callback owner.
++    // It also covers private listener construction failure before any
++    // handler is armed.
++    InboundLifetime inbound{
++        io,
++        server,
++        normalOperations,
++        *service,
++        signals,
++        poll,
++        stopping};
++    if (normalAckConfig)
++    {
++        normalOperations = std::make_unique<
++            service::lobby::app::NormalAckOperationsServer>(
++            io.get_executor(),
++            *normalAckConfig,
++            service,
++            std::move(operationsToken)
++        );
++        if (normalOperations->port() == server.port() ||
++            normalOperations->port() == control->port())
++            throw std::invalid_argument(
++                "invalid ARENA_NORMAL_ACK_OPERATIONS_PORT"
++            );
++    }
+     waitStopped = [&]
+     {
+-        if (server.stats().stopped)
++        if (inbound.stopped())
+             service->stop();
+-        if (server.stats().stopped && service->stats().stopped)
++        if (inbound.stopped() && service->stats().stopped)
+         {
+             boost::system::error_code ignored;
+             signals.cancel(ignored);
+@@ -882,8 +992,10 @@ try
+                 if (signal == SIGHUP)
+                 {
+                     if (!stopping)
++                    {
+                         control->requestReload();
+-                    waitSignal();
++                        waitSignal();
++                    }
+                     return;
+                 }
+                 if (!stopping)
+@@ -898,6 +1010,8 @@ try
+                                         )
+                                       : 5000ms;
+                     server.stop(grace);
++                    if (normalOperations)
++                        normalOperations->stop(grace);
+                     waitStopped();
+                 }
+             }
+@@ -907,12 +1021,44 @@ try
+     listenerReady->store(true);
+     std::cout
+         << "{\"service\":\"lobby\",\"state\":\"listening\",\"port\":"
+-        << server.port() << ",\"health_port\":" << control->port()
+-        << "}" << std::endl;
++        << server.port() << ",\"health_port\":" << control->port();
++    if (normalOperations)
++        std::cout << ",\"operations_port\":"
++                  << normalOperations->port();
++    std::cout << "}" << std::endl;
+     if (io.stopped())
+         io.restart();
+     io.run();
+     const auto stats = service->stats();
++    if (normalOperations)
++    {
++        if (!inbound.stopped() || !stats.stopped)
++            throw std::runtime_error(
++                "NORMAL operations did not physically drain"
++            );
++        const auto report = service->finalNormalAckReport();
++        if (report)
++        {
++            const auto& settings = normalOperations->config();
++            const auto
++                written = service::lobby::app::writeNormalAckArtifact(
++                    settings.directory(),
++                    settings.binding,
++                    normalOperations->stats(),
++                    stats,
++                    report
++                );
++            if (!written)
++                throw std::runtime_error(
++                    "NORMAL artifact publication failed"
++                );
++            std::cout << "{\"service\":\"lobby\",\"event\":\"normal_"
++                         "ack_artifact\",\"bytes\":"
++                      << written->bytes
++                      << ",\"crc32\":" << written->crc32 << "}"
++                      << std::endl;
++        }
++    }
+     std::cout
+         << "{\"service\":\"lobby\",\"state\":\"stopped\",\"active\":"
+         << stats.active << ",\"auth_inflight\":" << stats.authInflight
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/services/lobby/app/NormalAckOperationsServer.h b/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/services/lobby/app/NormalAckOperationsServer.h
+new file mode 100644
+index 0000000..4caa9e7
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/services/lobby/app/NormalAckOperationsServer.h
+@@ -0,0 +1,97 @@
++/** @file
++ * @brief Owns the opt-in, one-peer private NORMAL observation
++ * listener.
++ */
++#pragma once
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "NormalAckOperations.h"
++
++namespace service::lobby::app
++{
++/** @brief Holds finite immutable startup values without a report
++ * copy. */
++struct NormalAckOperationsConfig
++{
++    /// Includes the four-byte RPC length prefix; public business
++    /// limits differ.
++    static constexpr std::size_t wireFrameBytes = 17 * 1024;
++    /// Exact source/run/process binding validated before listener
++    /// construction.
++    NormalAckBinding binding;
++    /// Canonical private directory, including room for the
++    /// terminating zero.
++    std::array<char, 4097> reportDirectory{};
++    std::uint16_t directoryLength{0};
++    /// Zero requests one ephemeral loopback port.
++    std::uint16_t port{0};
++    std::string_view directory() const noexcept;
++};
++
++/** @brief Parses enabled-only private startup configuration before
++ * resources.
++ * @return No value when ARENA_NORMAL_ACK_CAPTURE is absent or zero.
++ * @throws std::invalid_argument Names the invalid setting without its
++ * value.
++ */
++std::optional<NormalAckOperationsConfig> normalAckOperationsConfig();
++
++/** @brief Serves only arm/status/stop under the existing operations
++ * credential.
++ *
++ * The application pumps the executor through stats().stopped. The
++ * dedicated native Server owns at most one physical peer and one
++ * physical job. A separate credit-last command lease also spans the
++ * actual Service callback and response retirement. No report,
++ * observer thread, generic operation interface or retry queue is
++ * owned here. Wire limits alone do not prove a protobuf heap bound.
++ */
++class NormalAckOperationsServer final
++{
++public:
++    NormalAckOperationsServer(
++        boost::asio::any_io_executor,
++        NormalAckOperationsConfig,
++        std::weak_ptr<LobbyService>,
++        std::string operationsToken
++    );
++    ~NormalAckOperationsServer() noexcept;
++    NormalAckOperationsServer(const NormalAckOperationsServer&) =
++        delete;
++    NormalAckOperationsServer&
++    operator=(const NormalAckOperationsServer&) = delete;
++
++    /** @brief Returns the actual bound private loopback port. */
++    std::uint16_t port() const noexcept;
++    /** @brief Includes canceled callbacks and response transport
++     * tails. */
++    arena::internal_rpc::Server::Stats stats() const noexcept;
++    /** @brief Reports the application command loan, not Service
++     * readiness. */
++    bool commandPending() const noexcept;
++    /** @brief Fences only this listener; NORMAL stop never calls this
++     * method. */
++    void stop(
++        std::chrono::milliseconds grace =
++            std::chrono::milliseconds::zero()
++    );
++    /** @brief Borrows fixed startup values through final post-drain
++     * writing. */
++    const NormalAckOperationsConfig& config() const noexcept;
++
++private:
++    struct Gate;
++    /// Scalar gate owns no callback, listener or Service.
++    std::shared_ptr<Gate> m_gate;
++    const NormalAckOperationsConfig m_config;
++    /// Explicit owner; handler captures never retain this wrapper.
++    std::unique_ptr<arena::internal_rpc::Server> m_server;
++};
++} // namespace service::lobby::app
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/services/lobby/app/NormalAckOperationsServer.cpp b/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/services/lobby/app/NormalAckOperationsServer.cpp
+new file mode 100644
+index 0000000..3222c71
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/services/lobby/app/NormalAckOperationsServer.cpp
+@@ -0,0 +1,528 @@
++/** @file
++ * @brief Implements a bounded private listener without changing
++ * business RPC.
++ */
++#include "NormalAckOperationsServer.h"
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <charconv>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <mutex>
++#include <stdexcept>
++#include <utility>
++
++#include "security/SecureErase.h"
++
++namespace service::lobby::app
++{
++namespace
++{
++using Server = arena::internal_rpc::Server;
++namespace rpc = arena::rpc;
++using namespace std::chrono_literals;
++[[noreturn]] void invalid(const char* name)
++{
++    throw std::invalid_argument(std::string("invalid ") + name);
++}
++std::string_view
++bounded(const char* raw, std::size_t maximum, const char* name)
++{
++    if (!raw)
++        invalid(name);
++    const auto length = ::strnlen(raw, maximum + 1);
++    if (!length || length > maximum)
++        invalid(name);
++    return {raw, length};
++}
++unsigned number(const char* name, unsigned fallback, unsigned maximum)
++{
++    const auto* raw = std::getenv(name);
++    if (!raw)
++        return fallback;
++    const auto text = bounded(raw, 10, name);
++    if (!std::all_of(
++            text.begin(),
++            text.end(),
++            [](char c) { return c >= '0' && c <= '9'; }
++        ))
++        invalid(name);
++    unsigned result = 0;
++    const auto parsed = std::from_chars(
++        text.data(),
++        text.data() + text.size(),
++        result
++    );
++    if (parsed.ec != std::errc{} ||
++        parsed.ptr != text.data() + text.size() || result > maximum)
++        invalid(name);
++    return result;
++}
++template <std::size_t N>
++std::array<std::byte, N> hex(const char* name)
++{
++    const auto text = bounded(std::getenv(name), N * 2, name);
++    if (text.size() != N * 2)
++        invalid(name);
++    std::array<std::byte, N> result{};
++    unsigned combined = 0;
++    for (std::size_t i = 0; i < N; ++i)
++    {
++        unsigned value = 0;
++        for (unsigned half = 0; half != 2; ++half)
++        {
++            const auto c = text[i * 2 + half];
++            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
++                invalid(name);
++            value = value * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
++        }
++        result[i] = std::byte(value);
++        combined |= value;
++    }
++    if (!combined)
++        invalid(name);
++    return result;
++}
++std::uint64_t selfBirth()
++{
++    const int fd = ::open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        invalid("process birth");
++    std::array<char, 4096> buffer{};
++    std::size_t used = 0, interruptions = 0;
++    bool failed = false;
++    while (used < buffer.size())
++    {
++        const auto count = ::read(
++            fd,
++            buffer.data() + used,
++            buffer.size() - used
++        );
++        if (count > 0)
++            used += static_cast<std::size_t>(count);
++        else if (!count)
++            break;
++        else if (errno == EINTR && interruptions++ < 1024)
++            continue;
++        else
++        {
++            failed = true;
++            break;
++        }
++    }
++    const auto closed = ::close(fd);
++    if (failed || closed || used == buffer.size())
++        invalid("process birth");
++    const std::string_view text(buffer.data(), used);
++    const auto comm = text.rfind(')');
++    if (comm == std::string_view::npos || comm + 2 >= text.size())
++        invalid("process birth");
++    auto rest = text.substr(comm + 2);
++    for (unsigned field = 3; field <= 22; ++field)
++    {
++        const auto end = rest.find(' ');
++        const auto token = rest.substr(0, end);
++        if (field == 22)
++        {
++            std::uint64_t result = 0;
++            const auto parsed = std::from_chars(
++                token.data(),
++                token.data() + token.size(),
++                result
++            );
++            if (parsed.ec != std::errc{} ||
++                parsed.ptr != token.data() + token.size() || !result)
++                invalid("process birth");
++            return result;
++        }
++        if (end == std::string_view::npos)
++            invalid("process birth");
++        rest.remove_prefix(end + 1);
++    }
++    invalid("process birth");
++}
++void privateDirectory(std::string_view path)
++{
++    constexpr auto name = "ARENA_NORMAL_ACK_REPORT_DIR";
++    if (path.empty() || path.size() > 4096 || path.front() != '/' ||
++        path.back() == '/' ||
++        std::any_of(
++            path.begin(),
++            path.end(),
++            [](unsigned char c) { return c < 32 || c == 127; }
++        ))
++        invalid(name);
++    // Startup observes only. The frozen writer independently opens
++    // every component with O_NOFOLLOW and validates permissions again
++    // after drain.
++    std::error_code error;
++    const auto canonical = std::filesystem::canonical(
++        std::filesystem::path(path),
++        error
++    );
++    struct stat info
++    {
++    };
++    if (error || canonical.native() != path ||
++        ::lstat(canonical.c_str(), &info) || !S_ISDIR(info.st_mode) ||
++        info.st_uid != ::geteuid() || (info.st_mode & 07777) != 0700)
++        invalid(name);
++}
++void failReply(Server::Completion& complete, rpc::Status status)
++{
++    rpc::Response result;
++    result.set_status(status);
++    complete(std::move(result));
++}
++} // namespace
++
++std::string_view NormalAckOperationsConfig::directory() const noexcept
++{
++    return {reportDirectory.data(), directoryLength};
++}
++std::optional<NormalAckOperationsConfig> normalAckOperationsConfig()
++{
++    if (!number("ARENA_NORMAL_ACK_CAPTURE", 0, 1))
++        return std::nullopt;
++    NormalAckOperationsConfig result;
++    result.port = static_cast<std::uint16_t>(
++        number("ARENA_NORMAL_ACK_OPERATIONS_PORT", 0, 65535)
++    );
++    const auto path = bounded(
++        std::getenv("ARENA_NORMAL_ACK_REPORT_DIR"),
++        4096,
++        "ARENA_NORMAL_ACK_REPORT_DIR"
++    );
++    privateDirectory(path);
++    std::copy(
++        path.begin(),
++        path.end(),
++        result.reportDirectory.begin()
++    );
++    result.directoryLength = static_cast<std::uint16_t>(path.size());
++    result.binding.nonce = hex<16>("ARENA_NORMAL_ACK_RUN_NONCE");
++    result.binding.sourcePin = hex<32>("ARENA_NORMAL_ACK_SOURCE_PIN");
++    result.binding.pid = static_cast<std::uint64_t>(::getpid());
++    result.binding.birthTicks = selfBirth();
++    const auto token = bounded(
++        std::getenv("ARENA_OPERATIONS_TOKEN"),
++        256,
++        "ARENA_OPERATIONS_TOKEN"
++    );
++    if (token.size() < 32)
++        invalid("ARENA_OPERATIONS_TOKEN");
++    return result;
++}
++
++struct NormalAckOperationsServer::Gate
++{
++    std::atomic<bool> busy{false};
++    struct PhysicalLease
++    {
++        const std::shared_ptr<Gate> gate;
++        bool armed{false};
++        explicit PhysicalLease(std::shared_ptr<Gate> owner)
++            : gate(std::move(owner))
++        {
++            bool expected = false;
++            armed = gate->busy.compare_exchange_strong(
++                expected,
++                true,
++                std::memory_order_acq_rel
++            );
++        }
++        ~PhysicalLease()
++        {
++            if (armed)
++                gate->busy.store(false, std::memory_order_release);
++        }
++    };
++    struct CommandState
++    {
++        // Declared first, destroyed last: child weak-control
++        // coallocations and every owned field retire before the
++        // application gate is returned.
++        PhysicalLease lease;
++        std::mutex mutex;
++        LobbyService::Cancellation child;
++        bool cancelled{false}, childCancelled{false};
++        explicit CommandState(std::shared_ptr<Gate> owner)
++            : lease(std::move(owner))
++        {
++        }
++        void cancel()
++        {
++            std::lock_guard lock(mutex);
++            cancelled = true;
++            if (child && !childCancelled)
++            {
++                childCancelled = true;
++                // This is only Service's short weak-control
++                // cancellation; it performs atomics, never calls this
++                // command back.
++                child();
++            }
++        }
++        void install(LobbyService::Cancellation cancellation)
++        {
++            std::lock_guard lock(mutex);
++            child = std::move(cancellation);
++            if (cancelled && child && !childCancelled)
++            {
++                childCancelled = true;
++                child();
++            }
++        }
++    };
++    static Server::Handler handler(
++        std::shared_ptr<Gate> gate,
++        std::weak_ptr<LobbyService> weak,
++        NormalAckBinding binding,
++        NormalAckCommand kind
++    )
++    {
++        return [gate = std::move(gate),
++                weak = std::move(weak),
++                binding,
++                kind](
++                   rpc::Request request,
++                   arena::internal_rpc::Context context,
++                   Server::Completion complete
++               ) -> Server::Cancellation
++        {
++            if (request.caller_service() != "operations")
++            {
++                failReply(complete, rpc::UNAUTHENTICATED);
++                return {};
++            }
++            if (std::chrono::steady_clock::now() >= context.deadline)
++            {
++                failReply(complete, rpc::DEADLINE_EXCEEDED);
++                return {};
++            }
++            auto service = weak.lock();
++            if (!service)
++            {
++                failReply(complete, rpc::UNAVAILABLE);
++                return {};
++            }
++            // Allocate and construct cancellation before
++            // parsing/copying ARM or starting external work. Early
++            // allocation failure owns no command.
++            auto command = std::make_shared<CommandState>(gate);
++            if (!command->lease.armed)
++            {
++                failReply(complete, rpc::OVERLOADED);
++                return {};
++            }
++            Server::Cancellation cancellation = [command]
++            { command->cancel(); };
++            const auto bytes = std::as_bytes(std::span(
++                request.payload().data(),
++                request.payload().size()
++            ));
++            auto decoded = decodeNormalAckHeader(bytes, binding);
++            if (!decoded || *decoded != kind)
++            {
++                failReply(complete, rpc::INVALID_ARGUMENT);
++                return cancellation;
++            }
++            LobbyService::Completion<NormalAckStatus> callback =
++                [command, binding, kind, complete](
++                    LobbyService::Result<NormalAckStatus> status
++                ) mutable
++            {
++                rpc::Response reply;
++                if (!status)
++                    reply.set_status(status.error());
++                else
++                {
++                    const auto encoded = encodeNormalAckStatus(
++                        *status,
++                        binding,
++                        kind
++                    );
++                    if (!encoded)
++                        reply.set_status(rpc::INTERNAL);
++                    else
++                    {
++                        try
++                        {
++                            reply.set_payload(
++                                encoded->data(),
++                                encoded->size()
++                            );
++                        }
++                        catch (...)
++                        {
++                            reply.clear_payload();
++                            reply.set_status(rpc::INTERNAL);
++                        }
++                    }
++                }
++                complete(std::move(reply));
++            };
++            LobbyService::Admission admission = std::unexpected(
++                rpc::INTERNAL
++            );
++            if (kind == NormalAckCommand::Arm)
++            {
++                auto manifest = decodeNormalAckManifest(
++                    bytes,
++                    binding
++                );
++                if (!manifest)
++                {
++                    callback(std::unexpected(rpc::INVALID_ARGUMENT));
++                    return cancellation;
++                }
++                admission = service->armNormalAck(
++                    std::move(*manifest),
++                    std::move(callback)
++                );
++            }
++            else if (kind == NormalAckCommand::Status)
++                admission = service->normalAckStatus(
++                    std::move(callback)
++                );
++            else
++                admission = service->stopNormalAck(std::move(callback)
++                );
++            if (admission)
++                command->install(std::move(*admission));
++            else
++            {
++                // Service synchronously refused and invokes no
++                // callback. The native completion is retained
++                // separately for this result.
++                failReply(complete, admission.error());
++            }
++            return cancellation;
++        };
++    }
++};
++
++NormalAckOperationsServer::NormalAckOperationsServer(
++    boost::asio::any_io_executor executor,
++    NormalAckOperationsConfig config,
++    std::weak_ptr<LobbyService> service,
++    std::string token
++)
++    : m_config(std::move(config))
++{
++    struct Cleanup
++    {
++        std::string& value;
++        ~Cleanup()
++        {
++            arena::security::eraseSecret(value);
++        }
++    } cleanup{token};
++    if (m_config.directoryLength > 4096 ||
++        m_config.binding.pid !=
++            static_cast<std::uint64_t>(::getpid()) ||
++        m_config.binding.birthTicks != selfBirth() ||
++        !encodeNormalAckStatus(
++            {},
++            m_config.binding,
++            NormalAckCommand::Status
++        ))
++        invalid("NORMAL operations binding");
++    privateDirectory(m_config.directory());
++    if (token.size() < 32 || token.size() > 256)
++        invalid("ARENA_OPERATIONS_TOKEN");
++    m_gate = std::make_shared<Gate>();
++    Server::Config server;
++    server.service = "lobby";
++    server.endpoint = {
++        boost::asio::ip::address_v4::loopback(),
++        m_config.port};
++    server.callerTokens.emplace("operations", token);
++    server.maxPeers = server.maxActive = 1;
++    server.maxFrame = NormalAckOperationsConfig::wireFrameBytes - 4;
++    server.maxBudget = 1000ms;
++    server.readTimeout = server.writeTimeout = 250ms;
++    server.allowConnectionReuse = false;
++    server.admission = [gate = m_gate, service](const auto& request)
++    {
++        const auto owner = service.lock();
++        if (!owner || gate->busy.load(std::memory_order_acquire) ||
++            request.caller_service() != "operations")
++            return false;
++        const auto stats = owner->stats();
++        return stats.initialized && !stats.stopping;
++    };
++    Server::Handlers handlers;
++    handlers.emplace(
++        "lobby.normal_ack.arm",
++        Gate::handler(
++            m_gate,
++            service,
++            m_config.binding,
++            NormalAckCommand::Arm
++        )
++    );
++    handlers.emplace(
++        "lobby.normal_ack.status",
++        Gate::handler(
++            m_gate,
++            service,
++            m_config.binding,
++            NormalAckCommand::Status
++        )
++    );
++    handlers.emplace(
++        "lobby.normal_ack.stop",
++        Gate::handler(
++            m_gate,
++            service,
++            m_config.binding,
++            NormalAckCommand::Stop
++        )
++    );
++    m_server = std::make_unique<Server>(
++        std::move(executor),
++        std::move(server),
++        std::move(handlers)
++    );
++}
++NormalAckOperationsServer::~NormalAckOperationsServer() noexcept
++{
++    try
++    {
++        stop();
++    }
++    catch (...)
++    {
++    }
++}
++std::uint16_t NormalAckOperationsServer::port() const noexcept
++{
++    return m_server->port();
++}
++Server::Stats NormalAckOperationsServer::stats() const noexcept
++{
++    return m_server->stats();
++}
++bool NormalAckOperationsServer::commandPending() const noexcept
++{
++    return m_gate->busy.load(std::memory_order_acquire);
++}
++void NormalAckOperationsServer::stop(std::chrono::milliseconds grace)
++{
++    m_server->stop(grace);
++}
++const NormalAckOperationsConfig&
++NormalAckOperationsServer::config() const noexcept
++{
++    return m_config;
++}
++} // namespace service::lobby::app
+\ No newline at end of file
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/tests/lobby/NormalAckOperationsServerTest.cpp b/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/tests/lobby/NormalAckOperationsServerTest.cpp
+new file mode 100644
+index 0000000..0093116
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day35-normal-ack-operations/tests/lobby/NormalAckOperationsServerTest.cpp
+@@ -0,0 +1,645 @@
++/** @file
++ * @brief Exercises the real private listener and real Service owner
++ * command loan.
++ */
++#include "../../services/lobby/app/NormalAckOperationsServer.h"
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <array>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <iterator>
++#include <map>
++#include <optional>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/ip/tcp.hpp>
++#include <boost/asio/write.hpp>
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace std::chrono_literals;
++using namespace service::lobby;
++using namespace service::lobby::app;
++namespace rpc = arena::rpc;
++using Client = arena::internal_rpc::Client;
++using Tcp = boost::asio::ip::tcp;
++constexpr const char* nonce = "0102030405060708090a0b0c0d0e0f10";
++constexpr const char* sourcePin = "0102030405060708090a0b0c0d0e0f1011"
++                                  "12131415161718191a1b1c1d1e1f20";
++const std::string token(48, 'O');
++constexpr std::array names{
++    "ARENA_NORMAL_ACK_CAPTURE",
++    "ARENA_NORMAL_ACK_OPERATIONS_PORT",
++    "ARENA_NORMAL_ACK_REPORT_DIR",
++    "ARENA_NORMAL_ACK_RUN_NONCE",
++    "ARENA_NORMAL_ACK_SOURCE_PIN",
++    "ARENA_OPERATIONS_TOKEN"};
++struct Environment
++{
++    std::map<std::string, std::optional<std::string>> saved;
++    Environment()
++    {
++        for (auto name : names)
++        {
++            if (const auto* value = std::getenv(name))
++                saved[name] = value;
++            else
++                saved[name] = std::nullopt;
++            ::unsetenv(name);
++        }
++    }
++    ~Environment()
++    {
++        for (const auto& [name, value] : saved)
++            if (value)
++                ::setenv(name.c_str(), value->c_str(), 1);
++            else
++                ::unsetenv(name.c_str());
++    }
++    void enable(const std::filesystem::path& root)
++    {
++        ::setenv("ARENA_NORMAL_ACK_CAPTURE", "1", 1);
++        ::setenv("ARENA_NORMAL_ACK_REPORT_DIR", root.c_str(), 1);
++        ::setenv("ARENA_NORMAL_ACK_RUN_NONCE", nonce, 1);
++        ::setenv("ARENA_NORMAL_ACK_SOURCE_PIN", sourcePin, 1);
++        ::setenv("ARENA_OPERATIONS_TOKEN", token.c_str(), 1);
++    }
++};
++std::filesystem::path privateRoot()
++{
++    char path[] = "/tmp/arena-normal-ops-server-XXXXXX";
++    if (!::mkdtemp(path))
++        throw std::runtime_error(
++            "private operations test directory failed"
++        );
++    return path;
++}
++void put(
++    std::string& bytes,
++    std::size_t offset,
++    std::uint64_t value,
++    std::size_t width = 8
++)
++{
++    for (std::size_t i = 0; i < width; ++i)
++        bytes.at(offset + i) = static_cast<char>(
++            (value >> ((width - i - 1) * 8)) & 255
++        );
++}
++std::uint64_t read(
++    std::string_view bytes, std::size_t offset, std::size_t width = 8
++)
++{
++    std::uint64_t value = 0;
++    for (std::size_t i = 0; i < width; ++i)
++        value = value * 256 +
++                static_cast<unsigned char>(bytes[offset + i]);
++    return value;
++}
++std::string
++message(const NormalAckBinding& binding, NormalAckCommand command)
++{
++    // Literal independent wire builder; no production encoder builds
++    // requests.
++    std::string bytes(
++        command == NormalAckCommand::Arm ? 16112 : 96,
++        '\0'
++    );
++    bytes.replace(0, 8, "NACKCTL1");
++    put(bytes, 8, 1, 2);
++    put(bytes, 10, static_cast<unsigned>(command), 1);
++    std::memcpy(bytes.data() + 16, binding.nonce.data(), 16);
++    std::memcpy(bytes.data() + 32, binding.sourcePin.data(), 32);
++    put(bytes, 64, binding.pid);
++    put(bytes, 72, binding.birthTicks);
++    put(bytes, 80, 1000, 4);
++    put(bytes, 84, 1200, 4);
++    put(bytes, 88, 50000000);
++    if (command == NormalAckCommand::Arm)
++    {
++        for (std::size_t i = 0; i < 1000; ++i)
++        {
++            put(bytes, 96 + i * 16, i + 1);
++            put(bytes, 104 + i * 16, 1);
++        }
++        put(bytes, 16096, 1001);
++        put(bytes, 16104, 1);
++    }
++    return bytes;
++}
++std::size_t entries(const char* path)
++{
++    return static_cast<std::size_t>(std::distance(
++        std::filesystem::directory_iterator(path),
++        std::filesystem::directory_iterator{}
++    ));
++}
++class OperationsServerTest : public testing::Test
++{
++protected:
++    void SetUp() override
++    {
++        fdBaseline = entries("/proc/self/fd");
++        threadBaseline = entries("/proc/self/task");
++        root = privateRoot();
++        environment.enable(root);
++        config = *normalAckOperationsConfig();
++        // These owned inert loopback listeners prevent accidental
++        // contact with another process. No Auth/Storage mock API or
++        // PG process is started.
++        for (auto& listener : dependencies)
++            listener = std::make_unique<Tcp::acceptor>(
++                serviceIo,
++                Tcp::endpoint(
++                    boost::asio::ip::address_v4::loopback(),
++                    0
++                )
++            );
++        LobbyService::Config settings;
++        settings.normalAckObservation = true;
++        settings.authority.journal.directory = root / "lobby";
++        settings.authority.bootId = "normal-operations-unit";
++        settings.authority.rooms.externalTicks = true;
++        settings.authority.rooms.externalSettlement = true;
++        settings.auth.endpoint = {
++            boost::asio::ip::address_v4::loopback(),
++            dependencies[0]->local_endpoint().port()};
++        settings.auth.token = std::string(48, 'A');
++        settings.auth.maxInflight = 2;
++        settings.storage.endpoint = {
++            boost::asio::ip::address_v4::loopback(),
++            dependencies[1]->local_endpoint().port()};
++        settings.storage.token = std::string(48, 'S');
++        settings.storage.maxInflight = 2;
++        settings.rooms.nodes = {
++            {"room-a",
++             {boost::asio::ip::address_v4::loopback(),
++              dependencies[2]->local_endpoint().port()}}};
++        settings.rooms.token = std::string(48, 'R');
++        settings.rooms.maxInflight = 2;
++        service = std::make_shared<LobbyService>(
++            serviceIo.get_executor(),
++            std::move(settings)
++        );
++        ASSERT_TRUE(until(
++            [&]
++            {
++                const auto stats = service->stats();
++                return stats.failed ||
++                       (stats.initialized && stats.authority.ready);
++            }
++        ));
++        ASSERT_FALSE(service->stats().failed);
++        server = std::make_unique<NormalAckOperationsServer>(
++            io.get_executor(),
++            config,
++            service,
++            token
++        );
++        client = std::make_unique<Client>(
++            io.get_executor(),
++            endpoint(),
++            4
++        );
++    }
++    void TearDown() override
++    {
++        driveService = true;
++        if (client)
++            client->stop();
++        if (server)
++            server->stop();
++        EXPECT_TRUE(until(
++            [&]
++            {
++                return (!client || client->stats().stopped) &&
++                       (!server || (server->stats().stopped &&
++                                    !server->commandPending()));
++            }
++        ));
++        client.reset();
++        server.reset();
++        if (service)
++        {
++            service->stop();
++            EXPECT_TRUE(until([&] { return service->stats().stopped; }
++            ));
++            EXPECT_TRUE(service->stats().authority.journal.closed);
++            EXPECT_EQ(service->stats().authority.journal.pending, 0u);
++            service.reset();
++        }
++        for (auto& listener : dependencies)
++            listener.reset();
++        io.restart();
++        io.poll();
++        serviceIo.restart();
++        serviceIo.poll();
++        std::error_code error;
++        std::filesystem::remove_all(root, error);
++        EXPECT_FALSE(error);
++        EXPECT_TRUE(until(
++            [&]
++            {
++                return entries("/proc/self/fd") == fdBaseline &&
++                       entries("/proc/self/task") == threadBaseline;
++            }
++        ));
++    }
++    template <class Predicate>
++    bool
++    until(Predicate predicate, std::chrono::milliseconds budget = 4s)
++    {
++        const auto end = std::chrono::steady_clock::now() + budget;
++        while (!predicate() && std::chrono::steady_clock::now() < end)
++        {
++            io.restart();
++            io.run_for(1ms);
++            if (driveService)
++            {
++                serviceIo.restart();
++                serviceIo.run_for(1ms);
++            }
++            std::this_thread::sleep_for(1ms);
++        }
++        return predicate();
++    }
++    Tcp::endpoint endpoint() const
++    {
++        return {
++            boost::asio::ip::address_v4::loopback(),
++            server->port()};
++    }
++    rpc::Request
++    request(NormalAckCommand command = NormalAckCommand::Status) const
++    {
++        rpc::Request value;
++        value.set_method(
++            command == NormalAckCommand::Arm ? "lobby.normal_ack.arm"
++            : command == NormalAckCommand::Stop
++                ? "lobby.normal_ack.stop"
++                : "lobby.normal_ack.status"
++        );
++        value.set_protocol_version(1);
++        value.set_caller_service("operations");
++        value.set_target_service("lobby");
++        value.set_service_token(token);
++        value.add_service_path("operations");
++        value.set_correlation_id("normal-operations-unit");
++        value.set_payload(message(config.binding, command));
++        return value;
++    }
++    rpc::Response call(rpc::Request value)
++    {
++        auto result = std::make_shared<std::optional<rpc::Response>>(
++        );
++        auto admitted = client->call(
++            std::move(value),
++            {},
++            [result](auto reply)
++            { result->emplace(std::move(reply)); }
++        );
++        if (!admitted)
++        {
++            rpc::Response reply;
++            reply.set_status(admitted.error());
++            return reply;
++        }
++        if (!until([&] { return result->has_value(); }))
++            throw std::runtime_error(
++                "private operations reply missing"
++            );
++        if (!until(
++                [&]
++                {
++                    return !server->stats().physicalPeers &&
++                           !server->commandPending();
++                }
++            ))
++            throw std::runtime_error(
++                "private operations response tail missing"
++            );
++        return std::move(**result);
++    }
++    Environment environment;
++    std::filesystem::path root;
++    NormalAckOperationsConfig config;
++    boost::asio::io_context io, serviceIo;
++    std::array<std::unique_ptr<Tcp::acceptor>, 3> dependencies;
++    std::shared_ptr<LobbyService> service;
++    std::unique_ptr<NormalAckOperationsServer> server;
++    std::unique_ptr<Client> client;
++    bool driveService{true};
++    std::size_t fdBaseline{0}, threadBaseline{0};
++};
++
++TEST(
++    NormalAckOperationsStartup, DisabledHasNoRequiredPrivateResources
++)
++{
++    Environment environment;
++    EXPECT_FALSE(normalAckOperationsConfig());
++    ::setenv("ARENA_NORMAL_ACK_CAPTURE", "0", 1);
++    ::setenv("ARENA_NORMAL_ACK_REPORT_DIR", "bad-unused", 1);
++    EXPECT_FALSE(normalAckOperationsConfig());
++}
++TEST(
++    NormalAckOperationsStartup,
++    RejectsGrammarAndNamesOnlyWithoutValueEcho
++)
++{
++    Environment environment;
++    for (auto value :
++         {"", "-1", "+1", "2", "true", " 1", "private-sentinel"})
++    {
++        ::setenv("ARENA_NORMAL_ACK_CAPTURE", value, 1);
++        try
++        {
++            (void)normalAckOperationsConfig();
++            FAIL();
++        }
++        catch (const std::invalid_argument& error)
++        {
++            EXPECT_NE(
++                std::string(error.what())
++                    .find("ARENA_NORMAL_ACK_CAPTURE"),
++                std::string::npos
++            );
++            EXPECT_EQ(
++                std::string(error.what()).find("private-sentinel"),
++                std::string::npos
++            );
++        }
++    }
++}
++TEST_F(
++    OperationsServerTest, StartupBindingIsCurrentAndDirectoryIsPrivate
++)
++{
++    EXPECT_EQ(
++        config.binding.pid,
++        static_cast<std::uint64_t>(::getpid())
++    );
++    EXPECT_GT(config.binding.birthTicks, 0u);
++    EXPECT_EQ(config.directory(), root.native());
++    EXPECT_NE(server->port(), 0);
++    EXPECT_EQ(NormalAckOperationsConfig::wireFrameBytes, 17408u);
++}
++TEST_F(
++    OperationsServerTest,
++    ActualStatusAndLocalStopHaveFixedLiveReplyAndDoNotStopService
++)
++{
++    const auto status = call(request());
++    ASSERT_EQ(status.status(), rpc::OK);
++    ASSERT_EQ(status.payload().size(), 208u);
++    EXPECT_EQ(read(status.payload(), 10, 1), 2u);
++    EXPECT_EQ(read(status.payload(), 96, 4), 1u);
++    EXPECT_EQ(read(status.payload(), 104), 1200000u);
++    EXPECT_EQ(read(status.payload(), 192), 0u);
++    EXPECT_EQ(read(status.payload(), 200), 0u);
++    const auto stopped = call(request(NormalAckCommand::Stop));
++    ASSERT_EQ(stopped.status(), rpc::OK);
++    ASSERT_EQ(stopped.payload().size(), 208u);
++    EXPECT_EQ(read(stopped.payload(), 96, 4) & 8, 8u);
++    EXPECT_FALSE(service->stats().stopping);
++    EXPECT_FALSE(service->finalNormalAckReport());
++}
++TEST_F(
++    OperationsServerTest,
++    ExistingOperationsRoleAndExactThreeMethodsAreRequired
++)
++{
++    auto wrongRole = request();
++    wrongRole.set_caller_service("gateway");
++    EXPECT_EQ(
++        call(std::move(wrongRole)).status(),
++        rpc::UNAUTHENTICATED
++    );
++    auto wrongToken = request();
++    wrongToken.set_service_token(std::string(48, 'X'));
++    EXPECT_EQ(
++        call(std::move(wrongToken)).status(),
++        rpc::UNAUTHENTICATED
++    );
++    auto method = request();
++    method.set_method("lobby.execute");
++    EXPECT_EQ(call(std::move(method)).status(), rpc::NOT_FOUND);
++    EXPECT_EQ(server->stats().accepted, 0u);
++    EXPECT_FALSE(server->commandPending());
++}
++TEST_F(
++    OperationsServerTest, WrongBindingAndOpcodeCannotBeginObservation
++)
++{
++    auto binding = request();
++    (*binding.mutable_payload())[16] ^= 1;
++    EXPECT_EQ(
++        call(std::move(binding)).status(),
++        rpc::INVALID_ARGUMENT
++    );
++    auto opcode = request();
++    (*opcode.mutable_payload())[10] = 3;
++    EXPECT_EQ(
++        call(std::move(opcode)).status(),
++        rpc::INVALID_ARGUMENT
++    );
++    EXPECT_FALSE(service->finalNormalAckReport());
++    const auto status = call(request());
++    ASSERT_EQ(status.status(), rpc::OK);
++    EXPECT_EQ(read(status.payload(), 96, 4) & 2, 0u);
++}
++TEST_F(
++    OperationsServerTest,
++    RealServiceRejectsNonexistentCompleteArmManifest
++)
++{
++    const auto response = call(request(NormalAckCommand::Arm));
++    EXPECT_EQ(response.status(), rpc::INVALID_ARGUMENT);
++    EXPECT_FALSE(service->finalNormalAckReport());
++    EXPECT_EQ(server->stats().accepted, 1u);
++    EXPECT_FALSE(server->commandPending());
++}
++TEST_F(
++    OperationsServerTest,
++    OnePhysicalPeerBoundsARealPendingServiceCommand
++)
++{
++    driveService = false;
++    auto result = std::make_shared<std::optional<rpc::Response>>();
++    ASSERT_TRUE(client->call(
++        request(),
++        {},
++        [result](auto reply) { result->emplace(std::move(reply)); }
++    ));
++    ASSERT_TRUE(until([&] { return server->commandPending(); }));
++    EXPECT_EQ(server->stats().physicalJobs, 1u);
++    auto other = std::make_shared<std::optional<rpc::Response>>();
++    ASSERT_TRUE(client->call(
++        request(),
++        {},
++        [other](auto reply) { other->emplace(std::move(reply)); }
++    ));
++    ASSERT_TRUE(until([&] { return other->has_value(); }, 300ms));
++    EXPECT_NE((*other)->status(), rpc::OK);
++    EXPECT_EQ(server->stats().physicalJobs, 1u);
++    EXPECT_FALSE(result->has_value());
++    driveService = true;
++    ASSERT_TRUE(until(
++        [&]
++        { return result->has_value() && !server->commandPending(); }
++    ));
++    EXPECT_EQ((*result)->status(), rpc::OK);
++}
++TEST_F(
++    OperationsServerTest,
++    CancellationKeepsTheLoanUntilActualServiceCallbackRetires
++)
++{
++    driveService = false;
++    auto result = std::make_shared<std::optional<rpc::Response>>();
++    auto admitted = client->call(
++        request(),
++        {},
++        [result](auto reply) { result->emplace(std::move(reply)); }
++    );
++    ASSERT_TRUE(admitted);
++    ASSERT_TRUE(until([&] { return server->commandPending(); }));
++    admitted->cancel();
++    admitted->cancel();
++    ASSERT_TRUE(until(
++        [&] {
++            return result->has_value() &&
++                   server->stats().cancelled == 1;
++        }
++    ));
++    EXPECT_TRUE(server->commandPending());
++    EXPECT_EQ(server->stats().physicalJobs, 1u);
++    server->stop();
++    EXPECT_FALSE(server->stats().stopped);
++    driveService = true;
++    ASSERT_TRUE(until(
++        [&] {
++            return server->stats().stopped &&
++                   !server->commandPending();
++        }
++    ));
++    EXPECT_EQ(server->stats().physicalJobs, 0u);
++    EXPECT_EQ(server->stats().physicalPeers, 0u);
++    EXPECT_FALSE(service->stats().stopping);
++}
++TEST_F(
++    OperationsServerTest,
++    StopDoesNotInventCompletionForAPausedRealOwner
++)
++{
++    driveService = false;
++    auto result = std::make_shared<std::optional<rpc::Response>>();
++    ASSERT_TRUE(client->call(
++        request(),
++        {},
++        [result](auto reply) { result->emplace(std::move(reply)); }
++    ));
++    ASSERT_TRUE(until([&] { return server->commandPending(); }));
++    server->stop();
++    ASSERT_TRUE(until([&] { return result->has_value(); }));
++    EXPECT_FALSE(server->stats().stopped);
++    EXPECT_TRUE(server->commandPending());
++    driveService = true;
++    ASSERT_TRUE(until(
++        [&] {
++            return server->stats().stopped &&
++                   !server->commandPending();
++        }
++    ));
++    EXPECT_FALSE(service->stats().stopping);
++}
++TEST_F(
++    OperationsServerTest,
++    OversizedPrefixIsRejectedWithoutAnObserverCommand
++)
++{
++    Tcp::socket socket(io);
++    socket.connect(endpoint());
++    ASSERT_TRUE(
++        until([&] { return server->stats().physicalPeers == 1; })
++    );
++    const std::uint32_t tooLarge = 17405;
++    const std::array<unsigned char, 4> prefix{
++        static_cast<unsigned char>(tooLarge >> 24),
++        static_cast<unsigned char>(tooLarge >> 16),
++        static_cast<unsigned char>(tooLarge >> 8),
++        static_cast<unsigned char>(tooLarge)};
++    boost::asio::write(socket, boost::asio::buffer(prefix));
++    ASSERT_TRUE(until([&] { return !server->stats().physicalPeers; })
++    );
++    EXPECT_EQ(server->stats().accepted, 0u);
++    EXPECT_FALSE(server->commandPending());
++    boost::system::error_code ignored;
++    socket.close(ignored);
++}
++TEST_F(
++    OperationsServerTest,
++    InvalidPrivatePathAndSettingsFailBeforeAnotherListener
++)
++{
++    for (const auto& [name, bad] :
++         std::vector<std::pair<const char*, std::string>>{
++             {"ARENA_NORMAL_ACK_OPERATIONS_PORT", "65536"},
++             {"ARENA_NORMAL_ACK_OPERATIONS_PORT", "-1"},
++             {"ARENA_NORMAL_ACK_RUN_NONCE", std::string(32, '0')},
++             {"ARENA_NORMAL_ACK_RUN_NONCE", "short"},
++             {"ARENA_NORMAL_ACK_SOURCE_PIN", std::string(64, 'G')},
++             {"ARENA_NORMAL_ACK_REPORT_DIR", "relative"}})
++    {
++        environment.enable(root);
++        ::setenv(name, bad.c_str(), 1);
++        EXPECT_THROW(
++            normalAckOperationsConfig(),
++            std::invalid_argument
++        ) << name;
++    }
++    environment.enable(root);
++    ASSERT_EQ(::chmod(root.c_str(), 0755), 0);
++    EXPECT_THROW(normalAckOperationsConfig(), std::invalid_argument);
++    ASSERT_EQ(::chmod(root.c_str(), 0700), 0);
++    const auto alias = root / "alias";
++    ASSERT_EQ(::symlink(root.c_str(), alias.c_str()), 0);
++    ::setenv("ARENA_NORMAL_ACK_REPORT_DIR", alias.c_str(), 1);
++    EXPECT_THROW(normalAckOperationsConfig(), std::invalid_argument);
++}
++TEST_F(
++    OperationsServerTest,
++    BindFailureDoesNotStealExistingListenerOrService
++)
++{
++    Tcp::acceptor reserved(
++        io,
++        Tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0)
++    );
++    auto conflicting = config;
++    conflicting.port = reserved.local_endpoint().port();
++    EXPECT_THROW(
++        NormalAckOperationsServer(
++            io.get_executor(),
++            conflicting,
++            service,
++            token
++        ),
++        boost::system::system_error
++    );
++    EXPECT_TRUE(reserved.is_open());
++    EXPECT_FALSE(service->stats().stopping);
++    EXPECT_EQ(call(request()).status(), rpc::OK);
++}
++} // namespace
+\ No newline at end of file

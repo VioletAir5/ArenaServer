@@ -1,0 +1,837 @@
+diff --git a/services/gateway/include/net/LobbyClient.h b/services/gateway/include/net/LobbyClient.h
+index 9653381..5c540f5 100644
+--- a/services/gateway/include/net/LobbyClient.h
++++ b/services/gateway/include/net/LobbyClient.h
+@@ -59,6 +59,9 @@ public:
+         /// One propagated RPC budget in the inclusive range [1ms,
+         /// 1000ms].
+         std::chrono::milliseconds timeout{1000};
++        /// Optional shared diagnostics for actual outbound RPC
++        /// operations.
++        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+     };
+     struct Stats
+     {
+diff --git a/services/gateway/src/net/LobbyClient.cpp b/services/gateway/src/net/LobbyClient.cpp
+index dfc1e9c..f8d6a9d 100644
+--- a/services/gateway/src/net/LobbyClient.cpp
++++ b/services/gateway/src/net/LobbyClient.cpp
+@@ -187,9 +187,14 @@ struct LobbyClient::State : std::enable_shared_from_this<State>
+     State(boost::asio::any_io_executor executor, Config configured)
+         : config(std::move(configured))
+         , strand(boost::asio::make_strand(std::move(executor)))
+-        , business(strand, config.endpoint, config.maxInflight)
+-        , control(strand, config.endpoint, 1)
+-        , probeClient(strand, config.endpoint, 1)
++        , business(
++              strand,
++              config.endpoint,
++              config.maxInflight,
++              config.diagnostics
++          )
++        , control(strand, config.endpoint, 1, config.diagnostics)
++        , probeClient(strand, config.endpoint, 1, config.diagnostics)
+         , timer(strand)
+     {
+         if (!config.endpoint.address().is_loopback() ||
+diff --git a/services/gateway/src/net/RequestDispatcher.cpp b/services/gateway/src/net/RequestDispatcher.cpp
+index 765a80b..8b485b0 100644
+--- a/services/gateway/src/net/RequestDispatcher.cpp
++++ b/services/gateway/src/net/RequestDispatcher.cpp
+@@ -12,6 +12,7 @@
+ 
+ #include "net/RequestExecution.h"
+ 
++#include "logging/StructuredLog.h"
+ #include "runtime/OwnerScheduler.h"
+ 
+ namespace service::gateway
+@@ -31,6 +32,9 @@ struct RequestDispatcher::State
+     ReplySink reply;
+     std::shared_ptr<spdlog::logger> logger;
+     RequestAdmission admission;
++    /// Process nonce qualified before this dispatcher admits
++    /// requests.
++    arena::logging::TraceSource* traces{nullptr};
+     const std::thread::id owner{std::this_thread::get_id()};
+     std::unordered_map<std::uint64_t, Pending> pending;
+     std::uint64_t generation{0};
+@@ -217,7 +221,9 @@ RequestDispatcher::RequestDispatcher(
+             "dispatcher requires context, "
+             "sealed registry and reply sink"
+         );
++    auto& traces = arena::logging::processTraceSource();
+     m_state = std::make_shared<State>();
++    m_state->traces = &traces;
+     m_state->admission = std::move(admission);
+     m_state->context = std::move(context);
+     m_state->registry = std::move(registry);
+@@ -336,10 +342,12 @@ void RequestDispatcher::dispatch(
+     const auto deadline = arena::runtime::OwnerClock::now() +
+                           route->options.timeout;
+     const std::weak_ptr<State> weak = m_state;
++    const auto trace = m_state->traces->next();
++    if (!trace)
++        return reject(arena::protocol::ERR_UNAVAILABLE);
+     auto execution = std::make_shared<RequestExecution>(
+         deadline,
+-        "connection-" + std::to_string(request->connectionId) +
+-            "-request-" + std::to_string(id),
++        std::string(trace->view()),
+         [weak, post = channel.poster(), id, ticket](
+             RequestExecution::OwnerAction action
+         )
+diff --git a/services/lobby/include/lobby/StorageClient.h b/services/lobby/include/lobby/StorageClient.h
+index 38157eb..f988445 100644
+--- a/services/lobby/include/lobby/StorageClient.h
++++ b/services/lobby/include/lobby/StorageClient.h
+@@ -44,6 +44,9 @@ public:
+         std::size_t maxInflight{128};
+         /// Child timeout clipped to its inherited parent deadline.
+         std::chrono::milliseconds timeout{1000};
++        /// Optional shared diagnostics for actual outbound RPC
++        /// operations.
++        std::shared_ptr<arena::logging::StructuredLog> diagnostics;
+     };
+     template <class Reply>
+     using Result = std::expected<Reply, arena::rpc::Status>;
+diff --git a/services/lobby/src/StorageClient.cpp b/services/lobby/src/StorageClient.cpp
+index 5ee78bf..0715525 100644
+--- a/services/lobby/src/StorageClient.cpp
++++ b/services/lobby/src/StorageClient.cpp
+@@ -285,7 +285,10 @@ StorageClient::StorageClient(
+ )
+     : m_config(validated(std::move(config)))
+     , m_client(
+-          std::move(executor), m_config.endpoint, m_config.maxInflight
++          std::move(executor),
++          m_config.endpoint,
++          m_config.maxInflight,
++          m_config.diagnostics
+       )
+ {
+ }
+diff --git a/shared/CMakeLists.txt b/shared/CMakeLists.txt
+index 64b2abd..a956b7c 100644
+--- a/shared/CMakeLists.txt
++++ b/shared/CMakeLists.txt
+@@ -90,3 +90,6 @@ target_link_libraries(arena_logging PUBLIC OpenSSL::Crypto Threads::Threads)
+ target_compile_options(arena_logging PRIVATE
+     -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++
++# RPC diagnostics use the concrete typed logger, never the sink transport.
++target_link_libraries(arena_shared PUBLIC arena_logging)
+diff --git a/shared/include/logging/StructuredLog.h b/shared/include/logging/StructuredLog.h
+index fe8dad7..3ee7ea8 100644
+--- a/shared/include/logging/StructuredLog.h
++++ b/shared/include/logging/StructuredLog.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <expected>
+@@ -109,6 +110,63 @@ std::expected<TraceId, EncodeError> makeTraceId(
+     std::uint64_t request
+ ) noexcept;
+ 
++/** @brief Reads only the exact canonical public trace spelling.
++ * @param[in] value Bounded correlation bytes, never logged verbatim.
++ */
++std::expected<TraceId, EncodeError> readTraceId(std::string_view value
++) noexcept;
++
++/** @brief Owns one nonce and an independent, nonwrapping root
++ * counter. A child fork must exec before using this source; copied
++ * fork state is not a new nonce. The supervised service launcher uses
++ * exec.
++ */
++class TraceSource
++{
++public:
++    /** @brief Generates a nonzero process nonce; crypto failure
++     * throws. */
++    TraceSource();
++    /** @brief Owns an explicitly supplied nonsecret nonce.
++     * @param[in] high Nonsecret nonce high word.
++     * @param[in] low Nonsecret nonce low word.
++     */
++    TraceSource(std::uint64_t high, std::uint64_t low);
++    /** @brief Allocates one root, or refuses counter exhaustion. */
++    std::expected<TraceId, EncodeError> next() noexcept;
++    /** @brief Reuses canonical correlation or counts a local break.
++     * Legacy transport bytes are never modified or emitted.
++     * @param[in] correlation Incoming public correlation bytes.
++     * @param[in] parentExpected Empty input is a break when a parent
++     * is expected.
++     */
++    std::expected<TraceId, EncodeError> select(
++        std::string_view correlation, bool parentExpected = true
++    ) noexcept;
++    /** @brief Counts local trace breaks, saturating at UINT64_MAX. */
++    std::uint64_t discontinuities() const noexcept;
++    /** @brief Counts refused roots after exhaustion, saturating. */
++    std::uint64_t exhaustions() const noexcept;
++
++private:
++    /// Immutable, nonsecret root namespace.
++    std::uint64_t m_high{0}, m_low{0};
++    /// Shared across callers; UINT64_MAX permanently closes
++    /// admission.
++    std::atomic<std::uint64_t> m_next{0};
++    /// Explicit legacy/invalid-context observability, never a trace
++    /// join.
++    std::atomic<std::uint64_t> m_discontinuities{0};
++    /// Exhaustion never reuses a root, including failed selections.
++    std::atomic<std::uint64_t> m_exhaustions{0};
++};
++/** @brief Returns the process-owned source; initialize before
++ * admission. First construction may throw a fixed crypto failure.
++ * Enabled RPC owners initialize it during construction, never in
++ * completion loops.
++ */
++TraceSource& processTraceSource();
++
+ class PlayerHash
+ {
+ public:
+diff --git a/shared/include/rpc/Client.h b/shared/include/rpc/Client.h
+index 0bf8891..d02b90a 100644
+--- a/shared/include/rpc/Client.h
++++ b/shared/include/rpc/Client.h
+@@ -16,6 +16,7 @@
+ #include <boost/asio/any_io_executor.hpp>
+ #include <boost/asio/ip/tcp.hpp>
+ 
++#include "logging/StructuredLog.h"
+ #include "rpc.pb.h"
+ 
+ namespace arena::internal_rpc
+@@ -95,11 +96,16 @@ public:
+     using Completion = std::function<void(arena::rpc::Response)>;
+ 
+     /** @brief Binds one exact loopback endpoint and finite admission
+-     * limit. */
++     * limit. Enabled diagnostics initializes its nonce before
++     * admission.
++     * @param[in] diagnostics Optional shared logger, no sink I/O
++     * here.
++     */
+     Client(
+         boost::asio::any_io_executor,
+         boost::asio::ip::tcp::endpoint,
+-        std::size_t maxInflight = 128
++        std::size_t maxInflight = 128,
++        std::shared_ptr<logging::StructuredLog> diagnostics = {}
+     );
+     ~Client() noexcept;
+     Client(const Client&) = delete;
+diff --git a/shared/include/rpc/Server.h b/shared/include/rpc/Server.h
+index b7c29ad..fc90b7d 100644
+--- a/shared/include/rpc/Server.h
++++ b/shared/include/rpc/Server.h
+@@ -72,6 +72,9 @@ public:
+         std::chrono::milliseconds writeTimeout{250};
+         /// Optional short owner-strand business admission gate.
+         std::function<bool(const arena::rpc::Request&)> admission;
++        /// Optional bounded diagnostics, retained through peer
++        /// completion.
++        std::shared_ptr<logging::StructuredLog> diagnostics;
+     };
+ 
+     struct Stats
+diff --git a/shared/src/logging/StructuredLog.cpp b/shared/src/logging/StructuredLog.cpp
+index 03edf13..5c24d47 100644
+--- a/shared/src/logging/StructuredLog.cpp
++++ b/shared/src/logging/StructuredLog.cpp
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include <openssl/evp.h>
++#include <openssl/rand.h>
+ 
+ namespace arena::logging
+ {
+@@ -257,6 +258,100 @@ std::expected<TraceId, EncodeError> makeTraceId(
+     value.m_request = request;
+     return value;
+ }
++std::expected<TraceId, EncodeError> readTraceId(std::string_view value
++) noexcept
++{
++    if (value.size() != 56 || !value.starts_with("trace-") ||
++        value[22] != '-' || value[39] != '-')
++        return std::unexpected(EncodeError::InvalidEvent);
++    std::array<std::uint64_t, 3> words{};
++    constexpr std::array<std::size_t, 3> offsets{6, 23, 40};
++    for (std::size_t i = 0; i < words.size(); ++i)
++        for (std::size_t digit = 0; digit < 16; ++digit)
++        {
++            const auto c = value[offsets[i] + digit];
++            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
++                return std::unexpected(EncodeError::InvalidEvent);
++            words[i] = (words[i] << 4) |
++                       static_cast<std::uint64_t>(
++                           c <= '9' ? c - '0' : c - 'a' + 10
++                       );
++        }
++    return makeTraceId(words[0], words[1], words[2]);
++}
++TraceSource::TraceSource()
++{
++    std::array<unsigned char, 16> nonce{};
++    if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1)
++        throw std::runtime_error("logging root nonce unavailable");
++    for (std::size_t i = 0; i < 8; ++i)
++    {
++        m_high = (m_high << 8) | nonce[i];
++        m_low = (m_low << 8) | nonce[i + 8];
++    }
++    if (!m_high && !m_low)
++        throw std::runtime_error("logging root nonce unavailable");
++}
++TraceSource::TraceSource(std::uint64_t high, std::uint64_t low)
++    : m_high(high)
++    , m_low(low)
++{
++    if (!high && !low)
++        throw std::invalid_argument("invalid logging root nonce");
++}
++std::expected<TraceId, EncodeError> TraceSource::next() noexcept
++{
++    auto before = m_next.load(std::memory_order_relaxed);
++    while (before != std::numeric_limits<std::uint64_t>::max())
++        if (m_next.compare_exchange_weak(
++                before,
++                before + 1,
++                std::memory_order_relaxed
++            ))
++            return makeTraceId(m_high, m_low, before + 1);
++    auto failures = m_exhaustions.load(std::memory_order_relaxed);
++    while (failures != std::numeric_limits<std::uint64_t>::max() &&
++           !m_exhaustions.compare_exchange_weak(
++               failures,
++               failures + 1,
++               std::memory_order_relaxed
++           ))
++    {
++    }
++    return std::unexpected(EncodeError::TooLarge);
++}
++std::expected<TraceId, EncodeError> TraceSource::select(
++    std::string_view correlation, bool parentExpected
++) noexcept
++{
++    if (auto trace = readTraceId(correlation))
++        return trace;
++    if (correlation.empty() && !parentExpected)
++        return next();
++    auto before = m_discontinuities.load(std::memory_order_relaxed);
++    while (before != std::numeric_limits<std::uint64_t>::max() &&
++           !m_discontinuities.compare_exchange_weak(
++               before,
++               before + 1,
++               std::memory_order_relaxed
++           ))
++    {
++    }
++    return next();
++}
++std::uint64_t TraceSource::discontinuities() const noexcept
++{
++    return m_discontinuities.load(std::memory_order_relaxed);
++}
++std::uint64_t TraceSource::exhaustions() const noexcept
++{
++    return m_exhaustions.load(std::memory_order_relaxed);
++}
++TraceSource& processTraceSource()
++{
++    static TraceSource source;
++    return source;
++}
+ std::string_view PlayerHash::view() const noexcept
+ {
+     return m_valid ? std::string_view(m_hex.data(), m_hex.size())
+diff --git a/shared/src/rpc/Client.cpp b/shared/src/rpc/Client.cpp
+index d7a0388..12e5754 100644
+--- a/shared/src/rpc/Client.cpp
++++ b/shared/src/rpc/Client.cpp
+@@ -22,6 +22,7 @@
+ #include <boost/asio/strand.hpp>
+ #include <boost/asio/write.hpp>
+ 
++#include "Diagnostics.h"
+ #include "security/SecureErase.h"
+ 
+ namespace arena::internal_rpc
+@@ -120,17 +121,29 @@ struct ClientState
+     ClientState(
+         boost::asio::any_io_executor executor,
+         Tcp::endpoint target,
+-        std::size_t limit
++        std::size_t limit,
++        std::shared_ptr<logging::StructuredLog> diagnostics
+     )
+         : executor(boost::asio::make_strand(std::move(executor)))
+         , endpoint(std::move(target))
+         , maximum(limit)
++        , diagnostics(std::move(diagnostics))
++        , traceSource(
++              this->diagnostics ? &logging::processTraceSource()
++                                : nullptr
++          )
+     {
+     }
+     /// Every socket, timer and accepted callback runs on this strand.
+     Strand executor;
+     Tcp::endpoint endpoint;
+     const std::size_t maximum;
++    /// Strong optional logger ownership for accepted operation
++    /// handoff.
++    const std::shared_ptr<logging::StructuredLog> diagnostics;
++    /// Process-owned source qualified during construction, never
++    /// lazily in callbacks.
++    logging::TraceSource* const traceSource;
+     /// Only admission and registry removal require cross-thread
+     /// locking.
+     mutable std::mutex mutex;
+@@ -147,7 +160,8 @@ struct Operation : std::enable_shared_from_this<Operation>
+         const arena::rpc::Request& request,
+         Tcp::endpoint target,
+         Clock::time_point deadline,
+-        Client::Completion completion
++        Client::Completion completion,
++        RpcTrace trace
+     )
+         : state(owner)
+         , executor(owner->executor)
+@@ -159,6 +173,7 @@ struct Operation : std::enable_shared_from_this<Operation>
+         , correlationId(request.correlation_id())
+         , version(request.protocol_version())
+         , completion(std::move(completion))
++        , trace(std::move(trace))
+     {
+         const auto size = static_cast<std::uint32_t>(
+             request.ByteSizeLong()
+@@ -418,6 +433,7 @@ struct Operation : std::enable_shared_from_this<Operation>
+         }
+         arena::security::eraseSecret(outbound);
+         arena::security::eraseSecret(inbound);
++        trace.finish(response.status(), response.retryable());
+         auto callback = std::move(completion);
+         try
+         {
+@@ -444,6 +460,9 @@ struct Operation : std::enable_shared_from_this<Operation>
+     /// Storage profile.
+     std::uint32_t version;
+     Client::Completion completion;
++    /// Once-only request/result gate; owner strand after
++    /// construction.
++    RpcTrace trace;
+     std::string outbound, inbound;
+     std::array<unsigned char, 4> header{};
+     /// Cancellation can be requested before the strand starts this
+@@ -468,7 +487,8 @@ void Call::cancel() const
+ Client::Client(
+     boost::asio::any_io_executor executor,
+     boost::asio::ip::tcp::endpoint endpoint,
+-    std::size_t maxInflight
++    std::size_t maxInflight,
++    std::shared_ptr<logging::StructuredLog> diagnostics
+ )
+ {
+     const auto address = endpoint.address();
+@@ -482,7 +502,8 @@ Client::Client(
+     m_state = std::make_shared<detail::ClientState>(
+         std::move(executor),
+         std::move(endpoint),
+-        maxInflight
++        maxInflight,
++        std::move(diagnostics)
+     );
+ }
+ 
+@@ -521,6 +542,19 @@ std::expected<Call, arena::rpc::Status> Client::call(
+                 );
+         }
+     } cleanup{request};
++    detail::RpcTrace trace(
++        m_state->diagnostics,
++        m_state->traceSource,
++        options.context ? options.context->correlationId
++                        : request.correlation_id(),
++        options.context.has_value() ||
++            !request.correlation_id().empty()
++    );
++    const auto reject = [&](arena::rpc::Status status)
++    {
++        trace.finish(status);
++        return std::unexpected(status);
++    };
+     using namespace std::chrono;
+     const auto now = detail::Clock::now();
+     const auto endpoint = options.endpoint.value_or(
+@@ -530,7 +564,7 @@ std::expected<Call, arena::rpc::Status> Client::call(
+     if (!endpoint.port() ||
+         !(address == boost::asio::ip::address_v4::loopback() ||
+           address == boost::asio::ip::address_v6::loopback()))
+-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
++        return reject(arena::rpc::INVALID_ARGUMENT);
+     if (!completion || options.timeout <= milliseconds::zero() ||
+         options.timeout > seconds(30) ||
+         !methodValid(request.method()) ||
+@@ -539,9 +573,9 @@ std::expected<Call, arena::rpc::Status> Client::call(
+         (options.context &&
+          !correlationValid(options.context->correlationId)) ||
+         request.ByteSizeLong() > maxFrame)
+-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
++        return reject(arena::rpc::INVALID_ARGUMENT);
+     if (const auto error = prepareServicePath(request, options))
+-        return std::unexpected(*error);
++        return reject(*error);
+     auto deadline = now + options.timeout;
+     if (options.context)
+     {
+@@ -549,43 +583,51 @@ std::expected<Call, arena::rpc::Status> Client::call(
+         request.set_correlation_id(options.context->correlationId);
+     }
+     if (deadline <= now)
+-        return std::unexpected(arena::rpc::DEADLINE_EXCEEDED);
++        return reject(arena::rpc::DEADLINE_EXCEEDED);
+     const auto owner = m_state;
+     std::lock_guard lock(owner->mutex);
+     if (!owner->accepting)
+-        return std::unexpected(arena::rpc::UNAVAILABLE);
++        return reject(arena::rpc::UNAVAILABLE);
+     if (owner->operations.size() >= owner->maximum)
+-        return std::unexpected(arena::rpc::OVERLOADED);
++        return reject(arena::rpc::OVERLOADED);
+     if (owner->sequence == std::numeric_limits<std::uint64_t>::max())
+-        return std::unexpected(arena::rpc::INTERNAL);
++        return reject(arena::rpc::INTERNAL);
+     const auto id = ++owner->sequence;
+     request.set_request_id(id);
++    trace.start(id);
+     if (request.correlation_id().empty())
+-        request.set_correlation_id("rpc-" + std::to_string(id));
++    {
++        if (!options.context && !trace.correlation().empty())
++            request.set_correlation_id(std::string(trace.correlation()
++            ));
++        else
++            request.set_correlation_id("rpc-" + std::to_string(id));
++    }
+     if (!correlationValid(request.correlation_id()))
+-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
++        return reject(arena::rpc::INVALID_ARGUMENT);
+ 
+     const auto admittedAt = detail::Clock::now();
+     if (deadline <= admittedAt)
+-        return std::unexpected(arena::rpc::DEADLINE_EXCEEDED);
++        return reject(arena::rpc::DEADLINE_EXCEEDED);
+     const auto remaining = ceil<milliseconds>(deadline - admittedAt);
+     const auto unixNow = duration_cast<milliseconds>(
+                              system_clock::now().time_since_epoch()
+     )
+                              .count();
+     if (unixNow < 0)
+-        return std::unexpected(arena::rpc::INTERNAL);
++        return reject(arena::rpc::INTERNAL);
+     request.set_deadline_unix_ms(
+         static_cast<std::uint64_t>(unixNow + remaining.count())
+     );
+     if (request.ByteSizeLong() > maxFrame)
+-        return std::unexpected(arena::rpc::INVALID_ARGUMENT);
++        return reject(arena::rpc::INVALID_ARGUMENT);
+     auto operation = std::make_shared<detail::Operation>(
+         owner,
+         request,
+         endpoint,
+         deadline,
+-        std::move(completion)
++        std::move(completion),
++        std::move(trace)
+     );
+     owner->operations.emplace(id, operation);
+     try
+@@ -598,7 +640,7 @@ std::expected<Call, arena::rpc::Status> Client::call(
+     catch (...)
+     {
+         owner->operations.erase(id);
+-        return std::unexpected(arena::rpc::INTERNAL);
++        return reject(arena::rpc::INTERNAL);
+     }
+     return Call(operation);
+ }
+diff --git a/shared/src/rpc/Server.cpp b/shared/src/rpc/Server.cpp
+index 0850976..8cb7e63 100644
+--- a/shared/src/rpc/Server.cpp
++++ b/shared/src/rpc/Server.cpp
+@@ -20,6 +20,7 @@
+ #include <boost/asio/strand.hpp>
+ #include <boost/asio/write.hpp>
+ 
++#include "Diagnostics.h"
+ #include "security/SecureErase.h"
+ 
+ namespace arena::internal_rpc
+@@ -172,6 +173,8 @@ struct ServerState : std::enable_shared_from_this<ServerState>
+                 throw std::invalid_argument(
+                     "invalid RPC handler registration"
+                 );
++        if (config.diagnostics)
++            traceSource = &logging::processTraceSource();
+         listener.open(config.endpoint.protocol());
+         listener.set_option(Tcp::acceptor::reuse_address(true));
+         listener.bind(config.endpoint);
+@@ -204,6 +207,9 @@ struct ServerState : std::enable_shared_from_this<ServerState>
+ 
+     Strand executor;
+     Server::Config config;
++    /// Initialized before listener admission; process-owned, not a
++    /// request root.
++    logging::TraceSource* traceSource{nullptr};
+     const Server::Handlers handlers;
+     Tcp::acceptor listener;
+     boost::asio::steady_timer acceptTimer, stopTimer;
+@@ -333,6 +339,8 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
+         }
+         if (response.status() != arena::rpc::OK)
+             eraseSecret(*response.mutable_payload());
++        if (trace)
++            trace->finish(response.status(), response.retryable());
+         const auto size = static_cast<std::uint32_t>(
+             response.ByteSizeLong()
+         );
+@@ -381,6 +389,9 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
+     std::string input, output, correlationId;
+     std::uint64_t requestId{0}, jobId{0};
+     bool closed{false}, replied{false};
++    /// Decoded-request diagnostics; no arbitrary request bytes
++    /// retained.
++    std::optional<RpcTrace> trace;
+ };
+ 
+ struct ServerJob : std::enable_shared_from_this<ServerJob>
+@@ -436,6 +447,8 @@ void ServerPeer::close()
+     if (closed)
+         return;
+     closed = true;
++    if (trace)
++        trace->finish(arena::rpc::CANCELLED);
+     boost::system::error_code ignored;
+     timer.cancel(ignored);
+     socket.cancel(ignored);
+@@ -532,6 +545,13 @@ void ServerState::admit(
+     arena::rpc::Request request
+ )
+ {
++    peer->trace.emplace(
++        config.diagnostics,
++        traceSource,
++        request.correlation_id(),
++        true
++    );
++    peer->trace->start(request.request_id());
+     peer->requestId = request.request_id();
+     peer->correlationId = correlation(request.correlation_id())
+                               ? request.correlation_id()
+diff --git a/tests/shared/rpc/CMakeLists.txt b/tests/shared/rpc/CMakeLists.txt
+index 11f4851..7f97cae 100644
+--- a/tests/shared/rpc/CMakeLists.txt
++++ b/tests/shared/rpc/CMakeLists.txt
+@@ -45,3 +45,27 @@ target_compile_options(arena_rpc_server_tests PRIVATE -Wall -Wextra -Wpedantic
+ target_link_options(arena_rpc_server_tests PRIVATE
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+ gtest_discover_tests(arena_rpc_server_tests)
++
++# One full C++ run produces the independently checked trace witness.
++add_executable(arena_rpc_trace_tests RpcTraceTest.cpp)
++target_link_libraries(arena_rpc_trace_tests PRIVATE
++    arena_shared GTest::gtest_main)
++target_compile_options(arena_rpc_trace_tests PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++target_link_options(arena_rpc_trace_tests PRIVATE
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++set(rpc_trace_xml "${CMAKE_CURRENT_BINARY_DIR}/rpc-trace.xml")
++add_test(NAME RpcTraceCpp COMMAND arena_rpc_trace_tests
++    "--gtest_output=xml:${rpc_trace_xml}")
++set_tests_properties(RpcTraceCpp PROPERTIES TIMEOUT 30
++    FIXTURES_SETUP rpc_trace_xml LABELS "unit;rpc;logging")
++if(ARENA_ENABLE_RPC_TESTS)
++    add_test(NAME RpcTracePython COMMAND "${rpc_python}"
++        "${CMAKE_CURRENT_SOURCE_DIR}/RpcDiagnosticsTest.py"
++        --repository-root "${PROJECT_SOURCE_DIR}"
++        --descriptor "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
++        --cpp-xml "${rpc_trace_xml}"
++        --report "${CMAKE_CURRENT_BINARY_DIR}/rpc-diagnostics-report.json")
++    set_tests_properties(RpcTracePython PROPERTIES TIMEOUT 45
++        FIXTURES_REQUIRED rpc_trace_xml LABELS "integration;rpc;logging")
++endif()
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day37-rpc-trace/shared/src/rpc/Diagnostics.h b/home/wzt/ArenaServer/.cache/worktrees/day37-rpc-trace/shared/src/rpc/Diagnostics.h
+new file mode 100644
+index 0000000..42b3144
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day37-rpc-trace/shared/src/rpc/Diagnostics.h
+@@ -0,0 +1,157 @@
++/** @file
++ * @brief Retains one RPC's typed terminal result, never its payload.
++ */
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <string_view>
++#include <utility>
++
++#include "logging/StructuredLog.h"
++#include "rpc.pb.h"
++
++namespace arena::internal_rpc::detail
++{
++/** @brief Owns optional diagnostics through exactly one terminal
++ * gate. Only the request owner mutates this object. Moving transfers
++ * that gate; beginning a request never emits an unconditional OK.
++ */
++class RpcTrace
++{
++public:
++    RpcTrace() = default;
++    /** @brief Selects a trace without changing transport correlation.
++     * @param[in] logger Optional bounded logger, strongly retained.
++     * @param[in] source Process-owned source, initialized by enabled
++     * owner.
++     * @param[in] correlation Existing wire correlation bytes.
++     * @param[in] parentExpected Distinguishes a new root from missing
++     * context.
++     */
++    RpcTrace(
++        std::shared_ptr<logging::StructuredLog> logger,
++        logging::TraceSource* source,
++        std::string_view correlation,
++        bool parentExpected
++    ) noexcept
++        : m_logger(std::move(logger))
++    {
++        if (!m_logger)
++            return;
++        // Enabled owners establish source before any request can
++        // arrive. No lazy RNG initialization or exception is possible
++        // here.
++        if (const auto trace = source->select(
++                correlation,
++                parentExpected
++            ))
++            m_trace = *trace;
++        else
++        {
++            // Source.exhaustions records this refusal.
++            m_logger.reset();
++        }
++    }
++    RpcTrace(const RpcTrace&) = delete;
++    RpcTrace& operator=(const RpcTrace&) = delete;
++    RpcTrace(RpcTrace&& other) noexcept
++        : m_logger(std::move(other.m_logger))
++        , m_trace(other.m_trace)
++        , m_started(other.m_started)
++        , m_hop(other.m_hop)
++        , m_began(other.m_began)
++        , m_finished(other.m_finished)
++    {
++    }
++    RpcTrace& operator=(RpcTrace&&) = delete;
++    /** @brief Reports an otherwise abandoned decoded operation as
++     * INTERNAL. */
++    ~RpcTrace() noexcept
++    {
++        finish(arena::rpc::INTERNAL);
++    }
++    /** @brief Borrows only the selected canonical identity.
++     * A fresh outbound request may use it; explicit parent bytes stay
++     * intact.
++     */
++    std::string_view correlation() const noexcept
++    {
++        return m_trace.view();
++    }
++    /** @brief Retains the hop and start time without emitting a
++     * record.
++     * @param[in] hop Local RPC sequence, zero before ID assignment.
++     */
++    void start(std::uint64_t hop) noexcept
++    {
++        if (!m_logger || m_started)
++            return;
++        m_started = true;
++        m_hop = hop;
++        m_began = Clock::now();
++    }
++    /** @brief Records selected status, never network or durable ACK.
++     * @param[in] status Original final RPC status.
++     * @param[in] retryable Original response hint, without retrying.
++     * @param[in] hop Local RPC sequence if no request was recorded
++     * yet.
++     */
++    void finish(
++        arena::rpc::Status status,
++        bool retryable = false,
++        std::uint64_t hop = 0
++    ) noexcept
++    {
++        if (!m_logger || m_finished)
++            return;
++        start(hop);
++        m_finished = true;
++        emit(status, retryable);
++    }
++
++private:
++    using Clock = std::chrono::steady_clock;
++    void emit(arena::rpc::Status status, bool retryable) noexcept
++    {
++        logging::TypedEvent event;
++        event.kind = logging::Kind::RpcResult;
++        event.requestId = m_trace.requestId();
++        event.rpcRequestId = m_hop;
++        event.trace = m_trace;
++        event.status = status;
++        event.retryableHint = retryable;
++        const auto unixMs =
++            std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::system_clock::now().time_since_epoch()
++            )
++                .count();
++        event.timestampUnixMs = unixMs > 0
++                                    ? static_cast<std::uint64_t>(
++                                          unixMs
++                                      )
++                                    : 0;
++        const auto elapsed = Clock::now() - m_began;
++        event.durationNs = elapsed > Clock::duration::zero()
++                               ? static_cast<std::uint64_t>(
++                                     std::chrono::duration_cast<
++                                         std::chrono::nanoseconds>(
++                                         elapsed
++                                     )
++                                         .count()
++                                 )
++                               : 0;
++        m_logger->emit(event);
++    }
++    /// Optional shared owner; moved-from objects cannot emit.
++    std::shared_ptr<logging::StructuredLog> m_logger;
++    /// Validated opaque identity, never arbitrary input text.
++    logging::TraceId m_trace;
++    /// Owner-only request/result gates and actual hop ID.
++    bool m_started{false};
++    std::uint64_t m_hop{0};
++    Clock::time_point m_began{};
++    bool m_finished{false};
++};
++} // namespace arena::internal_rpc::detail

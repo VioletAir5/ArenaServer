@@ -1,0 +1,2475 @@
+diff --git a/services/lobby/CMakeLists.txt b/services/lobby/CMakeLists.txt
+index 4285969..5af8712 100644
+--- a/services/lobby/CMakeLists.txt
++++ b/services/lobby/CMakeLists.txt
+@@ -64,7 +64,8 @@ target_compile_options(arena_lobby_service PRIVATE -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+ 
+ add_executable(ArenaLobby app/main.cpp
+-    app/NormalAckOperations.cpp app/NormalAckOperationsServer.cpp)
++    app/NormalAckOperations.cpp app/NormalAckOperationsServer.cpp
++    app/HotOfferOperations.cpp)
+ target_link_libraries(ArenaLobby PRIVATE arena_lobby_service)
+ target_compile_options(ArenaLobby PRIVATE -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+diff --git a/services/lobby/app/NormalAckOperations.cpp b/services/lobby/app/NormalAckOperations.cpp
+index 50b41f5..8ed59d6 100644
+--- a/services/lobby/app/NormalAckOperations.cpp
++++ b/services/lobby/app/NormalAckOperations.cpp
+@@ -16,6 +16,8 @@
+ #include <cstring>
+ #include <limits>
+ 
++#include "ObservationArtifactFile.h"
++
+ namespace service::lobby::app
+ {
+ namespace
+@@ -263,143 +265,6 @@ bool validReport(const NormalAckReport& report) noexcept
+     );
+ }
+ 
+-class Fd final
+-{
+-public:
+-    explicit Fd(int fd = -1) noexcept
+-        : value(fd)
+-    {
+-    }
+-    ~Fd()
+-    {
+-        if (value >= 0)
+-            ::close(value);
+-    }
+-    Fd(const Fd&) = delete;
+-    Fd& operator=(const Fd&) = delete;
+-    bool close() noexcept
+-    {
+-        const int fd = value;
+-        value = -1; // Linux close errors must never retry a possibly
+-                    // reused FD.
+-        return fd < 0 || ::close(fd) == 0;
+-    }
+-    int value;
+-};
+-std::expected<int, NormalAckArtifactError>
+-privateDirectory(std::string_view path) noexcept
+-{
+-    if (path.empty() || path.size() > 4096 || path.front() != '/' ||
+-        path.back() == '/')
+-        return std::unexpected(NormalAckArtifactError::Path);
+-    for (unsigned char c : path)
+-        if (c < 32 || c == 127)
+-            return std::unexpected(NormalAckArtifactError::Path);
+-    Fd current(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+-    if (current.value < 0)
+-        return std::unexpected(NormalAckArtifactError::Open);
+-    for (std::size_t begin = 1; begin < path.size();)
+-    {
+-        auto end = path.find('/', begin);
+-        if (end == std::string_view::npos)
+-            end = path.size();
+-        const auto component = path.substr(begin, end - begin);
+-        if (component.empty() || component == "." ||
+-            component == ".." || component.size() > 255)
+-            return std::unexpected(NormalAckArtifactError::Path);
+-        std::array<char, 256> name{};
+-        std::copy(component.begin(), component.end(), name.begin());
+-        Fd next(::openat(
+-            current.value,
+-            name.data(),
+-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+-        ));
+-        if (next.value < 0)
+-            return std::unexpected(NormalAckArtifactError::Path);
+-        if (!current.close())
+-            return std::unexpected(NormalAckArtifactError::Close);
+-        current.value = next.value;
+-        next.value = -1;
+-        begin = end + 1;
+-    }
+-    struct stat info
+-    {
+-    };
+-    if (::fstat(current.value, &info) || !S_ISDIR(info.st_mode) ||
+-        info.st_uid != ::geteuid() || (info.st_mode & 07777) != 0700)
+-        return std::unexpected(NormalAckArtifactError::Path);
+-    const int result = current.value;
+-    current.value = -1;
+-    return result;
+-}
+-std::uint32_t crcByte(std::uint32_t crc, std::byte value) noexcept
+-{
+-    crc ^= std::to_integer<std::uint32_t>(value);
+-    for (unsigned bit = 0; bit < 8; ++bit)
+-        crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+-    return crc;
+-}
+-class Stream final
+-{
+-public:
+-    explicit Stream(int descriptor) noexcept
+-        : fd(descriptor)
+-    {
+-    }
+-    bool append(Bytes input, bool checksum = true) noexcept
+-    {
+-        for (auto byte : input)
+-        {
+-            if (checksum)
+-                crc = crcByte(crc, byte);
+-            buffer[used++] = byte;
+-            ++total;
+-            if (used == buffer.size() && !flush())
+-                return false;
+-        }
+-        return true;
+-    }
+-    bool word(std::uint64_t value) noexcept
+-    {
+-        std::array<std::byte, 8> encoded{};
+-        put(encoded, 0, value);
+-        return append(encoded);
+-    }
+-    bool flush() noexcept
+-    {
+-        std::size_t sent = 0;
+-        while (sent < used)
+-        {
+-            const auto count = ::write(
+-                fd,
+-                buffer.data() + sent,
+-                used - sent
+-            );
+-            if (count > 0)
+-                sent += static_cast<std::size_t>(count);
+-            else if (count < 0 && errno == EINTR && interrupts)
+-                --interrupts;
+-            else
+-                return false;
+-        }
+-        used = 0;
+-        return true;
+-    }
+-    bool sync() noexcept
+-    {
+-        while (::fsync(fd))
+-        {
+-            if (errno != EINTR || !interrupts)
+-                return false;
+-            --interrupts;
+-        }
+-        return true;
+-    }
+-    int fd;
+-    std::array<std::byte, normalAckWriterBufferBytes> buffer{};
+-    std::size_t used{0}, total{0}, interrupts{1024};
+-    std::uint32_t crc{0xffffffffU};
+-};
+ } // namespace
+ 
+ std::expected<NormalAckCommand, NormalAckCodecError>
+@@ -502,53 +367,14 @@ writeNormalAckArtifact(
+         return std::unexpected(NormalAckArtifactError::Binding);
+     if (!report || !validReport(*report))
+         return std::unexpected(NormalAckArtifactError::Report);
+-    auto directoryFd = privateDirectory(directory);
+-    if (!directoryFd)
+-        return std::unexpected(directoryFd.error());
+-    Fd dir(*directoryFd);
+-    NormalAckArtifactReceipt receipt;
+-    constexpr std::string_view prefix = "normal-ack-",
+-                               suffix = ".bin",
+-                               hex = "0123456789abcdef";
+-    std::copy(prefix.begin(), prefix.end(), receipt.filename.begin());
+-    for (std::size_t index = 0; index < binding.nonce.size(); ++index)
+-    {
+-        const auto value = std::to_integer<unsigned>(
+-            binding.nonce[index]
+-        );
+-        receipt.filename[prefix.size() + index * 2] = hex[value >> 4];
+-        receipt.filename[prefix.size() + index * 2 + 1] = hex
+-            [value & 15];
+-    }
+-    const auto stem = prefix.size() + binding.nonce.size() * 2;
+-    std::copy(
+-        suffix.begin(),
+-        suffix.end(),
+-        receipt.filename.begin() + stem
+-    );
+-    auto partial = receipt.filename;
+-    constexpr std::string_view partialSuffix = ".partial";
+-    std::copy(
+-        partialSuffix.begin(),
+-        partialSuffix.end(),
+-        partial.begin() + stem + suffix.size()
++    detail::ObservationArtifactFile stream;
++    const auto opened = stream.open(
++        directory,
++        binding.nonce,
++        detail::ObservationArtifactKind::NormalAck
+     );
+-    Fd file(::openat(
+-        dir.value,
+-        partial.data(),
+-        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+-        0600
+-    ));
+-    if (file.value < 0)
+-        return std::unexpected(NormalAckArtifactError::Open);
+-    struct stat info
+-    {
+-    };
+-    if (::fstat(file.value, &info) || !S_ISREG(info.st_mode) ||
+-        info.st_uid != ::geteuid() ||
+-        (info.st_mode & 07777) != 0600 || info.st_nlink != 1)
+-        return std::unexpected(NormalAckArtifactError::Open);
+-    Stream stream(file.value);
++    if (!opened)
++        return std::unexpected(opened.error());
+     const auto& value = *report;
+     std::array<std::byte, artifactHeaderBytes> encoded{};
+     header(encoded, binding, 0);
+@@ -599,32 +425,13 @@ writeNormalAckArtifact(
+           histogram.saturationMask})
+         if (!stream.word(count))
+             return std::unexpected(NormalAckArtifactError::Write);
+-    receipt.crc32 = stream.crc ^ 0xffffffffU;
++    const auto crc = stream.checksum();
+     std::array<std::byte, footerBytes> footer{};
+     magic(footer, "NACKEND1");
+     put(footer, 8, normalAckArtifactBytes);
+-    put(footer, 16, receipt.crc32, 4);
+-    if (!stream.append(footer, false) || !stream.flush() ||
+-        stream.total != normalAckArtifactBytes)
++    put(footer, 16, crc, 4);
++    if (!stream.append(footer, false))
+         return std::unexpected(NormalAckArtifactError::Write);
+-    if (!stream.sync())
+-        return std::unexpected(NormalAckArtifactError::Sync);
+-    if (!file.close())
+-        return std::unexpected(NormalAckArtifactError::Close);
+-    if (::renameat2(
+-            dir.value,
+-            partial.data(),
+-            dir.value,
+-            receipt.filename.data(),
+-            RENAME_NOREPLACE
+-        ))
+-        return std::unexpected(NormalAckArtifactError::Publish);
+-    stream.fd = dir.value;
+-    if (!stream.sync())
+-        return std::unexpected(NormalAckArtifactError::Sync);
+-    if (!dir.close())
+-        return std::unexpected(NormalAckArtifactError::Close);
+-    receipt.bytes = stream.total;
+-    return receipt;
++    return stream.publish(normalAckArtifactBytes);
+ }
+ } // namespace service::lobby::app
+diff --git a/services/lobby/app/NormalAckOperationsServer.cpp b/services/lobby/app/NormalAckOperationsServer.cpp
+index 3222c71..1611d3f 100644
+--- a/services/lobby/app/NormalAckOperationsServer.cpp
++++ b/services/lobby/app/NormalAckOperationsServer.cpp
+@@ -20,6 +20,7 @@
+ #include <stdexcept>
+ #include <utility>
+ 
++#include "HotOfferOperations.h"
+ #include "security/SecureErase.h"
+ 
+ namespace service::lobby::app
+@@ -286,13 +287,15 @@ struct NormalAckOperationsServer::Gate
+         std::shared_ptr<Gate> gate,
+         std::weak_ptr<LobbyService> weak,
+         NormalAckBinding binding,
+-        NormalAckCommand kind
++        NormalAckCommand kind,
++        bool hot = false
+     )
+     {
+         return [gate = std::move(gate),
+                 weak = std::move(weak),
+                 binding,
+-                kind](
++                kind,
++                hot](
+                    rpc::Request request,
+                    arena::internal_rpc::Context context,
+                    Server::Completion complete
+@@ -329,6 +332,56 @@ struct NormalAckOperationsServer::Gate
+                 request.payload().data(),
+                 request.payload().size()
+             ));
++            if (hot)
++            {
++                if (!decodeHotOfferStatusRequest(bytes, binding))
++                {
++                    failReply(complete, rpc::INVALID_ARGUMENT);
++                    return cancellation;
++                }
++                LobbyService::Completion<HotOfferStatus> callback =
++                    [command, binding, complete](
++                        LobbyService::Result<HotOfferStatus> status
++                    ) mutable
++                {
++                    rpc::Response reply;
++                    if (!status)
++                        reply.set_status(status.error());
++                    else
++                    {
++                        const auto encoded = encodeHotOfferStatus(
++                            *status,
++                            binding
++                        );
++                        if (!encoded)
++                            reply.set_status(rpc::INTERNAL);
++                        else
++                        {
++                            try
++                            {
++                                reply.set_payload(
++                                    encoded->data(),
++                                    encoded->size()
++                                );
++                            }
++                            catch (...)
++                            {
++                                reply.clear_payload();
++                                reply.set_status(rpc::INTERNAL);
++                            }
++                        }
++                    }
++                    complete(std::move(reply));
++                };
++                auto admission = service->hotOfferStatus(
++                    std::move(callback)
++                );
++                if (admission)
++                    command->install(std::move(*admission));
++                else
++                    failReply(complete, admission.error());
++                return cancellation;
++            }
+             auto decoded = decodeNormalAckHeader(bytes, binding);
+             if (!decoded || *decoded != kind)
+             {
+@@ -488,6 +541,16 @@ NormalAckOperationsServer::NormalAckOperationsServer(
+             NormalAckCommand::Stop
+         )
+     );
++    handlers.emplace(
++        "lobby.hot_offer.status",
++        Gate::handler(
++            m_gate,
++            service,
++            m_config.binding,
++            NormalAckCommand::Status,
++            true
++        )
++    );
+     m_server = std::make_unique<Server>(
+         std::move(executor),
+         std::move(server),
+diff --git a/services/lobby/app/NormalAckOperationsServer.h b/services/lobby/app/NormalAckOperationsServer.h
+index 4caa9e7..17411d5 100644
+--- a/services/lobby/app/NormalAckOperationsServer.h
++++ b/services/lobby/app/NormalAckOperationsServer.h
+@@ -1,6 +1,6 @@
+ /** @file
+  * @brief Owns the opt-in, one-peer private NORMAL observation
+- * listener.
++ * listener and separate HOT scalar status.
+  */
+ #pragma once
+ 
+@@ -43,8 +43,8 @@ struct NormalAckOperationsConfig
+  */
+ std::optional<NormalAckOperationsConfig> normalAckOperationsConfig();
+ 
+-/** @brief Serves only arm/status/stop under the existing operations
+- * credential.
++/** @brief Serves NORMAL arm/status/stop and closed HOT status under
++ * the existing operations credential.
+  *
+  * The application pumps the executor through stats().stopped. The
+  * dedicated native Server owns at most one physical peer and one
+diff --git a/services/lobby/app/main.cpp b/services/lobby/app/main.cpp
+index 24cae3d..25ac28f 100644
+--- a/services/lobby/app/main.cpp
++++ b/services/lobby/app/main.cpp
+@@ -24,6 +24,7 @@
+ #include <google/protobuf/util/json_util.h>
+ 
+ #include "../src/RoomCapacityPlan.h"
++#include "HotOfferOperations.h"
+ #include "NormalAckOperationsServer.h"
+ #include "lobby/LobbyService.h"
+ #include "room/RoomWire.h"
+@@ -439,6 +440,7 @@ try
+                                    : "lobby";
+     Service::Config config;
+     config.normalAckObservation = normalAckConfig.has_value();
++    config.hotOfferObservation = normalAckConfig.has_value();
+     config.authority.journal.directory = required(
+         "ARENA_LOBBY_STATE_DIR"
+     );
+@@ -1058,6 +1060,29 @@ try
+                       << ",\"crc32\":" << written->crc32 << "}"
+                       << std::endl;
+         }
++        const auto hotReport = service->finalHotOfferReport();
++        if (hotReport)
++        {
++            const auto& settings = normalOperations->config();
++            const auto
++                written = service::lobby::app::writeHotOfferArtifact(
++                    settings.directory(),
++                    settings.binding,
++                    server.stats(),
++                    normalOperations->stats(),
++                    stats,
++                    hotReport
++                );
++            if (!written)
++                throw std::runtime_error(
++                    "HOT artifact publication failed"
++                );
++            std::cout << "{\"service\":\"lobby\",\"event\":\"hot_"
++                         "offer_artifact\",\"bytes\":"
++                      << written->bytes
++                      << ",\"crc32\":" << written->crc32 << "}"
++                      << std::endl;
++        }
+     }
+     std::cout
+         << "{\"service\":\"lobby\",\"state\":\"stopped\",\"active\":"
+--- /dev/null
++++ b/services/lobby/app/HotOfferOperations.h
+@@ -0,0 +1,43 @@
++/** @file
++ * @brief Encodes private HOT scalar progress and a separate borrowed
++ * final artifact.
++ */
++#pragma once
++#include <array>
++#include <cstddef>
++#include <expected>
++#include <memory>
++#include <span>
++#include <string_view>
++
++#include "NormalAckOperations.h"
++#include "lobby/HotOfferControl.h"
++namespace service::lobby::app
++{
++inline constexpr std::size_t hotOfferRequestBytes = 96;
++inline constexpr std::size_t hotOfferStatusBytes = 640;
++inline constexpr std::size_t hotOfferArtifactBytes = 802'128;
++/** @brief Checks one exact HOT status request; no ARM or clock is
++ * accepted. */
++std::expected<void, NormalAckCodecError>
++decodeHotOfferStatusRequest(std::span<const std::byte>, const NormalAckBinding&) noexcept;
++/** @brief Encodes every scalar classification with no percentile or
++ * public verdict. */
++std::expected<
++    std::array<std::byte, hotOfferStatusBytes>,
++    NormalAckCodecError>
++encodeHotOfferStatus(const HotOfferStatus&, const NormalAckBinding&) noexcept;
++/** @brief Streams the separate HOT artifact after actual inbound and
++ * Authority/WAL drain.
++ *
++ * The immutable alias owns its bitmap, bins and boundary samples.
++ * This writer borrows those spans and uses the same fixed8KiB
++ * concrete publisher as NORMAL. Incomplete final diagnostics are
++ * allowed, including unresolved receipts; a successful file
++ * publication does not mean the original HOT gate passed.
++ * Auth/Storage inflight counts are logical, not proof of all outbound
++ * socket tails. No aggregate observer heap/RSS/leak claim follows
++ * from this post-drain stack buffer.
++ */
++std::expected<NormalAckArtifactReceipt, NormalAckArtifactError> writeHotOfferArtifact(std::string_view directory, const NormalAckBinding&, const arena::internal_rpc::Server::Stats& business, const arena::internal_rpc::Server::Stats& operations, const LobbyService::Stats&, const std::shared_ptr<const HotOfferReport>&) noexcept;
++} // namespace service::lobby::app
+--- /dev/null
++++ b/services/lobby/app/HotOfferOperations.cpp
+@@ -0,0 +1,371 @@
++/** @file
++ * @brief Keeps HOT wire fields explicit and streams the original
++ * final arrays once.
++ */
++#include "HotOfferOperations.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <limits>
++
++#include "ObservationArtifactFile.h"
++namespace service::lobby::app
++{
++namespace
++{
++using Bytes = std::span<const std::byte>;
++using MutableBytes = std::span<std::byte>;
++constexpr std::uint64_t measureNanos = 60'000'000'000;
++constexpr std::size_t headerBytes = 1024, footerBytes = 32;
++static_assert(
++    hotOfferArtifactBytes ==
++    headerBytes + 750'000 + 2 * 6000 * 4 + 128 * 24 + footerBytes
++);
++static_assert(
++    std::chrono::steady_clock::period::num == 1 &&
++    std::chrono::steady_clock::period::den == 1'000'000'000
++);
++static_assert(
++    std::numeric_limits<std::chrono::steady_clock::rep>::is_signed &&
++    sizeof(std::chrono::steady_clock::rep) <= sizeof(std::int64_t)
++);
++std::uint64_t
++get(Bytes bytes, std::size_t offset, std::size_t width = 8) noexcept
++{
++    std::uint64_t value = 0;
++    for (std::size_t i = 0; i < width; ++i)
++        value = (value << 8) |
++                std::to_integer<unsigned>(bytes[offset + i]);
++    return value;
++}
++void put(
++    MutableBytes bytes,
++    std::size_t offset,
++    std::uint64_t value,
++    std::size_t width = 8
++) noexcept
++{
++    while (width)
++    {
++        --width;
++        bytes[offset + width] = std::byte(value & 255);
++        value >>= 8;
++    }
++}
++void magic(MutableBytes bytes, std::string_view text) noexcept
++{
++    std::memcpy(bytes.data(), text.data(), text.size());
++}
++bool nonzero(Bytes bytes) noexcept
++{
++    return std::ranges::any_of(
++        bytes,
++        [](std::byte value) { return value != std::byte{}; }
++    );
++}
++bool validBinding(const NormalAckBinding& value) noexcept
++{
++    return nonzero(value.nonce) && nonzero(value.sourcePin) &&
++           value.pid && value.birthTicks;
++}
++void header(
++    MutableBytes bytes,
++    const NormalAckBinding& binding,
++    std::string_view text,
++    unsigned opcode
++) noexcept
++{
++    magic(bytes, text);
++    put(bytes, 8, 1, 2);
++    put(bytes, 10, opcode, 1);
++    std::copy(
++        binding.nonce.begin(),
++        binding.nonce.end(),
++        bytes.begin() + 16
++    );
++    std::copy(
++        binding.sourcePin.begin(),
++        binding.sourcePin.end(),
++        bytes.begin() + 32
++    );
++    put(bytes, 64, binding.pid);
++    put(bytes, 72, binding.birthTicks);
++    put(bytes, 80, 6'000'000, 4);
++    put(bytes, 84, 100'000, 4);
++    put(bytes, 88, 10'000);
++}
++std::int64_t nanos(std::chrono::steady_clock::time_point value
++) noexcept
++{
++    return value.time_since_epoch().count();
++}
++bool validStatus(const HotOfferStatus& value) noexcept
++{
++    const auto start = nanos(value.start), end = nanos(value.end);
++    if (!value.begun)
++        return start == 0 && end == 0 && !value.finalized;
++    return value.enabled && start > 0 && end >= start &&
++           static_cast<std::uint64_t>(end - start) == measureNanos;
++}
++void statusFields(
++    MutableBytes bytes, const HotOfferStatus& value
++) noexcept
++{
++    const unsigned flags = unsigned(value.enabled) |
++                           unsigned(value.begun) << 1 |
++                           unsigned(value.stopRequested) << 2 |
++                           unsigned(value.finalized) << 3 |
++                           unsigned(value.authorityWalClosed) << 4 |
++                           unsigned(value.auditResolved) << 5 |
++                           unsigned(value.conservation) << 6 |
++                           unsigned(value.originalHotGate) << 7;
++    put(bytes, 96, flags, 4);
++    put(bytes, 104, static_cast<std::uint64_t>(nanos(value.start)));
++    put(bytes, 112, static_cast<std::uint64_t>(nanos(value.end)));
++    const auto& c = value.counts;
++    std::size_t offset = 120;
++    for (const auto word :
++         {c.offered,
++          c.uniqueOffered,
++          c.apiAccepted,
++          c.apiRejected,
++          c.confirmedInWindow,
++          c.boundaryUnknown,
++          c.outsideWindow,
++          c.binBoundaryUnknown,
++          c.walAdmitted,
++          c.ingressRejected,
++          c.completionRejected,
++          c.outcomeUnknown,
++          c.unknown,
++          c.unknownReceipts,
++          c.applied,
++          c.gap,
++          c.duplicate,
++          c.stale,
++          c.conflict,
++          c.notMember,
++          c.invalid,
++          c.domainReject,
++          c.workerOverload,
++          c.malformedReceipt,
++          c.callbacksPending,
++          c.peakPending,
++          c.auditOverflow,
++          c.unresolved,
++          c.generatorMissed,
++          c.maxOfferLatenessNanos,
++          static_cast<std::uint64_t>(c.lastOfferedMono)})
++    {
++        put(bytes, offset, word);
++        offset += 8;
++    }
++    for (const auto word : c.apiErrors)
++    {
++        put(bytes, offset, word);
++        offset += 8;
++    }
++    for (const auto word : c.completionErrors)
++    {
++        put(bytes, offset, word);
++        offset += 8;
++    }
++    for (const auto word : c.preAhFailures)
++    {
++        put(bytes, offset, word);
++        offset += 8;
++    }
++    for (const auto word :
++         {value.observerErrors,
++          value.physicalCaptures,
++          value.peakPhysicalCaptures,
++          value.liveSlots,
++          value.awaitingReceipts,
++          value.peakSlots,
++          value.peakAwaitingReceipts,
++          value.pollTurns,
++          value.receiptLookups,
++          value.unchangedSkips,
++          value.recordChanges,
++          value.exceptionalApiCalls,
++          value.bracketSampleCount,
++          value.bracketSampleSeen[0],
++          value.bracketSampleSeen[1]})
++    {
++        put(bytes, offset, word);
++        offset += 8;
++    }
++}
++bool transportDrained(const arena::internal_rpc::Server::Stats& value
++) noexcept
++{
++    return value.stopped && !value.peers && !value.active &&
++           !value.pendingHandlers && !value.physicalPeers &&
++           !value.physicalJobs;
++}
++bool serviceDrained(const LobbyService::Stats& s) noexcept
++{
++    const auto& a = s.authority;
++    const auto& j = a.journal;
++    return s.stopped && !s.active && !s.authInflight &&
++           !s.storageInflight && !s.roomInflight &&
++           !s.coordinatorPending && a.stopped && !a.writeInFlight &&
++           !a.pending && !a.roomPending && j.closed &&
++           j.writerStopped && !j.pending && !j.pendingBytes &&
++           !j.deliveryFailures && !j.reclaimPending &&
++           !j.reclaimBytes &&
++           (!s.archiveEnabled ||
++            (s.archiver.stopped && !s.archiver.pending &&
++             !s.archiver.pendingBytes && s.archive.closed &&
++             s.archive.writerStopped && !s.archive.pending &&
++             !s.archive.pendingBytes && !s.archive.deliveryFailures));
++}
++bool validReport(const HotOfferReport& report) noexcept
++{
++    const auto& value = report.status;
++    const auto& id = report.identity;
++    return validStatus(value) && value.enabled && value.begun &&
++           value.finalized && value.authorityWalClosed &&
++           !value.physicalCaptures && id.room.room &&
++           id.room.incarnation && id.player &&
++           id.externalConnection && id.sessionEpoch &&
++           id.membershipEpoch && id.gatewayLength &&
++           id.gatewayLength <= id.gateway.size() &&
++           report.uniqueness.data() && report.offersPer10ms.data() &&
++           report.apiAcceptedPer10ms.data() &&
++           report.bracketSamples.data();
++}
++} // namespace
++std::expected<void, NormalAckCodecError> decodeHotOfferStatusRequest(
++    Bytes bytes, const NormalAckBinding& binding
++) noexcept
++{
++    if (bytes.size() != hotOfferRequestBytes)
++        return std::unexpected(NormalAckCodecError::Size);
++    if (std::memcmp(bytes.data(), "HOTOCTL1", 8) ||
++        get(bytes, 8, 2) != 1 || get(bytes, 10, 1) != 1 ||
++        std::ranges::any_of(
++            bytes.subspan(11, 5),
++            [](std::byte value) { return value != std::byte{}; }
++        ) ||
++        get(bytes, 80, 4) != 6'000'000 ||
++        get(bytes, 84, 4) != 100'000 || get(bytes, 88) != 10'000)
++        return std::unexpected(NormalAckCodecError::Header);
++    if (!validBinding(binding) ||
++        !std::equal(
++            binding.nonce.begin(),
++            binding.nonce.end(),
++            bytes.begin() + 16
++        ) ||
++        !std::equal(
++            binding.sourcePin.begin(),
++            binding.sourcePin.end(),
++            bytes.begin() + 32
++        ) ||
++        get(bytes, 64) != binding.pid ||
++        get(bytes, 72) != binding.birthTicks)
++        return std::unexpected(NormalAckCodecError::Binding);
++    return {};
++}
++std::expected<
++    std::array<std::byte, hotOfferStatusBytes>,
++    NormalAckCodecError>
++encodeHotOfferStatus(
++    const HotOfferStatus& value, const NormalAckBinding& binding
++) noexcept
++{
++    if (!validBinding(binding))
++        return std::unexpected(NormalAckCodecError::Binding);
++    if (!validStatus(value))
++        return std::unexpected(NormalAckCodecError::Status);
++    std::array<std::byte, hotOfferStatusBytes> bytes{};
++    header(bytes, binding, "HOTOSTA1", 1);
++    statusFields(bytes, value);
++    return bytes;
++}
++std::expected<NormalAckArtifactReceipt, NormalAckArtifactError>
++writeHotOfferArtifact(
++    std::string_view directory,
++    const NormalAckBinding& binding,
++    const arena::internal_rpc::Server::Stats& business,
++    const arena::internal_rpc::Server::Stats& operations,
++    const LobbyService::Stats& service,
++    const std::shared_ptr<const HotOfferReport>& report
++) noexcept
++{
++    if (!transportDrained(business) ||
++        !transportDrained(operations) || !serviceDrained(service))
++        return std::unexpected(NormalAckArtifactError::NotDrained);
++    if (!validBinding(binding))
++        return std::unexpected(NormalAckArtifactError::Binding);
++    if (!report || !validReport(*report))
++        return std::unexpected(NormalAckArtifactError::Report);
++    detail::ObservationArtifactFile stream;
++    const auto opened = stream.open(
++        directory,
++        binding.nonce,
++        detail::ObservationArtifactKind::HotOffer
++    );
++    if (!opened)
++        return std::unexpected(opened.error());
++    std::array<std::byte, headerBytes> bytes{};
++    header(bytes, binding, "HOTOART1", 0);
++    statusFields(bytes, report->status);
++    const auto& id = report->identity;
++    put(bytes, 640, id.room.room);
++    put(bytes, 648, id.room.incarnation);
++    put(bytes, 656, id.player);
++    put(bytes, 664, id.externalConnection);
++    put(bytes, 672, id.sessionEpoch);
++    put(bytes, 680, id.membershipEpoch);
++    put(bytes, 688, id.gatewayLength, 2);
++    std::memcpy(
++        bytes.data() + 696,
++        id.gateway.data(),
++        id.gatewayLength
++    );
++    put(bytes, 824, 750'000, 4);
++    put(bytes, 828, 6000, 4);
++    put(bytes, 832, 128, 4);
++    put(bytes, 836, 24, 4);
++    put(bytes, 840, headerBytes, 4);
++    put(bytes, 844, footerBytes, 4);
++    put(bytes, 848, hotOfferArtifactBytes);
++    put(bytes, 856, measureNanos);
++    put(bytes, 864, 30'000'000'000);
++    put(bytes, 872, 2048, 4);
++    put(bytes, 880, 48, 4);
++    put(bytes, 884, 15, 4);
++    put(bytes, 888, 1024);
++    put(bytes, 896, 751024);
++    put(bytes, 904, 775024);
++    put(bytes, 912, 799024);
++    put(bytes, 920, 802096);
++    if (!stream.append(bytes) ||
++        !stream.append(std::as_bytes(report->uniqueness)))
++        return std::unexpected(NormalAckArtifactError::Write);
++    for (const auto count : report->offersPer10ms)
++        if (!stream.word32(count))
++            return std::unexpected(NormalAckArtifactError::Write);
++    for (const auto count : report->apiAcceptedPer10ms)
++        if (!stream.word32(count))
++            return std::unexpected(NormalAckArtifactError::Write);
++    for (const auto& sample : report->bracketSamples)
++        if (!stream.word(
++                static_cast<std::uint64_t>(sample.originalDueNanos)
++            ) ||
++            !stream.word(static_cast<std::uint64_t>(sample.beforeNanos
++            )) ||
++            !stream.word(static_cast<std::uint64_t>(sample.afterNanos)
++            ))
++            return std::unexpected(NormalAckArtifactError::Write);
++    std::array<std::byte, footerBytes> footer{};
++    magic(footer, "HOTOEND1");
++    put(footer, 8, hotOfferArtifactBytes);
++    put(footer, 16, stream.checksum(), 4);
++    if (!stream.append(footer, false))
++        return std::unexpected(NormalAckArtifactError::Write);
++    return stream.publish(hotOfferArtifactBytes);
++}
++} // namespace service::lobby::app
+--- /dev/null
++++ b/services/lobby/app/ObservationArtifactFile.h
+@@ -0,0 +1,292 @@
++/** @file
++ * @brief Publishes private observation artifacts with one bounded
++ * concrete writer.
++ */
++#pragma once
++#include <fcntl.h>
++#include <stdio.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <span>
++#include <string_view>
++
++#include "NormalAckOperations.h"
++namespace service::lobby::app::detail
++{
++class ArtifactFd final
++{
++public:
++    explicit ArtifactFd(int fd = -1) noexcept
++        : value(fd)
++    {
++    }
++    ~ArtifactFd()
++    {
++        if (value >= 0)
++            ::close(value);
++    }
++    ArtifactFd(const ArtifactFd&) = delete;
++    ArtifactFd& operator=(const ArtifactFd&) = delete;
++    bool close() noexcept
++    {
++        const int fd = value;
++        value = -1; // Linux close errors must never retry a possibly
++                    // reused FD.
++        return fd < 0 || ::close(fd) == 0;
++    }
++    int value;
++};
++inline std::expected<int, NormalAckArtifactError>
++artifactDirectory(std::string_view path) noexcept
++{
++    if (path.empty() || path.size() > 4096 || path.front() != '/' ||
++        path.back() == '/')
++        return std::unexpected(NormalAckArtifactError::Path);
++    for (unsigned char c : path)
++        if (c < 32 || c == 127)
++            return std::unexpected(NormalAckArtifactError::Path);
++    ArtifactFd current(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
++    );
++    if (current.value < 0)
++        return std::unexpected(NormalAckArtifactError::Open);
++    for (std::size_t begin = 1; begin < path.size();)
++    {
++        auto end = path.find('/', begin);
++        if (end == std::string_view::npos)
++            end = path.size();
++        const auto component = path.substr(begin, end - begin);
++        if (component.empty() || component == "." ||
++            component == ".." || component.size() > 255)
++            return std::unexpected(NormalAckArtifactError::Path);
++        std::array<char, 256> name{};
++        std::copy(component.begin(), component.end(), name.begin());
++        ArtifactFd next(::openat(
++            current.value,
++            name.data(),
++            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
++        ));
++        if (next.value < 0)
++            return std::unexpected(NormalAckArtifactError::Path);
++        if (!current.close())
++            return std::unexpected(NormalAckArtifactError::Close);
++        current.value = next.value;
++        next.value = -1;
++        begin = end + 1;
++    }
++    struct stat info
++    {
++    };
++    if (::fstat(current.value, &info) || !S_ISDIR(info.st_mode) ||
++        info.st_uid != ::geteuid() || (info.st_mode & 07777) != 0700)
++        return std::unexpected(NormalAckArtifactError::Path);
++    const int result = current.value;
++    current.value = -1;
++    return result;
++}
++inline std::uint32_t
++artifactCrcByte(std::uint32_t crc, std::byte value) noexcept
++{
++    crc ^= std::to_integer<std::uint32_t>(value);
++    for (unsigned bit = 0; bit < 8; ++bit)
++        crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
++    return crc;
++}
++class ArtifactStream final
++{
++public:
++    explicit ArtifactStream(int descriptor) noexcept
++        : fd(descriptor)
++    {
++    }
++    bool append(
++        std::span<const std::byte> input, bool checksum = true
++    ) noexcept
++    {
++        for (auto byte : input)
++        {
++            if (checksum)
++                crc = artifactCrcByte(crc, byte);
++            buffer[used++] = byte;
++            ++total;
++            if (used == buffer.size() && !flush())
++                return false;
++        }
++        return true;
++    }
++    bool word(std::uint64_t value) noexcept
++    {
++        std::array<std::byte, 8> encoded{};
++        for (std::size_t i = 0; i < encoded.size(); ++i)
++            encoded[i] = std::byte((value >> ((7 - i) * 8)) & 255);
++        return append(encoded);
++    }
++    bool flush() noexcept
++    {
++        std::size_t sent = 0;
++        while (sent < used)
++        {
++            const auto count = ::write(
++                fd,
++                buffer.data() + sent,
++                used - sent
++            );
++            if (count > 0)
++                sent += static_cast<std::size_t>(count);
++            else if (count < 0 && errno == EINTR && interrupts)
++                --interrupts;
++            else
++                return false;
++        }
++        used = 0;
++        return true;
++    }
++    bool sync() noexcept
++    {
++        while (::fsync(fd))
++        {
++            if (errno != EINTR || !interrupts)
++                return false;
++            --interrupts;
++        }
++        return true;
++    }
++    int fd;
++    std::array<std::byte, normalAckWriterBufferBytes> buffer{};
++    std::size_t used{0}, total{0}, interrupts{1024};
++    std::uint32_t crc{0xffffffffU};
++};
++
++enum class ObservationArtifactKind
++{
++    NormalAck,
++    HotOffer
++};
++/** @brief Owns one no-replace publication and its single fixed 8KiB
++ * buffer. */
++class ObservationArtifactFile final
++{
++public:
++    std::expected<void, NormalAckArtifactError> open(
++        std::string_view directory,
++        const std::array<std::byte, 16>& nonce,
++        ObservationArtifactKind kind
++    ) noexcept
++    {
++        if (attempted_)
++            return std::unexpected(NormalAckArtifactError::Open);
++        attempted_ = true;
++        auto opened = artifactDirectory(directory);
++        if (!opened)
++            return std::unexpected(opened.error());
++        directory_.value = *opened;
++        const std::string_view
++            prefix = kind == ObservationArtifactKind::NormalAck
++                         ? "normal-ack-"
++                         : "hot-offer-";
++        constexpr std::string_view hex = "0123456789abcdef",
++                                   suffix = ".bin",
++                                   partialSuffix = ".partial";
++        std::copy(
++            prefix.begin(),
++            prefix.end(),
++            receipt_.filename.begin()
++        );
++        for (std::size_t i = 0; i < nonce.size(); ++i)
++        {
++            const auto value = std::to_integer<unsigned>(nonce[i]);
++            receipt_
++                .filename[prefix.size() + i * 2] = hex[value >> 4];
++            receipt_.filename[prefix.size() + i * 2 + 1] = hex
++                [value & 15];
++        }
++        const auto stem = prefix.size() + nonce.size() * 2;
++        std::copy(
++            suffix.begin(),
++            suffix.end(),
++            receipt_.filename.begin() + stem
++        );
++        partial_ = receipt_.filename;
++        std::copy(
++            partialSuffix.begin(),
++            partialSuffix.end(),
++            partial_.begin() + stem + suffix.size()
++        );
++        file_.value = ::openat(
++            directory_.value,
++            partial_.data(),
++            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
++            0600
++        );
++        if (file_.value < 0)
++            return std::unexpected(NormalAckArtifactError::Open);
++        struct stat info
++        {
++        };
++        if (::fstat(file_.value, &info) || !S_ISREG(info.st_mode) ||
++            info.st_uid != ::geteuid() ||
++            (info.st_mode & 07777) != 0600 || info.st_nlink != 1)
++            return std::unexpected(NormalAckArtifactError::Open);
++        stream_.fd = file_.value;
++        return {};
++    }
++    bool append(
++        std::span<const std::byte> bytes, bool checksum = true
++    ) noexcept
++    {
++        return stream_.append(bytes, checksum);
++    }
++    bool word(std::uint64_t value) noexcept
++    {
++        return stream_.word(value);
++    }
++    bool word32(std::uint32_t value) noexcept
++    {
++        std::array<std::byte, 4> encoded{};
++        for (std::size_t i = 0; i < encoded.size(); ++i)
++            encoded[i] = std::byte((value >> ((3 - i) * 8)) & 255);
++        return append(encoded);
++    }
++    std::uint32_t checksum() const noexcept
++    {
++        return stream_.crc ^ 0xffffffffU;
++    }
++    std::expected<NormalAckArtifactReceipt, NormalAckArtifactError>
++    publish(std::size_t expectedBytes) noexcept
++    {
++        if (!stream_.flush() || stream_.total != expectedBytes)
++            return std::unexpected(NormalAckArtifactError::Write);
++        if (!stream_.sync())
++            return std::unexpected(NormalAckArtifactError::Sync);
++        if (!file_.close())
++            return std::unexpected(NormalAckArtifactError::Close);
++        if (::renameat2(
++                directory_.value,
++                partial_.data(),
++                directory_.value,
++                receipt_.filename.data(),
++                RENAME_NOREPLACE
++            ))
++            return std::unexpected(NormalAckArtifactError::Publish);
++        stream_.fd = directory_.value;
++        if (!stream_.sync())
++            return std::unexpected(NormalAckArtifactError::Sync);
++        if (!directory_.close())
++            return std::unexpected(NormalAckArtifactError::Close);
++        receipt_.bytes = stream_.total;
++        receipt_.crc32 = checksum();
++        return receipt_;
++    }
++
++private:
++    ArtifactFd directory_, file_;
++    ArtifactStream stream_{-1};
++    NormalAckArtifactReceipt receipt_;
++    std::array<char, 64> partial_{};
++    bool attempted_{false};
++};
++static_assert(sizeof(ObservationArtifactFile) <= 9 * 1024);
++} // namespace service::lobby::app::detail
+--- /dev/null
++++ b/tests/lobby/HotOfferOperationsTest.cpp
+@@ -0,0 +1,1311 @@
++/** @file
++ * @brief Independently checks private HOT bytes and publication
++ * failures.
++ */
++#include "../../services/lobby/app/HotOfferOperations.h"
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <optional>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include <boost/asio/io_context.hpp>
++#include <boost/asio/ip/tcp.hpp>
++#include <boost/asio/steady_timer.hpp>
++#include <gtest/gtest.h>
++
++#include "../../services/lobby/app/NormalAckOperationsServer.h"
++
++// Link this target with --wrap=write,fsync,close,renameat2. No
++// production hook.
++namespace
++{
++enum class WriteFault
++{
++    None,
++    Partial,
++    Interrupted,
++    StuckInterrupted,
++    Zero,
++    NoSpace
++};
++struct IoFaults
++{
++    bool enabled{false};
++    WriteFault write{WriteFault::None};
++    unsigned writes{0}, syncs{0}, interruptSyncs{0}, failSync{0};
++    int artifactFd{-1};
++    bool failClose{false}, closeFailed{false}, failRename{false};
++    bool failDirectoryClose{false}, artifactClosed{false};
++};
++thread_local IoFaults io;
++} // namespace
++extern "C" ssize_t __real_write(int, const void*, size_t);
++extern "C" int __real_fsync(int);
++extern "C" int __real_close(int);
++extern "C" int
++__real_renameat2(int, const char*, int, const char*, unsigned);
++extern "C" ssize_t
++__wrap_write(int fd, const void* bytes, size_t count)
++{
++    if (!io.enabled)
++        return __real_write(fd, bytes, count);
++    io.artifactFd = fd;
++    ++io.writes;
++    if (io.write == WriteFault::StuckInterrupted ||
++        (io.write == WriteFault::Interrupted && io.writes <= 3))
++    {
++        errno = EINTR;
++        return -1;
++    }
++    if (io.write == WriteFault::Zero)
++        return 0;
++    if (io.write == WriteFault::NoSpace)
++    {
++        errno = ENOSPC;
++        return -1;
++    }
++    return __real_write(
++        fd,
++        bytes,
++        io.write == WriteFault::Partial ? std::min(count, size_t{17})
++                                        : count
++    );
++}
++extern "C" int __wrap_fsync(int fd)
++{
++    if (!io.enabled)
++        return __real_fsync(fd);
++    ++io.syncs;
++    if (io.interruptSyncs)
++    {
++        --io.interruptSyncs;
++        errno = EINTR;
++        return -1;
++    }
++    if (io.failSync == io.syncs)
++    {
++        errno = EIO;
++        return -1;
++    }
++    return __real_fsync(fd);
++}
++extern "C" int __wrap_close(int fd)
++{
++    const int result = __real_close(fd);
++    if (io.enabled && io.artifactFd >= 0)
++    {
++        const bool artifact = fd == io.artifactFd;
++        const bool fail = (artifact && io.failClose) ||
++                          (!artifact && io.artifactClosed &&
++                           io.failDirectoryClose);
++        io.artifactClosed = io.artifactClosed || artifact;
++        if (fail && !io.closeFailed)
++        {
++            io.closeFailed = true;
++            errno = EIO;
++            return -1;
++        }
++    }
++    return result;
++}
++extern "C" int __wrap_renameat2(
++    int oldfd,
++    const char* oldname,
++    int newfd,
++    const char* newname,
++    unsigned flags
++)
++{
++    if (io.enabled && io.failRename)
++    {
++        errno = EIO;
++        return -1;
++    }
++    return __real_renameat2(oldfd, oldname, newfd, newname, flags);
++}
++
++namespace
++{
++using namespace service::lobby;
++using namespace service::lobby::app;
++using Byte = std::byte;
++using Bytes = std::vector<Byte>;
++using RpcStats = arena::internal_rpc::Server::Stats;
++using Clock = std::chrono::steady_clock;
++using namespace std::chrono_literals;
++NormalAckBinding binding()
++{
++    NormalAckBinding value;
++    for (unsigned i = 0; i < 16; ++i)
++        value.nonce[i] = Byte(i + 1);
++    for (unsigned i = 0; i < 32; ++i)
++        value.sourcePin[i] = Byte(255 - i);
++    value.pid = 0x0102030405060708ULL;
++    value.birthTicks = 0x1112131415161718ULL;
++    return value;
++}
++void be(
++    Bytes& bytes,
++    std::size_t offset,
++    std::uint64_t value,
++    std::size_t width = 8
++)
++{
++    for (std::size_t i = 0; i < width; ++i)
++        bytes.at(offset + i) = Byte(
++            (value >> ((width - i - 1) * 8)) & 255
++        );
++}
++std::uint64_t number(
++    std::span<const Byte> bytes,
++    std::size_t offset,
++    std::size_t width = 8
++)
++{
++    std::uint64_t value = 0;
++    for (std::size_t i = offset; i < offset + width; ++i)
++        value = value * 256 + std::to_integer<unsigned>(bytes[i]);
++    return value;
++}
++Bytes command(const NormalAckBinding& owner)
++{
++    Bytes bytes(96);
++    std::memcpy(bytes.data(), "HOTOCTL1", 8);
++    be(bytes, 8, 1, 2);
++    be(bytes, 10, 1, 1);
++    std::copy(
++        owner.nonce.begin(),
++        owner.nonce.end(),
++        bytes.begin() + 16
++    );
++    std::copy(
++        owner.sourcePin.begin(),
++        owner.sourcePin.end(),
++        bytes.begin() + 32
++    );
++    be(bytes, 64, owner.pid);
++    be(bytes, 72, owner.birthTicks);
++    be(bytes, 80, 6000000, 4);
++    be(bytes, 84, 100000, 4);
++    be(bytes, 88, 10000);
++    return bytes;
++}
++std::uint32_t independentCrc(std::span<const Byte> bytes)
++{
++    std::array<std::uint32_t, 256> table{};
++    for (unsigned i = 0; i < table.size(); ++i)
++    {
++        auto value = i;
++        for (unsigned j = 0; j < 8; ++j)
++            value = value & 1 ? (value >> 1) ^ 0xedb88320U
++                              : value >> 1;
++        table[i] = value;
++    }
++    std::uint32_t crc = 0xffffffffU;
++    for (auto value : bytes)
++        crc = table[(crc ^ std::to_integer<unsigned>(value)) & 255] ^
++              (crc >> 8);
++    return ~crc;
++}
++bool zeros(
++    std::span<const Byte> bytes, std::size_t begin, std::size_t end
++)
++{
++    return std::all_of(
++        bytes.begin() + begin,
++        bytes.begin() + end,
++        [](Byte value) { return value == Byte{}; }
++    );
++}
++std::filesystem::path privateRoot()
++{
++    char path[] = "/tmp/arena-hot-ops-XXXXXX";
++    if (!::mkdtemp(path))
++        throw std::runtime_error("private HOT test directory failed");
++    return path;
++}
++struct Backing
++{
++    std::array<std::uint8_t, 750000> bitmap{};
++    std::array<std::uint32_t, 6000> offers{}, accepted{};
++    std::array<HotOfferBracket, 128> brackets{};
++    HotOfferReport report;
++    Backing()
++        : report{{}, {}, bitmap, offers, accepted, brackets}
++    {
++        auto& s = report.status;
++        s.enabled = s.begun = s.stopRequested = s.finalized =
++            s.authorityWalClosed = true;
++        s.start = Clock::time_point(1s);
++        s.end = Clock::time_point(61s);
++        s.observerErrors = 41;
++        s.physicalCaptures = 0;
++        s.peakPhysicalCaptures = 43;
++        s.liveSlots = 44;
++        s.awaitingReceipts = 45;
++        s.peakSlots = 46;
++        s.peakAwaitingReceipts = 47;
++        s.pollTurns = 48;
++        s.receiptLookups = 49;
++        s.unchangedSkips = 50;
++        s.recordChanges = 51;
++        s.exceptionalApiCalls = 52;
++        s.bracketSampleCount = 128;
++        s.bracketSampleSeen.fill(UINT64_MAX);
++        auto& c = s.counts;
++        c.offered = 1;
++        c.uniqueOffered = 2;
++        c.apiAccepted = 3;
++        c.apiRejected = 4;
++        c.confirmedInWindow = 5;
++        c.boundaryUnknown = 6;
++        c.outsideWindow = 7;
++        c.binBoundaryUnknown = 8;
++        c.walAdmitted = 9;
++        c.ingressRejected = 10;
++        c.completionRejected = 11;
++        c.outcomeUnknown = 12;
++        c.unknown = 13;
++        c.unknownReceipts = 14;
++        c.applied = 15;
++        c.gap = 16;
++        c.duplicate = 17;
++        c.stale = 18;
++        c.conflict = 19;
++        c.notMember = 20;
++        c.invalid = 21;
++        c.domainReject = 22;
++        c.workerOverload = 23;
++        c.malformedReceipt = 24;
++        c.callbacksPending = 25;
++        c.peakPending = 26;
++        c.auditOverflow = 27;
++        c.unresolved = 28;
++        c.generatorMissed = 29;
++        c.maxOfferLatenessNanos = 30;
++        c.lastOfferedMono = 31;
++        c.apiErrors = {101, 102, 103, 104, 105};
++        c.completionErrors = {201, 202, 203, 204, 205};
++        c.preAhFailures = {301, 302, 303, 304, 305, 306, 307};
++        report.identity.room = {71, 8};
++        report.identity.player = 101;
++        report.identity.externalConnection = 201;
++        report.identity.sessionEpoch = 301;
++        report.identity.membershipEpoch = 401;
++        report.identity.gatewayLength = 32;
++        std::memcpy(
++            report.identity.gateway.data(),
++            "0123456789abcdef0123456789abcdef",
++            32
++        );
++        bitmap.front() = 0x81;
++        bitmap.back() = 0x40;
++        offers.front() = 0x01020304;
++        offers.back() = 0x11223344;
++        accepted.front() = 0x05060708;
++        accepted.back() = 0x55667788;
++        for (std::size_t i = 0; i < 128; ++i)
++        {
++            const auto ordinal = i < 64 ? i + 1 : 5999937 + i - 64;
++            const auto due = 1'000'000'000 +
++                             static_cast<std::int64_t>(ordinal - 1) *
++                                 10000;
++            brackets[i] = {due, due + 1, due + 2};
++        }
++    }
++};
++struct ArtifactFixture
++{
++    std::filesystem::path root{privateRoot()};
++    std::shared_ptr<Backing> backing{std::make_shared<Backing>()};
++    std::shared_ptr<const HotOfferReport> report{
++        backing, &backing->report};
++    RpcStats rpc;
++    LobbyService::Stats service;
++    ArtifactFixture()
++    {
++        rpc.stopped = true;
++        service.stopped = true;
++        service.authority.stopped = true;
++        service.authority.journal.closed = true;
++        service.authority.journal.writerStopped = true;
++    }
++    ~ArtifactFixture()
++    {
++        io.enabled = false;
++        std::error_code error;
++        std::filesystem::remove_all(root, error);
++    }
++    auto write()
++    {
++        return writeHotOfferArtifact(
++            root.native(),
++            binding(),
++            rpc,
++            rpc,
++            service,
++            report
++        );
++    }
++    Bytes bytes(const char* filename) const
++    {
++        std::ifstream stream(root / filename, std::ios::binary);
++        std::vector<char> raw{
++            std::istreambuf_iterator<char>(stream),
++            {}};
++        Bytes value(raw.size());
++        std::memcpy(value.data(), raw.data(), raw.size());
++        return value;
++    }
++};
++struct FaultScope
++{
++    FaultScope()
++    {
++        io = {};
++        io.enabled = true;
++    }
++    ~FaultScope()
++    {
++        io.enabled = false;
++    }
++};
++} // namespace
++TEST(
++    HotOfferOperations,
++    ExactRequestHasIndependentMagicBindingAndOriginalDimensions
++)
++{
++    auto bytes = command(binding());
++    ASSERT_TRUE(decodeHotOfferStatusRequest(bytes, binding()));
++    for (auto size : {0u, 95u, 97u, 16112u})
++    {
++        auto wrong = bytes;
++        wrong.resize(size);
++        EXPECT_EQ(
++            decodeHotOfferStatusRequest(wrong, binding()).error(),
++            NormalAckCodecError::Size
++        );
++    }
++    for (auto offset :
++         {0u, 8u, 10u, 11u, 12u, 13u, 14u, 15u, 80u, 84u, 88u})
++    {
++        auto wrong = bytes;
++        wrong[offset] ^= Byte{1};
++        EXPECT_EQ(
++            decodeHotOfferStatusRequest(wrong, binding()).error(),
++            NormalAckCodecError::Header
++        );
++    }
++    for (auto offset : {16u, 31u, 32u, 63u, 64u, 71u, 72u, 79u})
++    {
++        auto wrong = bytes;
++        wrong[offset] ^= Byte{1};
++        EXPECT_EQ(
++            decodeHotOfferStatusRequest(wrong, binding()).error(),
++            NormalAckCodecError::Binding
++        );
++    }
++    auto wrongOwner = binding();
++    wrongOwner.nonce.fill(Byte{});
++    EXPECT_EQ(
++        decodeHotOfferStatusRequest(bytes, wrongOwner).error(),
++        NormalAckCodecError::Binding
++    );
++    EXPECT_FALSE(decodeNormalAckHeader(bytes, binding()));
++}
++TEST(
++    HotOfferOperations,
++    ScalarReplyPreservesEveryCountAndReservedByteWithoutPercentile
++)
++{
++    Backing fixture;
++    const auto encoded = encodeHotOfferStatus(
++        fixture.report.status,
++        binding()
++    );
++    ASSERT_TRUE(encoded);
++    const auto& bytes = *encoded;
++    EXPECT_EQ(bytes.size(), 640u);
++    EXPECT_EQ(std::memcmp(bytes.data(), "HOTOSTA1", 8), 0);
++    EXPECT_EQ(number(bytes, 8, 2), 1u);
++    EXPECT_EQ(number(bytes, 10, 1), 1u);
++    EXPECT_TRUE(zeros(bytes, 11, 16));
++    EXPECT_TRUE(zeros(bytes, 100, 104));
++    EXPECT_TRUE(zeros(bytes, 624, 640));
++    EXPECT_EQ(number(bytes, 80, 4), 6000000u);
++    EXPECT_EQ(number(bytes, 84, 4), 100000u);
++    EXPECT_EQ(number(bytes, 88), 10000u);
++    EXPECT_EQ(number(bytes, 96, 4), 31u);
++    EXPECT_EQ(number(bytes, 104), 1000000000u);
++    EXPECT_EQ(number(bytes, 112), 61000000000u);
++    for (std::size_t i = 0; i < 31; ++i)
++        EXPECT_EQ(number(bytes, 120 + i * 8), i + 1);
++    for (std::size_t i = 0; i < 5; ++i)
++    {
++        EXPECT_EQ(number(bytes, 368 + i * 8), 101 + i);
++        EXPECT_EQ(number(bytes, 408 + i * 8), 201 + i);
++    }
++    for (std::size_t i = 0; i < 7; ++i)
++        EXPECT_EQ(number(bytes, 448 + i * 8), 301 + i);
++    EXPECT_EQ(number(bytes, 504), 41u);
++    EXPECT_EQ(number(bytes, 512), 0u);
++    EXPECT_EQ(number(bytes, 600), 128u);
++    EXPECT_EQ(number(bytes, 608), UINT64_MAX);
++    EXPECT_EQ(number(bytes, 616), UINT64_MAX);
++    HotOfferStatus notBegun;
++    notBegun.enabled = true;
++    ASSERT_TRUE(encodeHotOfferStatus(notBegun, binding()));
++    notBegun.start = Clock::time_point(1ns);
++    EXPECT_EQ(
++        encodeHotOfferStatus(notBegun, binding()).error(),
++        NormalAckCodecError::Status
++    );
++    fixture.report.status.end += 1ns;
++    EXPECT_EQ(
++        encodeHotOfferStatus(fixture.report.status, binding())
++            .error(),
++        NormalAckCodecError::Status
++    );
++}
++TEST(
++    HotOfferOperations,
++    ArtifactLiteralLayoutBorrowedArraysAndIndependentCrc
++)
++{
++    ArtifactFixture fixture;
++    const auto* bitmap = fixture.report->uniqueness.data();
++    const auto receipt = fixture.write();
++    ASSERT_TRUE(receipt);
++    EXPECT_EQ(receipt->bytes, 802128u);
++    EXPECT_STREQ(
++        receipt->filename.data(),
++        "hot-offer-0102030405060708090a0b0c0d0e0f10.bin"
++    );
++    EXPECT_EQ(bitmap, fixture.report->uniqueness.data());
++    const auto bytes = fixture.bytes(receipt->filename.data());
++    ASSERT_EQ(bytes.size(), 802128u);
++    EXPECT_EQ(std::memcmp(bytes.data(), "HOTOART1", 8), 0);
++    EXPECT_EQ(number(bytes, 10, 1), 0u);
++    EXPECT_TRUE(zeros(bytes, 11, 16));
++    EXPECT_TRUE(zeros(bytes, 624, 640));
++    EXPECT_TRUE(zeros(bytes, 100, 104));
++    const auto owner = binding();
++    EXPECT_TRUE(std::equal(
++        owner.nonce.begin(),
++        owner.nonce.end(),
++        bytes.begin() + 16
++    ));
++    EXPECT_TRUE(std::equal(
++        owner.sourcePin.begin(),
++        owner.sourcePin.end(),
++        bytes.begin() + 32
++    ));
++    EXPECT_EQ(number(bytes, 64), 0x0102030405060708ULL);
++    EXPECT_EQ(number(bytes, 72), 0x1112131415161718ULL);
++    EXPECT_EQ(number(bytes, 96, 4), 31u);
++    EXPECT_EQ(number(bytes, 104), 1000000000u);
++    EXPECT_EQ(number(bytes, 112), 61000000000u);
++    for (std::size_t i = 0; i < 31; ++i)
++        EXPECT_EQ(number(bytes, 120 + i * 8), i + 1);
++    EXPECT_EQ(number(bytes, 368), 101u);
++    EXPECT_EQ(number(bytes, 440), 205u);
++    EXPECT_EQ(number(bytes, 496), 307u);
++    EXPECT_EQ(number(bytes, 640), 71u);
++    EXPECT_EQ(number(bytes, 648), 8u);
++    EXPECT_EQ(number(bytes, 656), 101u);
++    EXPECT_EQ(number(bytes, 664), 201u);
++    EXPECT_EQ(number(bytes, 672), 301u);
++    EXPECT_EQ(number(bytes, 680), 401u);
++    EXPECT_EQ(number(bytes, 688, 2), 32u);
++    EXPECT_TRUE(zeros(bytes, 690, 696));
++    EXPECT_EQ(
++        std::memcmp(
++            bytes.data() + 696,
++            "0123456789abcdef0123456789abcdef",
++            32
++        ),
++        0
++    );
++    EXPECT_TRUE(zeros(bytes, 728, 824));
++    EXPECT_TRUE(zeros(bytes, 876, 880));
++    EXPECT_TRUE(zeros(bytes, 928, 1024));
++    EXPECT_EQ(number(bytes, 824, 4), 750000u);
++    EXPECT_EQ(number(bytes, 828, 4), 6000u);
++    EXPECT_EQ(number(bytes, 832, 4), 128u);
++    EXPECT_EQ(number(bytes, 836, 4), 24u);
++    EXPECT_EQ(number(bytes, 840, 4), 1024u);
++    EXPECT_EQ(number(bytes, 844, 4), 32u);
++    EXPECT_EQ(number(bytes, 848), 802128u);
++    EXPECT_EQ(number(bytes, 856), 60000000000u);
++    EXPECT_EQ(number(bytes, 864), 30000000000u);
++    EXPECT_EQ(number(bytes, 872, 4), 2048u);
++    EXPECT_EQ(number(bytes, 880, 4), 48u);
++    EXPECT_EQ(number(bytes, 884, 4), 15u);
++    EXPECT_EQ(number(bytes, 888), 1024u);
++    EXPECT_EQ(number(bytes, 896), 751024u);
++    EXPECT_EQ(number(bytes, 904), 775024u);
++    EXPECT_EQ(number(bytes, 912), 799024u);
++    EXPECT_EQ(number(bytes, 920), 802096u);
++    EXPECT_EQ(bytes[1024], Byte{0x81});
++    EXPECT_EQ(bytes[751023], Byte{0x40});
++    EXPECT_EQ(number(bytes, 751024, 4), 0x01020304u);
++    EXPECT_EQ(number(bytes, 775020, 4), 0x11223344u);
++    EXPECT_EQ(number(bytes, 775024, 4), 0x05060708u);
++    EXPECT_EQ(number(bytes, 799020, 4), 0x55667788u);
++    EXPECT_EQ(number(bytes, 799024), 1000000000u);
++    EXPECT_EQ(number(bytes, 799032), 1000000001u);
++    EXPECT_EQ(number(bytes, 802072), 60999990000u);
++    EXPECT_EQ(number(bytes, 802088), 60999990002u);
++    EXPECT_EQ(std::memcmp(bytes.data() + 802096, "HOTOEND1", 8), 0);
++    EXPECT_EQ(number(bytes, 802104), 802128u);
++    EXPECT_EQ(
++        number(bytes, 802112, 4),
++        independentCrc(std::span(bytes).first(802096))
++    );
++    EXPECT_EQ(number(bytes, 802112, 4), receipt->crc32);
++    EXPECT_TRUE(zeros(bytes, 802116, 802128));
++    struct stat info
++    {
++    };
++    ASSERT_EQ(
++        ::stat(
++            (fixture.root / receipt->filename.data()).c_str(),
++            &info
++        ),
++        0
++    );
++    EXPECT_EQ(info.st_mode & 07777, 0600u);
++    EXPECT_EQ(info.st_nlink, 1u);
++    auto mutated = bytes;
++    mutated[1024] ^= Byte{1};
++    EXPECT_NE(
++        independentCrc(std::span(mutated).first(802096)),
++        receipt->crc32
++    );
++}
++TEST(
++    HotOfferOperations,
++    IncompleteFinalDiagnosticDoesNotRequireSuccessOrResolvedReceipts
++)
++{
++    ArtifactFixture fixture;
++    ASSERT_FALSE(fixture.report->status.originalHotGate);
++    ASSERT_FALSE(fixture.report->status.auditResolved);
++    ASSERT_GT(fixture.report->status.counts.unresolved, 0u);
++    EXPECT_TRUE(fixture.write());
++}
++TEST(
++    HotOfferOperations,
++    PublicationRequiresBothPhysicalInboundAndSelectedCaptureDrain
++)
++{
++    ArtifactFixture fixture;
++    auto business = fixture.rpc;
++    business.physicalJobs = 1;
++    EXPECT_EQ(
++        writeHotOfferArtifact(
++            fixture.root.native(),
++            binding(),
++            business,
++            fixture.rpc,
++            fixture.service,
++            fixture.report
++        )
++            .error(),
++        NormalAckArtifactError::NotDrained
++    );
++    auto operations = fixture.rpc;
++    operations.physicalPeers = 1;
++    EXPECT_EQ(
++        writeHotOfferArtifact(
++            fixture.root.native(),
++            binding(),
++            fixture.rpc,
++            operations,
++            fixture.service,
++            fixture.report
++        )
++            .error(),
++        NormalAckArtifactError::NotDrained
++    );
++    fixture.service.authority.journal.reclaimPending = 1;
++    EXPECT_EQ(
++        fixture.write().error(),
++        NormalAckArtifactError::NotDrained
++    );
++    fixture.service.authority.journal.reclaimPending = 0;
++    fixture.backing->report.status.physicalCaptures = 1;
++    EXPECT_EQ(
++        fixture.write().error(),
++        NormalAckArtifactError::Report
++    );
++    EXPECT_TRUE(std::filesystem::is_empty(fixture.root));
++}
++TEST(
++    HotOfferOperations,
++    BindingAndFinalReportStructureFailBeforeAnyFileCreation
++)
++{
++    ArtifactFixture fixture;
++    auto wrong = binding();
++    wrong.sourcePin.fill(Byte{});
++    EXPECT_EQ(
++        writeHotOfferArtifact(
++            fixture.root.native(),
++            wrong,
++            fixture.rpc,
++            fixture.rpc,
++            fixture.service,
++            fixture.report
++        )
++            .error(),
++        NormalAckArtifactError::Binding
++    );
++    EXPECT_EQ(
++        writeHotOfferArtifact(
++            fixture.root.native(),
++            binding(),
++            fixture.rpc,
++            fixture.rpc,
++            fixture.service,
++            {}
++        )
++            .error(),
++        NormalAckArtifactError::Report
++    );
++    fixture.backing->report.identity.gatewayLength = 129;
++    EXPECT_EQ(
++        fixture.write().error(),
++        NormalAckArtifactError::Report
++    );
++    fixture.backing->report.identity.gatewayLength = 32;
++    fixture.backing->report.status.finalized = false;
++    EXPECT_EQ(
++        fixture.write().error(),
++        NormalAckArtifactError::Report
++    );
++    fixture.backing->report.status.finalized = true;
++    fixture.backing->report.status.authorityWalClosed = false;
++    EXPECT_EQ(
++        fixture.write().error(),
++        NormalAckArtifactError::Report
++    );
++    EXPECT_TRUE(std::filesystem::is_empty(fixture.root));
++}
++
++TEST(HotOfferOperations, NoReplaceAndPreservedPrivatePartialEvidence)
++{
++    ArtifactFixture fixture;
++    const auto first = fixture.write();
++    ASSERT_TRUE(first);
++    const auto original = fixture.bytes(first->filename.data());
++    const auto second = fixture.write();
++    ASSERT_FALSE(second);
++    EXPECT_EQ(second.error(), NormalAckArtifactError::Publish);
++    EXPECT_EQ(fixture.bytes(first->filename.data()), original);
++    EXPECT_TRUE(std::filesystem::exists(
++        fixture.root /
++        (std::string(first->filename.data()) + ".partial")
++    ));
++    EXPECT_EQ(fixture.write().error(), NormalAckArtifactError::Open);
++}
++TEST(
++    HotOfferOperations,
++    PrivatePathRejectsSymlinksPermissionsAndTraversalBeforeWriting
++)
++{
++    ArtifactFixture fixture;
++    const auto link = fixture.root / "alias";
++    std::filesystem::create_directory_symlink(fixture.root, link);
++    EXPECT_EQ(
++        writeHotOfferArtifact(
++            link.native(),
++            binding(),
++            fixture.rpc,
++            fixture.rpc,
++            fixture.service,
++            fixture.report
++        )
++            .error(),
++        NormalAckArtifactError::Path
++    );
++    EXPECT_EQ(
++        writeHotOfferArtifact(
++            fixture.root.native() + "/../" +
++                fixture.root.filename().native(),
++            binding(),
++            fixture.rpc,
++            fixture.rpc,
++            fixture.service,
++            fixture.report
++        )
++            .error(),
++        NormalAckArtifactError::Path
++    );
++    ASSERT_EQ(::chmod(fixture.root.c_str(), 0755), 0);
++    EXPECT_EQ(fixture.write().error(), NormalAckArtifactError::Path);
++    ASSERT_EQ(::chmod(fixture.root.c_str(), 0700), 0);
++}
++TEST(
++    HotOfferOperations,
++    PartialWritesAndBoundedInterruptedWritesAndSyncsPreserveBytes
++)
++{
++    for (auto fault : {WriteFault::Partial, WriteFault::Interrupted})
++    {
++        ArtifactFixture fixture;
++        std::optional<NormalAckArtifactReceipt> receipt;
++        {
++            FaultScope scope;
++            io.write = fault;
++            io.interruptSyncs = 3;
++            const auto result = fixture.write();
++            ASSERT_TRUE(result);
++            receipt = *result;
++        }
++        const auto bytes = fixture.bytes(receipt->filename.data());
++        ASSERT_EQ(bytes.size(), 802128u);
++        EXPECT_EQ(
++            independentCrc(std::span(bytes).first(802096)),
++            receipt->crc32
++        );
++    }
++}
++TEST(
++    HotOfferOperations,
++    WriteFailuresReturnNoSuccessAndKeepPrivateEvidence
++)
++{
++    for (auto fault :
++         {WriteFault::Zero,
++          WriteFault::NoSpace,
++          WriteFault::StuckInterrupted})
++    {
++        ArtifactFixture fixture;
++        {
++            FaultScope scope;
++            io.write = fault;
++            const auto result = fixture.write();
++            ASSERT_FALSE(result);
++            EXPECT_EQ(result.error(), NormalAckArtifactError::Write);
++            EXPECT_LE(io.writes, 1025u);
++        }
++        EXPECT_FALSE(std::filesystem::is_empty(fixture.root));
++        for (const auto& entry :
++             std::filesystem::directory_iterator(fixture.root))
++            EXPECT_TRUE(
++                entry.path().filename().native().ends_with(".partial")
++            );
++    }
++}
++TEST(
++    HotOfferOperations,
++    CheckedSyncCloseAndNoReplaceFailuresRemainDistinct
++)
++{
++    for (unsigned fault = 0; fault < 5; ++fault)
++    {
++        ArtifactFixture fixture;
++        {
++            FaultScope scope;
++            io.failSync = fault < 2 ? fault + 1 : 0;
++            io.failClose = fault == 2;
++            io.failRename = fault == 3;
++            io.failDirectoryClose = fault == 4;
++            const auto result = fixture.write();
++            ASSERT_FALSE(result);
++            EXPECT_EQ(
++                result.error(),
++                fault < 2    ? NormalAckArtifactError::Sync
++                : fault == 3 ? NormalAckArtifactError::Publish
++                             : NormalAckArtifactError::Close
++            );
++        }
++        EXPECT_FALSE(std::filesystem::is_empty(fixture.root));
++    }
++}
++
++namespace
++
++{
++
++using namespace std::chrono_literals;
++using namespace service::lobby;
++using namespace service::lobby::app;
++namespace rpc = arena::rpc;
++using Client = arena::internal_rpc::Client;
++using Tcp = boost::asio::ip::tcp;
++constexpr const char* nonce = "0102030405060708090a0b0c0d0e0f10";
++constexpr const char* sourcePin = "0102030405060708090a0b0c0d0e0f1011"
++                                  "12131415161718191a1b1c1d1e1f20";
++const std::string token(48, 'O');
++constexpr std::array names{
++    "ARENA_NORMAL_ACK_CAPTURE",
++    "ARENA_NORMAL_ACK_OPERATIONS_PORT",
++    "ARENA_NORMAL_ACK_REPORT_DIR",
++    "ARENA_NORMAL_ACK_RUN_NONCE",
++    "ARENA_NORMAL_ACK_SOURCE_PIN",
++    "ARENA_OPERATIONS_TOKEN"};
++struct Environment
++{
++    std::map<std::string, std::optional<std::string>> saved;
++    Environment()
++    {
++        for (auto name : names)
++        {
++            if (const auto* value = std::getenv(name))
++                saved[name] = value;
++            else
++                saved[name] = std::nullopt;
++            ::unsetenv(name);
++        }
++    }
++    ~Environment()
++    {
++        for (const auto& [name, value] : saved)
++            if (value)
++                ::setenv(name.c_str(), value->c_str(), 1);
++            else
++                ::unsetenv(name.c_str());
++    }
++    void enable(const std::filesystem::path& root)
++    {
++        ::setenv("ARENA_NORMAL_ACK_CAPTURE", "1", 1);
++        ::setenv("ARENA_NORMAL_ACK_REPORT_DIR", root.c_str(), 1);
++        ::setenv("ARENA_NORMAL_ACK_RUN_NONCE", nonce, 1);
++        ::setenv("ARENA_NORMAL_ACK_SOURCE_PIN", sourcePin, 1);
++        ::setenv("ARENA_OPERATIONS_TOKEN", token.c_str(), 1);
++    }
++};
++void put(
++    std::string& bytes,
++    std::size_t offset,
++    std::uint64_t value,
++    std::size_t width = 8
++)
++{
++    for (std::size_t i = 0; i < width; ++i)
++        bytes.at(offset + i) = static_cast<char>(
++            (value >> ((width - i - 1) * 8)) & 255
++        );
++}
++std::uint64_t read(
++    std::string_view bytes, std::size_t offset, std::size_t width = 8
++)
++{
++    std::uint64_t value = 0;
++    for (std::size_t i = 0; i < width; ++i)
++        value = value * 256 +
++                static_cast<unsigned char>(bytes[offset + i]);
++    return value;
++}
++std::string
++message(const NormalAckBinding& binding, NormalAckCommand command)
++{
++    // Literal independent wire builder; no production encoder
++    // builds requests.
++    std::string bytes(
++        command == NormalAckCommand::Arm ? 16112 : 96,
++        '\0'
++    );
++    bytes.replace(0, 8, "NACKCTL1");
++    put(bytes, 8, 1, 2);
++    put(bytes, 10, static_cast<unsigned>(command), 1);
++    std::memcpy(bytes.data() + 16, binding.nonce.data(), 16);
++    std::memcpy(bytes.data() + 32, binding.sourcePin.data(), 32);
++    put(bytes, 64, binding.pid);
++    put(bytes, 72, binding.birthTicks);
++    put(bytes, 80, 1000, 4);
++    put(bytes, 84, 1200, 4);
++    put(bytes, 88, 50000000);
++    if (command == NormalAckCommand::Arm)
++    {
++        for (std::size_t i = 0; i < 1000; ++i)
++        {
++            put(bytes, 96 + i * 16, i + 1);
++            put(bytes, 104 + i * 16, 1);
++        }
++        put(bytes, 16096, 1001);
++        put(bytes, 16104, 1);
++    }
++    return bytes;
++}
++std::size_t entries(const char* path)
++{
++    return static_cast<std::size_t>(std::distance(
++        std::filesystem::directory_iterator(path),
++        std::filesystem::directory_iterator{}
++    ));
++}
++class HotOperationsServerTest : public testing::Test
++{
++protected:
++    void SetUp() override
++    {
++        // io_context keeps reactor descriptors until its own
++        // destruction. Initialize both reactors before counting
++        // fixture-owned resources.
++        for (auto* context : {&io, &serviceIo})
++        {
++            {
++                Tcp::acceptor listener(
++                    *context,
++                    Tcp::endpoint(
++                        boost::asio::ip::address_v4::loopback(),
++                        0
++                    )
++                );
++                boost::asio::steady_timer timer(*context);
++                timer.expires_after(1s);
++                timer.async_wait(
++                    [](const boost::system::error_code&) {}
++                );
++                timer.cancel();
++            }
++            context->restart();
++            context->poll();
++        }
++        fdBaseline = entries("/proc/self/fd");
++        threadBaseline = entries("/proc/self/task");
++        root = privateRoot();
++        environment.enable(root);
++        config = *normalAckOperationsConfig();
++        // These owned inert loopback listeners prevent accidental
++        // contact with another process. No Auth/Storage mock API
++        // or PG process is started.
++        for (auto& listener : dependencies)
++            listener = std::make_unique<Tcp::acceptor>(
++                serviceIo,
++                Tcp::endpoint(
++                    boost::asio::ip::address_v4::loopback(),
++                    0
++                )
++            );
++        LobbyService::Config settings;
++        settings.normalAckObservation = true;
++        settings.hotOfferObservation = true;
++        settings.authority.journal.directory = root / "lobby";
++        settings.authority.bootId = "normal-operations-unit";
++        settings.authority.wallNow = []
++        {
++            return std::chrono::duration_cast<std::chrono::seconds>(
++                       std::chrono::system_clock::now()
++                           .time_since_epoch()
++            )
++                .count();
++        };
++        settings.authority.rooms.externalTicks = true;
++        settings.authority.rooms.externalSettlement = true;
++        settings.auth.endpoint = {
++            boost::asio::ip::address_v4::loopback(),
++            dependencies[0]->local_endpoint().port()};
++        settings.auth.token = std::string(48, 'A');
++        settings.auth.maxInflight = 2;
++        settings.storage.endpoint = {
++            boost::asio::ip::address_v4::loopback(),
++            dependencies[1]->local_endpoint().port()};
++        settings.storage.token = std::string(48, 'S');
++        settings.storage.maxInflight = 2;
++        settings.rooms.nodes = {
++            {"room-a",
++             {boost::asio::ip::address_v4::loopback(),
++              dependencies[2]->local_endpoint().port()}}};
++        settings.rooms.token = std::string(48, 'R');
++        settings.rooms.maxInflight = 2;
++        service = std::make_shared<LobbyService>(
++            serviceIo.get_executor(),
++            std::move(settings)
++        );
++        ASSERT_TRUE(until(
++            [&]
++            {
++                const auto stats = service->stats();
++                return stats.failed ||
++                       (stats.initialized && stats.authority.ready);
++            }
++        ));
++        ASSERT_FALSE(service->stats().failed);
++        server = std::make_unique<NormalAckOperationsServer>(
++            io.get_executor(),
++            config,
++            service,
++            token
++        );
++        client = std::make_unique<Client>(
++            io.get_executor(),
++            endpoint(),
++            4
++        );
++    }
++    void TearDown() override
++    {
++        driveService = true;
++        if (client)
++            client->stop();
++        if (server)
++            server->stop();
++        EXPECT_TRUE(until(
++            [&]
++            {
++                return (!client || client->stats().stopped) &&
++                       (!server || (server->stats().stopped &&
++                                    !server->commandPending()));
++            }
++        ));
++        client.reset();
++        server.reset();
++        if (service)
++        {
++            service->stop();
++            EXPECT_TRUE(until([&] { return service->stats().stopped; }
++            ));
++            EXPECT_TRUE(service->stats().authority.journal.closed);
++            EXPECT_EQ(service->stats().authority.journal.pending, 0u);
++            service.reset();
++        }
++        for (auto& listener : dependencies)
++            listener.reset();
++        io.restart();
++        io.poll();
++        serviceIo.restart();
++        serviceIo.poll();
++        std::error_code error;
++        std::filesystem::remove_all(root, error);
++        EXPECT_FALSE(error);
++        EXPECT_TRUE(until(
++            [&]
++            {
++                return entries("/proc/self/fd") == fdBaseline &&
++                       entries("/proc/self/task") == threadBaseline;
++            }
++        ));
++    }
++    template <class Predicate>
++    bool
++    until(Predicate predicate, std::chrono::milliseconds budget = 4s)
++    {
++        const auto end = std::chrono::steady_clock::now() + budget;
++        while (!predicate() && std::chrono::steady_clock::now() < end)
++        {
++            io.restart();
++            io.run_for(1ms);
++            if (driveService)
++            {
++                serviceIo.restart();
++                serviceIo.run_for(1ms);
++            }
++            std::this_thread::sleep_for(1ms);
++        }
++        return predicate();
++    }
++    Tcp::endpoint endpoint() const
++    {
++        return {
++            boost::asio::ip::address_v4::loopback(),
++            server->port()};
++    }
++    rpc::Request
++    request(NormalAckCommand command = NormalAckCommand::Status) const
++    {
++        rpc::Request value;
++        value.set_method(
++            command == NormalAckCommand::Arm ? "lobby.normal_ack.arm"
++            : command == NormalAckCommand::Stop
++                ? "lobby.normal_ack.stop"
++                : "lobby.normal_ack.status"
++        );
++        value.set_protocol_version(1);
++        value.set_caller_service("operations");
++        value.set_target_service("lobby");
++        value.set_service_token(token);
++        value.add_service_path("operations");
++        value.set_correlation_id("normal-operations-unit");
++        value.set_payload(message(config.binding, command));
++        return value;
++    }
++    rpc::Request hotRequest() const
++    {
++        auto value = request();
++        value.set_method("lobby.hot_offer.status");
++        const auto bytes = command(config.binding);
++        value.set_payload(bytes.data(), bytes.size());
++        return value;
++    }
++    rpc::Response call(rpc::Request value)
++    {
++        auto result = std::make_shared<std::optional<rpc::Response>>(
++        );
++        auto admitted = client->call(
++            std::move(value),
++            {},
++            [result](auto reply)
++            { result->emplace(std::move(reply)); }
++        );
++        if (!admitted)
++        {
++            rpc::Response reply;
++            reply.set_status(admitted.error());
++            return reply;
++        }
++        if (!until([&] { return result->has_value(); }))
++            throw std::runtime_error(
++                "private operations reply missing"
++            );
++        if (!until(
++                [&]
++                {
++                    return !server->stats().physicalPeers &&
++                           !server->commandPending();
++                }
++            ))
++            throw std::runtime_error(
++                "private operations response tail missing"
++            );
++        return std::move(**result);
++    }
++    Environment environment;
++    std::filesystem::path root;
++    NormalAckOperationsConfig config;
++    boost::asio::io_context io, serviceIo;
++    std::array<std::unique_ptr<Tcp::acceptor>, 3> dependencies;
++    std::shared_ptr<LobbyService> service;
++    std::unique_ptr<NormalAckOperationsServer> server;
++    std::unique_ptr<Client> client;
++    bool driveService{true};
++    std::size_t fdBaseline{0}, threadBaseline{0};
++};
++TEST_F(
++    HotOperationsServerTest,
++    RealHotOwnerReplyIsSeparateAndNormalV1StillWorks
++)
++{
++    const auto hot = call(hotRequest());
++    ASSERT_EQ(hot.status(), rpc::OK);
++    ASSERT_EQ(hot.payload().size(), 640u);
++    EXPECT_EQ(hot.payload().substr(0, 8), "HOTOSTA1");
++    EXPECT_EQ(
++        read(hot.payload(), 96, 4),
++        97u
++    ); // Enabled plus empty auditResolved/conservation; not begun or
++       // originalHotGate.
++    EXPECT_EQ(read(hot.payload(), 344), 6000000u);
++    EXPECT_EQ(read(hot.payload(), 104), 0u);
++    EXPECT_EQ(read(hot.payload(), 112), 0u);
++    const auto normal = call(request());
++    ASSERT_EQ(normal.status(), rpc::OK);
++    ASSERT_EQ(normal.payload().size(), 208u);
++    EXPECT_EQ(normal.payload().substr(0, 8), "NACKCTL1");
++    EXPECT_FALSE(service->finalHotOfferReport());
++    EXPECT_FALSE(server->commandPending());
++}
++TEST_F(
++    HotOperationsServerTest,
++    HotHeaderBindingAndClosedMethodRejectBeforeServiceObservation
++)
++{
++    auto wrong = hotRequest();
++    (*wrong.mutable_payload())[16] ^= 1;
++    EXPECT_EQ(call(std::move(wrong)).status(), rpc::INVALID_ARGUMENT);
++    auto normalBytes = hotRequest();
++    normalBytes.set_payload(
++        message(config.binding, NormalAckCommand::Status)
++    );
++    EXPECT_EQ(
++        call(std::move(normalBytes)).status(),
++        rpc::INVALID_ARGUMENT
++    );
++    auto arm = hotRequest();
++    arm.set_method("lobby.hot_offer.arm");
++    EXPECT_NE(call(std::move(arm)).status(), rpc::OK);
++    auto credential = hotRequest();
++    credential.set_service_token(std::string(48, 'X'));
++    EXPECT_NE(call(std::move(credential)).status(), rpc::OK);
++    EXPECT_FALSE(service->finalHotOfferReport());
++    EXPECT_FALSE(server->commandPending());
++}
++TEST_F(
++    HotOperationsServerTest,
++    HotCancellationKeepsPhysicalCreditUntilActualOwnerCallbackRetires
++)
++{
++    driveService = false;
++    auto result = std::make_shared<std::optional<rpc::Response>>();
++    auto admitted = client->call(
++        hotRequest(),
++        {},
++        [result](auto reply) { result->emplace(std::move(reply)); }
++    );
++    ASSERT_TRUE(admitted);
++    ASSERT_TRUE(until([&] { return server->commandPending(); }));
++    EXPECT_EQ(server->stats().physicalJobs, 1u);
++    admitted->cancel();
++    admitted->cancel();
++    ASSERT_TRUE(until(
++        [&] {
++            return result->has_value() &&
++                   server->stats().cancelled == 1;
++        }
++    ));
++    EXPECT_TRUE(server->commandPending());
++    EXPECT_EQ(server->stats().physicalJobs, 1u);
++    server->stop();
++    EXPECT_FALSE(server->stats().stopped);
++    driveService = true;
++    ASSERT_TRUE(until(
++        [&] {
++            return server->stats().stopped &&
++                   !server->commandPending();
++        }
++    ));
++    EXPECT_EQ(server->stats().physicalJobs, 0u);
++    EXPECT_EQ(server->stats().physicalPeers, 0u);
++    EXPECT_FALSE(service->stats().stopping);
++    EXPECT_FALSE(service->finalHotOfferReport());
++}
++TEST_F(
++    HotOperationsServerTest,
++    HotStopCannotInventCallbackDrainForAPausedRealOwner
++)
++{
++    driveService = false;
++    auto result = std::make_shared<std::optional<rpc::Response>>();
++    ASSERT_TRUE(client->call(
++        hotRequest(),
++        {},
++        [result](auto reply) { result->emplace(std::move(reply)); }
++    ));
++    ASSERT_TRUE(until([&] { return server->commandPending(); }));
++    server->stop();
++    ASSERT_TRUE(until([&] { return result->has_value(); }));
++    EXPECT_FALSE(server->stats().stopped);
++    EXPECT_TRUE(server->commandPending());
++    driveService = true;
++    ASSERT_TRUE(until(
++        [&] {
++            return server->stats().stopped &&
++                   !server->commandPending();
++        }
++    ));
++    EXPECT_FALSE(service->stats().stopping);
++}
++
++} // namespace

@@ -1,0 +1,107 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/data-preflight/normal.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/method-peek-weak-normal/normal.py
+@@ -1,20 +1,22 @@
+ #!/usr/bin/env python3
+-"""Incremental method-quota validation with retained184 and current91; prepare never imports products/tests."""
++"""Incremental frozen-scope validation; prepare requires explicit final source binding and never runs products/tests."""
+ from pathlib import Path
+ import argparse,ast,datetime,hashlib,json,os,re,shlex,shutil,signal,subprocess,time,traceback
+ import xml.etree.ElementTree as ET
+ ROOT=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-capacity-plan');CACHE=Path(__file__).resolve().parent
+-BASE='eaa8c2f988a94d5bca68740ef63ca14a51a279ac'
++BINDING=CACHE/'source-binding.json'
++SPEC=json.loads(BINDING.read_text())
++BASE=SPEC['base_commit']
+ PYTHON='/home/wzt/ArenaServer/.cache/storage-venv/bin/python';GTEST=Path('/home/wzt/ArenaServer/build/_deps/googletest-src')
+ BUILD=ROOT/'.cache/capacity-normal/normal-20261107-081030-292921-115519/build'
+ SOURCE=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight')
+-FIRST=ROOT/'.cache/method-rpc-quota/shutdown-seal/normal-20261107-102617-885792-129420/evidence.json'
+-FINAL=ROOT/'.cache/method-rpc-quota/shutdown-seal/wake-stop-final-131323/evidence.json'
+-AUDIT=ROOT/'.cache/method-rpc-quota/root-current272-audit.json'
+-QA=SOURCE/'.cache/data-preflight-tests/final-test-manifest.json'
+-PROD=SOURCE/'.cache/data-preflight/production-review.json'
+-CHANGED=['services/lobby/src/RoomCoordinator.cpp','services/lobby/src/RoomCapacityPlan.h','services/lobby/src/RoomJobIndex.h','tests/lobby/RoomCoordinatorTest.cpp','tests/lobby/RoomCapacityPlanTest.cpp']
+-CPP={'model':('tests/lobby/RoomCapacityPlanTest.cpp','arena_capacity_plan_tests','tests/lobby',20),'coordinator':('tests/lobby/RoomCoordinatorTest.cpp','arena_lobby_room_coordinator_tests','tests/lobby',180),'service':('tests/lobby/LobbyServiceTest.cpp','arena_lobby_service_tests','tests/lobby',120),'room_client':('tests/lobby/RoomClientTest.cpp','arena_lobby_room_client_tests','tests/lobby',60)}
++PRIOR=SOURCE/'.cache/data-preflight/normal-20261107-112310-997720-136798/evidence.json'
++PRIOR_QA=SOURCE/'.cache/data-preflight-tests/qa-audit-current275.json'
++QA=Path(SPEC['qa_manifest']) if SPEC['qa_manifest'] else None
++PROD=Path(SPEC['production_review']) if SPEC['production_review'] else None
++CHANGED=SPEC['changed_paths'] or []
++ALL_CPP={'model':('tests/lobby/RoomCapacityPlanTest.cpp','arena_capacity_plan_tests','tests/lobby',20),'authority':('tests/lobby/LobbyAuthorityTest.cpp','arena_lobby_authority_tests','tests/lobby',180),'coordinator':('tests/lobby/RoomCoordinatorTest.cpp','arena_lobby_room_coordinator_tests','tests/lobby',180),'service':('tests/lobby/LobbyServiceTest.cpp','arena_lobby_service_tests','tests/lobby',120),'room_client':('tests/lobby/RoomClientTest.cpp','arena_lobby_room_client_tests','tests/lobby',60),'migration':('tests/lobby/RoomMigrationTest.cpp','arena_room_migration_tests','tests/lobby',180),'worker':('tests/room/RoomWorkerTest.cpp','arena_room_worker_tests','tests/room',120)}
++CPP={k:ALL_CPP[k] for k in (SPEC['current_suites'] or [])}
+ APPS={'ArenaLobby':'services/lobby/ArenaLobby'}
+ def diff_sha():return hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=ROOT)).hexdigest()
+ def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+@@ -34,36 +36,42 @@
+     for label,row in zip(labels,rows):
+         names=[a+'.'+b for a,b in re.findall(r'TEST(?:_F)?\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)',(SOURCE/row['path']).read_text())]
+         assert names==row['tests'] and sha(SOURCE/row['path'])==row['sha256'];result[label]=names
+-    assert len(set(sum(result.values(),[])))==275 and sum(len(result[k]) for k in CPP)==91
++    assert len(set(sum(result.values(),[])))==sum(len(v) for v in result.values())
++    assert all(result[k] for k in CPP)
+     return result
+ def tracked(root):
+     names=subprocess.check_output(['git','ls-files','-z'],cwd=root).decode().split('\0');return {p:sha(root/p) for p in names if p}
+ def dep_paths(unit,obj):
+     raw=Path(str(obj)+'.d').read_text().replace('\\\n',' ');return sorted({str((Path(unit['directory'])/p).resolve()) for p in shlex.split(raw.partition(':')[2])})
+ def prepare():
++    assert SPEC['status']=='FROZEN_SOURCE_SCOPE_ROOT_REVIEWED' and QA and PROD and SPEC['independent_production_review'] and CHANGED and CPP and SPEC['expected_compile_sources'] and SPEC['archive_targets'],'UNBOUND: final Co/AH source, inventory and dependency scope must be explicitly reviewed first'
+     assert git('rev-parse','HEAD')==BASE and not git('status','--porcelain','--untracked-files=no')
+     assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=SOURCE,text=True).strip()==BASE
+-    inv=inventories();prior=json.loads(FIRST.read_text());last=json.loads(FINAL.read_text());a=tracked(ROOT);b=tracked(SOURCE);assert a.keys()==b.keys();different=[p for p in a if a[p]!=b[p]];assert sorted(different)==sorted(CHANGED)
++    inv=inventories();prior=json.loads(PRIOR.read_text());a=tracked(ROOT);b=tracked(SOURCE);assert a.keys()==b.keys();different=[p for p in a if a[p]!=b[p]];assert sorted(different)==sorted(CHANGED)
+     frozen={**prior['source_after'],**{p:b[p] for p in CHANGED}};assert all(sha(SOURCE/p)==h for p,h in frozen.items())
+-    artifacts=dict(prior['artifacts']);artifacts.update(last['new_co_artifacts']);artifacts={p:h for p,h in artifacts.items() if Path(p).is_relative_to(BUILD)};assert all(sha(p)==h for p,h in artifacts.items())
+-    source_units=['services/lobby/src/RoomCoordinator.cpp','services/lobby/src/RoomClient.cpp','services/lobby/src/LobbyService.cpp','tests/lobby/RoomCapacityPlanTest.cpp','tests/lobby/RoomCoordinatorTest.cpp'];objects={};affected={}
++    artifacts=dict(prior['artifacts']);artifacts={p:h for p,h in artifacts.items() if Path(p).is_relative_to(BUILD)};assert all(sha(p)==h for p,h in artifacts.items())
++    source_units=SPEC['expected_compile_sources'];objects={};affected={}
+     for u in json.loads((BUILD/'compile_commands.json').read_text()):
+         av=shlex.split(u['command']);op=Path(av[av.index('-o')+1]);obj=(Path(u['directory'])/op).resolve()
+         if not obj.exists() or not Path(str(obj)+'.d').exists():continue
+         deps=dep_paths(u,obj);hits=[p for p in CHANGED if str(ROOT/p) in deps]
+         if hits:affected[str(obj)]={'unit':u,'hits':hits,'raw_d_sha256':sha(str(obj)+'.d'),'resolved_dependencies':deps}
+         if u['file'] in [str(ROOT/p) for p in source_units]:objects[str(obj)]=u
+-    assert len(objects)==5 and objects.keys()==affected.keys()
+-    backups=set(objects)|{p+'.d' for p in objects}|{str(BUILD/'services/lobby'/('lib'+n+'.a')) for n in ['arena_lobby_room_coordinator','arena_lobby_room_client','arena_lobby_service']}|{str(BUILD/x[2]/x[1]) for x in CPP.values()}|{str(BUILD/x) for x in APPS.values()};assert len(backups)==18 and backups<=artifacts.keys()
+-    retained=prior['retained_cases'];assert sum(len(x['names']) for x in retained.values())==184
++    assert len(objects)==len(source_units) and objects.keys()==affected.keys()
++    backups=set(objects)|{p+'.d' for p in objects}|{str(BUILD/'services/lobby'/('lib'+n+'.a')) for n in SPEC['archive_targets']}|{str(BUILD/x[2]/x[1]) for x in CPP.values()}|{str(BUILD/x) for x in APPS.values()};assert all(Path(p).is_file() for p in backups)
++    newly_pinned_preexisting_artifacts=[p for p in sorted(backups) if p not in artifacts]
++    for p in newly_pinned_preexisting_artifacts:artifacts[p]=sha(p)
++    retained={k:v for k,v in prior['retained_cases'].items() if k not in CPP}
++    assert set(retained)==set(inv)-set(CPP),'Every suite must be either current-run or explicitly previously qualified'
++    current_count=sum(len(inv[k]) for k in CPP);retained_count=sum(len(x['names']) for x in retained.values());matrix_count=current_count+retained_count
+     for label,row in retained.items():
+         assert sha(row['xml'])==row['sha256'];t=ET.parse(row['xml']);assert not t.findall('.//failure') and not t.findall('.//error') and not t.findall('.//skipped') and sorted(row['names'])==sorted(inv[label])
+-    refs=[FIRST,FINAL,AUDIT,QA,PROD,SOURCE/'.cache/data-preflight/independent-production-review.json'];pins={str(p):sha(p) for p in refs};pins.update({str(SOURCE/p):h for p,h in frozen.items()});pins.update({str(p):sha(p) for p in [Path('/home/wzt/ArenaServer/.clang-format'),Path('/usr/local/bin/cmake'),Path('/usr/bin/g++-15'),Path('/usr/bin/ar'),Path('/usr/bin/ranlib'),BUILD/'CMakeCache.txt',BUILD/'compile_commands.json']})
++    refs=[PRIOR,PRIOR_QA,QA,PROD,Path(SPEC['independent_production_review']),BINDING]+[Path(p) for p in SPEC['additional_reviews']];pins={str(p):sha(p) for p in refs};pins.update({str(SOURCE/p):h for p,h in frozen.items()});pins.update({str(p):sha(p) for p in [Path('/home/wzt/ArenaServer/.clang-format'),Path('/usr/local/bin/cmake'),Path('/usr/bin/g++-15'),Path('/usr/bin/ar'),Path('/usr/bin/ranlib'),BUILD/'CMakeCache.txt',BUILD/'compile_commands.json']})
+     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid());out=CACHE/('normal-'+stamp)
+     commands=[{'name':'incremental_build','kind':'metadata','timeout_s':600,'argv':['/usr/local/bin/cmake','--build',str(BUILD),'--target',*[x[1] for x in CPP.values()],'ArenaLobby','--parallel','2','--verbose']}]
+     for k,(_,target,folder,timeout) in CPP.items():commands.append({'name':'cpp_'+k,'kind':'cpp','suite':k,'timeout_s':timeout,'xml':str(out/(k+'.xml')),'argv':[str(BUILD/folder/target),'--gtest_output=xml:'+str(out/(k+'.xml'))]})
+-    v={'status':'PREPARED_AWAITING_ROOT_MIRROR_AND_NATIVE_GRANT','base':BASE,'root':str(ROOT),'source_root':str(SOURCE),'out':str(out),'build':str(BUILD),'runner_sha256':sha(__file__),'source_freeze':frozen,'pins':pins,'inventories':inv,'retained':retained,'commands':commands,'artifacts_before':artifacts,'backups':{p:artifacts[p] for p in sorted(backups)},'expected_compile_units':objects,'actual_dependency_proof':affected,'mirror_expected_tracked':b,'mirror_before_tracked':a,'changed_paths':CHANGED,'worktree_diff_sha256':hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=SOURCE)).hexdigest(),'worktree_status':subprocess.check_output(['git','status','--short'],cwd=SOURCE,text=True).strip(),'scope':'Root mirrors five frozen files before execute; runner NEVER mirrors. Same Debug/inheritedUBSan CMake; no configure. Five actual header-dependency TUs,3AR/5links expected. Current91+retained184=275. Full Co executable includes RoomJobIndex.*. ArenaLobby compileonly.'}
+-    path=CACHE/('plan-'+stamp+'.json');save(path,v);print(json.dumps({'plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'backup_files':18,'actual_dependency_TUs':len(affected),'planned_current':91,'retained':184,'matrix_unique':275,'requires_Root_mirror':CHANGED},indent=2))
++    v={'status':'PREPARED_AWAITING_ROOT_MIRROR_AND_NATIVE_GRANT','base':BASE,'root':str(ROOT),'source_root':str(SOURCE),'out':str(out),'build':str(BUILD),'runner_sha256':sha(__file__),'source_freeze':frozen,'pins':pins,'inventories':inv,'retained':retained,'commands':commands,'artifacts_before':artifacts,'backups':{p:artifacts[p] for p in sorted(backups)},'newly_pinned_preexisting_artifacts':newly_pinned_preexisting_artifacts,'current_count':current_count,'retained_count':retained_count,'matrix_count':matrix_count,'source_binding_sha256':sha(BINDING),'expected_compile_units':objects,'actual_dependency_proof':affected,'mirror_expected_tracked':b,'mirror_before_tracked':a,'changed_paths':CHANGED,'worktree_diff_sha256':hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=SOURCE)).hexdigest(),'worktree_status':subprocess.check_output(['git','status','--short'],cwd=SOURCE,text=True).strip(),'scope':'Root mirrors only final bound frozen paths before execute; runner NEVER mirrors. Same Debug/inheritedUBSan CMake; no configure/newSan. Actual.d intersection selects compile units. Current/byte-identical qualified retained suites listed separately. Full Co executable includes RoomJobIndex.*. ArenaLobby compileonly; no performance or fullfresh matrix claim.'}
++    path=CACHE/('plan-'+stamp+'.json');save(path,v);print(json.dumps({'plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'backup_files':len(backups),'actual_dependency_TUs':len(affected),'planned_current':current_count,'retained':retained_count,'matrix_unique':matrix_count,'requires_Root_mirror':CHANGED},indent=2))
+ 
+ def execute(path):
+     plan=json.loads(path.read_text());assert sha(__file__)==plan['runner_sha256'] and git('rev-parse','HEAD')==BASE and tracked(ROOT)==tracked(SOURCE)==plan['mirror_expected_tracked'] and inventories()==plan['inventories'] and all(sha(p)==h for p,h in plan['pins'].items()) and diff_sha()==plan['worktree_diff_sha256'] and git('status','--short')==plan['worktree_status'];assert all(sha(p)==h for p,h in plan['artifacts_before'].items());out=Path(plan['out']);out.mkdir();backup=out/'prebuild';backup.mkdir();
+@@ -93,7 +101,7 @@
+                     assert not t.findall('.//failure') and not t.findall('.//error') and not t.findall('.//skipped')
+             assert row.get('rc')==0 and not row.get('timed_out') and not row['remaining_group'],row['name']
+             if command['kind']!='metadata':assert sorted(e['actual_cases'][command['suite']])==sorted(plan['inventories'][command['suite']])
+-        union=sum(e['actual_cases'].values(),[]);assert len(union)==len(set(union))==91;e['status']='DATA_PREFLIGHT91_CURRENT_PLUS184_RETAINED_PASS'
++        union=sum(e['actual_cases'].values(),[]);assert len(union)==len(set(union))==plan['current_count'];e['status']='FROZEN_SCOPE_CURRENT_PLUS_QUALIFIED_RETAINED_PASS'
+     except BaseException:e['status']='FAILED_PRESERVED';e['traceback']=traceback.format_exc()
+     finally:
+         e['source_after']={p:sha(ROOT/p) for p in plan['source_freeze']};e['source_stable']=e['source_before']==e['source_after'];e['pins_stable']=all(sha(p)==h for p,h in plan['pins'].items());e['runner_stable']=sha(__file__)==plan['runner_sha256'];e['head_after']=git('rev-parse','HEAD');e['mirror_sources_stable']=tracked(ROOT)==tracked(SOURCE)==plan['mirror_expected_tracked'];e['worktree_stable']=diff_sha()==plan['worktree_diff_sha256'] and git('status','--short')==plan['worktree_status'];e['resource_after']=resource();e['resource_stable']=e['resource_before']==e['resource_after'];e['live_owned_groups']=[n for row in e['commands'] if row.get('identity') for n in members(row['identity']['pgid'])];build=Path(plan['build']);e['artifacts']={}
+@@ -122,8 +130,8 @@
+         if not(e['other_artifacts_unchanged'] and e['retained_stable'] and e['backup_hashes']==plan['backups']):e['status']='FAILED_PRESERVED'
+         e['actual_unique_cases']=len(set(sum(e['actual_cases'].values(),[])))
+         if not(e['mirror_sources_stable'] and e['source_stable'] and e['pins_stable'] and e['runner_stable'] and e['worktree_stable'] and e['head_after']==BASE and e['resource_stable'] and not e['live_owned_groups']):e['status']='FAILED_PRESERVED'
+-        save(out/'evidence.json',e);print(json.dumps({'status':e['status'],'out':str(out),'evidence_sha256':sha(out/'evidence.json'),'actual_unique':e['actual_unique_cases'],'source_stable':e['source_stable'],'resource_stable':e['resource_stable'],'all_groups_gone':not e['live_owned_groups'],'retained_cases':184,'matrix_unique':e['actual_unique_cases']+184},indent=2),flush=True)
+-    raise SystemExit(0 if e['status']=='DATA_PREFLIGHT91_CURRENT_PLUS184_RETAINED_PASS' else 1)
++        save(out/'evidence.json',e);print(json.dumps({'status':e['status'],'out':str(out),'evidence_sha256':sha(out/'evidence.json'),'actual_unique':e['actual_unique_cases'],'source_stable':e['source_stable'],'resource_stable':e['resource_stable'],'all_groups_gone':not e['live_owned_groups'],'retained_cases':plan['retained_count'],'matrix_unique':e['actual_unique_cases']+plan['retained_count']},indent=2),flush=True)
++    raise SystemExit(0 if e['status']=='FROZEN_SCOPE_CURRENT_PLUS_QUALIFIED_RETAINED_PASS' else 1)
+ if __name__=='__main__':
+     ap=argparse.ArgumentParser();ap.add_argument('--prepare',action='store_true');ap.add_argument('--execute',action='store_true');ap.add_argument('--plan',type=Path);a=ap.parse_args();assert a.prepare!=a.execute
+     if a.prepare:prepare()

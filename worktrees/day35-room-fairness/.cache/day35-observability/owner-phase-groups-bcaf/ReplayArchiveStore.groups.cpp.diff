@@ -1,0 +1,20 @@
+--- SOURCE/services/lobby/src/ReplayArchiveStore.cpp@bcaf
++++ CACHE/ReplayArchiveStore.groups.cpp
+@@ -1,3 +1,8 @@
++#include "PhaseTiming.hpp"
++extern "C" std::uint64_t day35_store_owner_groups_variant_marker() noexcept
++{
++    return 0xd350a2d000000001ULL;
++}
+ #include "lobby/ReplayArchiveStore.h"
+ 
+ #include <dirent.h>
+@@ -661,6 +666,8 @@
+     }
+     void deliver(const std::shared_ptr<Job>& job) noexcept
+     {
++        ::arena::day35_phase::OwnerScope day35OwnerScope{
++            ::arena::day35_phase::OwnerGroup::StoreDelivery};
+         if (!job->ready.load(std::memory_order_acquire))
+         {
+             std::lock_guard gate(mutex);

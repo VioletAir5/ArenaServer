@@ -1,0 +1,7 @@
+Bound pressured Room ingress by canonical member
+
+After real global saturation and 64 outstanding loans from one member, share a 20-per-second, two-loan Input/Ready quota until one quiet second and physical draining. Keep the original global bounds and retain exact generation credit through callback return, cancellation and shutdown.
+
+Resolve only committed transport/member identity for admission; retain all owner authorization, lease, input sequence and WAL publication rules. Preserve temporary policy across Grace, resume and frozen handoffs while reclaiming departed generations.
+
+Validation: AH95, LobbyService32 and RoomCoordinator42 pass (169 unique); one old-source public case rebuilt against the current Stats ABI fails as expected. Full-load final durable ACK SLO remains pending.

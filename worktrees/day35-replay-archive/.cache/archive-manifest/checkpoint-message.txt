@@ -1,0 +1,18 @@
+feat(lobby): persist raw replay packs and archive heads
+
+Write bounded immutable raw replay packs with file synchronization,
+no-clobber publication and directory synchronization before issuing
+store-scoped durable receipts. Publish per-room archive heads and exact
+canonical replay-key pruning through the existing journal CAS proof.
+Ordinary room candidates share immutable heads; archive changes detach
+one private map per candidate.
+
+The automatic archive controller, validated archive-view recovery and
+archive-aware export are not connected yet. This is a local component
+checkpoint, not Day35 completion or mainline publication.
+
+Validation: normal Debug/UBSan CMake build and all 70 registered cases
+passed (13 archive migration, 19 archive store, 30 existing migration,
+8 existing replay archive), with zero skips or forced termination.
+Changed-source compiler/object mappings and linked artifacts were
+verified; original failure evidence remains in the ignored cache.

@@ -1,0 +1,778 @@
+{
+  "branches": {
+    "codex/day32-config": {
+      "archived": "d9b63e4d792d6d9c34cd38116e53473c4dc9d7e9",
+      "changed_paths": 0,
+      "directory": "worktrees/day32-config",
+      "original": "d9b63e4d792d6d9c34cd38116e53473c4dc9d7e9"
+    },
+    "codex/day33-services": {
+      "archived": "b51956d9053cf06b0daa23b552409441b8603bc8",
+      "changed_paths": 0,
+      "directory": "worktrees/day33-services",
+      "original": "b51956d9053cf06b0daa23b552409441b8603bc8"
+    },
+    "codex/day34-room-owner": {
+      "archived": "377c1e9733df4b5a85838c27843688b4912dc792",
+      "changed_paths": 0,
+      "directory": "worktrees/day34-room-owner",
+      "original": "377c1e9733df4b5a85838c27843688b4912dc792"
+    },
+    "codex/day35-ack-report-view": {
+      "archived": "ad58cea02634db4582843fcf82cd25af9c80b7a5",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ack-report-view",
+      "original": "ad58cea02634db4582843fcf82cd25af9c80b7a5"
+    },
+    "codex/day35-action-lanes": {
+      "archived": "5e020ad0b33b96a78c3c993ce56fcca2997d7783",
+      "changed_paths": 3,
+      "directory": "worktrees/day35-action-lanes",
+      "original": "ceb46de5125722778d52c2e036627af251184cc3"
+    },
+    "codex/day35-app-rpc-config": {
+      "archived": "1a2cad98bb21fe3f89c27ee2846532cfa7665e90",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-app-rpc-config",
+      "original": "1a2cad98bb21fe3f89c27ee2846532cfa7665e90"
+    },
+    "codex/day35-archive-controller": {
+      "archived": "4c8e4cd779d7ad2bd4d6810a9d47b8596d7630d8",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-archive-controller",
+      "original": "4c8e4cd779d7ad2bd4d6810a9d47b8596d7630d8"
+    },
+    "codex/day35-archive-runtime": {
+      "archived": "ea5f0c4c9ecb5071e74e8e01b26fcbadbc6e6cdc",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-archive-runtime",
+      "original": "ea5f0c4c9ecb5071e74e8e01b26fcbadbc6e6cdc"
+    },
+    "codex/day35-archive-view": {
+      "archived": "2a74f72a9457cfccc0204f4e83fcbce7ffedadc6",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-archive-view",
+      "original": "2a74f72a9457cfccc0204f4e83fcbce7ffedadc6"
+    },
+    "codex/day35-authority-lease-path": {
+      "archived": "911d213bf8036a9b40ad0f427f737bd715ac20ad",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-authority-lease-path",
+      "original": "911d213bf8036a9b40ad0f427f737bd715ac20ad"
+    },
+    "codex/day35-authority-unchanged-puts": {
+      "archived": "dc45623f99ef0cf609e018fb9923fbff6521a948",
+      "changed_paths": 5,
+      "directory": "worktrees/day35-authority-unchanged-puts",
+      "original": "b387963a800c5cf0ac2f8c8f3fed2cc9dda49013"
+    },
+    "codex/day35-bounded-admission": {
+      "archived": "879983ae9ee790e49e5ec5dc1464794a21f3c4ce",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-bounded-admission",
+      "original": "879983ae9ee790e49e5ec5dc1464794a21f3c4ce"
+    },
+    "codex/day35-bounded-measurement": {
+      "archived": "93cd3bffee32f579a49082ea341495a8f037e84c",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-bounded-measurement",
+      "original": "93cd3bffee32f579a49082ea341495a8f037e84c"
+    },
+    "codex/day35-capacity-plan": {
+      "archived": "aaa43a105c50f80ee37a1998849819d0ce739229",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-capacity-plan",
+      "original": "aaa43a105c50f80ee37a1998849819d0ce739229"
+    },
+    "codex/day35-control-maintenance-eligibility": {
+      "archived": "99b2a2a53dc4593d3808b5a648e3fc64be5ac2a3",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-control-maintenance-eligibility",
+      "original": "99b2a2a53dc4593d3808b5a648e3fc64be5ac2a3"
+    },
+    "codex/day35-control-stage-native-precheck": {
+      "archived": "66f8e173fd4c8e3016df61f22a34b04506263f0a",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-control-stage-native-precheck",
+      "original": "f46f23b974d498e725e253cf91602af8b15f0b77"
+    },
+    "codex/day35-coordinator-submit-window": {
+      "archived": "0e7eed9cc69af4e72fd6d485d6dc35d5cd61507f",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-coordinator-submit-window",
+      "original": "0e7eed9cc69af4e72fd6d485d6dc35d5cd61507f"
+    },
+    "codex/day35-create-submission": {
+      "archived": "6b4f84bdcdef06da331418305b4aad1f0f27877c",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-create-submission",
+      "original": "6b4f84bdcdef06da331418305b4aad1f0f27877c"
+    },
+    "codex/day35-cutoff-cost-no-copy": {
+      "archived": "0285033919b62b385001eae6e75d9005a18b173d",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-cutoff-cost-no-copy",
+      "original": "0285033919b62b385001eae6e75d9005a18b173d"
+    },
+    "codex/day35-cutoff-index": {
+      "archived": "0d125966946205538a3f59e9cc1e6722ac3c38f8",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-cutoff-index",
+      "original": "0d125966946205538a3f59e9cc1e6722ac3c38f8"
+    },
+    "codex/day35-cutoff-ingress-fence": {
+      "archived": "5e6ef0234e55029b836159b497811ff7650e4ac5",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-cutoff-ingress-fence",
+      "original": "5e6ef0234e55029b836159b497811ff7650e4ac5"
+    },
+    "codex/day35-cutoff-plan-reuse": {
+      "archived": "fba1daf91603e36724eb970f98e1ca04145ff967",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-cutoff-plan-reuse",
+      "original": "fba1daf91603e36724eb970f98e1ca04145ff967"
+    },
+    "codex/day35-data-loan-phases": {
+      "archived": "2e1ca846247e0c8c599ac212be53e4b101baad45",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-data-loan-phases",
+      "original": "2e1ca846247e0c8c599ac212be53e4b101baad45"
+    },
+    "codex/day35-data-native-precheck": {
+      "archived": "5fb0891e817ca9150365b81f0aecc01581f54fb4",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-data-native-precheck",
+      "original": "5fb0891e817ca9150365b81f0aecc01581f54fb4"
+    },
+    "codex/day35-data-preflight": {
+      "archived": "7e42de269b5bab57ca97c5b164b9511cdeef2da9",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-data-preflight",
+      "original": "7e42de269b5bab57ca97c5b164b9511cdeef2da9"
+    },
+    "codex/day35-durable-capacity": {
+      "archived": "7393be2dac25d8d6a22addfbddb354cb3e09b393",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-durable-capacity",
+      "original": "7393be2dac25d8d6a22addfbddb354cb3e09b393"
+    },
+    "codex/day35-final-room-encoding": {
+      "archived": "ac11627a49d580712fa72aa986f814e1c673bb23",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-final-room-encoding",
+      "original": "c81f93555a7029af32435904545cbd87a660fe5f"
+    },
+    "codex/day35-first-cutoff-fairness": {
+      "archived": "1112ee3b5a6319f7834743c9e6a0ce221c0d963c",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-first-cutoff-fairness",
+      "original": "1112ee3b5a6319f7834743c9e6a0ce221c0d963c"
+    },
+    "codex/day35-first-roster": {
+      "archived": "3d490c579349162109fb761b37698360ad40ac92",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-first-roster",
+      "original": "3d490c579349162109fb761b37698360ad40ac92"
+    },
+    "codex/day35-fixture-attestation-diagnostics": {
+      "archived": "1002fb25fd7e7286c2a6e23051ef92c3c60a9c62",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-fixture-attestation-diagnostics",
+      "original": "b387963a800c5cf0ac2f8c8f3fed2cc9dda49013"
+    },
+    "codex/day35-formation-timing": {
+      "archived": "6fe43d29b1a2a2711ad76f19d6089ce458b9ec2a",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-formation-timing",
+      "original": "6fe43d29b1a2a2711ad76f19d6089ce458b9ec2a"
+    },
+    "codex/day35-hot-offer-audit": {
+      "archived": "84f300854d519b621cd54cc1685386f493f8f8f6",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-hot-offer-audit",
+      "original": "84f300854d519b621cd54cc1685386f493f8f8f6"
+    },
+    "codex/day35-hot-operations": {
+      "archived": "5faf8d16d6b6ece7879f73af8c9a5664697f54f7",
+      "changed_paths": 9,
+      "directory": "worktrees/day35-hot-operations",
+      "original": "55b313c97b22dc58823a454e56d3ee8a36699eb7"
+    },
+    "codex/day35-hot-service-wiring": {
+      "archived": "6cf02d46557d7f2ceed26dbbb77946a0cb4d4e37",
+      "changed_paths": 5,
+      "directory": "worktrees/day35-hot-service-wiring",
+      "original": "1a1aaadb102101e0292323fd4208d9877e9451e2"
+    },
+    "codex/day35-ingress-batch-lookup": {
+      "archived": "ee1ef5b19c94d7eaa0058d1145df98eff12c94db",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ingress-batch-lookup",
+      "original": "ee1ef5b19c94d7eaa0058d1145df98eff12c94db"
+    },
+    "codex/day35-ingress-business-errors": {
+      "archived": "a939c39705562ba0cd4ab60d83d64b75afd82859",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ingress-business-errors",
+      "original": "a939c39705562ba0cd4ab60d83d64b75afd82859"
+    },
+    "codex/day35-ingress-prefix": {
+      "archived": "652f9c974c408d26facfec3b6111ff772459f5d3",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ingress-prefix",
+      "original": "652f9c974c408d26facfec3b6111ff772459f5d3"
+    },
+    "codex/day35-ingress-qos": {
+      "archived": "12ab146dc640efdaff6aac0bee1eb01e2ec8c42e",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ingress-qos",
+      "original": "12ab146dc640efdaff6aac0bee1eb01e2ec8c42e"
+    },
+    "codex/day35-input-capacity": {
+      "archived": "d349d60e3abc203b8dc75f26e02305bcf7c1f9de",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-input-capacity",
+      "original": "d349d60e3abc203b8dc75f26e02305bcf7c1f9de"
+    },
+    "codex/day35-journal-values": {
+      "archived": "80221714985f86edd672d9051d40454c46e1d02e",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-journal-values",
+      "original": "80221714985f86edd672d9051d40454c46e1d02e"
+    },
+    "codex/day35-local-credit-backoff": {
+      "archived": "1091ccdd7d89e2ac41cd466a8cb069edad0832e7",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-local-credit-backoff",
+      "original": "1091ccdd7d89e2ac41cd466a8cb069edad0832e7"
+    },
+    "codex/day35-mailbox-observation": {
+      "archived": "2733b3c83e7b7746b6b6e68664f9d172a415ad35",
+      "changed_paths": 3,
+      "directory": "worktrees/day35-mailbox-observation",
+      "original": "f0ba326f56411f1f0e9f29dd500178c6eb48862c"
+    },
+    "codex/day35-maintenance-fold": {
+      "archived": "a349f5862f5b51b9c7aab97f204a6feb0a6d5d44",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-maintenance-fold",
+      "original": "a349f5862f5b51b9c7aab97f204a6feb0a6d5d44"
+    },
+    "codex/day35-match-control-batch": {
+      "archived": "9c463a604671cd07e9bd1f2079ba9946742f6aa0",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-match-control-batch",
+      "original": "9c463a604671cd07e9bd1f2079ba9946742f6aa0"
+    },
+    "codex/day35-match-release": {
+      "archived": "47465bd4fb59682affb5e3812da403e3d5316e29",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-match-release",
+      "original": "47465bd4fb59682affb5e3812da403e3d5316e29"
+    },
+    "codex/day35-metadata-flat-index": {
+      "archived": "0859445200a7e043c8fe51fd32e39dda7d664244",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-metadata-flat-index",
+      "original": "0859445200a7e043c8fe51fd32e39dda7d664244"
+    },
+    "codex/day35-multiplex-live": {
+      "archived": "8c182be3663154855b7e6d2cb0dc7aebc48d3ae8",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-multiplex-live",
+      "original": "8c182be3663154855b7e6d2cb0dc7aebc48d3ae8"
+    },
+    "codex/day35-multiplex-rpc": {
+      "archived": "65995ee778db1bbb51ae25a3df292e403c434d25",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-multiplex-rpc",
+      "original": "65995ee778db1bbb51ae25a3df292e403c434d25"
+    },
+    "codex/day35-multiplex-transport": {
+      "archived": "9dc3e902e68ec01fbd602d79d28a2cc087cf5041",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-multiplex-transport",
+      "original": "9dc3e902e68ec01fbd602d79d28a2cc087cf5041"
+    },
+    "codex/day35-mux-read-batching": {
+      "archived": "fdf1f6cdb55a6923ec800ecb5d8ada96c4e75b39",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-mux-read-batching",
+      "original": "fdf1f6cdb55a6923ec800ecb5d8ada96c4e75b39"
+    },
+    "codex/day35-mux-write-batching": {
+      "archived": "28d59ff53dc1c8b64f8316d2b074b8e5dfb3dfab",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-mux-write-batching",
+      "original": "28d59ff53dc1c8b64f8316d2b074b8e5dfb3dfab"
+    },
+    "codex/day35-normal-ack-observer": {
+      "archived": "4f337f0af7c87927e5b84f6c1e2c10f15df980f9",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-normal-ack-observer",
+      "original": "4f337f0af7c87927e5b84f6c1e2c10f15df980f9"
+    },
+    "codex/day35-normal-ack-operations": {
+      "archived": "aac50c8ae2ecd10b250ee338d8010227d82b679c",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-normal-ack-operations",
+      "original": "aac50c8ae2ecd10b250ee338d8010227d82b679c"
+    },
+    "codex/day35-normal-ack-wiring": {
+      "archived": "388d6ec3cfb8cc3e8d84b777f1462f8199caf8cc",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-normal-ack-wiring",
+      "original": "388d6ec3cfb8cc3e8d84b777f1462f8199caf8cc"
+    },
+    "codex/day35-observation-startup": {
+      "archived": "d22d244fc51f9336b222d237ba1c49b4dd6d560f",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-observation-startup",
+      "original": "d22d244fc51f9336b222d237ba1c49b4dd6d560f"
+    },
+    "codex/day35-offer-credit-fastpath": {
+      "archived": "3d7107f05a66341c05f7449b330276f0b80194bc",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-offer-credit-fastpath",
+      "original": "3d7107f05a66341c05f7449b330276f0b80194bc"
+    },
+    "codex/day35-operation-fingerprint-cache": {
+      "archived": "99a76ca3b0d4f2963c2f7efb8c08108db1d00078",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-operation-fingerprint-cache",
+      "original": "faf4697e322bccc7a75c29d921730dc5a27439b0"
+    },
+    "codex/day35-phased-guarded-ingress": {
+      "archived": "61e7b81535ed6987c3ee96822a19d0aa1d4e8800",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-phased-guarded-ingress",
+      "original": "61e7b81535ed6987c3ee96822a19d0aa1d4e8800"
+    },
+    "codex/day35-plan-encoding-scratch": {
+      "archived": "654c5d2a999baa64aaee7e08ba6a2ed2bafa3926",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-plan-encoding-scratch",
+      "original": "1b824c75b15e719c4efd3dcba02f6aef41f4c88d"
+    },
+    "codex/day35-plan-record-reuse": {
+      "archived": "d00a09380b32ee164de682b6da12d887290b6744",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-plan-record-reuse",
+      "original": "e2727d19b7cba2fab608f2bb006772677ad20c03"
+    },
+    "codex/day35-prepared-ticks": {
+      "archived": "abf007de7b143683950abc8062b61a00393b8583",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-prepared-ticks",
+      "original": "abf007de7b143683950abc8062b61a00393b8583"
+    },
+    "codex/day35-production-capacity": {
+      "archived": "7868809f37d49a90d478066df1f269a2b60be573",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-production-capacity",
+      "original": "7868809f37d49a90d478066df1f269a2b60be573"
+    },
+    "codex/day35-prune-current-snapshot": {
+      "archived": "b3a3eb6acd7b4447b3f6c8fc953801e327f9eb26",
+      "changed_paths": 3,
+      "directory": "worktrees/day35-prune-current-snapshot",
+      "original": "00aefc2acacdfd7e7ab41cb222945f7fffefe5e8"
+    },
+    "codex/day35-prune-fairness": {
+      "archived": "f421dfaacf2052b70af72b726030d62c3bc5681c",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-prune-fairness",
+      "original": "f8483e6eaa747c91dad36eed330ef760f8046c33"
+    },
+    "codex/day35-public-bootstrap-staging": {
+      "archived": "13e9e387ac38c1b7ad71081ff97453e5d5f65611",
+      "changed_paths": 4,
+      "directory": "worktrees/day35-public-bootstrap-staging",
+      "original": "451b4fc0f8cdb8cb8261c3492f09efbf4470f232"
+    },
+    "codex/day35-public-fairness-controller": {
+      "archived": "9fb2b26c56f99f3950e71feb9569190ef7b9be84",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-public-fairness-controller",
+      "original": "9fb2b26c56f99f3950e71feb9569190ef7b9be84"
+    },
+    "codex/day35-public-fairness-controller-v2": {
+      "archived": "849740f448ba7162295cfb2a31d86471f11e427f",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-public-fairness-controller-v2",
+      "original": "f46f23b974d498e725e253cf91602af8b15f0b77"
+    },
+    "codex/day35-public-flow-limits": {
+      "archived": "33b843ca56575e9ba0e76b79b1275782e0a4f346",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-public-flow-limits",
+      "original": "33b843ca56575e9ba0e76b79b1275782e0a4f346"
+    },
+    "codex/day35-public-hot-producer": {
+      "archived": "36ef55221ae371653d0787c65fcfb0ec2a1806d9",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-public-hot-producer",
+      "original": "36ef55221ae371653d0787c65fcfb0ec2a1806d9"
+    },
+    "codex/day35-public-metadata-index": {
+      "archived": "a93f38605495850a78e2648999c7192f8f4b2073",
+      "changed_paths": 5,
+      "directory": "worktrees/day35-public-metadata-index",
+      "original": "3f166bb3756134c244a788a9f3a5b17b0c99aef0"
+    },
+    "codex/day35-public-process-fixture": {
+      "archived": "4c46a380f0e53caa6477ae9e00c81fd8e9120937",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-public-process-fixture",
+      "original": "4c46a380f0e53caa6477ae9e00c81fd8e9120937"
+    },
+    "codex/day35-public-producer-control": {
+      "archived": "779e2ff82e950566a3ee3121e4651c9006d7b1e3",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-public-producer-control",
+      "original": "55b313c97b22dc58823a454e56d3ee8a36699eb7"
+    },
+    "codex/day35-public-storage-bootstrap": {
+      "archived": "8e92c9f7feeb8aeafb903277baf119187ebf19bb",
+      "changed_paths": 4,
+      "directory": "worktrees/day35-public-storage-bootstrap",
+      "original": "3d5a226b5fbeceedfb1d4afe8e240c13d40c34dc"
+    },
+    "codex/day35-queue-local-maintenance": {
+      "archived": "4b0901fe5a22f4502147c13145852443c8a3cd3e",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-queue-local-maintenance",
+      "original": "4b0901fe5a22f4502147c13145852443c8a3cd3e"
+    },
+    "codex/day35-ready-publication-wake": {
+      "archived": "15dd261b22057bbed2a2754d132ce215e79fe12f",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ready-publication-wake",
+      "original": "15dd261b22057bbed2a2754d132ce215e79fe12f"
+    },
+    "codex/day35-ready-reclaim-batch": {
+      "archived": "4731e18a3199865bede171f09ef5d65703a7bb34",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ready-reclaim-batch",
+      "original": "4731e18a3199865bede171f09ef5d65703a7bb34"
+    },
+    "codex/day35-ready-worker-dispatch": {
+      "archived": "b246a8e615e41702a6006a59517e05b0406e799e",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-ready-worker-dispatch",
+      "original": "b246a8e615e41702a6006a59517e05b0406e799e"
+    },
+    "codex/day35-receipt-sequence-scratch": {
+      "archived": "3842daf43090025210a6515dcde632e3b7f55fc0",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-receipt-sequence-scratch",
+      "original": "16e152e6a44fd56e20abb54dedd80e13d9231846"
+    },
+    "codex/day35-receipt-summary": {
+      "archived": "3f5e68e4146cfbcc05c737cb7ee42b37066fb1d6",
+      "changed_paths": 5,
+      "directory": "worktrees/day35-receipt-summary",
+      "original": "47eda331df669528728ebc2ec26149d21f54ca9a"
+    },
+    "codex/day35-registry-restore-index-reuse": {
+      "archived": "8abf5ba41260cc7162f95a87e7654958270fae96",
+      "changed_paths": 2,
+      "directory": "worktrees/day35-registry-restore-index-reuse",
+      "original": "6c2dca9374b75743d5df37a094e4c243646b1c86"
+    },
+    "codex/day35-replay-archive": {
+      "archived": "3327a2f0bd9ae0ba7b55a6980cef3a0ed09abd59",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-replay-archive",
+      "original": "3327a2f0bd9ae0ba7b55a6980cef3a0ed09abd59"
+    },
+    "codex/day35-room-delta": {
+      "archived": "ad53298ec208a8426c5fbe549f7daccd989f289f",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-room-delta",
+      "original": "ad53298ec208a8426c5fbe549f7daccd989f289f"
+    },
+    "codex/day35-room-fairness": {
+      "archived": "09ee94cb4bf2353153c6e16434a2a14ebc7f0d45",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-room-fairness",
+      "original": "09ee94cb4bf2353153c6e16434a2a14ebc7f0d45"
+    },
+    "codex/day35-rpc-response-loan": {
+      "archived": "e433d50b42d6e9e9d55af8bac1723997786be605",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-rpc-response-loan",
+      "original": "e433d50b42d6e9e9d55af8bac1723997786be605"
+    },
+    "codex/day35-rpc-reuse": {
+      "archived": "0b1c2f13be957cd0a00026444c6b156d6c95137a",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-rpc-reuse",
+      "original": "0b1c2f13be957cd0a00026444c6b156d6c95137a"
+    },
+    "codex/day35-rpc-strict-request-wire": {
+      "archived": "6189204b37f9d3810dfe9c1d444237d1a44737df",
+      "changed_paths": 3,
+      "directory": "worktrees/day35-rpc-strict-request-wire",
+      "original": "f46f23b974d498e725e253cf91602af8b15f0b77"
+    },
+    "codex/day35-same-room-tick-batch": {
+      "archived": "aaa43a105c50f80ee37a1998849819d0ce739229",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-same-room-tick-batch",
+      "original": "aaa43a105c50f80ee37a1998849819d0ce739229"
+    },
+    "codex/day35-typed-admission-reserve": {
+      "archived": "036110e3c9ad482c686ebac992fb94dc382251cd",
+      "changed_paths": 3,
+      "directory": "worktrees/day35-typed-admission-reserve",
+      "original": "61bf33cbcd9e418d3ca8b302fa0d7bad537b7e38"
+    },
+    "codex/day35-typed-ingress": {
+      "archived": "3d68d9b34875221eb9b50e89f328b06e03ef8721",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-typed-ingress",
+      "original": "3d68d9b34875221eb9b50e89f328b06e03ef8721"
+    },
+    "codex/day35-typed-rpc-rollout": {
+      "archived": "944fec4f88318fc9192949e3c5076a14ea4f5746",
+      "changed_paths": 0,
+      "directory": "worktrees/day35-typed-rpc-rollout",
+      "original": "944fec4f88318fc9192949e3c5076a14ea4f5746"
+    },
+    "codex/day35-worker-fault-matrix": {
+      "archived": "4643931d5746fc3b4ea3e5608fbb1f9caa15f391",
+      "changed_paths": 1,
+      "directory": "worktrees/day35-worker-fault-matrix",
+      "original": "223745772e2840498f10b04ef4a72b3fb2b1d2bf"
+    },
+    "codex/day36-operations-observer": {
+      "archived": "d37a0b5d31875b5909f045211cea053ef0247d1a",
+      "changed_paths": 2,
+      "directory": "worktrees/day36-operations-observer",
+      "original": "6c2dca9374b75743d5df37a094e4c243646b1c86"
+    },
+    "codex/day36-restart-budget": {
+      "archived": "c098dcc888c0ab7d402c24f0641942c05bce7958",
+      "changed_paths": 2,
+      "directory": "worktrees/day36-restart-budget",
+      "original": "c81f93555a7029af32435904545cbd87a660fe5f"
+    },
+    "codex/day37-business-trace": {
+      "archived": "d3beede2c66b4ad05eedff13b2a480506e2c78b2",
+      "changed_paths": 3,
+      "directory": "worktrees/day37-business-trace",
+      "original": "c24c36ebc8406a72c7251372e013e0b377eccf49"
+    },
+    "codex/day37-log-socket": {
+      "archived": "9b2e78a38a321cf490e4e217eb9bad7111630836",
+      "changed_paths": 0,
+      "directory": "worktrees/day37-log-socket",
+      "original": "9b2e78a38a321cf490e4e217eb9bad7111630836"
+    },
+    "codex/day37-overload-log-volume": {
+      "archived": "9de870cac32e8dc9b3dfcb08ac6d9da3faa31dcf",
+      "changed_paths": 0,
+      "directory": "worktrees/day37-overload-log-volume",
+      "original": "9de870cac32e8dc9b3dfcb08ac6d9da3faa31dcf"
+    },
+    "codex/day37-production-integration": {
+      "archived": "7175288f885206465ec0118e4e101777becebf4a",
+      "original": "7175288f885206465ec0118e4e101777becebf4a"
+    },
+    "codex/day37-rpc-trace": {
+      "archived": "83a45ac924c93ee9e956eff476b80f7e5fa18a51",
+      "changed_paths": 2,
+      "directory": "worktrees/day37-rpc-trace",
+      "original": "738e2fa6d229cedc76fe559ca462cb85b9f633df"
+    },
+    "codex/day37-structured-log-sink": {
+      "archived": "f9c3b2cf0874e16588e4c0cd16ee22a01f52d4c7",
+      "changed_paths": 0,
+      "directory": "worktrees/day37-structured-log-sink",
+      "original": "f9c3b2cf0874e16588e4c0cd16ee22a01f52d4c7"
+    },
+    "codex/day37-structured-logging": {
+      "archived": "2701bfc936db21b9da6c5e2eed37c8e918e2f7c9",
+      "changed_paths": 0,
+      "directory": "worktrees/day37-structured-logging",
+      "original": "2701bfc936db21b9da6c5e2eed37c8e918e2f7c9"
+    },
+    "codex/day38-production-integration": {
+      "archived": "4b3d4aa4d368eb14743308857c9996697acca393",
+      "original": "4b3d4aa4d368eb14743308857c9996697acca393"
+    },
+    "codex/day38-service-metrics": {
+      "archived": "7b64b7371af024a6a87f21252007538a0404fa8b",
+      "changed_paths": 0,
+      "directory": "worktrees/day38-service-metrics",
+      "original": "7b64b7371af024a6a87f21252007538a0404fa8b"
+    },
+    "codex/day39-production-integration": {
+      "archived": "0a3c3862fca61e2ee6f005e443a3087855742bcf",
+      "original": "0a3c3862fca61e2ee6f005e443a3087855742bcf"
+    },
+    "codex/day39-trace-context": {
+      "archived": "0364f77ff7ccae0f432394a8eae21b661751d505",
+      "changed_paths": 0,
+      "directory": "worktrees/day39-trace-context",
+      "original": "0364f77ff7ccae0f432394a8eae21b661751d505"
+    },
+    "codex/day40-domain-quality": {
+      "archived": "dab039dfbb3d333aba670496ea174ca0d05ec116",
+      "original": "dab039dfbb3d333aba670496ea174ca0d05ec116"
+    },
+    "codex/day42-tsan-normal": {
+      "archived": "eca0272b8114e16e2f5914be673bda28779770ad",
+      "changed_paths": 0,
+      "directory": "worktrees/day37-production-integration",
+      "original": "eca0272b8114e16e2f5914be673bda28779770ad"
+    },
+    "codex/day45-business-load": {
+      "archived": "6459586091df97ef56747a239a7695206859183d",
+      "changed_paths": 0,
+      "directory": "worktrees/day45-business-load",
+      "original": "6459586091df97ef56747a239a7695206859183d"
+    },
+    "codex/day45-settlement-ids": {
+      "archived": "db15d521c500b9b167982917008612e8553baf51",
+      "changed_paths": 0,
+      "directory": "worktrees/day45-settlement-ids",
+      "original": "db15d521c500b9b167982917008612e8553baf51"
+    },
+    "codex/day46-business-baseline": {
+      "archived": "f7c9e7c835c0870f41290f6c12303dff3d8f2f6f",
+      "changed_paths": 0,
+      "directory": "worktrees/day46-business-baseline",
+      "original": "f7c9e7c835c0870f41290f6c12303dff3d8f2f6f"
+    },
+    "codex/day47-perf-report": {
+      "archived": "bf76e3c7b7a210e874ebd4bd49df248f987f89bc",
+      "changed_paths": 0,
+      "directory": "worktrees/day47-perf-report",
+      "original": "bf76e3c7b7a210e874ebd4bd49df248f987f89bc"
+    },
+    "codex/day48-gateway-ownership": {
+      "archived": "b7d022ce57d6406c441de64a81d0cb4d25a8e156",
+      "changed_paths": 0,
+      "directory": "worktrees/day48-gateway-ownership",
+      "original": "b7d022ce57d6406c441de64a81d0cb4d25a8e156"
+    },
+    "codex/day48-protobuf-benchmark": {
+      "archived": "d6ebb286dd32f62fd0109f5e42b1bd83e8ff1026",
+      "changed_paths": 0,
+      "directory": "worktrees/day48-protobuf-benchmark",
+      "original": "d6ebb286dd32f62fd0109f5e42b1bd83e8ff1026"
+    },
+    "codex/day50-capacity-boundary": {
+      "archived": "eb76bb490dd3a973aa3b7fa475fb0b5f203c7b72",
+      "changed_paths": 0,
+      "directory": "worktrees/day50-capacity-boundary",
+      "original": "eb76bb490dd3a973aa3b7fa475fb0b5f203c7b72"
+    },
+    "codex/day51-snapshot-sync": {
+      "archived": "ea2e385ad522f226d6ae9bbf448e238a30e9555f",
+      "changed_paths": 0,
+      "directory": "worktrees/day51-snapshot-sync",
+      "original": "ea2e385ad522f226d6ae9bbf448e238a30e9555f"
+    },
+    "codex/day52-aoi": {
+      "archived": "b67890a21f0597b009997ee38af677ecc862f837",
+      "changed_paths": 0,
+      "directory": "worktrees/day52-aoi",
+      "original": "b67890a21f0597b009997ee38af677ecc862f837"
+    },
+    "codex/day53-chat": {
+      "archived": "f95bb8d9cb4b1fcf95b7d578de35fad35dfe947e",
+      "changed_paths": 0,
+      "directory": "worktrees/day53-chat",
+      "original": "f95bb8d9cb4b1fcf95b7d578de35fad35dfe947e"
+    },
+    "codex/day54-activity-admin": {
+      "archived": "d34de0f2be3ea5befe03c0c2420df9629d6dcb77",
+      "changed_paths": 0,
+      "directory": "worktrees/day54-activity-admin",
+      "original": "d34de0f2be3ea5befe03c0c2420df9629d6dcb77"
+    },
+    "codex/day55-season-leaderboard": {
+      "archived": "a7191aac15cb917cd5168a2bfc3bb7341a59cac7",
+      "changed_paths": 0,
+      "directory": "worktrees/day55-season-leaderboard",
+      "original": "a7191aac15cb917cd5168a2bfc3bb7341a59cac7"
+    },
+    "codex/day56-authority-signals": {
+      "archived": "c15cb42c78244bc7963ccc09b3cfab2b2f0e3cee",
+      "changed_paths": 0,
+      "directory": "worktrees/day56-authority-signals",
+      "original": "c15cb42c78244bc7963ccc09b3cfab2b2f0e3cee"
+    },
+    "codex/day57-v09-soak": {
+      "archived": "70aa40f2beb5569ce6c33e8e9950129677da6bbb",
+      "changed_paths": 0,
+      "directory": "worktrees/day57-v09-soak",
+      "original": "70aa40f2beb5569ce6c33e8e9950129677da6bbb"
+    },
+    "codex/day58-container": {
+      "archived": "d365a1279e1f1c69c76ba3a0883ca1defea15ec2",
+      "changed_paths": 0,
+      "directory": "worktrees/day58-container",
+      "original": "d365a1279e1f1c69c76ba3a0883ca1defea15ec2"
+    },
+    "codex/day59-nginx-ingress": {
+      "archived": "f5b9a25605db17f9ce4e07eca36711c1da969da9",
+      "changed_paths": 0,
+      "directory": "worktrees/day59-nginx-ingress",
+      "original": "f5b9a25605db17f9ce4e07eca36711c1da969da9"
+    },
+    "codex/day60-local-ci": {
+      "archived": "e0b28f4d15cd902b0289dad22ab5f6d099a15094",
+      "changed_paths": 2,
+      "directory": "worktrees/day60-local-ci",
+      "original": "b6311db054ce6e518fb350386bac790a99a2beda"
+    },
+    "codex/day61-operations": {
+      "archived": "1861397ccf968ee7f491efe301c1c1d5abdc29a4",
+      "changed_paths": 0,
+      "directory": "worktrees/day61-operations",
+      "original": "1861397ccf968ee7f491efe301c1c1d5abdc29a4"
+    },
+    "codex/day64-release-candidate": {
+      "archived": "191fadcb81594e4340f923d760f0c640125c6a52",
+      "changed_paths": 0,
+      "directory": "worktrees/day64-release-candidate",
+      "original": "191fadcb81594e4340f923d760f0c640125c6a52"
+    },
+    "codex/day64-release-integrated": {
+      "archived": "a8b801e4995177e895f78e2f53b67d24153cc745",
+      "changed_paths": 0,
+      "directory": "worktrees/day64-release-integrated",
+      "original": "a8b801e4995177e895f78e2f53b67d24153cc745"
+    },
+    "main": {
+      "archived": "da073962673b99b166881397cfe331cafc8cd38a",
+      "changed_paths": 195,
+      "directory": "main",
+      "original": "377c1e9733df4b5a85838c27843688b4912dc792"
+    }
+  },
+  "date": "2026-12-26",
+  "detached": [
+    {
+      "commit": "7f7c1692c2c5efc7721c9206c532e54cadd4dbbf",
+      "directory": "worktrees/day61-readme-proof",
+      "reachable_from": [
+        "codex/day61-operations",
+        "codex/day64-release-candidate",
+        "codex/day64-release-integrated"
+      ]
+    }
+  ],
+  "extra_file_count": 4163,
+  "project": "ArenaServer",
+  "tags": {
+    "v0.1": "7fcf8b516dd586dc28e23c0adc9ca0a377aa1afc",
+    "v0.2": "6b151f8b77c24b245b656738fc6000864e9e8bf0",
+    "v0.4": "bd52a3677fd3f17bc5317c2c10928e3c42b53ebf",
+    "week-01": "8815bffaa6be4ee41e45c52d5ef1c2f0de07eab0"
+  }
+}

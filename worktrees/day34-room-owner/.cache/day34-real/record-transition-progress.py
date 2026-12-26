@@ -1,0 +1,13 @@
+from pathlib import Path
+import json,time
+p=Path('/home/wzt/ArenaServer/.cache/64day-progress.json');s=json.loads(p.read_text());w=s['active_work']
+w['status']='Day34 real worker integration plus readmodel/logging/Journal transition-proof performance fixes; 185 focused and final phase matrix passed; full1000 running, no hardcompletion claim'
+w['pending_source_fixes']=[];w['focused_component_tests']=185;w['service_tests']=24;w['architecture_contract_cases']=68
+w['full_normal_baseline']={'passed':False,'expected':1026,'actual':1026,'passed_count':1022,'failures':['FullJourneyProductionGateway','LobbyProcessAcceptance','RoomMigrationProcessAcceptance','ServiceRestartAcceptance'],'evidence':'.cache/day34-real/normal-full-20261103-212615/evidence.json','source_changed_afterward':True}
+w['latest_source_fixes']=['shared pure query policy and coherent committed snapshot reads without WAL/lease renewal','post-ACK phase/result/physicaltick logging restored','real TOKEN renewal preserving logical sessions in long count harness','Journal weak direct predecessor plus preIO owned writes for O(batch) namespace publication proof','Directory cached exact replayrecord capacity counter']
+w['latest_evidence']={'focused185':'.cache/day34-real/transition-focused-20261103-231327/evidence.json','full_build':'.cache/day34-real/transition-full-build/evidence.json','architecture68':'.cache/day34-real/source-audit-transition/evidence.json','phase_matrix':'.cache/day34-migration/real-fault-matrix-20261103-232031/evidence.json'}
+w['phase_matrix_final_source']={'passed':True,'cases':12,'history_count':13,'timeline_svg':'.cache/day34-migration/real-fault-matrix-20261103-232031/phase-timeline.svg','timeline_json':'.cache/day34-migration/real-fault-matrix-20261103-232031/phase-timeline.json'}
+w['full1000_previous_perf_red']={'completed_rooms':306,'token_renewals':6,'sample_p99_ms':1225.979009,'failure':'public control timeout afterdurablePrepare; history-size publication overhead','evidence':'.cache/day34-migration/real-count1000-20261103-224314/evidence.json'}
+w['current_verification']={'handle':95869,'outdir':'.cache/day34-migration/real-count1000-20261103-232350','status':'running; revalidate actualhandle beforeassumingliveness','expected_distinct_rooms':1000,'normal_gate':True}
+w['pending']=['1000 distinct Room migrations with strictP99/history/resource gates','final focused regression of previouslyfailed journeys+90restart onoptimizedsource','finaldiff, commit/push; MAIN integration+graphafteracceptance']
+s['updated_unix']=time.time();p.write_text(json.dumps(s,ensure_ascii=False,indent=2)+'\n');print('cached progress and authoritative evidence paths updated; Day34 remains active')

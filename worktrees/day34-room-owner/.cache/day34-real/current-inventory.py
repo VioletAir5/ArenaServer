@@ -1,0 +1,2 @@
+import json,subprocess
+r=json.loads(subprocess.check_output(['ctest','--test-dir','build','--show-only=json-v1'],text=True)); ts=r['tests']; print(json.dumps(dict(total=len(ts),disabled=[t['name'] for t in ts if any(p['name']=='DISABLED' and p['value'] for p in t.get('properties',[]))],relevant=[t['name'] for t in ts if any(x in t['name'] for x in ['ProcessAcceptance','FullJourney','RestartAcceptance','Discovery','StorageRpc','ConfigTest'])]),indent=2))

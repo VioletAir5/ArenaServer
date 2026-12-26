@@ -1,0 +1,62 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-a939-phase-profiler-v2/supervise.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-4b-phase-profiler/supervise.py
+@@ -16,11 +16,11 @@
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-diagnostic-a939-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-diagnostic-4b-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+ E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'a939-private-AH-Journal-schema2-DIAGNOSTIC-not-SLO', 'signals_sent': [],
++     'supervisor_version': '4b-private-AH-Journal-schema3-DIAGNOSTIC-not-SLO', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+@@ -157,7 +157,7 @@
+     return rows[prefix][0] if len(rows[prefix]) == 1 else None
+ 
+ def diagnostic_trace():
+-    tag = '[DEBUG-DAY35-A939] '
++    tag = '[DEBUG-DAY35-4B] '
+     rows, headers, footers, journals, issues = 0, [], [], [], []
+     tids = {x['pid'] for x in threads.values()}
+     with (O / 'trace.stderr.log').open('r', errors='replace') as source:
+@@ -194,9 +194,11 @@
+                 issues.append('unknown_tagged_marker')
+     header = headers[0] if len(headers) == 1 else None
+     footer = footers[0] if len(footers) == 1 else None
+-    if not header or header.get('schema') != 2 or header.get('row_fields') != 15 or header.get('numeric_fields') != 13:
++    if not header or header.get('schema') != 3 or header.get('row_fields') != 15 or header.get('numeric_fields') != 13:
+         issues.append('header_missing_or_schema')
+-    if not footer or footer.get('schema') != 2 or footer.get('rows') != rows:
++    elif header.get('capacity') != observer['trace_capacity'] or not (0 < header.get('memory_bytes', 0) <= observer['maximum_trace_memory_bytes']):
++        issues.append('header_capacity_or_memory_bound')
++    if not footer or footer.get('schema') != 3 or footer.get('rows') != rows:
+         issues.append('footer_missing_or_row_count')
+     elif not (all(footer.get(k) == 0 for k in ['overflow', 'errors', 'unready', 'unclosed', 'link_collision']) and
+               footer.get('helper_barrier_hook') == 'UNAVAILABLE' and footer.get('external_barrier_required') == 1 and
+@@ -205,7 +207,7 @@
+     if not journals or any(v['closed'] != 1 for v in journals) or len({v['journal_id'] for v in journals}) != len(journals):
+         issues.append('journal_instances_not_all_closed_unique')
+     barriers = records(O / 'native.log', ['OWNERS_BARRIER ', 'PHYSICAL_BARRIER '])
+-    external = (bool(barriers['OWNERS_BARRIER ']) and len(barriers['PHYSICAL_BARRIER ']) == 1 and
++    external = (len(barriers['OWNERS_BARRIER ']) == 2 and len(barriers['PHYSICAL_BARRIER ']) == 1 and
+                 all(v.get('proven') == 1 for values in barriers.values() for v in values))
+     if not external:
+         issues.append('external_original_barriers')
+@@ -343,11 +345,11 @@
+         E['trace_diagnostic'] = diagnostic
+         E['trace_journals'] = diagnostic['journals'] if diagnostic else None
+         E['private_journal_rows_available'] = bool(diagnostic and diagnostic['row_count'])
+-        E['cold_diagnostics_status'] = 'SCHEMA2_COMPLETE' if E['trace_diagnostic_complete'] else 'SCHEMA2_INCOMPLETE_PRESERVED'
++        E['cold_diagnostics_status'] = 'SCHEMA3_COMPLETE' if E['trace_diagnostic_complete'] else 'SCHEMA3_INCOMPLETE_PRESERVED'
+     except Exception as error:
+         E['trace_diagnostic_complete'] = False
+         E['trace_diagnostic_error'] = repr(error)
+-        E['cold_diagnostics_status'] = 'SCHEMA2_PARSE_GAP_PRESERVED'
++        E['cold_diagnostics_status'] = 'SCHEMA3_PARSE_GAP_PRESERVED'
+     E['raw_files'] = {name: {'bytes': (O / name).stat().st_size, 'sha256': sha(O / name)} for name in ['native.log', 'trace.stderr.log', 'clocks.csv'] if (O / name).exists()}
+     save()
+     print(json.dumps({'status': E['status'], 'out': str(O), 'native_exit': E.get('native_exit'),

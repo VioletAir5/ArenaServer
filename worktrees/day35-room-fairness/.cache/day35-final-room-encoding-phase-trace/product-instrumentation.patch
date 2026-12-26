@@ -1,0 +1,364 @@
+--- RoomMigration.candidate.cpp
++++ RoomMigration.instrumented.cpp
+@@ -3,6 +3,12 @@
+  */
+ #include "lobby/RoomMigration.h"
+ 
++#include <atomic>
++#include <cstdio>
++#include <ctime>
++#include <sys/syscall.h>
++#include <unistd.h>
++
+ #include <algorithm>
+ #include <limits>
+ #include <stdexcept>
+@@ -21,6 +27,156 @@
+ {
+ namespace
+ {
++// Cache-only diagnostic: records no per-plan I/O or allocations.
++struct PlanTraceRow
++{
++    std::uint64_t startWall{}, wallNs{}, startCpu{}, cpuNs{};
++    std::size_t commands{}, baseRooms{}, copies{}, receipts{}, inbox{};
++    long entryTid{}, exitTid{};
++    std::uint64_t copyCpuNs{}, copyCalls{}, validCpuNs{}, validCalls{};
++    std::uint64_t encodeCpuNs{}, encodeCalls{};
++    std::uint64_t receiptCpuNs{}, receiptCalls{}, inboxCpuNs{}, inboxCalls{};
++    std::uint64_t wireSizeCpuNs{}, wireSizeCalls{};
++};
++struct PlanTraceBuffer
++{
++    static constexpr std::size_t capacity = 8192;
++    std::atomic<long> ownerTid{0};
++    std::atomic<std::uint64_t> foreignThreads{0};
++    std::uint64_t overflow{}, clockErrors{};
++    std::size_t count{};
++    PlanTraceRow rows[capacity]{};
++    ~PlanTraceBuffer()
++    {
++        // Only normal process return provides this complete footer.
++        std::fprintf(stderr,
++            "PLAN_TRACE_SUMMARY owner_tid=%ld count=%zu capacity=%zu "
++            "overflow=%llu foreign_threads=%llu clock_errors=%llu "
++            "trace_schema=4 row_fields=23\n",
++            ownerTid.load(), count, capacity,
++            static_cast<unsigned long long>(overflow),
++            static_cast<unsigned long long>(foreignThreads.load()),
++            static_cast<unsigned long long>(clockErrors));
++        std::fputs("PLAN_TRACE_HEADER,start_mono_ns,wall_ns,cpu_ns,commands,"
++                   "base_rooms,copies,copied_receipts,copied_inbox,entry_tid,"
++                   "exit_tid,copy_cpu_ns,copy_calls,valid_cpu_ns,valid_calls,"
++                   "encode_cpu_ns,encode_calls,receipt_cpu_ns,receipt_calls,"
++                   "inbox_cpu_ns,inbox_calls,room_wire_size_cpu_ns,"
++                   "room_wire_size_calls\n", stderr);
++        for (std::size_t i = 0; i < count; ++i)
++        {
++            const auto& row = rows[i];
++            std::fprintf(stderr,
++                "PLAN_TRACE_ROW,%llu,%llu,%llu,%zu,%zu,%zu,%zu,%zu,%ld,%ld,"
++                "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
++                static_cast<unsigned long long>(row.startWall),
++                static_cast<unsigned long long>(row.wallNs),
++                static_cast<unsigned long long>(row.cpuNs),
++                row.commands, row.baseRooms, row.copies, row.receipts,
++                row.inbox, row.entryTid, row.exitTid,
++                static_cast<unsigned long long>(row.copyCpuNs),
++                static_cast<unsigned long long>(row.copyCalls),
++                static_cast<unsigned long long>(row.validCpuNs),
++                static_cast<unsigned long long>(row.validCalls),
++                static_cast<unsigned long long>(row.encodeCpuNs),
++                static_cast<unsigned long long>(row.encodeCalls),
++                static_cast<unsigned long long>(row.receiptCpuNs),
++                static_cast<unsigned long long>(row.receiptCalls),
++                static_cast<unsigned long long>(row.inboxCpuNs),
++                static_cast<unsigned long long>(row.inboxCalls),
++                static_cast<unsigned long long>(row.wireSizeCpuNs),
++                static_cast<unsigned long long>(row.wireSizeCalls));
++        }
++    }
++};
++PlanTraceBuffer planTraceBuffer;
++struct PlanTraceGuard
++{
++    PlanTraceRow* row{};
++    static std::uint64_t nanos(clockid_t clock) noexcept
++    {
++        timespec value{};
++        if (::clock_gettime(clock, &value))
++        {
++            ++planTraceBuffer.clockErrors;
++            return 0;
++        }
++        return static_cast<std::uint64_t>(value.tv_sec) * 1000000000ULL +
++               static_cast<std::uint64_t>(value.tv_nsec);
++    }
++    PlanTraceGuard(std::size_t commands, std::size_t rooms) noexcept
++    {
++        const long tid = ::syscall(SYS_gettid);
++        long expected = 0;
++        planTraceBuffer.ownerTid.compare_exchange_strong(expected, tid);
++        if (planTraceBuffer.ownerTid.load() != tid)
++        {
++            ++planTraceBuffer.foreignThreads;
++            return;
++        }
++        if (planTraceBuffer.count == PlanTraceBuffer::capacity)
++        {
++            ++planTraceBuffer.overflow;
++            return;
++        }
++        row = &planTraceBuffer.rows[planTraceBuffer.count++];
++        row->commands = commands;
++        row->baseRooms = rooms;
++        row->entryTid = tid;
++        row->startWall = nanos(CLOCK_MONOTONIC);
++        row->startCpu = nanos(CLOCK_THREAD_CPUTIME_ID);
++    }
++    void copy(const RoomRouteRecord& room) noexcept
++    {
++        if (row)
++        {
++            ++row->copies;
++            row->receipts += room.receipts.size();
++            row->inbox += room.inbox.size();
++        }
++    }
++    template <class Function>
++    decltype(auto) measure(
++        std::uint64_t PlanTraceRow::*elapsed,
++        std::uint64_t PlanTraceRow::*calls,
++        Function&& function
++    )
++    {
++        if (!row)
++            return function();
++        struct Span
++        {
++            PlanTraceRow* row;
++            std::uint64_t PlanTraceRow::*elapsed;
++            std::uint64_t start;
++            ~Span()
++            {
++                const auto end = PlanTraceGuard::nanos(CLOCK_THREAD_CPUTIME_ID);
++                if (end < start)
++                    ++planTraceBuffer.clockErrors;
++                else
++                    row->*elapsed += end - start;
++            }
++        };
++        ++(row->*calls);
++        Span span{row, elapsed, nanos(CLOCK_THREAD_CPUTIME_ID)};
++        return function();
++    }
++    ~PlanTraceGuard()
++    {
++        if (!row)
++            return;
++        const auto cpu = nanos(CLOCK_THREAD_CPUTIME_ID);
++        const auto wall = nanos(CLOCK_MONOTONIC);
++        row->exitTid = ::syscall(SYS_gettid);
++        if (cpu < row->startCpu || wall < row->startWall ||
++            row->entryTid != row->exitTid)
++            ++planTraceBuffer.clockErrors;
++        row->cpuNs = cpu - row->startCpu;
++        row->wallNs = wall - row->startWall;
++    }
++};
++
+ namespace wire = arena::lobby_state;
+ using Error = RoomDirectoryError;
+ constexpr std::size_t wireLimit = 4 * 1024 * 1024;
+@@ -449,7 +605,8 @@
+ bool validRoom(
+     const RoomRouteRecord& room,
+     const RoomDirectoryLimits& limits,
+-    std::vector<std::uint64_t>& sequences
++    std::vector<std::uint64_t>& sequences,
++    PlanTraceGuard* trace = nullptr
+ )
+ {
+     if (!identity(room.identity) || !label(room.owner) ||
+@@ -467,47 +624,69 @@
+         room.nextSequence - room.image.cursor - 1 !=
+             room.inbox.size())
+         return false;
+-    // Directory limits bound this scratch to at most
+-    // 65531 sequences. Reserve once before the allocation-free
+-    // pushes.
+-    sequences.clear();
+-    sequences.reserve(room.receipts.size());
+-    for (const auto& [id, r] : room.receipts)
+-    {
+-        if (!label(id) || !r.sequence ||
+-            r.sequence >= room.nextSequence ||
+-            r.fingerprint.size() != SHA256_DIGEST_LENGTH ||
+-            r.expiresAt < 0 ||
+-            r.response.size() > limits.maxOperationBytes ||
+-            r.applied != (r.sequence <= room.image.cursor) ||
+-            (!r.applied && !r.response.empty()))
++    const auto receiptsValid = [&]
++    {
++        // Directory limits bound this scratch to at most
++        // 65531 sequences. Reserve once before the allocation-free
++        // pushes.
++        sequences.clear();
++        sequences.reserve(room.receipts.size());
++        for (const auto& [id, r] : room.receipts)
++        {
++            if (!label(id) || !r.sequence ||
++                r.sequence >= room.nextSequence ||
++                r.fingerprint.size() != SHA256_DIGEST_LENGTH ||
++                r.expiresAt < 0 ||
++                r.response.size() > limits.maxOperationBytes ||
++                r.applied != (r.sequence <= room.image.cursor) ||
++                (!r.applied && !r.response.empty()))
++                return false;
++            sequences.push_back(r.sequence);
++        }
++        std::sort(sequences.begin(), sequences.end());
++        if (std::adjacent_find(sequences.begin(), sequences.end()) !=
++            sequences.end())
+             return false;
+-        sequences.push_back(r.sequence);
+-    }
+-    std::sort(sequences.begin(), sequences.end());
+-    if (std::adjacent_find(sequences.begin(), sequences.end()) !=
+-        sequences.end())
++        return true;
++    };
++    if (!(trace ? trace->measure(
++                      &PlanTraceRow::receiptCpuNs,
++                      &PlanTraceRow::receiptCalls,
++                      receiptsValid
++                  )
++                : receiptsValid()))
+         return false;
+-    auto cursor = room.image.cursor;
+-    auto tick = room.image.logicalTick;
+-    for (const auto& input : room.inbox)
++    const auto inboxValid = [&]
+     {
+-        if (input.sequence != ++cursor ||
+-            !validOperation(input.operation, limits))
+-            return false;
+-        const auto receipt = room.receipts.find(input.operation.id);
+-        if (receipt == room.receipts.end() ||
+-            receipt->second.sequence != input.sequence ||
+-            receipt->second.fingerprint !=
+-                operationFingerprint(input.operation))
+-            return false;
+-        if (input.operation.kind == RoomIngressKind::Tick)
++        auto cursor = room.image.cursor;
++        auto tick = room.image.logicalTick;
++        for (const auto& input : room.inbox)
+         {
+-            if (tick == maximum || input.operation.tick != ++tick)
++            if (input.sequence != ++cursor ||
++                !validOperation(input.operation, limits))
+                 return false;
++            const auto receipt = room.receipts.find(input.operation.id);
++            if (receipt == room.receipts.end() ||
++                receipt->second.sequence != input.sequence ||
++                receipt->second.fingerprint !=
++                    operationFingerprint(input.operation))
++                return false;
++            if (input.operation.kind == RoomIngressKind::Tick)
++            {
++                if (tick == maximum || input.operation.tick != ++tick)
++                    return false;
++            }
+         }
+-    }
+-    if (tick != room.admittedTick)
++        if (tick != room.admittedTick)
++            return false;
++        return true;
++    };
++    if (!(trace ? trace->measure(
++                      &PlanTraceRow::inboxCpuNs,
++                      &PlanTraceRow::inboxCalls,
++                      inboxValid
++                  )
++                : inboxValid()))
+         return false;
+     if (!room.handoff)
+         return room.migrationWatermark == 0;
+@@ -971,6 +1150,7 @@
+     std::int64_t now
+ ) const
+ {
++    PlanTraceGuard trace(commands.size(), base.size());
+     if (base.m_boot != m_boot || base.m_limits != m_limits ||
+         !base.m_durable || now < 0)
+         return std::unexpected(Error::Invalid);
+@@ -1011,9 +1191,19 @@
+             if (mutableRoom != mutableRooms.end())
+                 room = mutableRoom->second;
+             else if (found != next->m_rooms.end())
+-                room = std::make_shared<RoomRouteRecord>(
+-                    *found->second
++            {
++                trace.copy(*found->second);
++                room = trace.measure(
++                    &PlanTraceRow::copyCpuNs,
++                    &PlanTraceRow::copyCalls,
++                    [&]
++                    {
++                        return std::make_shared<RoomRouteRecord>(
++                            *found->second
++                        );
++                    }
+                 );
++            }
+             const auto outcome = std::visit(
+                 [&](const auto& c) -> std::expected<void, Error>
+                 {
+@@ -1667,10 +1857,22 @@
+             );
+             if (!outcome)
+                 return std::unexpected(outcome.error());
+-            if (!room ||
+-                !validRoom(*room, m_limits, receiptSequences))
++            if (!room || !trace.measure(
++                             &PlanTraceRow::validCpuNs,
++                             &PlanTraceRow::validCalls,
++                             [&]
++                             {
++                                 return validRoom(
++                                     *room, m_limits, receiptSequences, &trace
++                                 );
++                             }
++                         ))
+                 return std::unexpected(Error::Invalid);
+-            if (roomWireSize(*room) > wireLimit)
++            if (trace.measure(
++                    &PlanTraceRow::wireSizeCpuNs,
++                    &PlanTraceRow::wireSizeCalls,
++                    [&] { return roomWireSize(*room); }
++                ) > wireLimit)
+                 return std::unexpected(Error::Capacity);
+             mutableRooms.insert_or_assign(id, room);
+             next->m_rooms[id] = std::move(room);
+@@ -1681,10 +1883,18 @@
+         // down.
+         for (const auto& [id, room] : mutableRooms)
+         {
+-            const auto bytes = encodeRoom(*room, encodingScratch);
++            const auto bytes = trace.measure(
++                &PlanTraceRow::encodeCpuNs,
++                &PlanTraceRow::encodeCalls,
++                [&] { return encodeRoom(*room, encodingScratch); }
++            );
+             if (bytes.size() > wireLimit)
+                 return std::unexpected(Error::Capacity);
+-            if (bytes.size() != roomWireSize(*room))
++            if (bytes.size() != trace.measure(
++                                    &PlanTraceRow::wireSizeCpuNs,
++                                    &PlanTraceRow::wireSizeCalls,
++                                    [&] { return roomWireSize(*room); }
++                                ))
+                 return std::unexpected(Error::Invalid);
+             // Clear retains repeated-message/string capacities. Bound
+             // that retained high-water state across different rooms

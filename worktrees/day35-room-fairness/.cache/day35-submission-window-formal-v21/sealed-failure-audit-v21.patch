@@ -1,0 +1,52 @@
+--- V20/sealed-failure-audit-v20.py
++++ V21/sealed-failure-audit-v21.py
+@@ -1,11 +1,14 @@
+ #!/usr/bin/env python3
+-"""Offline evidence audit only. Never launches, signals or modifies business/system state."""
++"""Failure-only offline evidence audit; never an acceptance auditor.
++Requires a separately authorized sealed terminal failure binding. Never launches,
++signals or modifies business/system state. Unbound runtime metadata hard-rejects.
++"""
+ from pathlib import Path
+ import argparse,csv,hashlib,json,statistics,subprocess
+ ROOT=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+ BASE=Path(__file__).resolve().parent
+-COMMIT = '4d47b622a4c196221d6cfcce172e9095d4a0d26c'
+-BINDINGS=BASE/'sealed-failure-audit-v20-bindings.json'
++COMMIT = '07a0e80cb1f0e1321af17930e0491c1430a789d4'
++BINDINGS=BASE/'sealed-failure-audit-v21-bindings.json'
+ DEPLOYMENT=BASE/'explicit-deployment.json'
+ def sha(p):
+     digest=hashlib.sha256()
+@@ -36,11 +39,12 @@
+ BUILD=Path(binding['build']).resolve();BUILD_SHA=binding['build_evidence_sha256'];DEFAULT_RUN=Path(binding['run']).resolve();DEFAULT_CLOCK=Path(binding['clock_run']).resolve()
+ run=args.run.resolve() if args.run else DEFAULT_RUN;clock=args.clock_run.resolve() if args.clock_run else DEFAULT_CLOCK
+ assert run==DEFAULT_RUN and clock==DEFAULT_CLOCK and run.parent==clock.parent==BUILD.parent==BASE
+-out=run/'sealed-failure-audit-v20.json';assert not out.exists(),'Never overwrite prior audit'
++out=run/'sealed-failure-audit-v21.json';assert not out.exists(),'Never overwrite prior audit'
+ assert sha(run/'evidence.json')==binding['native_evidence_sha256'] and sha(clock/'evidence.json')==binding['clock_evidence_sha256'] and sha(binding['outer_launch'])==binding['outer_launch_sha256'],'Bound terminal evidence drift'
+ e=json.loads((run/'evidence.json').read_text());w=json.loads((clock/'evidence.json').read_text())
+ assert e.get('native_exit') is not None and not e.get('raw_files_may_still_grow') and e.get('all_processes_gone') and e.get('all_threads_gone') and e.get('group_gone'),'Terminal native required before reading raw'
+ assert w.get('status')!='SUPERVISOR_RUNNING' and w.get('all_owned_gone'),'Terminal observers required'
++assert e.get('native_exit')==3 and not e.get('native_original_gates_met') and not e.get('formal_slo'), 'Failure-only auditor requires an actual terminal native gate failure; not a success or pending-run verifier'
+ inputs=[run/'evidence.json',clock/'evidence.json',run/'native.log',run/'trace.stderr.log',run/'clocks.csv',run/'state/resources.csv',clock/'timex.csv',clock/'supervisor-output.log',clock/'sidecar-output.log']
+ input_before={str(p):sha(p) for p in inputs};checks={};issues=[]
+ outer_launch=Path(binding['outer_launch']).resolve();outer=json.loads(outer_launch.read_text());assert outer['status']=='WRAPPER_TERMINAL_INSPECT_NATIVE_EVIDENCE' and outer['rc'] in (0,1) and outer['resource_before']==outer['resource_after'] and outer['resources_balanced'] is True;inputs.extend([outer_launch,args.bindings,DEPLOYMENT]);input_before.update({str(q):sha(q) for q in [outer_launch,args.bindings,DEPLOYMENT]})
+@@ -169,13 +173,13 @@
+ check('selected_seen_missing_and_samples_qualification',result.get('seen',-1)+result.get('missing',-1)==result.get('expected')==1200000 and result.get('sample_count')==result.get('seen') and result.get('late_selected',-1)<=result.get('seen',-2))
+ check('sealed_hard_acceptance_failure_explicit',not strict and not bool(e.get('formal_slo')) and result.get('accepted')==0 and e.get('native_exit')==3)
+ input_after={str(p):sha(p) for p in inputs};check('original_inputs_unchanged',input_before==input_after)
+-closure={'native_exit':e.get('native_exit'),'supervisor_exit':w.get('supervisor_rc'),'sidecar_exit':w.get('sidecar_rc'),'all_recorded_birth_identities':identities,'live_owned_ID_or_PGID':live,'observer_gaps':w.get('observer_gaps'),'supervisor_FD_before_after':[e.get('fd_before'),e.get('fd_after')],'supervisor_threads_before_after':[e.get('threads_before'),e.get('threads_after')],'native_FD_before_after':[result.get('fd_before'),result.get('fd_after')],'native_threads_before_after':[result.get('threads_before'),result.get('threads_after')],'forced':e.get('forced'),'signals_sent':e.get('signals_sent'),'scope_limit':e.get('identity_scope_limit'),'launch_metadata_source':'Original bound V20 launch metadata; no synthetic identities or timestamps.','outer_runner_and_wrapper_gone':checks['outer_wrapper_closed'],'outer_wrapper_resources_before_after':[outer['resource_before'],outer['resource_after']],'outer_raw_identities':outer_identities,'outer_birth_observations':outer_birth_observations,'outer_recorded_child_birth_gone':outer['child_birth_gone']}
+-status='SEALED_V20_FAILURE_AUDIT_COMPLETE_HARD_GATE_FAIL_PRESERVED' if all(checks.values()) else 'SEALED_V20_FAILURE_AUDIT_GAPS_PRESERVED'
++closure={'native_exit':e.get('native_exit'),'supervisor_exit':w.get('supervisor_rc'),'sidecar_exit':w.get('sidecar_rc'),'all_recorded_birth_identities':identities,'live_owned_ID_or_PGID':live,'observer_gaps':w.get('observer_gaps'),'supervisor_FD_before_after':[e.get('fd_before'),e.get('fd_after')],'supervisor_threads_before_after':[e.get('threads_before'),e.get('threads_after')],'native_FD_before_after':[result.get('fd_before'),result.get('fd_after')],'native_threads_before_after':[result.get('threads_before'),result.get('threads_after')],'forced':e.get('forced'),'signals_sent':e.get('signals_sent'),'scope_limit':e.get('identity_scope_limit'),'launch_metadata_source':'Original bound V21 launch metadata; no synthetic identities or timestamps.','outer_runner_and_wrapper_gone':checks['outer_wrapper_closed'],'outer_wrapper_resources_before_after':[outer['resource_before'],outer['resource_after']],'outer_raw_identities':outer_identities,'outer_birth_observations':outer_birth_observations,'outer_recorded_child_birth_gone':outer['child_birth_gone']}
++status='SEALED_V21_FAILURE_AUDIT_COMPLETE_HARD_GATE_FAIL_PRESERVED' if all(checks.values()) else 'SEALED_V21_FAILURE_AUDIT_GAPS_PRESERVED'
+ audit={'status':status,'formal_slo':False,'source_commit':COMMIT,'tracked_worktree_clean':clean,'run':str(run),'checks':checks,'issues':issues,'input_sha256':input_before,'audit_script_sha256':sha(__file__),'pins':{'actual_count':len(pins),'independently_rehashed_count':len(pins),'mismatches':mismatches,'four_recorded_snapshots_equal':checks['four_pin_snapshots_agree']},'normal':normal,'original_gate_observations':gates,'native_original_gates_met':e.get('native_original_gates_met'),'independently_reconstructed_strict_gates_met':strict,'hot_conservation':{**conservation,'raw':hot,'raw_errors':raw.get('HOT_FINAL_ERROR'),'exclusive_WAL_terminal_classes':wal_classification,'source_interpretation':wal_classification_source},'co_measure_vs_close':co,'qos_observations':qos,'resources':resources,'queue_depth':queue,'explicit_capacity':capacity,'data_credit_observations':credit,'bindings_sha256':sha(args.bindings),'barriers':{'OWNERS_BARRIER':owners,'PHYSICAL_BARRIER':physical},'closure':closure,'clock_analysis':clock_analysis,'native_error_lines':errors,'failure_stage':failure_stage,'acceptance':'Original strict gate remains authoritative; incomplete selected cohort means P99 unavailable. Aggregate normal callbacks are not selected samples. This is one component PID/twoWorkerobjects/internalRPC, not publicGateway/multiprocess acceptance.'}
+ out.write_text(json.dumps(audit,indent=2)+'\n')
+ summary={'status':'DAY35_ORIGINAL_HARD_ACCEPTANCE_NOT_PASSED' if not strict else 'COMPONENT_NATIVE_GATES_MET_PRODUCTION_SCOPE_PENDING','source_commit':COMMIT,'normal':normal,'hot':hot,'resources':resources,'queue_depth':queue,'explicit_capacity':capacity,'data_credit_observations':credit,'Co_public_counters':co,'QoS_public_counters':qos,'cleanup':closure,'native_original_gates_met':e.get('native_original_gates_met'),'independent_audit_checks_pass':all(checks.values()),'audit':str(out),'audit_sha256':sha(out),'clock_caveat':clock_analysis['interpretation'],'clock_actual_observations':{k:clock_analysis[k] for k in ['original_phase_boundaries_ns','first_sample','last_sample','clock_sample_count','all_adjacent_pairs_scanned','full_span','within_original_window_span','realtime_backward_step_count','realtime_backward_steps','max_MONO_sample_gap_ns','local_RAW_over_MONO_min_max_median','tick_us_values','freq_ppm_range']},'clock_actual_rate_parameter_changes':len(changes),'scope':'Single component PID/twoRoomWorkerobjects/internalRPC; publicGateway connection peak unavailable. All sampled resource maxima are lower bounds. No causal comparison to prior instrumented/uninstrumented runs.'}
+-summary_path=run/'sealed-failure-summary-v20.json'
+-if summary_path.exists():summary_path=run/'sealed-failure-summary-v20.offline-audit.json'
++summary_path=run/'sealed-failure-summary-v21.json'
++if summary_path.exists():summary_path=run/'sealed-failure-summary-v21.offline-audit.json'
+ assert not summary_path.exists(),'Never overwrite prior summary'
+ summary_path.write_text(json.dumps(summary,indent=2)+'\n')
+ print(json.dumps({'status':status,'audit':str(out),'audit_sha256':sha(out),'summary':str(summary_path),'summary_sha256':sha(summary_path),'checks_pass':all(checks.values()),'issues':issues,'normal':normal,'resources':resources,'hot':hot,'clock_backward_steps':len(backs),'clock_large_discontinuities':len(steps),'all_owned_gone':not live},indent=2))

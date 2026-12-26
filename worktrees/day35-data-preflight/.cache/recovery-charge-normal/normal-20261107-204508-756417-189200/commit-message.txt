@@ -1,0 +1,7 @@
+perf: avoid repeated room metadata and WAL replay scans
+
+Reuse canonical metadata invariants for room-local Apply updates with stable allocation and no settlement result. Keep full validation for settlement and lifecycle changes.
+
+Track actual retained capacities while replaying private WAL state and enforce limits after each complete frame. Preserve live write validation, CRC, sync, CAS and ACK behavior.
+
+Validation: all 321 ordinary cases plus one separate focused capacity case pass using existing Debug/UBSan. Day35 performance gates remain unpassed.

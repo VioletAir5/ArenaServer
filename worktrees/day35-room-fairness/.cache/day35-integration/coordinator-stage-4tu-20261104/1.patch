@@ -1,0 +1,92 @@
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -6,6 +6,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdlib>
++#include <cstdio>
+ #include <ctime>
+ #include <filesystem>
+ #include <iostream>
+@@ -44,6 +45,17 @@
+         std::array<unsigned char, 4> header{};
+         std::string request, response, method;
+         bool closed{false};
++        std::uint64_t traceRpc{0}, traceRoom{0};
++        bool traceSelected{false};
++        std::chrono::steady_clock::time_point traceAccepted{};
++        void trace(const char* stage, int code = -1) const noexcept
++        {
++            if (!traceSelected) return;
++            std::fprintf(stderr, "[TEST-DIAG] path stage=proxy.%s rpc=%llu room=%llu mono_ns=%lld accepted_ns=%lld code=%d\n", stage,
++                static_cast<unsigned long long>(traceRpc), static_cast<unsigned long long>(traceRoom),
++                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),
++                static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(traceAccepted.time_since_epoch()).count()), code);
++        }
+         Peer(ReplyProxy& value)
+             : owner(value)
+             , front(value.io)
+@@ -94,6 +106,14 @@
+                                 return;
+                             }
+                             self->method = parsed.method();
++                            self->traceRpc = parsed.request_id();
++                            self->traceSelected = self->method == "room.retire" && (self->traceRpc == 1 || self->traceRpc % 64 == 0);
++                            if (self->traceSelected)
++                            {
++                                arena::room::HintRequest hint;
++                                if (hint.ParseFromString(parsed.payload())) self->traceRoom = hint.room_id();
++                                self->trace("front_request");
++                            }
+                             if (self->method == "room.activate")
+                             {
+                                 arena::room::ActivateRequest
+@@ -132,6 +152,7 @@
+                                 self->owner.target,
+                                 [self](auto error)
+                                 {
++                                    self->trace("back_connect", error.value());
+                                     if (error)
+                                     {
+                                         self->close();
+@@ -151,6 +172,7 @@
+                                         ),
+                                         [self](auto error, auto)
+                                         {
++                                            self->trace("back_written", error.value());
+                                             if (error)
+                                             {
+                                                 self->close();
+@@ -197,6 +219,7 @@
+                         boost::asio::buffer(self->response),
+                         [self](auto error, auto)
+                         {
++                            self->trace("back_response", error.value());
+                             if (error)
+                             {
+                                 self->close();
+@@ -267,6 +290,7 @@
+         }
+         void send()
+         {
++            trace("front_send");
+             auto self = shared_from_this();
+             response.insert(
+                 0,
+@@ -276,7 +300,7 @@
+             boost::asio::async_write(
+                 front,
+                 boost::asio::buffer(response),
+-                [self](auto, auto) { self->close(); }
++                [self](auto error, auto) { self->trace("front_written", error.value()); self->close(); }
+             );
+         }
+     };
+@@ -331,6 +355,7 @@
+             {
+                 if (!error)
+                 {
++                    peer->traceAccepted = std::chrono::steady_clock::now();
+                     peers.insert(peer);
+                     peer->readRequest();
+                     accept();

@@ -1,0 +1,340 @@
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index 8c0acc4..125c345 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -6549,3 +6549,335 @@ TEST_F(
+     );
+     recordWitnessAndRecover(normalized);
+ }
++
++class IngressBatchLookupTest : public QueueLocalMaintenanceTest
++{
++protected:
++    PendingIngress tracked(
++        Authority::RoomIngress intent,
++        const std::shared_ptr<std::vector<int>>& order,
++        int ordinal
++    )
++    {
++        PendingIngress pending{
++            std::make_shared<std::optional<IngressResult>>(),
++            {}};
++        auto accepted = authority->submitIngress(
++            std::move(intent),
++            Authority::Clock::now() + 3s,
++            [result = pending.result,
++             order,
++             ordinal](IngressResult value)
++            {
++                order->push_back(ordinal);
++                result->emplace(std::move(value));
++            }
++        );
++        if (!accepted)
++            throw std::runtime_error(
++                "batch lookup public admission failed"
++            );
++        pending.cancel = std::move(*accepted);
++        return pending;
++    }
++    void verifyInput(
++        const Authority::Snapshot& snapshot,
++        const Authority::RoomIngressReceipt& receipt,
++        std::uint64_t sequence,
++        std::uint64_t player
++    )
++    {
++        const auto* route = snapshot.directory->find(receipt.room);
++        ASSERT_TRUE(route);
++        const auto entry = std::find_if(
++            route->inbox.begin(),
++            route->inbox.end(),
++            [&](const auto& value)
++            { return value.sequence == receipt.sequence; }
++        );
++        ASSERT_NE(entry, route->inbox.end());
++        EXPECT_EQ(
++            std::count_if(
++                route->inbox.begin(),
++                route->inbox.end(),
++                [&](const auto& value)
++                { return value.sequence == receipt.sequence; }
++            ),
++            1
++        );
++        const auto command = service::room::wire::decodeCommand(
++            entry->operation.payload
++        );
++        ASSERT_TRUE(command);
++        ASSERT_TRUE(command->caller);
++        EXPECT_EQ(command->sequence, sequence);
++        EXPECT_EQ(command->caller->member.playerId.value(), player);
++    }
++    std::size_t
++    inputCount(const Authority::Snapshot& snapshot, RoomIdentity id)
++    {
++        const auto* route = snapshot.directory->find(id);
++        if (!route)
++            throw std::runtime_error("batch lookup room missing");
++        return static_cast<std::size_t>(std::count_if(
++            route->inbox.begin(),
++            route->inbox.end(),
++            [](const auto& entry)
++            { return entry.operation.kind == RoomIngressKind::Input; }
++        ));
++    }
++    std::int64_t deadline(std::chrono::milliseconds duration)
++    {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   config.now().time_since_epoch() + duration
++        )
++            .count();
++    }
++};
++
++TEST_F(
++    IngressBatchLookupTest,
++    RepeatedCallerKeepsEveryLeaseSetterAndBusinessErrorInOrder
++)
++{
++    open();
++    const auto id = match();
++    ready(id);
++    const auto before = authority->snapshot();
++    const auto oldMeta = before->meta.SerializeAsString();
++    milliseconds += 50;
++    auto input = ingress(id, 7);
++    input.kind = Authority::RoomIngress::Kind::Input;
++    input.sequence = 1;
++    input.dx = 1;
++    input.transportLease = 1s;
++    const auto order = std::make_shared<std::vector<int>>();
++    auto first = tracked(input, order, 1);
++    input.sequence = 2;
++    input.dx = 2;
++    input.transportLease = 100ms;
++    auto second = tracked(input, order, 2);
++    input.dx = -1;
++    input.transportLease = 2s;
++    auto third = tracked(input, order, 3);
++    input.sequence = 3;
++    input.dx = 2;
++    input.transportLease = 100ms;
++    auto fourth = tracked(input, order, 4);
++    holdWal();
++    authority->requestTick();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_TRUE(order->empty());
++    for (const auto* pending : {&first, &second, &third, &fourth})
++        EXPECT_FALSE(pending->result->has_value());
++    EXPECT_EQ(before->meta.SerializeAsString(), oldMeta);
++    unblockSync();
++    const auto a = awaitIngress(first), b = awaitIngress(second),
++               c = awaitIngress(third), d = awaitIngress(fourth);
++    ASSERT_TRUE(a);
++    ASSERT_TRUE(b);
++    ASSERT_TRUE(c);
++    ASSERT_TRUE(d);
++    ASSERT_TRUE(a->commit.reply);
++    ASSERT_TRUE(c->commit.reply);
++    ASSERT_TRUE(a->receipt);
++    ASSERT_TRUE(c->receipt);
++    ASSERT_FALSE(b->commit.reply);
++    ASSERT_FALSE(d->commit.reply);
++    EXPECT_EQ(
++        b->commit.reply.error(),
++        arena::protocol::ERR_INVALID_REQUEST
++    );
++    EXPECT_EQ(
++        d->commit.reply.error(),
++        arena::protocol::ERR_INVALID_REQUEST
++    );
++    EXPECT_FALSE(b->receipt);
++    EXPECT_FALSE(d->receipt);
++    EXPECT_EQ(*order, (std::vector<int>{1, 2, 3, 4}));
++    const auto after = a->commit.committed;
++    EXPECT_EQ(after, b->commit.committed);
++    EXPECT_EQ(after, c->commit.committed);
++    EXPECT_EQ(after, d->commit.committed);
++    EXPECT_EQ(c->receipt->sequence, a->receipt->sequence + 1);
++    EXPECT_EQ(lease(*after, 7), deadline(100ms));
++    EXPECT_LT(lease(*after, 7), lease(*before, 7));
++    EXPECT_EQ(lease(*after, 8), lease(*before, 8));
++    EXPECT_EQ(before->meta.SerializeAsString(), oldMeta);
++    verifyInput(*after, *a->receipt, 1, 7);
++    verifyInput(*after, *c->receipt, 2, 7);
++    EXPECT_EQ(inputCount(*after, id), inputCount(*before, id) + 2);
++    recordWitnessAndRecover(after);
++}
++
++TEST_F(
++    IngressBatchLookupTest,
++    RecoveredReverseBindingsKeepGatewayAndPlayerKeysDistinct
++)
++{
++    open();
++    const auto id = match();
++    ready(id);
++    const auto original = authority->snapshot();
++    auto core = original->core;
++    auto metadata = original->meta;
++    ASSERT_EQ(metadata.transports_size(), 2);
++    for (auto& transport : *metadata.mutable_transports())
++    {
++        transport.set_gateway_instance(
++            transport.player_id() == 7 ? "batch-gateway-a"
++                                       : "batch-gateway-b"
++        );
++        transport.set_connection_id(777);
++    }
++    metadata.mutable_transports()->SwapElements(0, 1);
++    std::reverse(
++        core.registry.entries.begin(),
++        core.registry.entries.end()
++    );
++    const auto encoded = encodeCoreCheckpoint(core);
++    ASSERT_TRUE(encoded);
++    close();
++    {
++        AtomicJournal journal(context.get_executor(), config.journal);
++        std::optional<AtomicJournal::Result> result;
++        ASSERT_TRUE(journal.commit(
++            journal.snapshot()->revision,
++            {{"authority/core", *encoded},
++             {"authority/meta", metadata.SerializeAsString()}},
++            [&](auto value) { result.emplace(std::move(value)); }
++        ));
++        ASSERT_TRUE(until([&] { return result.has_value(); }));
++        ASSERT_TRUE(*result);
++        journal.stop();
++        ASSERT_TRUE(until([&] { return journal.stats().closed; }));
++    }
++    open();
++    const auto before = authority->snapshot();
++    ASSERT_EQ(
++        before->core.registry.entries.front().snapshot.playerId.value(
++        ),
++        8u
++    );
++    ASSERT_EQ(before->meta.transports(0).player_id(), 8u);
++    const auto oldMeta = before->meta.SerializeAsString();
++    auto alice = ingress(id, 7), bob = ingress(id, 8);
++    ASSERT_EQ(alice.externalConnection, bob.externalConnection);
++    ASSERT_NE(alice.gatewayInstance, bob.gatewayInstance);
++    for (auto* input : {&alice, &bob})
++    {
++        input->kind = Authority::RoomIngress::Kind::Input;
++        input->sequence = 1;
++        input->dx = 1;
++    }
++    alice.transportLease = 1s;
++    bob.transportLease = 2s;
++    const auto order = std::make_shared<std::vector<int>>();
++    auto a1 = tracked(alice, order, 1), b1 = tracked(bob, order, 2);
++    alice.sequence = bob.sequence = 2;
++    alice.transportLease = 100ms;
++    bob.transportLease = 500ms;
++    auto a2 = tracked(alice, order, 3), b2 = tracked(bob, order, 4);
++    milliseconds += 50;
++    holdWal();
++    authority->requestTick();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_TRUE(order->empty());
++    unblockSync();
++    const auto a = awaitIngress(a1), b = awaitIngress(b1),
++               c = awaitIngress(a2), d = awaitIngress(b2);
++    ASSERT_TRUE(a);
++    ASSERT_TRUE(b);
++    ASSERT_TRUE(c);
++    ASSERT_TRUE(d);
++    ASSERT_TRUE(a->commit.reply);
++    ASSERT_TRUE(b->commit.reply);
++    ASSERT_TRUE(c->commit.reply);
++    ASSERT_TRUE(d->commit.reply);
++    ASSERT_TRUE(a->receipt);
++    ASSERT_TRUE(b->receipt);
++    ASSERT_TRUE(c->receipt);
++    ASSERT_TRUE(d->receipt);
++    EXPECT_EQ(*order, (std::vector<int>{1, 2, 3, 4}));
++    const auto after = a->commit.committed;
++    EXPECT_EQ(after, b->commit.committed);
++    EXPECT_EQ(after, c->commit.committed);
++    EXPECT_EQ(after, d->commit.committed);
++    EXPECT_EQ(b->receipt->sequence, a->receipt->sequence + 1);
++    EXPECT_EQ(c->receipt->sequence, a->receipt->sequence + 2);
++    EXPECT_EQ(d->receipt->sequence, a->receipt->sequence + 3);
++    EXPECT_EQ(lease(*after, 7), deadline(100ms));
++    EXPECT_EQ(lease(*after, 8), deadline(500ms));
++    EXPECT_EQ(after->meta.transports(0).player_id(), 8u);
++    EXPECT_EQ(after->meta.transports(1).player_id(), 7u);
++    EXPECT_EQ(before->meta.SerializeAsString(), oldMeta);
++    verifyInput(*after, *a->receipt, 1, 7);
++    verifyInput(*after, *b->receipt, 1, 8);
++    verifyInput(*after, *c->receipt, 2, 7);
++    verifyInput(*after, *d->receipt, 2, 8);
++    EXPECT_EQ(inputCount(*after, id), inputCount(*before, id) + 4);
++    recordWitnessAndRecover(after);
++}
++
++TEST_F(
++    IngressBatchLookupTest,
++    StaleEpochAfterLeaseSetStillRejectsAndReplaysPrefixOnce
++)
++{
++    open();
++    const auto id = match();
++    ready(id);
++    const auto before = authority->snapshot();
++    const auto oldMeta = before->meta.SerializeAsString();
++    milliseconds += 50;
++    auto input = ingress(id, 7);
++    input.kind = Authority::RoomIngress::Kind::Input;
++    input.sequence = 1;
++    input.dx = 1;
++    input.transportLease = 1s;
++    const auto order = std::make_shared<std::vector<int>>();
++    auto first = tracked(input, order, 1);
++    auto stale = input;
++    ++stale.sessionEpoch;
++    stale.sequence = 2;
++    stale.transportLease = 30s;
++    auto invalid = tracked(stale, order, 2);
++    input.sequence = 2;
++    input.transportLease = 2s;
++    auto last = tracked(input, order, 3);
++    holdWal();
++    authority->requestTick();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_TRUE(order->empty());
++    unblockSync();
++    const auto a = awaitIngress(first), b = awaitIngress(invalid),
++               c = awaitIngress(last);
++    ASSERT_TRUE(a);
++    ASSERT_TRUE(b);
++    ASSERT_TRUE(c);
++    ASSERT_TRUE(a->commit.reply);
++    ASSERT_TRUE(c->commit.reply);
++    ASSERT_TRUE(a->receipt);
++    ASSERT_TRUE(c->receipt);
++    ASSERT_FALSE(b->commit.reply);
++    EXPECT_EQ(
++        b->commit.reply.error(),
++        arena::protocol::ERR_UNAUTHENTICATED
++    );
++    EXPECT_FALSE(b->receipt);
++    EXPECT_EQ(*order, (std::vector<int>{1, 2, 3}));
++    const auto after = a->commit.committed;
++    EXPECT_EQ(after, b->commit.committed);
++    EXPECT_EQ(after, c->commit.committed);
++    EXPECT_EQ(c->receipt->sequence, a->receipt->sequence + 1);
++    EXPECT_EQ(lease(*after, 7), deadline(2s));
++    EXPECT_EQ(lease(*after, 8), lease(*before, 8));
++    EXPECT_EQ(before->meta.SerializeAsString(), oldMeta);
++    verifyInput(*after, *a->receipt, 1, 7);
++    verifyInput(*after, *c->receipt, 2, 7);
++    EXPECT_EQ(inputCount(*after, id), inputCount(*before, id) + 2);
++    recordWitnessAndRecover(after);
++}

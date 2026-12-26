@@ -1,0 +1,11 @@
+--- before-helper-dep-fix-build.py
++++ build.py
+@@ -177,7 +177,7 @@
+         shutil.copy2(path,backup); assert sha(path)==sha(backup)
+         e['backups'][path]={'path':str(backup),'sha256':sha(backup)}
+     origin_deps_before=dict(P['pins'])
+-    for path in T['objects']: origin_deps_before.update(depfiles(path+'.d'))
++    for path in T['objects']: origin_deps_before.update(depfiles(T['old_helper_dep'] if path==T['old_helper_object'] else path+'.d'))
+     e['origin_dependencies_before_production_compile']=origin_deps_before
+     save()
+     run('build-three-production-libraries',C['cmake_argv'],P['root'],900)

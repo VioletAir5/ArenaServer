@@ -1,0 +1,91 @@
+--- 16e-schema3/RoomMigration.cpp
++++ c81-schema3/RoomMigration.cpp
+@@ -11,10 +11,10 @@
+ 
+ #include <algorithm>
+ #include <limits>
+-#include <set>
+ #include <stdexcept>
+ #include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ #include <google/protobuf/message.h>
+ #include <openssl/sha.h>
+@@ -461,7 +461,9 @@
+            phase == RoomMigrationPhase::Aborted;
+ }
+ bool validRoom(
+-    const RoomRouteRecord& room, const RoomDirectoryLimits& limits,
++    const RoomRouteRecord& room,
++    const RoomDirectoryLimits& limits,
++    std::vector<std::uint64_t>& sequences,
+     PlanTraceGuard* trace = nullptr
+ )
+ {
+@@ -482,17 +484,27 @@
+         return false;
+     const auto receiptsValid = [&]
+     {
+-        std::set<std::uint64_t> sequences;
++        // Directory limits bound this scratch to at most
++        // 65531 sequences. Reserve once before the allocation-free
++        // pushes.
++        sequences.clear();
++        sequences.reserve(room.receipts.size());
+         for (const auto& [id, r] : room.receipts)
++        {
+             if (!label(id) || !r.sequence ||
+                 r.sequence >= room.nextSequence ||
+-                !sequences.insert(r.sequence).second ||
+                 r.fingerprint.size() != SHA256_DIGEST_LENGTH ||
+                 r.expiresAt < 0 ||
+                 r.response.size() > limits.maxOperationBytes ||
+                 r.applied != (r.sequence <= room.image.cursor) ||
+                 (!r.applied && !r.response.empty()))
+                 return false;
++            sequences.push_back(r.sequence);
++        }
++        std::sort(sequences.begin(), sequences.end());
++        if (std::adjacent_find(sequences.begin(), sequences.end()) !=
++            sequences.end())
++            return false;
+         return true;
+     };
+     if (!(trace ? trace->measure(
+@@ -569,6 +581,13 @@
+            h.frozenFingerprint ==
+                roomImageFingerprint(room.identity, room.image);
+ }
++bool validRoom(
++    const RoomRouteRecord& room, const RoomDirectoryLimits& limits
++)
++{
++    std::vector<std::uint64_t> sequences;
++    return validRoom(room, limits, sequences);
++}
+ std::string
+ encodeReplay(RoomIdentity id, const RoomReplayExtent& extent)
+ {
+@@ -1009,6 +1028,7 @@
+         std::map<RoomIdentity, std::shared_ptr<RoomRouteRecord>>
+             mutableRooms;
+         wire::DirectoryRoom encodingScratch;
++        std::vector<std::uint64_t> receiptSequences;
+         // Detach at most once, only after a real archive mutation
+         // passes all gates.
+         std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
+@@ -1698,7 +1718,12 @@
+             if (!room || !trace.measure(
+                              &PlanTraceRow::validCpuNs,
+                              &PlanTraceRow::validCalls,
+-                             [&] { return validRoom(*room, m_limits, &trace); }
++                             [&]
++                             {
++                                 return validRoom(
++                                     *room, m_limits, receiptSequences, &trace
++                                 );
++                             }
+                          ))
+                 return std::unexpected(Error::Invalid);
+             const auto bytes = trace.measure(

@@ -1,0 +1,59 @@
+--- a/tests/lobby/RoomCapacityPlanTest.cpp
++++ b/tests/lobby/RoomCapacityPlanTest.cpp
+@@ -393,3 +393,56 @@
+     EXPECT_EQ(replacement.jointUsed(), 0u);
+     EXPECT_EQ(replacement.controlUsed(), 0u);
+ }
++
++TEST(
++    RoomCapacityPlan, MethodPeekBorrowsNothingAndTracksTheLastCapture
++)
++{
++    using Credits = service::lobby::detail::WorkerRpcCredits;
++    using Kind = service::lobby::detail::WorkerRpcClass;
++    Credits credits(4);
++    EXPECT_TRUE(credits.canAcquire(Kind::Execute));
++    EXPECT_TRUE(credits.canAcquire(Kind::Control));
++    EXPECT_FALSE(credits.canAcquire(Kind::Probe));
++    EXPECT_EQ(credits.jointUsed(), 0u);
++    auto control = credits.acquire(Kind::Control);
++    ASSERT_TRUE(control);
++    auto controlTail = control;
++    control.reset();
++    EXPECT_FALSE(credits.canAcquire(Kind::Control));
++    EXPECT_TRUE(credits.canAcquire(Kind::Execute));
++    EXPECT_FALSE(credits.canAcquire(Kind::Probe));
++    EXPECT_EQ(credits.jointUsed(), 1u);
++    EXPECT_EQ(credits.controlUsed(), 1u);
++    EXPECT_EQ(credits.dataUsed(), 0u);
++    auto first = credits.acquire(Kind::Execute);
++    auto second = credits.acquire(Kind::Execute);
++    ASSERT_TRUE(first && second);
++    EXPECT_FALSE(credits.canAcquire(Kind::Execute));
++    EXPECT_FALSE(credits.canAcquire(Kind::Control));
++    EXPECT_EQ(credits.jointUsed(), credits.jointLimit());
++    controlTail.reset();
++    EXPECT_FALSE(credits.canAcquire(Kind::Execute));
++    EXPECT_TRUE(credits.canAcquire(Kind::Control));
++    EXPECT_EQ(credits.jointUsed(), 2u);
++    EXPECT_EQ(credits.controlUsed(), 0u);
++    EXPECT_EQ(credits.dataUsed(), credits.dataLimit());
++    auto firstTail = first;
++    first.reset();
++    EXPECT_FALSE(credits.canAcquire(Kind::Execute));
++    EXPECT_EQ(credits.jointUsed(), 2u);
++    firstTail.reset();
++    EXPECT_TRUE(credits.canAcquire(Kind::Execute));
++    EXPECT_TRUE(credits.canAcquire(Kind::Control));
++    EXPECT_EQ(credits.jointUsed(), 1u);
++    EXPECT_EQ(credits.dataUsed(), 1u);
++    auto admittedAfterPeek = credits.acquire(Kind::Execute);
++    ASSERT_TRUE(admittedAfterPeek);
++    EXPECT_EQ(credits.jointUsed(), 2u);
++    EXPECT_EQ(credits.dataUsed(), 2u);
++    second.reset();
++    admittedAfterPeek.reset();
++    EXPECT_EQ(credits.jointUsed(), 0u);
++    EXPECT_EQ(credits.dataUsed(), 0u);
++    EXPECT_EQ(credits.controlUsed(), 0u);
++}

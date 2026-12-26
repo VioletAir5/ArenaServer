@@ -1,0 +1,4852 @@
+diff --git a/services/lobby/CMakeLists.txt b/services/lobby/CMakeLists.txt
+index e117184..15000a9 100644
+--- a/services/lobby/CMakeLists.txt
++++ b/services/lobby/CMakeLists.txt
+@@ -82,3 +82,12 @@ target_compile_options(arena_replay_export PRIVATE -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+ target_link_options(arena_replay_export PRIVATE
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++
++find_package(OpenSSL REQUIRED)
++add_library(arena_lobby_migration src/RoomDirectory.cpp src/RoomMigration.cpp)
++
++target_link_libraries(arena_lobby_migration PUBLIC arena_lobby_codec arena_lobby_state
++    PRIVATE OpenSSL::Crypto)
++
++target_compile_options(arena_lobby_migration PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+\ No newline at end of file
+diff --git a/services/lobby/README.md b/services/lobby/README.md
+index 05faa07..760a231 100644
+--- a/services/lobby/README.md
++++ b/services/lobby/README.md
+@@ -88,10 +88,35 @@ Only an incomplete final journal frame is truncated. CRC/version/revision errors
+ preserve the journal and prevent readiness. An uncertain write quarantines new
+ writes until a real reopen reconciles its durable prefix.
+ 
+-The journal is local, defaults to 256 MiB, and has no automatic compaction yet.
+-This is not replicated failover durability. Recovery assembles complete replay
+-histories and can use more peak memory than individual-segment validation; the
+-journal capacity is not a promise that the same amount of RAM is sufficient.
++The local journal defaults to 256 MiB. When the next append would exceed its
++bound, the disk owner writes a checksummed, chunked checkpoint of the acknowledged
++state to a private temporary file, syncs it, atomically replaces the journal and
++syncs its directory before appending the new revision. Checkpointing preserves
++the revision, does not discard live values or replay history, and rejects capacity
++when the live checkpoint plus the next batch cannot fit. The temporary checkpoint
++can coexist with the old file during replacement. This is local durability;
++replicated failover is not implemented.
++
++Recovery reads original version-one journals and compacted version-two journals.
++Only an incomplete append tail can be truncated; an incomplete mandatory
++checkpoint fails closed. A compacted journal requires a version-two reader, so
++rolling back only the executable cannot reopen that directory with an old reader.
++Recovery assembles complete replay histories and can use more peak memory than
++individual-segment validation; file capacity is not a RAM requirement estimate.
++
++The `arena_lobby_migration` library is a tested foundation, not the deployed room
++path. It plans explicit routes, owner epochs, ordered ingress, bounded receipts
++and Prepare/Freeze/Transfer/Commit transitions as values for the same authority
++CAS. Successful publication consumes its candidate after verifying the real
++Store acknowledgment; it never owns a second writer or runs a simulation.
++`RoomService::exportRoom/importRoom` transfers one value aggregate only while the
++current partition is quiescent. These APIs do not implement process migration.
++
++Production still runs RoomService locally in Lobby. Independent Room workers,
++authenticated RPC, semantic validation of opaque worker images/replay, authority
++startup and replay-export support for the directory namespace, deadline-driven
++recovery and retirement fencing remain to be wired. The 1000-room cross-process
++migration, latency and phase-crash gates have not been run.
+ 
+ ## Unified startup and offline replay
+ 
+diff --git a/services/lobby/include/lobby/DurableStateStore.h b/services/lobby/include/lobby/DurableStateStore.h
+index f425af1..8178baf 100644
+--- a/services/lobby/include/lobby/DurableStateStore.h
++++ b/services/lobby/include/lobby/DurableStateStore.h
+@@ -41,7 +41,9 @@ public:
+         /// Explicit directory containing authority.wal and its
+         /// exclusive lock.
+         std::filesystem::path directory;
+-        /// Maximum complete journal size, including its file header.
++        /// Maximum canonical journal size, including checkpoint
++        /// frames. Overwritten history is compacted before this bound
++        /// is reached.
+         std::size_t maxBytes{256 * 1024 * 1024};
+         /// Maximum encoded mutation payload; never greater than four
+         /// MiB.
+@@ -96,6 +98,9 @@ public:
+     {
+         /// Fully synced and published batches.
+         std::uint64_t committed{0};
++        /// Complete checkpoint replacements; logical revision is
++        /// unchanged.
++        std::uint64_t compactions{0};
+         /// Expected-revision failures, with no disk mutation.
+         std::uint64_t conflicts{0};
+         /// Immediate invalid, full or closed admission rejections.
+diff --git a/services/lobby/include/lobby/RoomDirectory.h b/services/lobby/include/lobby/RoomDirectory.h
+new file mode 100644
+index 0000000..44ba938
+--- /dev/null
++++ b/services/lobby/include/lobby/RoomDirectory.h
+@@ -0,0 +1,194 @@
++/** @file
++ * @brief Defines committed routing, ordered ingress and opaque room
++ * images.
++ */
++#pragma once
++
++#include <compare>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "lobby/DurableStateStore.h"
++
++namespace service::lobby
++{
++/** @brief Identifies one room lifetime independently of its owner. */
++struct RoomIdentity
++{
++    std::uint64_t room{0};        ///< Stable public room identity.
++    std::uint64_t incarnation{0}; ///< Never reused actor lifetime.
++    auto operator<=>(const RoomIdentity&) const = default;
++};
++/** @brief Contains worker-produced bytes without hosting a
++ * simulation. */
++struct RoomWorkerImage
++{
++    std::uint64_t tick{0}; ///< Last committed logical tick.
++    std::uint64_t checksum{
++        0
++    }; ///< Worker-reported canonical checksum.
++    std::uint64_t cursor{
++        0
++    }; ///< Last consumed ordered ingress record.
++    std::string checkpoint; ///< Opaque canonical worker checkpoint.
++    bool operator==(const RoomWorkerImage&) const = default;
++};
++enum class RoomIngressKind : std::uint8_t
++{
++    Input,
++    Ready,
++    Tick,
++    Settlement,
++    Membership
++};
++/** @brief Captures one logical operation, independent of a socket
++ * callback. */
++struct RoomOperation
++{
++    std::string id; ///< Stable caller operation key, never a
++                    ///< transport pointer.
++    RoomIngressKind kind{RoomIngressKind::Input};
++    std::uint64_t tick{
++        0
++    }; ///< Nonzero only for a logical Tick operation.
++    std::string payload; ///< Validated public/domain command bytes;
++                         ///< no credentials.
++    bool operator==(const RoomOperation&) const = default;
++};
++struct RoomOrderedInput
++{
++    std::uint64_t sequence{
++        0
++    }; ///< Contiguous per-room acceptance cursor.
++    RoomOperation operation;
++    bool operator==(const RoomOrderedInput&) const = default;
++};
++/** @brief Preserves pending and applied results within a bounded
++ * retry horizon. */
++struct RoomReceipt
++{
++    std::uint64_t sequence{0};
++    std::string
++        fingerprint; ///< SHA-256 of the full logical operation.
++    std::int64_t expiresAt{0}; ///< Same-boot monotonic nanoseconds.
++    bool applied{
++        false
++    }; ///< Pending receipts cannot be garbage-collected.
++    std::string response; ///< Immutable worker result, empty for
++                          ///< internal ticks.
++    bool operator==(const RoomReceipt&) const = default;
++};
++enum class RoomMigrationPhase : std::uint8_t
++{
++    Preparing,
++    Freezing,
++    Frozen,
++    Transferred,
++    Committed,
++    Aborted
++};
++/** @brief Records the durable handoff and both prospective fencing
++ * epochs. */
++struct RoomHandoff
++{
++    std::uint64_t id{
++        0
++    }; ///< Strictly increasing within this room lifetime.
++    std::string source;
++    std::string target;
++    std::uint64_t sourceEpoch{0};
++    std::uint64_t targetEpoch{
++        0
++    }; ///< sourceEpoch + 1, checked before Prepare.
++    std::uint64_t abortEpoch{
++        0
++    }; ///< sourceEpoch + 2 fences both old workers.
++    std::uint64_t cutoff{
++        0
++    }; ///< Source may consume only through this cursor.
++    std::int64_t deadline{
++        0
++    }; ///< Persisted recovery budget, never renewed on load.
++    RoomMigrationPhase phase{RoomMigrationPhase::Preparing};
++    std::string
++        frozenFingerprint; ///< Full image and identity digest.
++    bool operator==(const RoomHandoff&) const = default;
++};
++/** @brief Is immutable after publication; it contains no actor or
++ * live callbacks. */
++struct RoomRouteRecord
++{
++    RoomIdentity identity;
++    std::string owner; ///< Explicit process/worker identity, resolved
++                       ///< by the caller.
++    std::uint64_t ownerEpoch{
++        1
++    }; ///< Required by ingress and every worker proposal.
++    RoomWorkerImage image;
++    std::uint64_t nextSequence{1};
++    std::uint64_t admittedTick{
++        0
++    }; ///< Includes durable ticks not yet applied.
++    std::uint64_t initialTick{
++        0
++    }; ///< First opaque replay-history anchor.
++    std::vector<RoomOrderedInput> inbox;
++    std::map<std::string, RoomReceipt> receipts;
++    std::uint64_t migrationWatermark{0};
++    std::optional<RoomHandoff> handoff;
++    bool operator==(const RoomRouteRecord&) const = default;
++};
++struct RoomDirectoryLimits
++{
++    std::size_t maxRooms{4096};
++    std::size_t maxInbox{512};
++    std::size_t maxReceipts{2048};
++    std::size_t maxOperationBytes{16 * 1024};
++    std::size_t maxImageBytes{256 * 1024};
++    std::size_t maxReplayBytes{1024 * 1024};
++    std::size_t maxCommands{128};
++    std::int64_t receiptRetentionNanos{10'000'000'000};
++    bool operator==(const RoomDirectoryLimits&) const = default;
++};
++enum class RoomDirectoryError
++{
++    Invalid,
++    Capacity,
++    NotFound,
++    StaleEpoch,
++    Conflict,
++    Phase,
++    Exhausted,
++    NotDurable,
++    BootMismatch
++};
++class RoomMigration;
++/** @brief Exposes only state reconstructed from the real durable
++ * store. */
++class RoomDirectory final
++{
++public:
++    std::uint64_t revision() const noexcept;
++    std::size_t size() const noexcept;
++    const RoomRouteRecord* find(RoomIdentity) const noexcept;
++
++private:
++    friend class RoomMigration;
++    RoomDirectory() = default;
++    std::uint64_t m_revision{0};
++    std::string m_boot;
++    RoomDirectoryLimits m_limits;
++    std::map<RoomIdentity, std::shared_ptr<const RoomRouteRecord>>
++        m_rooms;
++    std::shared_ptr<const DurableStateStore::Snapshot> m_durable;
++};
++/** @brief Hashes metadata and opaque image bytes; it does not verify
++ * gameplay. */
++std::string
++roomImageFingerprint(RoomIdentity, const RoomWorkerImage&);
++} // namespace service::lobby
+\ No newline at end of file
+diff --git a/services/lobby/include/lobby/RoomMigration.h b/services/lobby/include/lobby/RoomMigration.h
+new file mode 100644
+index 0000000..852d915
+--- /dev/null
++++ b/services/lobby/include/lobby/RoomMigration.h
+@@ -0,0 +1,169 @@
++/** @file
++ * @brief Plans owner-epoch transitions for the existing single
++ * journal writer.
++ */
++#pragma once
++
++#include <expected>
++#include <variant>
++
++#include "lobby/RoomDirectory.h"
++
++namespace service::lobby
++{
++/** @brief Describes one opaque replay extent produced and validated
++ * by a worker. */
++struct RoomReplayExtent
++{
++    std::uint64_t firstTick{0};
++    std::uint64_t lastTick{0};
++    std::string bytes;
++    bool operator==(const RoomReplayExtent&) const = default;
++};
++struct RoomAppliedReply
++{
++    std::uint64_t sequence{0};
++    std::string response;
++};
++struct RoomCreate
++{
++    RoomIdentity room;
++    std::string owner;
++    RoomWorkerImage image;
++};
++struct RoomAccept
++{
++    RoomIdentity room;
++    std::uint64_t epoch{0};
++    RoomOperation operation;
++};
++struct RoomApply
++{
++    RoomIdentity room;
++    std::string owner;
++    std::uint64_t epoch{0};
++    RoomWorkerImage image;
++    std::vector<RoomAppliedReply> replies;
++    std::optional<RoomReplayExtent> replay;
++};
++struct RoomPrepare
++{
++    RoomIdentity room;
++    std::uint64_t epoch{0};
++    std::uint64_t migration{0};
++    std::string target;
++    std::int64_t deadline{0};
++};
++struct RoomFreeze
++{
++    RoomIdentity room;
++    std::uint64_t migration{0};
++    /// On source failure, fence new proposals and use only its last
++    /// durable image. Unapplied ordered ingress remains queued for
++    /// the target; no tick is invented.
++    bool recoverCommittedImage{false};
++};
++struct RoomFrozen
++{
++    RoomIdentity room;
++    std::uint64_t migration{0};
++    std::string fingerprint;
++};
++struct RoomTransferred
++{
++    RoomIdentity room;
++    std::uint64_t migration{0};
++    std::string target;
++    std::uint64_t epoch{0};
++    std::string fingerprint; ///< Authenticated target's durable Stage
++                             ///< receipt.
++};
++struct RoomCommit
++{
++    RoomIdentity room;
++    std::uint64_t migration{0};
++};
++struct RoomAbort
++{
++    RoomIdentity room;
++    std::uint64_t migration{0};
++};
++struct RoomPruneReceipts
++{
++    RoomIdentity room;
++};
++using RoomDirectoryCommand = std::variant<
++    RoomCreate,
++    RoomAccept,
++    RoomApply,
++    RoomPrepare,
++    RoomFreeze,
++    RoomFrozen,
++    RoomTransferred,
++    RoomCommit,
++    RoomAbort,
++    RoomPruneReceipts>;
++
++/** @brief Uses value candidates, never a second writer, executor or
++ * simulation.
++ *
++ * The authority validates/authenticates worker messages before
++ * planning. Opaque checkpoint/replay bytes are not semantically
++ * verified here. The authority combines mutations with its registry
++ * metadata in ONE DurableStateStore CAS. Only publish(), after real
++ * journal ACK, exposes the resulting route/receipt.
++ */
++class RoomMigration final
++{
++public:
++    using Error = RoomDirectoryError;
++    class Candidate final
++    {
++    public:
++        Candidate(Candidate&&) noexcept = default;
++        Candidate& operator=(Candidate&&) noexcept = default;
++        Candidate(const Candidate&) = delete;
++        std::uint64_t expectedRevision() const noexcept;
++        const std::vector<DurableStateStore::Mutation>&
++        mutations() const noexcept;
++
++    private:
++        friend class RoomMigration;
++        Candidate() = default;
++        std::shared_ptr<RoomDirectory> m_planned;
++        std::vector<DurableStateStore::Mutation> m_mutations;
++        std::uint64_t m_expected{0};
++    };
++
++    /** @brief Checks finite bounds and the same-Linux-boot identity.
++     */
++    RoomMigration(RoomDirectoryLimits, std::string bootId);
++    /** @brief Recovers committed routes; unknown schema or boot
++     * mismatch fails closed. */
++    std::expected<std::shared_ptr<const RoomDirectory>, Error>
++    load(const DurableStateStore&) const;
++    /** @brief Produces a disposable bounded candidate without
++     * publishing side effects. */
++    std::expected<Candidate, Error> plan(
++        const RoomDirectory&,
++        const std::vector<RoomDirectoryCommand>&,
++        std::int64_t nowNanos
++    ) const;
++    /** @brief Validates the actual synced version and all owned bytes
++     * on the owner. A no-op may share one authority CAS at base + 1.
++     * Success consumes the candidate; failure preserves it for
++     * revalidation. Publication only transfers preallocated immutable
++     * data and cannot allocate.
++     */
++    std::expected<std::shared_ptr<const RoomDirectory>, Error>
++    publish(
++        Candidate&&,
++        const DurableStateStore&,
++        std::uint64_t ackRevision
++    ) const noexcept;
++
++private:
++    RoomDirectoryLimits m_limits;
++    std::string m_boot;
++};
++} // namespace service::lobby
+\ No newline at end of file
+diff --git a/services/lobby/include/lobby/RoomService.h b/services/lobby/include/lobby/RoomService.h
+index b7cf997..47d1402 100644
+--- a/services/lobby/include/lobby/RoomService.h
++++ b/services/lobby/include/lobby/RoomService.h
+@@ -173,6 +173,7 @@ struct RoomSettlement
+     /// Simulation lifecycle facts are excluded from its deterministic
+     /// hash.
+     std::uint64_t startedTick{0}, playedTicks{0};
++    bool operator==(const RoomSettlement&) const = default;
+ };
+ /** @brief Owns recovery state, including sequence fences and any
+  * final result. */
+@@ -247,6 +248,60 @@ struct ManagedMatchCheckpoint
+     /// Zero is pending, one committed, two terminal failure. A
+     /// pending callback-owned attempt is not checkpointable.
+     int persistenceOutcome;
++    bool operator==(const ManagedMatchCheckpoint&) const;
++};
++
++/** @brief Attributes only explicitly observed cumulative room events.
++ */
++struct RoomCounterCheckpoint
++{
++    /// Stable identity of the contribution's resident room.
++    arena::domain::RoomId roomId;
++    /// Earlier legacy history stays in the partition's unattributed
++    /// ledger.
++    std::uint64_t knownSinceTick{0};
++    /// False never means that unknown historical outcomes were zero.
++    bool completeHistory{true};
++    /// Gauges and skipped wall slots are always zero in a room
++    /// contribution.
++    RoomMetrics counters;
++};
++
++/** @brief Copies one room without registry, callback or executor
++ * ownership. */
++struct RoomAggregate
++{
++    /// Value schema version, independent of the partition counter
++    /// format.
++    std::uint32_t version{1};
++    /// Immutable policies; runtime callbacks are never copied.
++    RoomPolicy policy;
++    /// Exact committed kernel state, including sequence and control
++    /// fences.
++    service::room::Snapshot actor;
++    /// Historical cohort and lifecycle; absent for an ordinary manual
++    /// room.
++    std::optional<ManagedMatchCheckpoint> managed;
++    /// Known event contribution and its explicit historical coverage.
++    RoomCounterCheckpoint contribution;
++    /// Bounded, self-contained tail whose final snapshot equals
++    /// actor.
++    service::room::ReplayLog replay;
++};
++
++enum class RoomAggregateError
++{
++    Busy,
++    NotFound,
++    Invalid,
++    PolicyMismatch,
++    Capacity,
++    Conflict
++};
++enum class RoomImport
++{
++    Imported,
++    AlreadyPresent
+ };
+ 
+ /** @brief Owns a quiescent service cut without schedulers or archive
+@@ -270,6 +325,14 @@ struct RoomCheckpoint
+     /// Includes retired incarnations, preventing later allocation
+     /// collisions.
+     std::uint64_t incarnationHighWater;
++    /// Zero is the original partition-only schema; one carries
++    /// explicit coverage.
++    std::uint32_t counterVersion{0};
++    /// Resident contributions in canonical ascending RoomId order.
++    std::vector<RoomCounterCheckpoint> roomCounters{};
++    /// Retired rooms, old unattributed history and scheduler-only
++    /// events.
++    RoomMetrics unattributedCounters{};
+ };
+ 
+ enum class RoomRecoveryError
+@@ -334,6 +397,19 @@ public:
+      * replies/effects.
+      */
+     bool advance();
++    /** @brief Copies one quiescent room; does not freeze, retire or
++     * detach it. */
++    std::expected<RoomAggregate, RoomAggregateError>
++        exportRoom(arena::domain::RoomId) const;
++    /** @brief Validates and installs one room against an already
++     * supplied roster. Exact duplicate content is a no-op; failures
++     * never change registry or counters. No clock, ID source or
++     * external callback is invoked. An earlier image after room
++     * advancement conflicts; durable migration receipts belong to the
++     * coordinator.
++     */
++    std::expected<RoomImport, RoomAggregateError>
++    importRoom(const RoomAggregate&);
+     /** @brief Completes one externally owned durable intent. False
+      * acknowledgement blocks the existing budget permanently.
+      * Duplicate facts are idempotent.
+diff --git a/services/lobby/proto/lobby_state.proto b/services/lobby/proto/lobby_state.proto
+index 5399ab1..2af731a 100644
+--- a/services/lobby/proto/lobby_state.proto
++++ b/services/lobby/proto/lobby_state.proto
+@@ -323,6 +323,14 @@ message RoomMetrics
+     uint64 pending_settlements = 16;
+     uint64 blocked_settlements = 17;
+ }
++// Version-one coverage; missing fields retain the original partition-only format.
++message RoomCounterCheckpoint
++{
++    uint64 room_id = 1;
++    uint64 known_since_tick = 2;
++    bool complete_history = 3;
++    RoomMetrics counters = 4;
++}
+ message RoomCheckpoint
+ {
+     RoomPolicy policy = 1;
+@@ -334,6 +342,9 @@ message RoomCheckpoint
+     bool started = 7;
+     bool accepting = 8;
+     uint64 incarnation_high_water = 9;
++    uint32 counter_version = 10;
++    repeated RoomCounterCheckpoint room_counters = 11;
++    RoomMetrics unattributed_counters = 12;
+ }
+ message CoreCheckpoint
+ {
+@@ -342,3 +353,76 @@ message CoreCheckpoint
+     QueueCheckpoint queue = 3;
+     RoomCheckpoint rooms = 4;
+ }
++
++// Day34 coordinator records contain opaque worker values, not live RoomActor state.
++message DirectoryMeta
++{
++    uint32 version = 1;
++    string boot_id = 2;
++}
++message DirectoryImage
++{
++    uint64 tick = 1;
++    uint64 checksum = 2;
++    uint64 cursor = 3;
++    bytes checkpoint = 4;
++}
++message DirectoryOperation
++{
++    string id = 1;
++    uint32 kind = 2;
++    uint64 tick = 3;
++    bytes payload = 4;
++}
++message DirectoryInput
++{
++    uint64 sequence = 1;
++    DirectoryOperation operation = 2;
++}
++message DirectoryReceipt
++{
++    string id = 1;
++    uint64 sequence = 2;
++    bytes fingerprint = 3;
++    sint64 expires_at = 4;
++    bool applied = 5;
++    bytes response = 6;
++}
++message DirectoryHandoff
++{
++    uint64 id = 1;
++    string source = 2;
++    string target = 3;
++    uint64 source_epoch = 4;
++    uint64 target_epoch = 5;
++    uint64 abort_epoch = 6;
++    uint64 cutoff = 7;
++    sint64 deadline = 8;
++    uint32 phase = 9;
++    bytes frozen_fingerprint = 10;
++}
++message DirectoryRoom
++{
++    uint32 version = 1;
++    uint64 room_id = 2;
++    uint64 incarnation = 3;
++    string owner = 4;
++    uint64 owner_epoch = 5;
++    DirectoryImage image = 6;
++    uint64 next_sequence = 7;
++    uint64 admitted_tick = 8;
++    uint64 initial_tick = 9;
++    repeated DirectoryInput inbox = 10;
++    repeated DirectoryReceipt receipts = 11;
++    uint64 migration_watermark = 12;
++    DirectoryHandoff handoff = 13;
++}
++message DirectoryReplay
++{
++    uint32 version = 1;
++    uint64 room_id = 2;
++    uint64 incarnation = 3;
++    uint64 first_tick = 4;
++    uint64 last_tick = 5;
++    bytes payload = 6;
++}
+\ No newline at end of file
+diff --git a/services/lobby/src/AuthorityCodec.cpp b/services/lobby/src/AuthorityCodec.cpp
+index 099dda2..4326045 100644
+--- a/services/lobby/src/AuthorityCodec.cpp
++++ b/services/lobby/src/AuthorityCodec.cpp
+@@ -1031,6 +1031,22 @@ void encode(
+     w->set_started(v.started);
+     w->set_accepting(v.accepting);
+     w->set_incarnation_high_water(v.incarnationHighWater);
++    w->set_counter_version(v.counterVersion);
++    budget.collection(v.roomCounters.size());
++    for (const auto& item : v.roomCounters)
++    {
++        auto* value = w->add_room_counters();
++        value->set_room_id(item.roomId.value());
++        value->set_known_since_tick(item.knownSinceTick);
++        value->set_complete_history(item.completeHistory);
++        encode(item.counters, value->mutable_counters(), budget);
++    }
++    if (v.counterVersion)
++        encode(
++            v.unattributedCounters,
++            w->mutable_unattributed_counters(),
++            budget
++        );
+ }
+ RoomCheckpoint decode(const wire::RoomCheckpoint& w, Budget& budget)
+ {
+@@ -1052,6 +1068,31 @@ RoomCheckpoint decode(const wire::RoomCheckpoint& w, Budget& budget)
+         v.actors.push_back(decode(a, budget));
+     for (const auto& m : w.matches())
+         v.matches.push_back(decode(m, budget));
++    require(w.counter_version() <= 1);
++    v.counterVersion = w.counter_version();
++    budget.collection(w.room_counters_size());
++    if (v.counterVersion)
++    {
++        require(w.has_unattributed_counters());
++        v.unattributedCounters = decode(
++            w.unattributed_counters(),
++            budget
++        );
++    }
++    else
++        require(
++            !w.room_counters_size() && !w.has_unattributed_counters()
++        );
++    for (const auto& item : w.room_counters())
++    {
++        require(item.has_counters());
++        v.roomCounters.push_back(
++            {arena::domain::RoomId{identity(item.room_id())},
++             item.known_since_tick(),
++             item.complete_history(),
++             decode(item.counters(), budget)}
++        );
++    }
+     return v;
+ }
+ wire::CoreCheckpoint encodeCore(const CoreCheckpoint& v)
+diff --git a/services/lobby/src/DurableStateStore.cpp b/services/lobby/src/DurableStateStore.cpp
+index d68e361..64a05a3 100644
+--- a/services/lobby/src/DurableStateStore.cpp
++++ b/services/lobby/src/DurableStateStore.cpp
+@@ -37,6 +37,8 @@ namespace
+ {
+ constexpr std::size_t fileHeaderBytes = 16;
+ constexpr std::size_t frameHeaderBytes = 24;
++constexpr std::size_t checkpointHeaderBytes = 28;
++constexpr std::string_view checkpointMagic = "ARLOBBY2";
+ constexpr std::string_view fileMagic = "ARLOBBY1";
+ constexpr std::string_view frameMagic = "KVTX";
+ 
+@@ -167,6 +169,21 @@ std::string header()
+     return result;
+ }
+ 
++/** @brief Records the revision and mandatory checkpoint frame count.
++ * A partial checkpoint is corruption; only later append tails may be
++ * cut.
++ */
++std::string
++checkpointHeader(std::uint64_t revision, std::uint32_t frames)
++{
++    std::string result(checkpointMagic);
++    put32(result, 2);
++    put64(result, revision);
++    put32(result, frames);
++    put32(result, checksum(result));
++    return result;
++}
++
+ /** @brief Canonical payloads reject duplicate keys, ambiguous tags
+  * and trailing data. */
+ std::optional<std::vector<DurableStateStore::Mutation>>
+@@ -244,6 +261,56 @@ std::string frame(std::uint64_t revision, std::string_view payload)
+     return result;
+ }
+ 
++/** @brief Bounds each checkpoint frame by the same admission limit as
++ * normal mutations. The immutable image is prepared before touching
++ * disk.
++ */
++std::optional<std::string> checkpoint(
++    const DurableStateStore::Snapshot& snapshot,
++    const DurableStateStore::Config& config,
++    std::size_t appendBytes
++)
++{
++    std::vector<DurableStateStore::Mutation> chunk;
++    std::vector<std::string> frames;
++    std::size_t encoded = 4, total = checkpointHeaderBytes;
++    const auto flush = [&]() -> bool
++    {
++        if (chunk.empty())
++            return true;
++        auto bytes = frame(snapshot.revision, encode(chunk));
++        if (bytes.size() > config.maxBytes - total)
++            return false;
++        total += bytes.size();
++        frames.push_back(std::move(bytes));
++        chunk.clear();
++        encoded = 4;
++        return true;
++    };
++    for (const auto& [key, value] : snapshot.values)
++    {
++        const auto charge = 9 + key.size() + value.size();
++        if (charge > config.maxRecordBytes - 4)
++            return std::nullopt;
++        if ((charge > config.maxRecordBytes - encoded ||
++             chunk.size() == 65536) &&
++            !flush())
++            return std::nullopt;
++        chunk.push_back({key, value});
++        encoded += charge;
++    }
++    if (!flush() || appendBytes > config.maxBytes - total)
++        return std::nullopt;
++    auto result = checkpointHeader(
++        snapshot.revision,
++        static_cast<std::uint32_t>(frames.size())
++    );
++    result.reserve(total);
++    for (const auto& bytes : frames)
++        result += bytes;
++    return result;
++}
++
+ /** @brief Charges detached data and a conservative map-node overhead.
+  */
+ bool apply(
+@@ -374,10 +441,34 @@ struct DurableStateStore::State : std::enable_shared_from_this<State>
+         if (size < fileHeaderBytes)
+             invalidJournal();
+         std::string bytes(fileHeaderBytes, '\0');
+-        if (!readAll(journal.get(), bytes, 0) || bytes != header())
++        if (!readAll(journal.get(), bytes, 0))
+             invalidJournal();
+         auto current = std::make_shared<Snapshot>();
+         std::size_t offset = fileHeaderBytes;
++        std::uint32_t checkpointFrames = 0;
++        std::set<std::string> checkpointKeys;
++        if (bytes != header())
++        {
++            if (bytes.substr(0, 8) != checkpointMagic ||
++                size < checkpointHeaderBytes)
++                invalidJournal();
++            bytes.assign(checkpointHeaderBytes, '\0');
++            if (!readAll(journal.get(), bytes, 0) ||
++                get32(std::string_view(bytes).substr(8)) != 2 ||
++                checksum(std::string_view(bytes).substr(0, 24)) !=
++                    get32(std::string_view(bytes).substr(24)))
++                invalidJournal();
++            current->revision = get64(
++                std::string_view(bytes).substr(12)
++            );
++            checkpointFrames = get32(
++                std::string_view(bytes).substr(20)
++            );
++            if (!current->revision ||
++                checkpointFrames > config.maxKeys)
++                invalidJournal();
++            offset = checkpointHeaderBytes;
++        }
+         bool tail = false;
+         while (offset < size)
+         {
+@@ -396,6 +487,8 @@ struct DurableStateStore::State : std::enable_shared_from_this<State>
+                 invalidJournal();
+             if (remaining < frameHeaderBytes)
+             {
++                if (checkpointFrames)
++                    invalidJournal();
+                 tail = true;
+                 break;
+             }
+@@ -412,12 +505,17 @@ struct DurableStateStore::State : std::enable_shared_from_this<State>
+                 std::string_view(bytes).substr(16)
+             );
+             if (!length || length > config.maxRecordBytes ||
+-                current->revision ==
+-                    std::numeric_limits<std::uint64_t>::max() ||
+-                revision != current->revision + 1)
++                (checkpointFrames
++                     ? revision != current->revision
++                     : (current->revision ==
++                            std::numeric_limits<
++                                std::uint64_t>::max() ||
++                        revision != current->revision + 1)))
+                 invalidJournal();
+             if (length > remaining - frameHeaderBytes)
+             {
++                if (checkpointFrames)
++                    invalidJournal();
+                 tail = true;
+                 break;
+             }
+@@ -430,11 +528,23 @@ struct DurableStateStore::State : std::enable_shared_from_this<State>
+                 checksum(bytes) != crc)
+                 invalidJournal();
+             const auto mutations = decode(bytes);
+-            if (!mutations || !apply(*current, *mutations, config))
++            if (!mutations)
++                invalidJournal();
++            if (checkpointFrames)
++            {
++                for (const auto& mutation : *mutations)
++                    if (!mutation.value ||
++                        !checkpointKeys.insert(mutation.key).second)
++                        invalidJournal();
++                --checkpointFrames;
++            }
++            if (!apply(*current, *mutations, config))
+                 invalidJournal();
+             current->revision = revision;
+             offset += frameHeaderBytes + length;
+         }
++        if (checkpointFrames)
++            invalidJournal();
+         const auto after = inspect(journal.get());
+         if (before.st_size != after.st_size ||
+             before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+@@ -457,6 +567,58 @@ struct DurableStateStore::State : std::enable_shared_from_this<State>
+         );
+     }
+ 
++    /** @brief Replaces only an acknowledged prefix on the disk owner.
++     * The separate lock file fences both inodes. Sync-before-rename
++     * and directory sync make recovery choose a complete old or new
++     * prefix.
++     */
++    bool replaceJournal(std::string_view bytes)
++    {
++        FileDescriptor replacement(
++            ::openat(
++                directory.get(),
++                ".authority.compact",
++                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
++                    O_NONBLOCK,
++                0600
++            )
++        );
++        try
++        {
++            inspect(replacement.get());
++        }
++        catch (...)
++        {
++            return false;
++        }
++        if (::ftruncate(replacement.get(), 0) != 0 ||
++            !writeAll(replacement.get(), bytes, 0) ||
++            !syncFile(replacement.get()) ||
++            ::renameat(
++                directory.get(),
++                ".authority.compact",
++                directory.get(),
++                "authority.wal"
++            ) != 0 ||
++            !syncDirectory(directory.get()))
++            return false;
++        journal = std::move(replacement);
++        std::lock_guard gate(mutex);
++        counts.fileBytes = bytes.size();
++        ++counts.compactions;
++        return true;
++    }
++
++    Result uncertain()
++    {
++        std::lock_guard gate(mutex);
++        ++counts.ioFailures;
++        counts.poisoned = true;
++        counts.accepting = false;
++        stopping = true;
++        return std::unexpected(Error::OutcomeUnknown);
++    }
++
+     Result process(const Job& job)
+     {
+         {
+@@ -488,17 +650,21 @@ struct DurableStateStore::State : std::enable_shared_from_this<State>
+             offset = counts.fileBytes;
+         }
+         if (bytes.size() > config.maxBytes - offset)
+-            return std::unexpected(Error::Capacity);
+-        if (!writeAll(journal.get(), bytes, offset) ||
+-            !syncFile(journal.get()))
+         {
+-            std::lock_guard gate(mutex);
+-            ++counts.ioFailures;
+-            counts.poisoned = true;
+-            counts.accepting = false;
+-            stopping = true;
+-            return std::unexpected(Error::OutcomeUnknown);
++            const auto image = checkpoint(
++                *current,
++                config,
++                bytes.size()
++            );
++            if (!image)
++                return std::unexpected(Error::Capacity);
++            if (!replaceJournal(*image))
++                return uncertain();
++            offset = image->size();
+         }
++        if (!writeAll(journal.get(), bytes, offset) ||
++            !syncFile(journal.get()))
++            return uncertain();
+         published.store(std::move(next), std::memory_order_release);
+         {
+             std::lock_guard gate(mutex);
+diff --git a/services/lobby/src/RoomDirectory.cpp b/services/lobby/src/RoomDirectory.cpp
+new file mode 100644
+index 0000000..e7b5382
+--- /dev/null
++++ b/services/lobby/src/RoomDirectory.cpp
+@@ -0,0 +1,57 @@
++/** @file
++ * @brief Implements immutable room-directory observations and image
++ * identity.
++ */
++#include "lobby/RoomDirectory.h"
++
++#include <stdexcept>
++
++#include <openssl/sha.h>
++
++namespace service::lobby
++{
++namespace
++{
++void appendNumber(std::string& out, std::uint64_t value)
++{
++    for (int shift = 56; shift >= 0; shift -= 8)
++        out.push_back(static_cast<char>((value >> shift) & 255));
++}
++} // namespace
++std::uint64_t RoomDirectory::revision() const noexcept
++{
++    return m_revision;
++}
++std::size_t RoomDirectory::size() const noexcept
++{
++    return m_rooms.size();
++}
++const RoomRouteRecord*
++RoomDirectory::find(RoomIdentity id) const noexcept
++{
++    const auto found = m_rooms.find(id);
++    return found == m_rooms.end() ? nullptr : found->second.get();
++}
++std::string
++roomImageFingerprint(RoomIdentity id, const RoomWorkerImage& image)
++{
++    // Fixed-width network-order metadata precedes the opaque payload.
++    std::string canonical = "arena-room-image/v1";
++    appendNumber(canonical, id.room);
++    appendNumber(canonical, id.incarnation);
++    appendNumber(canonical, image.tick);
++    appendNumber(canonical, image.checksum);
++    appendNumber(canonical, image.cursor);
++    canonical += image.checkpoint;
++    std::string digest(SHA256_DIGEST_LENGTH, '\0');
++    if (!SHA256(
++            reinterpret_cast<const unsigned char*>(canonical.data()),
++            canonical.size(),
++            reinterpret_cast<unsigned char*>(digest.data())
++        ))
++        throw std::runtime_error(
++            "room image fingerprint unavailable"
++        );
++    return digest;
++}
++} // namespace service::lobby
+\ No newline at end of file
+diff --git a/services/lobby/src/RoomMigration.cpp b/services/lobby/src/RoomMigration.cpp
+new file mode 100644
+index 0000000..5e43918
+--- /dev/null
++++ b/services/lobby/src/RoomMigration.cpp
+@@ -0,0 +1,1169 @@
++/** @file
++ * @brief Encodes and plans bounded per-room coordinator transactions.
++ */
++#include "lobby/RoomMigration.h"
++
++#include <algorithm>
++#include <limits>
++#include <set>
++#include <stdexcept>
++#include <type_traits>
++#include <utility>
++
++#include <google/protobuf/message.h>
++#include <openssl/sha.h>
++
++#include "lobby_state.pb.h"
++
++namespace service::lobby
++{
++namespace
++{
++namespace wire = arena::lobby_state;
++using Error = RoomDirectoryError;
++constexpr std::size_t wireLimit = 4 * 1024 * 1024;
++constexpr std::size_t itemLimit = 65536;
++constexpr std::string_view prefix = "room-directory/";
++constexpr std::string_view roomPrefix = "room-directory/room/";
++constexpr std::string_view replayPrefix = "room-directory/replay/";
++constexpr std::string_view metaKey = "room-directory/meta";
++constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
++
++bool label(std::string_view value)
++{
++    return !value.empty() && value.size() <= 128 &&
++           std::all_of(
++               value.begin(),
++               value.end(),
++               [](unsigned char c) { return c >= 33 && c <= 126; }
++           );
++}
++bool identity(RoomIdentity id)
++{
++    return id.room && id.incarnation;
++}
++std::string suffix(RoomIdentity id)
++{
++    return std::to_string(id.room) + "/" +
++           std::to_string(id.incarnation);
++}
++std::string roomKey(RoomIdentity id)
++{
++    return std::string(roomPrefix) + suffix(id);
++}
++std::string replayKey(RoomIdentity id, std::uint64_t first)
++{
++    return std::string(replayPrefix) + suffix(id) + "/" +
++           std::to_string(first);
++}
++bool known(
++    const google::protobuf::Message& value,
++    std::size_t& items,
++    int depth = 0
++)
++{
++    if (depth > 32 || ++items > itemLimit)
++        return false;
++    const auto* r = value.GetReflection();
++    if (r->GetUnknownFields(value).field_count())
++        return false;
++    std::vector<const google::protobuf::FieldDescriptor*> fields;
++    r->ListFields(value, &fields);
++    for (const auto* f : fields)
++        if (f->cpp_type() ==
++            google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE)
++        {
++            if (f->is_repeated())
++                for (int i = 0; i < r->FieldSize(value, f); ++i)
++                {
++                    if (!known(
++                            r->GetRepeatedMessage(value, f, i),
++                            items,
++                            depth + 1
++                        ))
++                        return false;
++                }
++            else if (!known(
++                         r->GetMessage(value, f),
++                         items,
++                         depth + 1
++                     ))
++                return false;
++        }
++    return true;
++}
++template <class T> bool parse(std::string_view bytes, T& message)
++{
++    if (bytes.empty() || bytes.size() > wireLimit ||
++        !message.ParseFromArray(
++            bytes.data(),
++            static_cast<int>(bytes.size())
++        ))
++        return false;
++    std::size_t items = 0;
++    // Canonical re-encoding rejects duplicated scalars and alternate
++    // encodings.
++    return known(message, items) &&
++           message.SerializeAsString() == bytes;
++}
++void encodeImage(
++    const RoomWorkerImage& image, wire::DirectoryImage* out
++)
++{
++    out->set_tick(image.tick);
++    out->set_checksum(image.checksum);
++    out->set_cursor(image.cursor);
++    out->set_checkpoint(image.checkpoint);
++}
++RoomWorkerImage decodeImage(const wire::DirectoryImage& image)
++{
++    return {
++        image.tick(),
++        image.checksum(),
++        image.cursor(),
++        image.checkpoint()
++    };
++}
++void encodeOperation(
++    const RoomOperation& op, wire::DirectoryOperation* out
++)
++{
++    out->set_id(op.id);
++    out->set_kind(static_cast<unsigned>(op.kind));
++    out->set_tick(op.tick);
++    out->set_payload(op.payload);
++}
++RoomOperation decodeOperation(const wire::DirectoryOperation& op)
++{
++    return {
++        op.id(),
++        static_cast<RoomIngressKind>(op.kind()),
++        op.tick(),
++        op.payload()
++    };
++}
++std::string operationFingerprint(const RoomOperation& operation)
++{
++    wire::DirectoryOperation out;
++    encodeOperation(operation, &out);
++    const auto bytes = out.SerializeAsString();
++    std::string hash(SHA256_DIGEST_LENGTH, '\0');
++    if (!SHA256(
++            reinterpret_cast<const unsigned char*>(bytes.data()),
++            bytes.size(),
++            reinterpret_cast<unsigned char*>(hash.data())
++        ))
++        throw std::runtime_error("operation fingerprint unavailable");
++    return hash;
++}
++std::string encodeRoom(const RoomRouteRecord& room)
++{
++    wire::DirectoryRoom out;
++    out.set_version(1);
++    out.set_room_id(room.identity.room);
++    out.set_incarnation(room.identity.incarnation);
++    out.set_owner(room.owner);
++    out.set_owner_epoch(room.ownerEpoch);
++    encodeImage(room.image, out.mutable_image());
++    out.set_next_sequence(room.nextSequence);
++    out.set_admitted_tick(room.admittedTick);
++    out.set_initial_tick(room.initialTick);
++    out.set_migration_watermark(room.migrationWatermark);
++    for (const auto& input : room.inbox)
++    {
++        auto* row = out.add_inbox();
++        row->set_sequence(input.sequence);
++        encodeOperation(input.operation, row->mutable_operation());
++    }
++    for (const auto& [id, receipt] : room.receipts)
++    {
++        auto* row = out.add_receipts();
++        row->set_id(id);
++        row->set_sequence(receipt.sequence);
++        row->set_fingerprint(receipt.fingerprint);
++        row->set_expires_at(receipt.expiresAt);
++        row->set_applied(receipt.applied);
++        row->set_response(receipt.response);
++    }
++    if (room.handoff)
++    {
++        const auto& h = *room.handoff;
++        auto* row = out.mutable_handoff();
++        row->set_id(h.id);
++        row->set_source(h.source);
++        row->set_target(h.target);
++        row->set_source_epoch(h.sourceEpoch);
++        row->set_target_epoch(h.targetEpoch);
++        row->set_abort_epoch(h.abortEpoch);
++        row->set_cutoff(h.cutoff);
++        row->set_deadline(h.deadline);
++        row->set_phase(static_cast<unsigned>(h.phase));
++        row->set_frozen_fingerprint(h.frozenFingerprint);
++    }
++    return out.SerializeAsString();
++}
++bool decodeRoom(std::string_view bytes, RoomRouteRecord& room)
++{
++    wire::DirectoryRoom in;
++    if (!parse(bytes, in) || in.version() != 1 || !in.has_image())
++        return false;
++    room.identity = {in.room_id(), in.incarnation()};
++    room.owner = in.owner();
++    room.ownerEpoch = in.owner_epoch();
++    room.image = decodeImage(in.image());
++    room.nextSequence = in.next_sequence();
++    room.admittedTick = in.admitted_tick();
++    room.initialTick = in.initial_tick();
++    room.migrationWatermark = in.migration_watermark();
++    for (const auto& row : in.inbox())
++    {
++        if (!row.has_operation() ||
++            row.operation().kind() >
++                static_cast<unsigned>(RoomIngressKind::Membership))
++            return false;
++        room.inbox.push_back(
++            {row.sequence(), decodeOperation(row.operation())}
++        );
++    }
++    for (const auto& row : in.receipts())
++        if (!room.receipts
++                 .emplace(
++                     row.id(),
++                     RoomReceipt{
++                         row.sequence(),
++                         row.fingerprint(),
++                         row.expires_at(),
++                         row.applied(),
++                         row.response()
++                     }
++                 )
++                 .second)
++            return false;
++    if (in.has_handoff())
++    {
++        const auto& h = in.handoff();
++        if (h.phase() >
++            static_cast<unsigned>(RoomMigrationPhase::Aborted))
++            return false;
++        room.handoff = RoomHandoff{
++            h.id(),
++            h.source(),
++            h.target(),
++            h.source_epoch(),
++            h.target_epoch(),
++            h.abort_epoch(),
++            h.cutoff(),
++            h.deadline(),
++            static_cast<RoomMigrationPhase>(h.phase()),
++            h.frozen_fingerprint()
++        };
++    }
++    return encodeRoom(room) == bytes;
++}
++bool validImage(
++    const RoomWorkerImage& image, const RoomDirectoryLimits& limits
++)
++{
++    return !image.checkpoint.empty() &&
++           image.checkpoint.size() <= limits.maxImageBytes;
++}
++bool validOperation(
++    const RoomOperation& op, const RoomDirectoryLimits& limits
++)
++{
++    if (!label(op.id) ||
++        static_cast<unsigned>(op.kind) >
++            static_cast<unsigned>(RoomIngressKind::Membership) ||
++        op.payload.size() > limits.maxOperationBytes)
++        return false;
++    return op.kind == RoomIngressKind::Tick
++               ? op.tick != 0
++               : op.tick == 0 && !op.payload.empty();
++}
++bool terminal(RoomMigrationPhase phase)
++{
++    return phase == RoomMigrationPhase::Committed ||
++           phase == RoomMigrationPhase::Aborted;
++}
++bool validRoom(
++    const RoomRouteRecord& room, const RoomDirectoryLimits& limits
++)
++{
++    if (!identity(room.identity) || !label(room.owner) ||
++        !room.ownerEpoch || !validImage(room.image, limits) ||
++        !room.nextSequence ||
++        room.image.cursor >= room.nextSequence ||
++        room.initialTick > room.image.tick ||
++        room.image.tick > room.admittedTick ||
++        room.inbox.size() > limits.maxInbox ||
++        room.receipts.size() > limits.maxReceipts ||
++        room.nextSequence - room.image.cursor - 1 !=
++            room.inbox.size())
++        return false;
++    std::set<std::uint64_t> sequences;
++    for (const auto& [id, r] : room.receipts)
++        if (!label(id) || !r.sequence ||
++            r.sequence >= room.nextSequence ||
++            !sequences.insert(r.sequence).second ||
++            r.fingerprint.size() != SHA256_DIGEST_LENGTH ||
++            r.expiresAt < 0 ||
++            r.response.size() > limits.maxOperationBytes ||
++            r.applied != (r.sequence <= room.image.cursor) ||
++            (!r.applied && !r.response.empty()))
++            return false;
++    auto cursor = room.image.cursor;
++    auto tick = room.image.tick;
++    for (const auto& input : room.inbox)
++    {
++        if (input.sequence != ++cursor ||
++            !validOperation(input.operation, limits))
++            return false;
++        const auto receipt = room.receipts.find(input.operation.id);
++        if (receipt == room.receipts.end() ||
++            receipt->second.sequence != input.sequence ||
++            receipt->second.fingerprint !=
++                operationFingerprint(input.operation))
++            return false;
++        if (input.operation.kind == RoomIngressKind::Tick)
++        {
++            if (tick == maximum || input.operation.tick != ++tick)
++                return false;
++        }
++    }
++    if (tick != room.admittedTick)
++        return false;
++    if (!room.handoff)
++        return room.migrationWatermark == 0;
++    const auto& h = *room.handoff;
++    if (!h.id || h.id != room.migrationWatermark ||
++        !label(h.source) || !label(h.target) ||
++        h.source == h.target || !h.sourceEpoch ||
++        h.sourceEpoch > maximum - 2 ||
++        h.targetEpoch != h.sourceEpoch + 1 ||
++        h.abortEpoch != h.sourceEpoch + 2 ||
++        h.cutoff >= room.nextSequence || h.deadline <= 0)
++        return false;
++    if (h.phase == RoomMigrationPhase::Committed)
++        return room.owner == h.target &&
++               room.ownerEpoch == h.targetEpoch &&
++               room.image.cursor >= h.cutoff &&
++               h.frozenFingerprint.size() == SHA256_DIGEST_LENGTH;
++    if (h.phase == RoomMigrationPhase::Aborted)
++        return room.owner == h.source &&
++               room.ownerEpoch == h.abortEpoch &&
++               (h.frozenFingerprint.empty() ||
++                h.frozenFingerprint.size() == SHA256_DIGEST_LENGTH);
++    if (room.owner != h.source || room.ownerEpoch != h.sourceEpoch)
++        return false;
++    if (h.phase == RoomMigrationPhase::Preparing)
++        return !h.cutoff && h.frozenFingerprint.empty();
++    if (h.phase == RoomMigrationPhase::Freezing)
++        return h.cutoff >= room.image.cursor &&
++               h.frozenFingerprint.empty();
++    return room.image.cursor == h.cutoff &&
++           h.frozenFingerprint ==
++               roomImageFingerprint(room.identity, room.image);
++}
++std::string
++encodeReplay(RoomIdentity id, const RoomReplayExtent& extent)
++{
++    wire::DirectoryReplay out;
++    out.set_version(1);
++    out.set_room_id(id.room);
++    out.set_incarnation(id.incarnation);
++    out.set_first_tick(extent.firstTick);
++    out.set_last_tick(extent.lastTick);
++    out.set_payload(extent.bytes);
++    return out.SerializeAsString();
++}
++std::string metadata(std::string_view boot)
++{
++    wire::DirectoryMeta out;
++    out.set_version(1);
++    out.set_boot_id(std::string(boot));
++    return out.SerializeAsString();
++}
++} // namespace
++
++std::uint64_t
++RoomMigration::Candidate::expectedRevision() const noexcept
++{
++    return m_expected;
++}
++const std::vector<DurableStateStore::Mutation>&
++RoomMigration::Candidate::mutations() const noexcept
++{
++    return m_mutations;
++}
++RoomMigration::RoomMigration(
++    RoomDirectoryLimits limits, std::string boot
++)
++    : m_limits(limits)
++    , m_boot(std::move(boot))
++{
++    if (!label(m_boot) || !limits.maxRooms ||
++        limits.maxRooms > itemLimit || !limits.maxInbox ||
++        !limits.maxReceipts || limits.maxInbox > limits.maxReceipts ||
++        limits.maxReceipts > itemLimit || !limits.maxOperationBytes ||
++        limits.maxOperationBytes > wireLimit ||
++        !limits.maxImageBytes || limits.maxImageBytes > wireLimit ||
++        !limits.maxReplayBytes || limits.maxReplayBytes > wireLimit ||
++        !limits.maxCommands || limits.maxCommands > itemLimit ||
++        limits.receiptRetentionNanos <= 0 ||
++        limits.receiptRetentionNanos > 3'600'000'000'000LL)
++        throw std::invalid_argument(
++            "invalid bounded room directory configuration"
++        );
++    // Root + image + optional handoff, two messages per pending
++    // input, and one per receipt must fit the strict recovery node
++    // budget.
++    if (limits.maxReceipts > itemLimit - 3 ||
++        limits.maxInbox > (itemLimit - 3 - limits.maxReceipts) / 2)
++        throw std::invalid_argument(
++            "room directory exceeds wire item budget"
++        );
++}
++std::expected<
++    std::shared_ptr<const RoomDirectory>,
++    RoomMigration::Error>
++RoomMigration::load(const DurableStateStore& store) const
++{
++    try
++    {
++        auto out = std::shared_ptr<RoomDirectory>(new RoomDirectory);
++        if (store.stats().poisoned)
++            return std::unexpected(Error::NotDurable);
++        out->m_boot = m_boot;
++        out->m_limits = m_limits;
++        out->m_durable = store.snapshot();
++        out->m_revision = out->m_durable->revision;
++        const auto meta = out->m_durable->values.find(
++            std::string(metaKey)
++        );
++        bool any = false;
++        std::map<
++            RoomIdentity,
++            std::vector<std::pair<std::uint64_t, std::uint64_t>>>
++            extents;
++        std::size_t replayRecords = 0;
++        for (const auto& [key, bytes] : out->m_durable->values)
++        {
++            if (!key.starts_with(prefix))
++                continue;
++            any = true;
++            if (key == metaKey)
++                continue;
++            if (key.starts_with(roomPrefix))
++            {
++                RoomRouteRecord record;
++                if (!decodeRoom(bytes, record) ||
++                    !validRoom(record, m_limits) ||
++                    key != roomKey(record.identity))
++                    return std::unexpected(Error::Invalid);
++                if (out->m_rooms.size() >= m_limits.maxRooms)
++                    return std::unexpected(Error::Capacity);
++                const auto existing = out->m_rooms.lower_bound(
++                    RoomIdentity{record.identity.room, 0}
++                );
++                if (existing != out->m_rooms.end() &&
++                    existing->first.room == record.identity.room)
++                    return std::unexpected(Error::Invalid);
++                auto saved = std::make_shared<const RoomRouteRecord>(
++                    std::move(record)
++                );
++                if (!out->m_rooms.emplace(saved->identity, saved)
++                         .second)
++                    return std::unexpected(Error::Invalid);
++            }
++            else if (key.starts_with(replayPrefix))
++            {
++                wire::DirectoryReplay r;
++                if (!parse(bytes, r) || r.version() != 1 ||
++                    !identity({r.room_id(), r.incarnation()}) ||
++                    !r.first_tick() ||
++                    r.last_tick() < r.first_tick() ||
++                    r.payload().empty() ||
++                    r.payload().size() > m_limits.maxReplayBytes ||
++                    key != replayKey(
++                               {r.room_id(), r.incarnation()},
++                               r.first_tick()
++                           ))
++                    return std::unexpected(Error::Invalid);
++                if (++replayRecords > itemLimit)
++                    return std::unexpected(Error::Capacity);
++                extents[{r.room_id(), r.incarnation()}].push_back(
++                    {r.first_tick(), r.last_tick()}
++                );
++            }
++            else
++                return std::unexpected(Error::Invalid);
++        }
++        if (any)
++        {
++            wire::DirectoryMeta m;
++            if (meta == out->m_durable->values.end() ||
++                !parse(meta->second, m) || m.version() != 1 ||
++                !label(m.boot_id()))
++                return std::unexpected(Error::Invalid);
++            if (m.boot_id() != m_boot)
++                return std::unexpected(Error::BootMismatch);
++        }
++        for (const auto& [id, spans] : extents)
++            if (!out->m_rooms.contains(id))
++                return std::unexpected(Error::Invalid);
++        for (const auto& [id, room] : out->m_rooms)
++        {
++            auto& spans = extents[id];
++            std::sort(spans.begin(), spans.end());
++            auto end = room->initialTick;
++            for (const auto& [first, last] : spans)
++            {
++                if (end == maximum || first != end + 1)
++                    return std::unexpected(Error::Invalid);
++                end = last;
++            }
++            if (end != room->image.tick)
++                return std::unexpected(Error::Invalid);
++        }
++        return out;
++    }
++    catch (const std::bad_alloc&)
++    {
++        return std::unexpected(Error::Capacity);
++    }
++    catch (...)
++    {
++        return std::unexpected(Error::Invalid);
++    }
++}
++
++std::expected<RoomMigration::Candidate, RoomMigration::Error>
++RoomMigration::plan(
++    const RoomDirectory& base,
++    const std::vector<RoomDirectoryCommand>& commands,
++    std::int64_t now
++) const
++{
++    if (base.m_boot != m_boot || base.m_limits != m_limits ||
++        !base.m_durable || now < 0)
++        return std::unexpected(Error::Invalid);
++    if (commands.empty() || commands.size() > m_limits.maxCommands ||
++        base.size() > m_limits.maxRooms)
++        return std::unexpected(Error::Capacity);
++    try
++    {
++        auto next = std::shared_ptr<RoomDirectory>(
++            new RoomDirectory(base)
++        );
++        std::map<std::string, std::optional<std::string>> writes;
++        const auto reject =
++            [](Error error) -> std::expected<void, Error>
++        { return std::unexpected(error); };
++        for (const auto& command : commands)
++        {
++            const auto id = std::visit(
++                [](const auto& c) { return c.room; },
++                command
++            );
++            if (!identity(id))
++                return std::unexpected(Error::Invalid);
++            const auto found = next->m_rooms.find(id);
++            std::shared_ptr<RoomRouteRecord> room;
++            if (found != next->m_rooms.end())
++                room = std::make_shared<RoomRouteRecord>(
++                    *found->second
++                );
++            const auto outcome = std::visit(
++                [&](const auto& c) -> std::expected<void, Error>
++                {
++                    using T = std::decay_t<decltype(c)>;
++                    if constexpr (std::is_same_v<T, RoomCreate>)
++                    {
++                        if (!label(c.owner) ||
++                            !validImage(c.image, m_limits) ||
++                            c.image.cursor)
++                            return reject(Error::Invalid);
++                        if (room)
++                            return room->owner == c.owner &&
++                                           room->ownerEpoch == 1 &&
++                                           room->image == c.image &&
++                                           room->inbox.empty() &&
++                                           !room->handoff
++                                       ? std::expected<void, Error>{}
++                                       : reject(Error::Conflict);
++                        const auto
++                            existing = next->m_rooms.lower_bound(
++                                RoomIdentity{id.room, 0}
++                            );
++                        if (existing != next->m_rooms.end() &&
++                            existing->first.room == id.room)
++                            return reject(Error::Conflict);
++                        if (next->size() >= m_limits.maxRooms)
++                            return reject(Error::Capacity);
++                        room = std::make_shared<RoomRouteRecord>();
++                        room->identity = id;
++                        room->owner = c.owner;
++                        room->image = c.image;
++                        room->initialTick = c.image.tick;
++                        room->admittedTick = c.image.tick;
++                        return {};
++                    }
++                    else
++                    {
++                        if (!room)
++                            return reject(Error::NotFound);
++                        if constexpr (std::is_same_v<T, RoomAccept>)
++                        {
++                            if (c.epoch != room->ownerEpoch)
++                                return reject(Error::StaleEpoch);
++                            if (!validOperation(
++                                    c.operation,
++                                    m_limits
++                                ))
++                                return reject(Error::Invalid);
++                            const auto
++                                fingerprint = operationFingerprint(
++                                    c.operation
++                                );
++                            if (const auto
++                                    receipt = room->receipts.find(
++                                        c.operation.id
++                                    );
++                                receipt != room->receipts.end())
++                                return receipt->second.fingerprint ==
++                                               fingerprint
++                                           ? std::expected<
++                                                 void,
++                                                 Error>{}
++                                           : reject(Error::Conflict);
++                            if (room->inbox.size() >=
++                                    m_limits.maxInbox ||
++                                room->receipts.size() >=
++                                    m_limits.maxReceipts)
++                                return reject(Error::Capacity);
++                            if (room->nextSequence == maximum)
++                                return reject(Error::Exhausted);
++                            if (now >
++                                std::numeric_limits<
++                                    std::int64_t>::max() -
++                                    m_limits.receiptRetentionNanos)
++                                return reject(Error::Exhausted);
++                            if (c.operation.kind ==
++                                RoomIngressKind::Tick)
++                            {
++                                if (room->admittedTick == maximum ||
++                                    c.operation.tick !=
++                                        room->admittedTick + 1)
++                                    return reject(Error::Invalid);
++                                room->admittedTick = c.operation.tick;
++                            }
++                            const auto
++                                sequence = room->nextSequence++;
++                            room->inbox.push_back(
++                                {sequence, c.operation}
++                            );
++                            room->receipts.emplace(
++                                c.operation.id,
++                                RoomReceipt{
++                                    sequence,
++                                    fingerprint,
++                                    now + m_limits
++                                              .receiptRetentionNanos,
++                                    false,
++                                    {}
++                                }
++                            );
++                            return {};
++                        }
++                        else if constexpr (
++                            std::is_same_v<T, RoomApply>
++                        )
++                        {
++                            if (c.epoch != room->ownerEpoch ||
++                                c.owner != room->owner)
++                                return reject(Error::StaleEpoch);
++                            if (!validImage(c.image, m_limits))
++                                return reject(Error::Invalid);
++                            if (c.image == room->image)
++                            {
++                                // A lost ACK may repeat the current
++                                // proposal, but cannot change
++                                // results.
++                                for (const auto& reply : c.replies)
++                                {
++                                    const auto r = std::find_if(
++                                        room->receipts.begin(),
++                                        room->receipts.end(),
++                                        [&](const auto& pair)
++                                        {
++                                            return pair.second
++                                                       .sequence ==
++                                                   reply.sequence;
++                                        }
++                                    );
++                                    if (r == room->receipts.end() ||
++                                        !r->second.applied ||
++                                        r->second.response !=
++                                            reply.response)
++                                        return reject(
++                                            Error::Conflict
++                                        );
++                                }
++                                if (c.replay)
++                                {
++                                    const auto key = replayKey(
++                                        id,
++                                        c.replay->firstTick
++                                    );
++                                    const auto prior = writes.find(
++                                        key
++                                    );
++                                    const auto
++                                        durable = base.m_durable
++                                                      ->values.find(
++                                                          key
++                                                      );
++                                    const auto bytes = encodeReplay(
++                                        id,
++                                        *c.replay
++                                    );
++                                    if (prior != writes.end())
++                                    {
++                                        if (!prior->second ||
++                                            *prior->second != bytes)
++                                            return reject(
++                                                Error::Conflict
++                                            );
++                                    }
++                                    else if (
++                                        durable ==
++                                            base.m_durable->values
++                                                .end() ||
++                                        durable->second != bytes
++                                    )
++                                        return reject(
++                                            Error::Conflict
++                                        );
++                                }
++                                return {};
++                            }
++                            if (room->handoff &&
++                                (room->handoff->phase ==
++                                     RoomMigrationPhase::Frozen ||
++                                 room->handoff->phase ==
++                                     RoomMigrationPhase::Transferred))
++                                return reject(Error::Phase);
++                            if (c.image.cursor <=
++                                    room->image.cursor ||
++                                c.image.cursor >= room->nextSequence)
++                                return reject(Error::Conflict);
++                            if (room->handoff &&
++                                room->handoff->phase ==
++                                    RoomMigrationPhase::Freezing &&
++                                c.image.cursor >
++                                    room->handoff->cutoff)
++                                return reject(Error::Phase);
++                            const auto count = c.image.cursor -
++                                               room->image.cursor;
++                            if (count > room->inbox.size() ||
++                                c.replies.size() != count)
++                                return reject(Error::Invalid);
++                            auto tick = room->image.tick;
++                            for (std::size_t i = 0; i < count; ++i)
++                            {
++                                const auto& input = room->inbox[i];
++                                const auto& reply = c.replies[i];
++                                if (reply.sequence !=
++                                        input.sequence ||
++                                    reply.response.size() >
++                                        m_limits.maxOperationBytes)
++                                    return reject(Error::Invalid);
++                                if (input.operation.kind ==
++                                    RoomIngressKind::Tick)
++                                    ++tick;
++                                auto& receipt = room->receipts.at(
++                                    input.operation.id
++                                );
++                                receipt.applied = true;
++                                receipt.response = reply.response;
++                            }
++                            if (c.image.tick != tick)
++                                return reject(Error::Invalid);
++                            if (tick != room->image.tick)
++                            {
++                                if (!c.replay ||
++                                    c.replay->bytes.empty() ||
++                                    c.replay->bytes.size() >
++                                        m_limits.maxReplayBytes ||
++                                    c.replay->firstTick !=
++                                        room->image.tick + 1 ||
++                                    c.replay->lastTick != tick)
++                                    return reject(Error::Invalid);
++                                const auto key = replayKey(
++                                    id,
++                                    c.replay->firstTick
++                                );
++                                if (writes.contains(key) ||
++                                    base.m_durable->values.contains(
++                                        key
++                                    ))
++                                    return reject(Error::Conflict);
++                                writes.emplace(
++                                    key,
++                                    encodeReplay(id, *c.replay)
++                                );
++                            }
++                            else if (c.replay)
++                                return reject(Error::Invalid);
++                            room->inbox.erase(
++                                room->inbox.begin(),
++                                room->inbox.begin() +
++                                    static_cast<std::ptrdiff_t>(count)
++                            );
++                            room->image = c.image;
++                            return {};
++                        }
++                        else if constexpr (
++                            std::is_same_v<T, RoomPrepare>
++                        )
++                        {
++                            if (!c.migration || !label(c.target))
++                                return reject(Error::Invalid);
++                            if (c.migration ==
++                                    room->migrationWatermark &&
++                                room->handoff)
++                            {
++                                const auto& h = *room->handoff;
++                                return c.target == h.target &&
++                                               c.epoch ==
++                                                   h.sourceEpoch &&
++                                               c.deadline ==
++                                                   h.deadline
++                                           ? std::expected<
++                                                 void,
++                                                 Error>{}
++                                           : reject(Error::Conflict);
++                            }
++                            if (c.epoch != room->ownerEpoch)
++                                return reject(Error::StaleEpoch);
++                            if (c.target == room->owner)
++                                return reject(Error::Invalid);
++                            if (c.migration <=
++                                    room->migrationWatermark ||
++                                (room->handoff &&
++                                 !terminal(room->handoff->phase)))
++                                return reject(Error::Conflict);
++                            if (room->ownerEpoch > maximum - 2)
++                                return reject(Error::Exhausted);
++                            if (c.deadline <= now ||
++                                c.deadline - now > 10'000'000'000LL)
++                                return reject(Error::Invalid);
++                            room->migrationWatermark = c.migration;
++                            room->handoff = RoomHandoff{
++                                c.migration,
++                                room->owner,
++                                c.target,
++                                room->ownerEpoch,
++                                room->ownerEpoch + 1,
++                                room->ownerEpoch + 2,
++                                0,
++                                c.deadline,
++                                RoomMigrationPhase::Preparing,
++                                {}
++                            };
++                            return {};
++                        }
++                        else if constexpr (
++                            std::is_same_v<T, RoomPruneReceipts>
++                        )
++                        {
++                            std::erase_if(
++                                room->receipts,
++                                [&](const auto& row)
++                                {
++                                    return row.second.applied &&
++                                           row.second.expiresAt <=
++                                               now;
++                                }
++                            );
++                            return {};
++                        }
++                        else
++                        {
++                            if (!room->handoff ||
++                                c.migration != room->handoff->id)
++                                return reject(Error::Conflict);
++                            auto& h = *room->handoff;
++                            if constexpr (
++                                std::is_same_v<T, RoomFreeze>
++                            )
++                            {
++                                if (terminal(h.phase))
++                                    return {};
++                                if (h.phase ==
++                                        RoomMigrationPhase::Frozen ||
++                                    h.phase == RoomMigrationPhase::
++                                                   Transferred)
++                                    return {};
++                                if (h.phase == RoomMigrationPhase::
++                                                   Freezing &&
++                                    !c.recoverCommittedImage)
++                                    return {};
++                                h.cutoff = c.recoverCommittedImage
++                                               ? room->image.cursor
++                                               : room->nextSequence -
++                                                     1;
++                                h.phase = c.recoverCommittedImage
++                                              ? RoomMigrationPhase::
++                                                    Frozen
++                                              : RoomMigrationPhase::
++                                                    Freezing;
++                                if (c.recoverCommittedImage)
++                                    h.frozenFingerprint =
++                                        roomImageFingerprint(
++                                            id,
++                                            room->image
++                                        );
++                                return {};
++                            }
++                            else if constexpr (
++                                std::is_same_v<T, RoomFrozen>
++                            )
++                            {
++                                if (h.phase ==
++                                        RoomMigrationPhase::Frozen ||
++                                    h.phase == RoomMigrationPhase::
++                                                   Transferred ||
++                                    h.phase ==
++                                        RoomMigrationPhase::Committed)
++                                    return c.fingerprint ==
++                                                   h.frozenFingerprint
++                                               ? std::expected<
++                                                     void,
++                                                     Error>{}
++                                               : reject(
++                                                     Error::Conflict
++                                                 );
++                                if (c.fingerprint !=
++                                    roomImageFingerprint(
++                                        id,
++                                        room->image
++                                    ))
++                                    return reject(Error::Conflict);
++                                if (h.phase != RoomMigrationPhase::
++                                                   Freezing ||
++                                    room->image.cursor != h.cutoff)
++                                    return reject(Error::Phase);
++                                h.frozenFingerprint = c.fingerprint;
++                                h.phase = RoomMigrationPhase::Frozen;
++                                return {};
++                            }
++                            else if constexpr (
++                                std::is_same_v<T, RoomTransferred>
++                            )
++                            {
++                                if (c.target != h.target ||
++                                    c.epoch != h.targetEpoch ||
++                                    c.fingerprint !=
++                                        h.frozenFingerprint)
++                                    return reject(Error::Conflict);
++                                if (h.phase == RoomMigrationPhase::
++                                                   Transferred ||
++                                    h.phase ==
++                                        RoomMigrationPhase::Committed)
++                                    return {};
++                                if (h.phase !=
++                                    RoomMigrationPhase::Frozen)
++                                    return reject(Error::Phase);
++                                h.phase = RoomMigrationPhase::
++                                    Transferred;
++                                return {};
++                            }
++                            else if constexpr (
++                                std::is_same_v<T, RoomCommit>
++                            )
++                            {
++                                if (h.phase ==
++                                    RoomMigrationPhase::Committed)
++                                    return {};
++                                if (h.phase !=
++                                    RoomMigrationPhase::Transferred)
++                                    return reject(Error::Phase);
++                                room->owner = h.target;
++                                room->ownerEpoch = h.targetEpoch;
++                                h.phase = RoomMigrationPhase::
++                                    Committed;
++                                return {};
++                            }
++                            else if constexpr (
++                                std::is_same_v<T, RoomAbort>
++                            )
++                            {
++                                if (h.phase ==
++                                    RoomMigrationPhase::Aborted)
++                                    return {};
++                                if (h.phase ==
++                                    RoomMigrationPhase::Committed)
++                                    return reject(Error::Phase);
++                                // A staged target owns sourceEpoch+1;
++                                // rollback must fence it too.
++                                room->owner = h.source;
++                                room->ownerEpoch = h.abortEpoch;
++                                h.phase = RoomMigrationPhase::Aborted;
++                                return {};
++                            }
++                        }
++                    }
++                    return reject(Error::Invalid);
++                },
++                command
++            );
++            if (!outcome)
++                return std::unexpected(outcome.error());
++            if (!room || !validRoom(*room, m_limits))
++                return std::unexpected(Error::Invalid);
++            const auto bytes = encodeRoom(*room);
++            if (bytes.size() > wireLimit)
++                return std::unexpected(Error::Capacity);
++            const auto old = base.m_durable->values.find(roomKey(id));
++            if (old == base.m_durable->values.end() ||
++                old->second != bytes)
++                writes[roomKey(id)] = bytes;
++            else
++                writes.erase(roomKey(id));
++            next->m_rooms[id] = std::move(room);
++        }
++        Candidate candidate;
++        candidate.m_expected = base.revision();
++        if (!writes.empty())
++        {
++            if (base.revision() == maximum)
++                return std::unexpected(Error::Exhausted);
++            next->m_revision = base.revision() + 1;
++            const auto oldMeta = base.m_durable->values.find(
++                std::string(metaKey)
++            );
++            const auto bytes = metadata(m_boot);
++            if (oldMeta == base.m_durable->values.end())
++                writes[std::string(metaKey)] = bytes;
++            else if (oldMeta->second != bytes)
++                return std::unexpected(Error::BootMismatch);
++        }
++        std::size_t replayRecords = 0;
++        for (const auto& [key, value] : base.m_durable->values)
++            if (key.starts_with(replayPrefix))
++                ++replayRecords;
++        for (const auto& [key, value] : writes)
++            if (key.starts_with(replayPrefix))
++            {
++                const bool existed = base.m_durable->values.contains(
++                    key
++                );
++                if (value && !existed)
++                    ++replayRecords;
++                else if (!value && existed)
++                    --replayRecords;
++            }
++        if (replayRecords > itemLimit)
++            return std::unexpected(Error::Capacity);
++        std::size_t total = 0;
++        for (auto& [key, value] : writes)
++        {
++            const auto size = key.size() +
++                              (value ? value->size() : 0) + 32;
++            if (size > wireLimit || total > wireLimit - size)
++                return std::unexpected(Error::Capacity);
++            total += size;
++            candidate.m_mutations.push_back(
++                {std::move(key), std::move(value)}
++            );
++        }
++        candidate.m_planned = std::move(next);
++        return candidate;
++    }
++    catch (const std::bad_alloc&)
++    {
++        return std::unexpected(Error::Capacity);
++    }
++    catch (...)
++    {
++        return std::unexpected(Error::Invalid);
++    }
++}
++
++std::expected<
++    std::shared_ptr<const RoomDirectory>,
++    RoomMigration::Error>
++RoomMigration::publish(
++    Candidate&& candidate,
++    const DurableStateStore& store,
++    std::uint64_t acknowledged
++) const noexcept
++{
++    if (store.stats().poisoned)
++        return std::unexpected(Error::NotDurable);
++    if (!candidate.m_planned ||
++        candidate.m_planned->m_boot != m_boot ||
++        candidate.m_planned->m_limits != m_limits)
++        return std::unexpected(Error::Invalid);
++    const auto durable = store.snapshot();
++    const auto expected = candidate.m_expected;
++    const bool same = acknowledged == expected;
++    const bool next = expected != maximum &&
++                      acknowledged == expected + 1;
++    if (durable->revision != acknowledged ||
++        (candidate.m_mutations.empty() ? !(same || next) : !next))
++        return std::unexpected(Error::NotDurable);
++    const auto mutationFor = [&](
++                                 const std::string& key
++                             ) -> const DurableStateStore::Mutation*
++    {
++        const auto found = std::lower_bound(
++            candidate.m_mutations.begin(),
++            candidate.m_mutations.end(),
++            key,
++            [](const auto& mutation, const auto& name)
++            { return mutation.key < name; }
++        );
++        return found != candidate.m_mutations.end() &&
++                       found->key == key
++                   ? &*found
++                   : nullptr;
++    };
++    for (const auto& mutation : candidate.m_mutations)
++    {
++        const auto found = durable->values.find(mutation.key);
++        if (mutation.value ? found == durable->values.end() ||
++                                 found->second != *mutation.value
++                           : found != durable->values.end())
++            return std::unexpected(Error::NotDurable);
++    }
++    // Verify the complete owned namespace, including unchanged rooms
++    // and replay prefixes. Other authority keys may share this one
++    // CAS batch.
++    const auto& prior = candidate.m_planned->m_durable->values;
++    for (const auto& [key, bytes] : durable->values)
++    {
++        if (!key.starts_with(prefix) || mutationFor(key))
++            continue;
++        const auto found = prior.find(key);
++        if (found == prior.end() || found->second != bytes)
++            return std::unexpected(Error::NotDurable);
++    }
++    for (const auto& [key, bytes] : prior)
++    {
++        if (!key.starts_with(prefix) || mutationFor(key))
++            continue;
++        const auto found = durable->values.find(key);
++        if (found == durable->values.end() || found->second != bytes)
++            return std::unexpected(Error::NotDurable);
++    }
++    // The directory, map nodes and immutable records were allocated
++    // before WAL admission. After ACK this is only a noexcept
++    // shared-pointer handoff.
++    auto published = std::move(candidate.m_planned);
++    published->m_revision = acknowledged;
++    published->m_durable = durable;
++    return std::shared_ptr<const RoomDirectory>(std::move(published));
++}
++} // namespace service::lobby
+\ No newline at end of file
+diff --git a/services/lobby/src/RoomService.cpp b/services/lobby/src/RoomService.cpp
+index 00ad4fa..259e9ca 100644
+--- a/services/lobby/src/RoomService.cpp
++++ b/services/lobby/src/RoomService.cpp
+@@ -155,8 +155,188 @@ bool RoomPolicy::operator==(const RoomPolicy& other) const noexcept
+     return values(*this) == values(other);
+ }
+ 
++bool ManagedMatchCheckpoint::operator==(
++    const ManagedMatchCheckpoint& other
++) const
++{
++    const auto values = [](const ManagedMatchCheckpoint& m)
++    {
++        return std::tie(
++            m.allocation.matchId,
++            m.allocation.roomId,
++            m.allocation.members,
++            m.room,
++            m.battle,
++            m.phase,
++            m.ready,
++            m.presence,
++            m.createdUnixMs,
++            m.startedUnixMs,
++            m.waitedTicks,
++            m.startedTick,
++            m.finishedTick,
++            m.playedTicks,
++            m.result,
++            m.expires,
++            m.retryAt,
++            m.admissionAttempts,
++            m.persistenceAccepted,
++            m.persistenceBlocked,
++            m.persistenceOutcome
++        );
++    };
++    return values(*this) == values(other);
++}
++
+ namespace
+ {
++using CounterMember = std::uint64_t RoomMetrics::*;
++constexpr std::array<CounterMember, 11> roomCounterMembers{
++    &RoomMetrics::ticks,
++    &RoomMetrics::applied,
++    &RoomMetrics::rejected,
++    &RoomMetrics::duplicates,
++    &RoomMetrics::battlesStarted,
++    &RoomMetrics::battlesCompleted,
++    &RoomMetrics::battlesAborted,
++    &RoomMetrics::persistenceSubmitted,
++    &RoomMetrics::persistenceRejected,
++    &RoomMetrics::persistenceFailed,
++    &RoomMetrics::persistenceCommitted
++};
++bool counterValues(const RoomMetrics& value)
++{
++    return !value.actors && !value.managedMatches &&
++           !value.retainedResults && !value.pendingSettlements &&
++           !value.blockedSettlements;
++}
++bool sameCounters(const RoomMetrics& a, const RoomMetrics& b)
++{
++    return counterValues(a) && counterValues(b) &&
++           a.skippedWallSlots == b.skippedWallSlots &&
++           std::all_of(
++               roomCounterMembers.begin(),
++               roomCounterMembers.end(),
++               [&](auto member) { return a.*member == b.*member; }
++           );
++}
++bool addCounters(RoomMetrics& target, const RoomMetrics& values)
++{
++    for (auto member : roomCounterMembers)
++        if (target.*member > UINT64_MAX - values.*member)
++            return false;
++    for (auto member : roomCounterMembers)
++        target.*member += values.*member;
++    return true;
++}
++bool validContribution(
++    const RoomCounterCheckpoint& value,
++    const service::room::Snapshot& actor,
++    const ManagedMatchCheckpoint* managed,
++    const RoomPolicy& limits
++)
++{
++    const auto& c = value.counters;
++    if (value.roomId != actor.roomId || !counterValues(c) ||
++        c.skippedWallSlots || value.knownSinceTick > actor.tick ||
++        (value.completeHistory && value.knownSinceTick) ||
++        c.ticks != actor.tick - value.knownSinceTick)
++        return false;
++    const auto capacity = c.ticks > UINT64_MAX /
++                                        limits.actor.maxInputsPerTick
++                              ? UINT64_MAX
++                              : c.ticks *
++                                    limits.actor.maxInputsPerTick;
++    if (c.applied > capacity || c.duplicates > capacity - c.applied ||
++        c.rejected > capacity - c.applied - c.duplicates ||
++        c.battlesStarted > 1 || c.battlesCompleted > 1 ||
++        c.battlesAborted > 1 ||
++        c.battlesCompleted + c.battlesAborted > 1 ||
++        c.persistenceSubmitted > 1 || c.persistenceCommitted > 1 ||
++        c.persistenceFailed > 1)
++        return false;
++    if (!managed)
++        return !c.battlesStarted && !c.battlesCompleted &&
++               !c.battlesAborted && !c.persistenceSubmitted &&
++               !c.persistenceRejected && !c.persistenceFailed &&
++               !c.persistenceCommitted;
++    if (c.persistenceRejected > managed->admissionAttempts)
++        return false;
++    if (!value.completeHistory)
++        return true;
++    const bool durable = limits.externalSettlement ||
++                         limits.callbackSettlement;
++    const bool terminal = managed->result &&
++                          (!durable ||
++                           managed->phase == RoomPhase::Finished);
++    return c.battlesStarted ==
++               std::uint64_t(managed->playedTicks != 0) &&
++           c.battlesCompleted ==
++               std::uint64_t(
++                   terminal && managed->result->reason ==
++                                   SettlementReason::Completed
++               ) &&
++           c.battlesAborted ==
++               std::uint64_t(
++                   terminal && managed->result->reason !=
++                                   SettlementReason::Completed
++               ) &&
++           c.persistenceSubmitted ==
++               std::uint64_t(managed->persistenceAccepted) &&
++           c.persistenceRejected ==
++               managed->admissionAttempts -
++                   std::uint64_t(managed->persistenceAccepted) &&
++           c.persistenceFailed ==
++               std::uint64_t(managed->persistenceBlocked) &&
++           c.persistenceCommitted ==
++               std::uint64_t(
++                   durable && managed->phase == RoomPhase::Finished
++               );
++}
++bool sameReplay(
++    const service::room::ReplayLog& a,
++    const service::room::ReplayLog& b
++)
++{
++    const auto config = [](const auto& c)
++    {
++        return std::tie(
++            c.maxMembers,
++            c.maxInputsPerTick,
++            c.historyTicks,
++            c.positionLimit
++        );
++    };
++    if (config(a.config) != config(b.config) ||
++        a.checkpoint != b.checkpoint ||
++        a.ticks.size() != b.ticks.size())
++        return false;
++    for (std::size_t i = 0; i < a.ticks.size(); ++i)
++    {
++        const auto& x = a.ticks[i];
++        const auto& y = b.ticks[i];
++        if (x.tick != y.tick || x.members != y.members ||
++            x.inputs != y.inputs || x.checksum != y.checksum)
++            return false;
++    }
++    return true;
++}
++bool sameAggregate(const RoomAggregate& a, const RoomAggregate& b)
++{
++    return a.version == b.version && a.policy == b.policy &&
++           a.actor == b.actor && a.managed == b.managed &&
++           a.contribution.roomId == b.contribution.roomId &&
++           a.contribution.knownSinceTick ==
++               b.contribution.knownSinceTick &&
++           a.contribution.completeHistory ==
++               b.contribution.completeHistory &&
++           sameCounters(
++               a.contribution.counters,
++               b.contribution.counters
++           ) &&
++           sameReplay(a.replay, b.replay);
++}
++
+ /** @brief Rejects cross-layer contradictions without reading clocks
+  * or rosters. */
+ bool validMatch(
+@@ -560,6 +740,53 @@ struct RoomService::State : std::enable_shared_from_this<State>
+             );
+     }
+ 
++    std::expected<ManagedMatchCheckpoint, RoomRecoveryError>
++    managedCheckpoint(const ManagedMatch& m) const
++    {
++        const auto outcome = m.persistence
++                                 ? m.persistence->outcome.load(
++                                       std::memory_order_acquire
++                                   )
++                                 : 0;
++        if (!config.externalSettlement &&
++            m.phase == RoomPhase::Settling && m.persistenceAccepted &&
++            !outcome)
++            return std::unexpected(RoomRecoveryError::Busy);
++        const auto room = m.room.snapshot();
++        const auto battle = m.battle.snapshot();
++        if (!room || !battle)
++            return std::unexpected(RoomRecoveryError::Invalid);
++        return ManagedMatchCheckpoint{
++            m.allocation,
++            *room,
++            *battle,
++            m.phase,
++            m.ready,
++            m.presence,
++            m.createdUnixMs,
++            m.startedUnixMs,
++            m.waitedTicks,
++            m.startedTick,
++            m.finishedTick,
++            m.playedTicks,
++            m.result,
++            m.expires,
++            m.retryAt,
++            m.admissionAttempts,
++            m.persistenceAccepted,
++            m.persistenceBlocked,
++            outcome
++        };
++    }
++
++    void count(arena::domain::RoomId id, CounterMember member)
++    {
++        ++(counts.*member);
++        const auto found = roomCounters.find(id);
++        if (found != roomCounters.end())
++            ++(found->second.counters.*member);
++    }
++
+     bool durableSettlement() const noexcept
+     {
+         return config.externalSettlement ||
+@@ -967,7 +1194,7 @@ struct RoomService::State : std::enable_shared_from_this<State>
+             else if (outcome == 2)
+             {
+                 match.persistenceBlocked = true;
+-                ++counts.persistenceFailed;
++                count(id, &RoomMetrics::persistenceFailed);
+                 logPersistence(match, "room_persistence_failed");
+             }
+             return;
+@@ -1015,17 +1242,17 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         {
+             current.persistenceAccepted = true;
+             current.retryAt.reset();
+-            ++counts.persistenceSubmitted;
++            count(id, &RoomMetrics::persistenceSubmitted);
+             logPersistence(current, "room_persistence_submitted");
+             return;
+         }
+         current.persistence.reset();
+-        ++counts.persistenceRejected;
++        count(id, &RoomMetrics::persistenceRejected);
+         if (current.admissionAttempts >=
+             config.persistenceAdmissionAttempts)
+         {
+             current.persistenceBlocked = true;
+-            ++counts.persistenceFailed;
++            count(id, &RoomMetrics::persistenceFailed);
+             logPersistence(
+                 current,
+                 "room_persistence_admission_exhausted"
+@@ -1132,9 +1359,9 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         if (!durableSettlement())
+         {
+             if (reason == SettlementReason::Completed)
+-                ++counts.battlesCompleted;
++                count(id, &RoomMetrics::battlesCompleted);
+             else
+-                ++counts.battlesAborted;
++                count(id, &RoomMetrics::battlesAborted);
+         }
+         logPhase(id, match);
+         if (!running)
+@@ -1146,7 +1373,7 @@ struct RoomService::State : std::enable_shared_from_this<State>
+             // reopen its budget.
+             match.admissionAttempts = 1;
+             match.persistenceAccepted = true;
+-            ++counts.persistenceSubmitted;
++            count(id, &RoomMetrics::persistenceSubmitted);
+         }
+         else if (config.persistSettlement)
+             progressPersistence(id);
+@@ -1199,11 +1426,11 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         match.expires = expiry;
+         if (durableSettlement())
+         {
+-            ++counts.persistenceCommitted;
++            count(id, &RoomMetrics::persistenceCommitted);
+             if (match.result->reason == SettlementReason::Completed)
+-                ++counts.battlesCompleted;
++                count(id, &RoomMetrics::battlesCompleted);
+             else
+-                ++counts.battlesAborted;
++                count(id, &RoomMetrics::battlesAborted);
+         }
+         logPhase(id, match);
+     }
+@@ -1217,15 +1444,15 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         if (const auto recording = recordings.find(id);
+             recording != recordings.end())
+             recording->second->append(std::move(result.record));
+-        ++counts.ticks;
++        count(id, &RoomMetrics::ticks);
+         for (const auto status : result.results)
+         {
+             if (status == service::room::InputStatus::Applied)
+-                ++counts.applied;
++                count(id, &RoomMetrics::applied);
+             else if (status == service::room::InputStatus::Duplicate)
+-                ++counts.duplicates;
++                count(id, &RoomMetrics::duplicates);
+             else
+-                ++counts.rejected;
++                count(id, &RoomMetrics::rejected);
+         }
+         try
+         {
+@@ -1412,7 +1639,7 @@ struct RoomService::State : std::enable_shared_from_this<State>
+                     match.createdUnixMs,
+                     wallMillis()
+                 );
+-                ++counts.battlesStarted;
++                count(id, &RoomMetrics::battlesStarted);
+                 logPhase(id, match);
+                 if (!running)
+                     return;
+@@ -1550,10 +1777,15 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         actors.emplace(allocation.roomId, std::move(actor));
+         try
+         {
++            roomCounters.emplace(
++                allocation.roomId,
++                RoomCounterCheckpoint{allocation.roomId, 0, true, {}}
++            );
+             matches.emplace(allocation.roomId, std::move(match));
+         }
+         catch (...)
+         {
++            roomCounters.erase(allocation.roomId);
+             actors.erase(allocation.roomId);
+             throw;
+         }
+@@ -1629,7 +1861,10 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         {
+             finishRecording(id);
+             if (found != actors.end())
++            {
++                roomCounters.erase(id);
+                 actors.erase(found);
++            }
+             return;
+         }
+         if (roster.size() > config.actor.maxMembers)
+@@ -1638,7 +1873,10 @@ struct RoomService::State : std::enable_shared_from_this<State>
+             // authoritative members.
+             finishRecording(id);
+             if (found != actors.end())
++            {
++                roomCounters.erase(id);
+                 actors.erase(found);
++            }
+             for (const auto index : commands)
+                 if (batch[index].authorized)
+                     batch[index]
+@@ -1669,6 +1907,10 @@ struct RoomService::State : std::enable_shared_from_this<State>
+                                 )
+                             )
+                             .first;
++                roomCounters.emplace(
++                    id,
++                    RoomCounterCheckpoint{id, 0, true, {}}
++                );
+                 if (config.replays)
+                 {
+                     auto recording = config.replays->begin(
+@@ -1772,6 +2014,7 @@ struct RoomService::State : std::enable_shared_from_this<State>
+                 if (it->second->expires &&
+                     now >= *it->second->expires)
+                 {
++                    roomCounters.erase(it->first);
+                     actors.erase(it->first);
+                     it = matches.erase(it);
+                 }
+@@ -1919,6 +2162,7 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         }
+         recordings.clear();
+         actors.clear();
++        roomCounters.clear();
+         for (const auto& [id, match] : matches)
+             try
+             {
+@@ -1988,6 +2232,10 @@ struct RoomService::State : std::enable_shared_from_this<State>
+         RoomLess>
+         matches;
+     RoomMetrics counts;
++    /// Only resident contributions; retirement leaves totals
++    /// unattributed.
++    std::map<arena::domain::RoomId, RoomCounterCheckpoint, RoomLess>
++        roomCounters;
+     arena::runtime::OwnerScheduler scheduler;
+     arena::runtime::OwnerTimer timer;
+     arena::runtime::OwnerClock::time_point deadline{};
+@@ -2081,45 +2329,203 @@ RoomService::checkpoint() const
+     for (const auto& [id, value] : state.matches)
+     {
+         (void)id;
+-        const auto& m = *value;
+-        const auto outcome = m.persistence
+-                                 ? m.persistence->outcome.load(
+-                                       std::memory_order_acquire
+-                                   )
+-                                 : 0;
+-        if (!state.config.externalSettlement &&
+-            m.phase == RoomPhase::Settling && m.persistenceAccepted &&
+-            !outcome)
+-            return std::unexpected(RoomRecoveryError::Busy);
+-        const auto room = m.room.snapshot();
+-        const auto battle = m.battle.snapshot();
+-        if (!room || !battle)
+-            return std::unexpected(RoomRecoveryError::Invalid);
+-        saved.matches.push_back(
+-            {m.allocation,
+-             *room,
+-             *battle,
+-             m.phase,
+-             m.ready,
+-             m.presence,
+-             m.createdUnixMs,
+-             m.startedUnixMs,
+-             m.waitedTicks,
+-             m.startedTick,
+-             m.finishedTick,
+-             m.playedTicks,
+-             m.result,
+-             m.expires,
+-             m.retryAt,
+-             m.admissionAttempts,
+-             m.persistenceAccepted,
+-             m.persistenceBlocked,
+-             outcome}
+-        );
++        auto match = state.managedCheckpoint(*value);
++        if (!match)
++            return std::unexpected(match.error());
++        saved.matches.push_back(std::move(*match));
++    }
++    saved.counterVersion = 1;
++    saved.unattributedCounters = state.counts;
++    saved.unattributedCounters
++        .actors = saved.unattributedCounters
++                      .managedMatches = saved.unattributedCounters
++                                            .retainedResults = 0;
++    saved.unattributedCounters
++        .pendingSettlements = saved.unattributedCounters
++                                  .blockedSettlements = 0;
++    for (const auto& [id, contribution] : state.roomCounters)
++        if (state.actors.contains(id))
++        {
++            saved.roomCounters.push_back(contribution);
++            for (auto member : roomCounterMembers)
++                saved.unattributedCounters.*
++                    member -= contribution.counters.*member;
++        }
++    return saved;
++}
++
++std::expected<RoomAggregate, RoomAggregateError>
++RoomService::exportRoom(arena::domain::RoomId id) const
++{
++    auto& state = *m_state;
++    state.requireOwner();
++    std::lock_guard lock(state.mutex);
++    if (state.processing || !state.pending.empty() ||
++        !state.recordings.empty() || state.persistenceWakePending)
++        return std::unexpected(RoomAggregateError::Busy);
++    const auto actor = state.actors.find(id);
++    if (actor == state.actors.end())
++        return std::unexpected(RoomAggregateError::NotFound);
++    const auto counters = state.roomCounters.find(id);
++    if (counters == state.roomCounters.end())
++        return std::unexpected(RoomAggregateError::Invalid);
++    RoomAggregate saved{
++        1,
++        policy(state.config),
++        actor->second->snapshot(),
++        {},
++        counters->second,
++        actor->second->replayLog()
++    };
++    if (const auto found = state.matches.find(id);
++        found != state.matches.end())
++    {
++        auto match = state.managedCheckpoint(*found->second);
++        if (!match)
++            return std::unexpected(
++                match.error() == RoomRecoveryError::Busy
++                    ? RoomAggregateError::Busy
++                    : RoomAggregateError::Invalid
++            );
++        saved.managed = std::move(*match);
+     }
+     return saved;
+ }
+ 
++std::expected<RoomImport, RoomAggregateError>
++RoomService::importRoom(const RoomAggregate& saved)
++{
++    auto& state = *m_state;
++    state.requireOwner();
++    // A duplicate must not replay a kernel, read clocks or touch
++    // counters.
++    if (state.actors.contains(saved.actor.roomId))
++    {
++        auto existing = exportRoom(saved.actor.roomId);
++        if (!existing)
++            return std::unexpected(existing.error());
++        return sameAggregate(*existing, saved)
++                   ? std::expected<
++                         RoomImport,
++                         RoomAggregateError>{RoomImport::
++                                                 AlreadyPresent}
++                   : std::unexpected(RoomAggregateError::Conflict);
++    }
++    std::lock_guard lock(state.mutex);
++    if (state.processing || !state.pending.empty() ||
++        !state.recordings.empty() || state.persistenceWakePending ||
++        !state.running || !state.accepting)
++        return std::unexpected(RoomAggregateError::Busy);
++    if (saved.version != 1)
++        return std::unexpected(RoomAggregateError::Invalid);
++    if (!(saved.policy == policy(state.config)))
++        return std::unexpected(RoomAggregateError::PolicyMismatch);
++    if (state.actors.size() >= state.config.maxRooms)
++        return std::unexpected(RoomAggregateError::Capacity);
++    const auto& contribution = saved.contribution;
++    if (!validContribution(
++            contribution,
++            saved.actor,
++            saved.managed ? &*saved.managed : nullptr,
++            saved.policy
++        ) ||
++        saved.replay.ticks.size() > state.config.actor.historyTicks)
++        return std::unexpected(RoomAggregateError::Invalid);
++    for (const auto& [id, actor] : state.actors)
++    {
++        (void)id;
++        if (actor->snapshot().incarnation == saved.actor.incarnation)
++            return std::unexpected(RoomAggregateError::Conflict);
++    }
++    try
++    {
++        auto actor = service::room::RoomActor::restore(
++            saved.replay.checkpoint,
++            state.config.actor
++        );
++        if (!actor)
++            return std::unexpected(RoomAggregateError::Invalid);
++        for (const auto& tick : saved.replay.ticks)
++        {
++            auto result = (*actor)->step(tick.members, tick.inputs);
++            if (result.snapshot.tick != tick.tick ||
++                result.snapshot.checksum != tick.checksum)
++                return std::unexpected(RoomAggregateError::Invalid);
++        }
++        if ((*actor)->snapshot() != saved.actor ||
++            !sameReplay((*actor)->replayLog(), saved.replay))
++            return std::unexpected(RoomAggregateError::Invalid);
++        // Only the required historical managed cohort is copied
++        // locally. No current player directory, transport lease or
++        // callback is imported.
++        RegistryCheckpoint registry{};
++        const auto allocation = state.online->managedRoom(
++            saved.actor.roomId
++        );
++        if (allocation)
++            registry.rooms.push_back(
++                {saved.actor.roomId, {}, allocation}
++            );
++        if (saved.managed)
++        {
++            if (!validMatch(
++                    *saved.managed,
++                    saved.actor,
++                    saved.policy,
++                    registry
++                ) ||
++                saved.managed->allocation.roomId !=
++                    saved.actor.roomId ||
++                (saved.policy.callbackSettlement &&
++                 saved.managed->phase == RoomPhase::Settling &&
++                 saved.managed->persistenceAccepted &&
++                 !saved.managed->persistenceOutcome))
++                return std::unexpected(RoomAggregateError::Invalid);
++            for (const auto& [id, match] : state.matches)
++            {
++                (void)id;
++                if (match->allocation.matchId ==
++                    saved.managed->allocation.matchId)
++                    return std::unexpected(
++                        RoomAggregateError::Conflict
++                    );
++            }
++        }
++        else if (
++            allocation ||
++            (saved.actor.roomId.value() & (std::uint64_t{1} << 63))
++        )
++            return std::unexpected(RoomAggregateError::Invalid);
++        auto totals = state.counts;
++        if (!addCounters(totals, contribution.counters))
++            return std::unexpected(RoomAggregateError::Capacity);
++        decltype(state.actors) actors;
++        decltype(state.matches) matches;
++        decltype(state.roomCounters) contributions;
++        actors.emplace(saved.actor.roomId, std::move(*actor));
++        if (saved.managed)
++            matches.emplace(
++                saved.actor.roomId,
++                std::make_unique<State::ManagedMatch>(*saved.managed)
++            );
++        contributions.emplace(saved.actor.roomId, contribution);
++        // Every throwing allocation/validation precedes publication.
++        state.actors.merge(actors);
++        state.matches.merge(matches);
++        state.roomCounters.merge(contributions);
++        state.counts = totals;
++        state.incarnationHighWater = std::max(
++            state.incarnationHighWater,
++            saved.actor.incarnation
++        );
++        return RoomImport::Imported;
++    }
++    catch (...)
++    {
++        return std::unexpected(RoomAggregateError::Invalid);
++    }
++}
++
+ std::expected<std::unique_ptr<RoomService>, RoomRecoveryError>
+ RoomService::restore(
+     std::shared_ptr<OnlineRegistry> online,
+@@ -2159,7 +2565,8 @@ RoomService::restore(
+                 !value.incarnation ||
+                 value.incarnation > saved.incarnationHighWater ||
+                 !incarnations.insert(value.incarnation).second ||
+-                saved.metrics.ticks < value.tick)
++                (!saved.counterVersion &&
++                 saved.metrics.ticks < value.tick))
+                 return std::unexpected(RoomRecoveryError::Invalid);
+             previousRoom = value.roomId.value();
+             auto actor = service::room::RoomActor::restore(
+@@ -2246,13 +2653,90 @@ RoomService::restore(
+                 gauges.pendingSettlements ||
+             counters.blockedSettlements !=
+                 gauges.blockedSettlements ||
+-            counters.battlesStarted < started ||
+-            counters.battlesCompleted < completed ||
+-            counters.battlesAborted < aborted ||
+-            counters.persistenceSubmitted < submitted ||
+-            counters.persistenceCommitted < committed ||
+-            counters.persistenceFailed < failed)
++            (!saved.counterVersion &&
++             (counters.battlesStarted < started ||
++              counters.battlesCompleted < completed ||
++              counters.battlesAborted < aborted ||
++              counters.persistenceSubmitted < submitted ||
++              counters.persistenceCommitted < committed ||
++              counters.persistenceFailed < failed)))
++            return std::unexpected(RoomRecoveryError::Invalid);
++        decltype(state.roomCounters) roomCounters;
++        if (saved.counterVersion > 1 ||
++            (!saved.counterVersion && !saved.roomCounters.empty()))
+             return std::unexpected(RoomRecoveryError::Invalid);
++        if (!saved.counterVersion)
++        {
++            // Legacy partition totals remain intact and unattributed;
++            // no duplicate/rejected history can be inferred from a
++            // kernel tick.
++            for (const auto& value : saved.actors)
++                roomCounters.emplace(
++                    value.roomId,
++                    RoomCounterCheckpoint{
++                        value.roomId,
++                        value.tick,
++                        false,
++                        {}
++                    }
++                );
++        }
++        else
++        {
++            auto sum = saved.unattributedCounters;
++            if (!counterValues(sum) ||
++                sum.skippedWallSlots != counters.skippedWallSlots ||
++                saved.roomCounters.size() != actors.size())
++                return std::unexpected(RoomRecoveryError::Invalid);
++            std::uint64_t previous = 0;
++            for (const auto& value : saved.roomCounters)
++            {
++                const auto actor = actors.find(value.roomId);
++                if (value.roomId.value() <= previous ||
++                    actor == actors.end() ||
++                    !counterValues(value.counters) ||
++                    value.counters.skippedWallSlots ||
++                    value.knownSinceTick >
++                        actor->second->snapshot().tick ||
++                    (value.completeHistory && value.knownSinceTick) ||
++                    value.counters.ticks !=
++                        actor->second->snapshot().tick -
++                            value.knownSinceTick ||
++                    !addCounters(sum, value.counters))
++                    return std::unexpected(
++                        RoomRecoveryError::Invalid
++                    );
++                const auto managed = std::find_if(
++                    saved.matches.begin(),
++                    saved.matches.end(),
++                    [&](const auto& match)
++                    {
++                        return match.allocation.roomId ==
++                               value.roomId;
++                    }
++                );
++                if (!validContribution(
++                        value,
++                        actor->second->snapshot(),
++                        managed == saved.matches.end() ? nullptr
++                                                       : &*managed,
++                        saved.policy
++                    ))
++                    return std::unexpected(
++                        RoomRecoveryError::Invalid
++                    );
++                previous = value.roomId.value();
++                roomCounters.emplace(value.roomId, value);
++            }
++            RoomMetrics expected = counters;
++            expected.actors = expected.managedMatches =
++                expected.retainedResults = 0;
++            expected.pendingSettlements = expected
++                                              .blockedSettlements = 0;
++            if (!sameCounters(sum, expected))
++                return std::unexpected(RoomRecoveryError::Invalid);
++        }
++        state.roomCounters = std::move(roomCounters);
+         // No operation after publication can fail or invoke a runtime
+         // binding.
+         state.counts = counters;
+@@ -2328,7 +2812,7 @@ bool RoomService::acknowledgeSettlement(
+         if (!committed)
+         {
+             match.persistenceBlocked = true;
+-            ++state.counts.persistenceFailed;
++            state.count(id, &RoomMetrics::persistenceFailed);
+             state.logPersistence(match, "room_persistence_failed");
+             return state.running;
+         }
+diff --git a/tests/lobby/CMakeLists.txt b/tests/lobby/CMakeLists.txt
+index 36faf94..f2686cb 100644
+--- a/tests/lobby/CMakeLists.txt
++++ b/tests/lobby/CMakeLists.txt
+@@ -2,7 +2,7 @@ add_executable(arena_lobby_state_tests DurableStateStoreTest.cpp)
+ target_link_libraries(arena_lobby_state_tests PRIVATE arena_lobby_state GTest::gtest_main)
+ target_compile_options(arena_lobby_state_tests PRIVATE -Wall -Wextra -Wpedantic
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
+-target_link_options(arena_lobby_state_tests PRIVATE -Wl,--wrap=fdatasync
++target_link_options(arena_lobby_state_tests PRIVATE -Wl,--wrap=fdatasync -Wl,--wrap=renameat -Wl,--wrap=fsync
+     $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
+ include(GoogleTest)
+ gtest_discover_tests(arena_lobby_state_tests)
+@@ -160,3 +160,23 @@ if(ARENA_ENABLE_POSTGRES_TESTS)
+     set_tests_properties(ServiceBoundaryProcessAcceptance PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+         LABELS "integration;process;contract;rpc;postgresql;deadline")
+ endif()
++
++add_executable(arena_room_aggregate_tests RoomAggregateTest.cpp)
++target_link_libraries(arena_room_aggregate_tests PRIVATE arena_lobby_codec GTest::gtest_main)
++target_compile_options(arena_room_aggregate_tests PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++target_link_options(arena_room_aggregate_tests PRIVATE
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++gtest_discover_tests(arena_room_aggregate_tests)
++
++add_executable(arena_room_migration_tests RoomMigrationTest.cpp)
++
++target_link_libraries(arena_room_migration_tests PRIVATE arena_lobby_migration GTest::gtest_main)
++
++target_compile_options(arena_room_migration_tests PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++
++target_link_options(arena_room_migration_tests PRIVATE -Wl,--wrap=fdatasync
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++
++gtest_discover_tests(arena_room_migration_tests)
+\ No newline at end of file
+diff --git a/tests/lobby/DurableStateStoreTest.cpp b/tests/lobby/DurableStateStoreTest.cpp
+index 021732a..0b1c213 100644
+--- a/tests/lobby/DurableStateStoreTest.cpp
++++ b/tests/lobby/DurableStateStoreTest.cpp
+@@ -27,6 +27,36 @@ namespace
+ {
+ std::atomic<bool> failNextWalSync{false};
+ std::atomic<unsigned> injectedSyncFailures{0};
++std::atomic<bool> failNextCheckpointSync{false};
++std::atomic<bool> failNextDirectorySync{false};
++std::atomic<int> checkpointPausePhase{0};
++int checkpointSignal = -1;
++
++bool checkpointDescriptor(int descriptor)
++{
++    std::array<char, 4096> path{};
++    const auto length = ::readlink(
++        ("/proc/self/fd/" + std::to_string(descriptor)).c_str(),
++        path.data(),
++        path.size()
++    );
++    return length > 0 && std::string_view(
++                             path.data(),
++                             static_cast<std::size_t>(length)
++                         )
++                             .ends_with("/.authority.compact");
++}
++
++void checkpointPause(int phase)
++{
++    if (checkpointPausePhase.load() != phase)
++        return;
++    const char signal = static_cast<char>('0' + phase);
++    if (::write(checkpointSignal, &signal, 1) != 1)
++        ::_exit(91);
++    for (;;)
++        ::pause();
++}
+ } // namespace
+ 
+ // Only arena_lobby_state_tests links --wrap=fdatasync. The journal
+@@ -35,6 +65,18 @@ std::atomic<unsigned> injectedSyncFailures{0};
+ extern "C" int __real_fdatasync(int descriptor);
+ extern "C" int __wrap_fdatasync(int descriptor)
+ {
++    if (checkpointDescriptor(descriptor))
++    {
++        if (failNextCheckpointSync.exchange(false))
++        {
++            errno = EIO;
++            return -1;
++        }
++        const auto result = __real_fdatasync(descriptor);
++        if (result == 0)
++            checkpointPause(1);
++        return result;
++    }
+     if (failNextWalSync.load())
+     {
+         std::array<char, 4096> path{};
+@@ -61,6 +103,31 @@ extern "C" int __wrap_fdatasync(int descriptor)
+     return __real_fdatasync(descriptor);
+ }
+ 
++extern "C" int __real_fsync(int descriptor);
++extern "C" int __wrap_fsync(int descriptor)
++{
++    struct stat info{};
++    if (failNextDirectorySync.load() &&
++        ::fstat(descriptor, &info) == 0 && S_ISDIR(info.st_mode) &&
++        failNextDirectorySync.exchange(false))
++    {
++        errno = EIO;
++        return -1;
++    }
++    return __real_fsync(descriptor);
++}
++
++extern "C" int __real_renameat(int, const char*, int, const char*);
++extern "C" int
++__wrap_renameat(int a, const char* b, int c, const char* d)
++{
++    const auto result = __real_renameat(a, b, c, d);
++    if (result == 0 && std::string_view(b) == ".authority.compact" &&
++        std::string_view(d) == "authority.wal")
++        checkpointPause(2);
++    return result;
++}
++
+ namespace service::lobby
+ {
+ namespace
+@@ -192,6 +259,327 @@ struct Harness
+     std::thread runner;
+ };
+ 
++TEST(
++    DurableStateStoreTest,
++    DirectorySyncLossAfterRenameQuarantinesAndRecoversCheckpoint
++)
++{
++    Directory directory;
++    Store::Config config{directory.root};
++    config.maxBytes = 384;
++    config.maxRecordBytes = 128;
++    const auto baseline = descriptors();
++    {
++        Harness owner(config);
++        for (std::uint64_t revision = 0; revision < 3; ++revision)
++            ASSERT_TRUE(owner.commit(
++                revision,
++                {{"data", std::string(80, '0' + revision)}}
++            ));
++        failNextDirectorySync = true;
++        const auto failed = owner.commit(
++            3,
++            {{"data", std::string(80, '3')}}
++        );
++        ASSERT_FALSE(failed);
++        EXPECT_FALSE(failNextDirectorySync.load());
++        EXPECT_EQ(failed.error(), Store::Error::OutcomeUnknown);
++        EXPECT_EQ(owner.store->snapshot()->revision, 3);
++        EXPECT_EQ(
++            owner.store->snapshot()->values.at("data"),
++            std::string(80, '2')
++        );
++        EXPECT_TRUE(owner.store->stats().poisoned);
++        EXPECT_FALSE(owner.store->commit(
++            3,
++            {{"data", "rejected"}},
++            [](auto) {}
++        ));
++        owner.store->stop();
++        ASSERT_TRUE(until([&]
++                          { return owner.store->stats().closed; }));
++        EXPECT_EQ(owner.store->stats().pending, 0);
++        EXPECT_EQ(owner.store->stats().pendingBytes, 0);
++    }
++    {
++        std::ifstream input(
++            directory.root / "authority.wal",
++            std::ios::binary
++        );
++        std::string magic(8, '\0');
++        input.read(magic.data(), 8);
++        EXPECT_EQ(magic, "ARLOBBY2");
++    }
++    {
++        Harness restored(config);
++        EXPECT_EQ(restored.store->snapshot()->revision, 3);
++        EXPECT_EQ(
++            restored.store->snapshot()->values.at("data"),
++            std::string(80, '2')
++        );
++        ASSERT_TRUE(
++            restored.commit(3, {{"data", std::string(80, '3')}})
++        );
++    }
++    {
++        Harness restored(config);
++        EXPECT_EQ(restored.store->snapshot()->revision, 4);
++        EXPECT_EQ(
++            restored.store->snapshot()->values.at("data"),
++            std::string(80, '3')
++        );
++    }
++    EXPECT_EQ(descriptors(), baseline);
++}
++
++TEST(
++    DurableStateStoreTest,
++    CheckpointSyncLossLeavesAcknowledgedPrefixAndReusesStaleTemp
++)
++{
++    Directory directory;
++    Store::Config config{directory.root};
++    config.maxBytes = 384;
++    config.maxRecordBytes = 128;
++    const auto baseline = descriptors();
++    {
++        Harness owner(config);
++        for (std::uint64_t revision = 0; revision < 3; ++revision)
++            ASSERT_TRUE(owner.commit(
++                revision,
++                {{"data", std::string(80, '0' + revision)}}
++            ));
++        failNextCheckpointSync = true;
++        const auto failed = owner.commit(
++            3,
++            {{"data", std::string(80, '3')}}
++        );
++        ASSERT_FALSE(failed);
++        EXPECT_FALSE(failNextCheckpointSync.load());
++        EXPECT_EQ(failed.error(), Store::Error::OutcomeUnknown);
++        EXPECT_TRUE(owner.store->stats().poisoned);
++        EXPECT_EQ(owner.store->snapshot()->revision, 3);
++        EXPECT_EQ(
++            owner.store->snapshot()->values.at("data"),
++            std::string(80, '2')
++        );
++    }
++    EXPECT_TRUE(
++        std::filesystem::exists(directory.root / ".authority.compact")
++    );
++    {
++        Harness restored(config);
++        EXPECT_EQ(restored.store->snapshot()->revision, 3);
++        ASSERT_TRUE(
++            restored.commit(3, {{"data", std::string(80, '3')}})
++        );
++        EXPECT_EQ(restored.store->stats().compactions, 1);
++    }
++    {
++        Harness restored(config);
++        EXPECT_EQ(restored.store->snapshot()->revision, 4);
++        EXPECT_EQ(
++            restored.store->snapshot()->values.at("data"),
++            std::string(80, '3')
++        );
++    }
++    EXPECT_EQ(descriptors(), baseline);
++}
++
++TEST(
++    DurableStateStoreTest,
++    KillBeforeAndAfterRenameRecoversSamePrefixAndNewWriter
++)
++{
++    for (const int phase : {1, 2})
++    {
++        Directory directory;
++        Store::Config config{directory.root};
++        config.maxBytes = 384;
++        config.maxRecordBytes = 128;
++        {
++            Harness owner(config);
++            for (std::uint64_t revision = 0; revision < 3; ++revision)
++                ASSERT_TRUE(owner.commit(
++                    revision,
++                    {{"data", std::string(80, '0' + revision)}}
++                ));
++        }
++        const auto baseline = descriptors();
++        std::array<int, 2> channel{};
++        ASSERT_EQ(::pipe(channel.data()), 0);
++        const auto child = ::fork();
++        ASSERT_GE(child, 0);
++        if (child == 0)
++        {
++            ::close(channel[0]);
++            checkpointSignal = channel[1];
++            checkpointPausePhase = phase;
++            try
++            {
++                Harness owner(config);
++                owner.commit(3, {{"data", std::string(80, '3')}});
++            }
++            catch (...)
++            {
++                ::_exit(92);
++            }
++            ::_exit(93);
++        }
++        ::close(channel[1]);
++        char observed = 0;
++        const bool reached = readByte(channel[0], observed);
++        ::close(channel[0]);
++        const auto killed = ::kill(child, SIGKILL);
++        int status = 0;
++        const bool reaped = reapChild(child, status);
++        ASSERT_TRUE(reached) << phase;
++        EXPECT_EQ(observed, '0' + phase);
++        EXPECT_EQ(killed, 0);
++        ASSERT_TRUE(reaped);
++        EXPECT_TRUE(WIFSIGNALED(status));
++        EXPECT_EQ(WTERMSIG(status), SIGKILL);
++        {
++            Harness restored(config);
++            EXPECT_EQ(restored.store->snapshot()->revision, 3);
++            EXPECT_EQ(
++                restored.store->snapshot()->values.at("data"),
++                std::string(80, '2')
++            );
++            ASSERT_TRUE(
++                restored.commit(3, {{"data", std::string(80, '3')}})
++            );
++        }
++        {
++            Harness restored(config);
++            EXPECT_EQ(restored.store->snapshot()->revision, 4);
++            EXPECT_EQ(
++                restored.store->snapshot()->values.at("data"),
++                std::string(80, '3')
++            );
++        }
++        EXPECT_EQ(descriptors(), baseline);
++    }
++}
++
++TEST(
++    DurableStateStoreTest,
++    CompactedEmptyStateRetainsRevisionAndRejectsIncompleteCheckpoint
++)
++{
++    Directory directory;
++    Store::Config config{directory.root};
++    config.maxBytes = 384;
++    config.maxRecordBytes = 128;
++    {
++        Harness owner(config);
++        for (std::uint64_t revision = 0; revision < 3; ++revision)
++            ASSERT_TRUE(owner.commit(
++                revision,
++                {{"data", std::string(80, '0')}}
++            ));
++        ASSERT_TRUE(owner.commit(3, {{"data", std::nullopt}}));
++        ASSERT_TRUE(
++            owner.commit(4, {{"again", std::string(80, 'x')}})
++        );
++        EXPECT_GT(owner.store->stats().compactions, 0);
++    }
++    const auto journal = directory.root / "authority.wal";
++    {
++        Harness restored(config);
++        EXPECT_EQ(restored.store->snapshot()->revision, 5);
++        EXPECT_FALSE(
++            restored.store->snapshot()->values.contains("data")
++        );
++        EXPECT_EQ(
++            restored.store->snapshot()->values.at("again"),
++            std::string(80, 'x')
++        );
++        for (std::uint64_t revision = 5; revision < 12; ++revision)
++            ASSERT_TRUE(restored.commit(
++                revision,
++                {{"again", std::string(80, 'y')}}
++            ));
++    }
++    std::ifstream input(journal, std::ios::binary);
++    const std::string bytes(
++        (std::istreambuf_iterator<char>(input)),
++        {}
++    );
++    input.close();
++    ASSERT_EQ(bytes.substr(0, 8), "ARLOBBY2");
++    const auto baseline = descriptors();
++    // Header declares a mandatory checkpoint frame. This partial body
++    // must fail closed instead of returning an empty state at the
++    // base revision.
++    std::filesystem::resize_file(journal, 30);
++    boost::asio::io_context io;
++    EXPECT_THROW(
++        Store(io.get_executor(), config),
++        std::runtime_error
++    );
++    EXPECT_EQ(std::filesystem::file_size(journal), 30);
++    EXPECT_EQ(descriptors(), baseline);
++}
++
++TEST(
++    DurableStateStoreTest,
++    RewritesCompactBoundedMultiFrameStateAndPreserveCas
++)
++{
++    Directory directory;
++    const auto baseline = descriptors();
++    Store::Config config{directory.root};
++    config.maxBytes = 1024;
++    config.maxRecordBytes = 128;
++    std::shared_ptr<const Store::Snapshot> old;
++    {
++        Harness owner(config);
++        ASSERT_TRUE(
++            owner.commit(0, {{"left", std::string(80, 'a')}})
++        );
++        ASSERT_TRUE(
++            owner.commit(1, {{"right", std::string(80, 'b')}})
++        );
++        ASSERT_TRUE(
++            owner.commit(2, {{"stable", std::string(80, 'c')}})
++        );
++        old = owner.store->snapshot();
++        for (std::uint64_t revision = 3; revision < 1000; ++revision)
++        {
++            const auto result = owner.commit(
++                revision,
++                {{"left", std::to_string(revision)}}
++            );
++            ASSERT_TRUE(result) << revision;
++            EXPECT_EQ(*result, revision + 1);
++            EXPECT_LE(
++                owner.store->stats().fileBytes,
++                config.maxBytes
++            );
++        }
++        EXPECT_GT(owner.store->stats().compactions, 0);
++        const auto stale = owner.commit(2, {{"left", "stale"}});
++        ASSERT_FALSE(stale);
++        EXPECT_EQ(stale.error(), Store::Error::Conflict);
++        EXPECT_EQ(old->values.at("left"), std::string(80, 'a'));
++    }
++    {
++        Harness restored(config);
++        EXPECT_EQ(restored.store->snapshot()->revision, 1000);
++        EXPECT_EQ(
++            restored.store->snapshot()->values.at("left"),
++            "999"
++        );
++        EXPECT_EQ(
++            restored.store->snapshot()->values.at("right"),
++            std::string(80, 'b')
++        );
++        ASSERT_TRUE(restored.commit(1000, {{"right", std::nullopt}}));
++    }
++    EXPECT_EQ(descriptors(), baseline);
++}
++
+ TEST(
+     DurableStateStoreTest,
+     AtomicBatchesRetainSnapshotsAndReopenCompleteState
+@@ -361,12 +749,12 @@ TEST(
+         owner.store->commit(0, std::move(reserved), callback)
+     );
+     EXPECT_EQ(unexpected, 0);
+-    ASSERT_TRUE(owner.commit(0, {{"a", "1"}}));
+-    ASSERT_TRUE(owner.commit(1, {{"b", "2"}}));
++    ASSERT_TRUE(owner.commit(0, {{"a", "12345678"}}));
++    ASSERT_TRUE(owner.commit(1, {{"b", "12345678"}}));
+     const auto bytes = std::filesystem::file_size(
+         directory.root / "authority.wal"
+     );
+-    const auto full = owner.commit(2, {{"c", "3"}});
++    const auto full = owner.commit(2, {{"c", "12345678"}});
+     ASSERT_FALSE(full);
+     EXPECT_EQ(full.error(), Store::Error::Capacity);
+     EXPECT_EQ(owner.store->snapshot()->revision, 2);
+diff --git a/tests/lobby/RoomAggregateTest.cpp b/tests/lobby/RoomAggregateTest.cpp
+new file mode 100644
+index 0000000..3323767
+--- /dev/null
++++ b/tests/lobby/RoomAggregateTest.cpp
+@@ -0,0 +1,450 @@
++#include <algorithm>
++#include <chrono>
++#include <memory>
++#include <stdexcept>
++#include <tuple>
++
++#include <gtest/gtest.h>
++
++#include "lobby/AuthorityCodec.h"
++#include "lobby/RoomService.h"
++
++namespace
++{
++using namespace std::chrono_literals;
++using namespace service::lobby;
++using arena::domain::PlayerId;
++using arena::domain::RoomId;
++using Clock = arena::runtime::OwnerClock;
++
++auto counters(const RoomMetrics& c)
++{
++    return std::tie(
++        c.ticks,
++        c.applied,
++        c.rejected,
++        c.duplicates,
++        c.battlesStarted,
++        c.battlesCompleted,
++        c.battlesAborted,
++        c.persistenceSubmitted,
++        c.persistenceRejected,
++        c.persistenceFailed,
++        c.persistenceCommitted
++    );
++}
++struct World
++{
++    Clock::time_point now{};
++    bool forbidden{false};
++    std::uint64_t epoch{0};
++    RoomServiceConfig config;
++    std::shared_ptr<OnlineRegistry> registry;
++    std::unique_ptr<RoomService> rooms;
++
++    World()
++    {
++        OnlineRegistryConfig online;
++        online.now = [this]
++        {
++            if (forbidden)
++                throw std::logic_error("clock");
++            return now;
++        };
++        registry = std::make_shared<OnlineRegistry>(online);
++        config.externalTicks = true;
++        config.externalSettlement = true;
++        config.battleDurationTicks = 1000;
++        config.now = online.now;
++        config.wallNow = [this]
++        {
++            if (forbidden)
++                throw std::logic_error("wall");
++            return std::chrono::system_clock::time_point{
++                       1700000000s
++                   } +
++                   now.time_since_epoch();
++        };
++        config.incarnationSource = [this]
++        {
++            if (forbidden)
++                throw std::logic_error("ID");
++            return ++incarnation;
++        };
++        rooms = make();
++    }
++    std::uint64_t incarnation{0};
++    std::unique_ptr<RoomService> make()
++    {
++        auto value = std::make_unique<RoomService>(registry, config);
++        value->start({});
++        return value;
++    }
++    SessionGrant login(std::uint64_t id)
++    {
++        auto grant = registry->installVerified(
++            {"trusted-candidate",
++             {PlayerId{id}, ++epoch, 1700003600}},
++            id + 100,
++            {},
++            [] { return std::int64_t{1700000000}; },
++            [] {}
++        );
++        if (!grant)
++            throw std::logic_error("login");
++        return std::move(*grant);
++    }
++    ManagedRoom allocate(
++        const SessionGrant& a,
++        const SessionGrant& b,
++        std::uint64_t match
++    )
++    {
++        auto value = registry->allocateMatch(
++            match,
++            {{{a.snapshot.playerId, a.snapshot.sessionId, 1400},
++              {b.snapshot.playerId, b.snapshot.sessionId, 1500}}}
++        );
++        if (!value || !rooms->openMatch(*value))
++            throw std::logic_error("allocate");
++        return *value;
++    }
++    void tick(RoomService& service)
++    {
++        now += 50ms;
++        if (!service.advance())
++            throw std::logic_error("advance");
++    }
++    RoomAggregate cut(RoomService& service, RoomId room)
++    {
++        auto value = service.exportRoom(room);
++        if (!value)
++            throw std::logic_error("export");
++        return *value;
++    }
++    void ready(
++        const ManagedRoom& room,
++        const SessionGrant& a,
++        const SessionGrant& b
++    )
++    {
++        const auto actor = cut(*rooms, room.roomId).actor;
++        for (const auto* grant : {&a, &b})
++        {
++            const auto index = room.members[0].playerId ==
++                                       grant->snapshot.playerId
++                                   ? 0
++                                   : 1;
++            if (!rooms->ready(
++                    grant->lease->binding,
++                    grant->snapshot.sessionId,
++                    room.roomId,
++                    actor.incarnation,
++                    room.members[index].roomEpoch,
++                    true,
++                    [](auto) {}
++                ))
++                throw std::logic_error("ready");
++        }
++        tick(*rooms);
++        tick(*rooms);
++    }
++    void input(
++        RoomService& service,
++        const ManagedRoom& room,
++        const SessionGrant& grant,
++        std::uint64_t sequence
++    )
++    {
++        const auto actor = cut(service, room.roomId).actor;
++        const auto index = room.members[0].playerId ==
++                                   grant.snapshot.playerId
++                               ? 0
++                               : 1;
++        if (!service.input(
++                grant.lease->binding,
++                grant.snapshot.sessionId,
++                room.roomId,
++                actor.incarnation,
++                room.members[index].roomEpoch,
++                sequence,
++                1,
++                -1,
++                [](auto) {}
++            ))
++            throw std::logic_error("input");
++        tick(service);
++    }
++};
++
++TEST(
++    RoomAggregate,
++    ExactRoundtripPreservesKernelLifecycleReplayAndKnownCounters
++)
++{
++    World world;
++    auto a = world.login(1), b = world.login(2);
++    auto room = world.allocate(a, b, 1);
++    world.ready(room, a, b);
++    world.input(*world.rooms, room, a, 1);
++    world.input(*world.rooms, room, a, 1);
++    auto original = world.cut(*world.rooms, room.roomId);
++    ASSERT_EQ(original.contribution.counters.applied, 1u);
++    ASSERT_EQ(original.contribution.counters.duplicates, 1u);
++    auto target = world.make();
++    const auto directory = world.registry->checkpoint();
++    world.forbidden = true;
++    ASSERT_EQ(target->importRoom(original), RoomImport::Imported);
++    auto actual = world.cut(*target, room.roomId);
++    EXPECT_EQ(actual.actor, original.actor);
++    EXPECT_EQ(actual.managed, original.managed);
++    EXPECT_EQ(
++        counters(actual.contribution.counters),
++        counters(original.contribution.counters)
++    );
++    EXPECT_EQ(actual.replay.checkpoint, original.replay.checkpoint);
++    EXPECT_EQ(
++        actual.replay.ticks.size(),
++        original.replay.ticks.size()
++    );
++    const auto totals = target->metrics();
++    EXPECT_EQ(
++        target->importRoom(original),
++        RoomImport::AlreadyPresent
++    );
++    EXPECT_EQ(counters(target->metrics()), counters(totals));
++    EXPECT_EQ(
++        world.registry->checkpoint().entries.size(),
++        directory.entries.size()
++    );
++    EXPECT_EQ(
++        world.registry->checkpoint().rooms.size(),
++        directory.rooms.size()
++    );
++    world.forbidden = false;
++    world.input(*world.rooms, room, a, 2);
++    world.input(*target, room, a, 2);
++    EXPECT_EQ(
++        world.cut(*target, room.roomId).actor,
++        world.cut(*world.rooms, room.roomId).actor
++    );
++    const auto advanced = target->metrics();
++    EXPECT_EQ(
++        target->importRoom(original).error(),
++        RoomAggregateError::Conflict
++    );
++    EXPECT_EQ(counters(target->metrics()), counters(advanced));
++}
++
++TEST(RoomAggregate, InvalidImagesAreAtomicAndDoNotDisturbAnotherRoom)
++{
++    World world;
++    auto a = world.login(1), b = world.login(2), c = world.login(3),
++         d = world.login(4);
++    auto first = world.allocate(a, b, 1),
++         second = world.allocate(c, d, 2);
++    world.ready(first, a, b);
++    auto image = world.cut(*world.rooms, first.roomId);
++    auto other = world.cut(*world.rooms, second.roomId);
++    auto target = world.make();
++    ASSERT_TRUE(target->importRoom(other));
++    const auto before = target->metrics();
++    for (int corruption = 0; corruption < 7; ++corruption)
++    {
++        auto bad = image;
++        if (corruption == 0)
++            ++bad.actor.checksum;
++        if (corruption == 1)
++            ++bad.contribution.counters.ticks;
++        if (corruption == 2)
++            bad.managed->allocation.matchId = 99;
++        if (corruption == 3)
++            bad.replay.config.positionLimit++;
++        if (corruption == 4)
++            bad.managed->room.revision = UINT64_MAX;
++        if (corruption == 5)
++            bad.contribution.counters.applied = UINT64_MAX;
++        if (corruption == 6)
++            bad.contribution.counters.battlesStarted = 0;
++        EXPECT_FALSE(target->importRoom(bad));
++        EXPECT_EQ(counters(target->metrics()), counters(before));
++        EXPECT_EQ(
++            world.cut(*target, second.roomId).actor,
++            other.actor
++        );
++        EXPECT_EQ(
++            target->exportRoom(first.roomId).error(),
++            RoomAggregateError::NotFound
++        );
++    }
++    ASSERT_EQ(target->importRoom(image), RoomImport::Imported);
++    auto conflict = image;
++    conflict.contribution.counters.rejected++;
++    EXPECT_EQ(
++        target->importRoom(conflict).error(),
++        RoomAggregateError::Conflict
++    );
++    EXPECT_EQ(world.cut(*target, second.roomId).actor, other.actor);
++}
++
++TEST(
++    RoomAggregate,
++    LegacyTotalsStayUnattributedAndCoverageSurvivesBatchCodec
++)
++{
++    World world;
++    auto a = world.login(1), b = world.login(2);
++    auto room = world.allocate(a, b, 1);
++    world.ready(room, a, b);
++    world.input(*world.rooms, room, a, 1);
++    auto legacy = world.rooms->checkpoint().value();
++    legacy.counterVersion = 0;
++    legacy.roomCounters.clear();
++    legacy.unattributedCounters = {};
++    auto recovered = RoomService::restore(
++        world.registry,
++        legacy,
++        world.config
++    );
++    ASSERT_TRUE(recovered);
++    auto image = world.cut(**recovered, room.roomId);
++    EXPECT_FALSE(image.contribution.completeHistory);
++    EXPECT_EQ(image.contribution.knownSinceTick, image.actor.tick);
++    EXPECT_EQ(image.contribution.counters.ticks, 0u);
++    EXPECT_EQ(
++        counters((*recovered)->metrics()),
++        counters(legacy.metrics)
++    );
++    auto upgraded = (*recovered)->checkpoint().value();
++    EXPECT_EQ(
++        counters(upgraded.unattributedCounters),
++        counters(legacy.metrics)
++    );
++    service::match::MatchQueue queue;
++    CoreCheckpoint core{
++        world.registry->checkpoint(),
++        queue.checkpoint(),
++        upgraded
++    };
++    auto encoded = encodeCoreCheckpoint(core);
++    ASSERT_TRUE(encoded);
++    auto decoded = decodeCoreCheckpoint(*encoded);
++    ASSERT_TRUE(decoded);
++    auto again = RoomService::restore(
++        world.registry,
++        decoded->rooms,
++        world.config
++    );
++    ASSERT_TRUE(again);
++    auto target = world.make();
++    ASSERT_TRUE(target->importRoom(world.cut(**again, room.roomId)));
++    EXPECT_EQ(target->metrics().ticks, 0u);
++    EXPECT_EQ(target->metrics().applied, 0u);
++    EXPECT_EQ(world.cut(*target, room.roomId).actor, image.actor);
++    world.input(*target, room, a, 2);
++    auto continued = world.cut(*target, room.roomId);
++    EXPECT_FALSE(continued.contribution.completeHistory);
++    EXPECT_EQ(
++        continued.contribution.knownSinceTick,
++        image.actor.tick
++    );
++    EXPECT_EQ(continued.contribution.counters.ticks, 1u);
++    auto cut = target->checkpoint().value();
++    EXPECT_TRUE(
++        RoomService::restore(world.registry, cut, world.config)
++    );
++}
++
++TEST(
++    RoomAggregate,
++    PendingMailboxIsNotExportedAndSettlingBudgetIsPreserved
++)
++{
++    World world;
++    world.config.battleDurationTicks = 1;
++    world.rooms = world.make();
++    auto a = world.login(1), b = world.login(2);
++    auto room = world.allocate(a, b, 1);
++    const auto initial = world.cut(*world.rooms, room.roomId);
++    ASSERT_TRUE(world.rooms->snapshot(
++        a.lease->binding,
++        a.snapshot.sessionId,
++        room.roomId,
++        [](auto) {}
++    ));
++    EXPECT_EQ(
++        world.rooms->exportRoom(room.roomId).error(),
++        RoomAggregateError::Busy
++    );
++    world.tick(*world.rooms);
++    world.ready(room, a, b);
++    auto settled = world.cut(*world.rooms, room.roomId);
++    ASSERT_EQ(settled.managed->phase, RoomPhase::Settling);
++    ASSERT_TRUE(settled.managed->persistenceAccepted);
++    auto target = world.make();
++    ASSERT_TRUE(target->importRoom(settled));
++    EXPECT_EQ(
++        world.cut(*target, room.roomId).managed,
++        settled.managed
++    );
++    ASSERT_TRUE(target->acknowledgeSettlement(1, false));
++    auto blocked = world.cut(*target, room.roomId);
++    EXPECT_TRUE(blocked.managed->persistenceBlocked);
++    EXPECT_EQ(blocked.contribution.counters.persistenceFailed, 1u);
++    EXPECT_TRUE(target->acknowledgeSettlement(1, false));
++    EXPECT_EQ(
++        world.cut(*target, room.roomId)
++            .contribution.counters.persistenceFailed,
++        1u
++    );
++    EXPECT_NE(initial.actor.tick, blocked.actor.tick);
++}
++
++TEST(
++    RoomAggregate,
++    FinishedCohortOutlivesCurrentMemberAndRetiredTotalsStayUnattributed
++)
++{
++    World world;
++    world.config.battleDurationTicks = 1;
++    world.rooms = world.make();
++    auto a = world.login(1), b = world.login(2);
++    auto room = world.allocate(a, b, 1);
++    world.ready(room, a, b);
++    ASSERT_TRUE(world.rooms->acknowledgeSettlement(1, true));
++    world.registry->detach(a.lease->binding);
++    world.now += 31s;
++    world.registry->sweep();
++    auto historical = world.cut(*world.rooms, room.roomId);
++    ASSERT_EQ(historical.managed->phase, RoomPhase::Finished);
++    EXPECT_EQ(historical.actor.players.size(), 2u);
++    EXPECT_EQ(world.registry->checkpoint().entries.size(), 1u);
++    auto target = world.make();
++    ASSERT_EQ(target->importRoom(historical), RoomImport::Imported);
++    EXPECT_EQ(
++        world.cut(*target, room.roomId).managed,
++        historical.managed
++    );
++    EXPECT_EQ(target->metrics().persistenceCommitted, 1u);
++    EXPECT_EQ(
++        target->importRoom(historical),
++        RoomImport::AlreadyPresent
++    );
++    EXPECT_EQ(target->metrics().persistenceCommitted, 1u);
++    world.now += 31s;
++    world.tick(*target);
++    auto retired = target->checkpoint().value();
++    EXPECT_TRUE(retired.actors.empty());
++    EXPECT_TRUE(retired.roomCounters.empty());
++    EXPECT_EQ(retired.unattributedCounters.persistenceCommitted, 1u);
++    EXPECT_EQ(retired.unattributedCounters.battlesCompleted, 1u);
++    EXPECT_TRUE(
++        RoomService::restore(world.registry, retired, world.config)
++    );
++    auto corrupt = retired;
++    ++corrupt.unattributedCounters.persistenceCommitted;
++    EXPECT_FALSE(
++        RoomService::restore(world.registry, corrupt, world.config)
++    );
++}
++} // namespace
+diff --git a/tests/lobby/RoomMigrationTest.cpp b/tests/lobby/RoomMigrationTest.cpp
+new file mode 100644
+index 0000000..4de7db9
+--- /dev/null
++++ b/tests/lobby/RoomMigrationTest.cpp
+@@ -0,0 +1,891 @@
++#include "lobby/RoomMigration.h"
++
++#include <unistd.h>
++
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <filesystem>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <stdexcept>
++#include <thread>
++
++#include <boost/asio/io_context.hpp>
++#include <gtest/gtest.h>
++
++#include "lobby_state.pb.h"
++
++namespace
++{
++std::atomic<bool> holdSync{false}, enteredSync{false},
++    failSync{false};
++std::mutex syncMutex;
++std::condition_variable syncChanged;
++std::atomic<unsigned> directoryId{0};
++} // namespace
++extern "C" int __real_fdatasync(int);
++extern "C" int __wrap_fdatasync(int fd)
++{
++    if (holdSync.load())
++    {
++        enteredSync.store(true);
++        std::unique_lock lock(syncMutex);
++        syncChanged.wait(lock, [] { return !holdSync.load(); });
++    }
++    if (failSync.exchange(false))
++    {
++        errno = EIO;
++        return -1;
++    }
++    return __real_fdatasync(fd);
++}
++
++namespace
++{
++using namespace service::lobby;
++using Error = RoomDirectoryError;
++using namespace std::chrono_literals;
++class RoomMigrationTest : public ::testing::Test
++{
++protected:
++    boost::asio::io_context io;
++    DurableStateStore::Config config;
++    RoomDirectoryLimits limits;
++    std::unique_ptr<DurableStateStore> store;
++    std::unique_ptr<RoomMigration> migration;
++    std::shared_ptr<const RoomDirectory> committed;
++    const RoomIdentity key{7, 19};
++
++    void wait(const std::function<bool()>& predicate)
++    {
++        const auto deadline = std::chrono::steady_clock::now() + 5s;
++        while (!predicate() &&
++               std::chrono::steady_clock::now() < deadline)
++        {
++            io.restart();
++            io.poll();
++            std::this_thread::sleep_for(1ms);
++        }
++        if (!predicate())
++            throw std::runtime_error(
++                "physical journal completion timed out"
++            );
++    }
++    void SetUp() override
++    {
++        holdSync = false;
++        enteredSync = false;
++        failSync = false;
++        config.directory = std::filesystem::temp_directory_path() /
++                           ("arena-room-migration-" +
++                            std::to_string(::getpid()) + "-" +
++                            std::to_string(++directoryId));
++        std::filesystem::create_directories(config.directory);
++        migration = std::make_unique<RoomMigration>(
++            limits,
++            "same-boot"
++        );
++        open();
++    }
++    void open()
++    {
++        store = std::make_unique<DurableStateStore>(
++            io.get_executor(),
++            config
++        );
++        auto loaded = migration->load(*store);
++        if (!loaded)
++            throw std::runtime_error(
++                "room directory recovery rejected"
++            );
++        committed = *loaded;
++    }
++    void close()
++    {
++        if (!store)
++            return;
++        holdSync = false;
++        syncChanged.notify_all();
++        store->stop();
++        wait([&] { return store->stats().closed; });
++        store.reset();
++    }
++    void reopen()
++    {
++        close();
++        open();
++    }
++    void TearDown() override
++    {
++        holdSync = false;
++        failSync = false;
++        syncChanged.notify_all();
++        close();
++        std::filesystem::remove_all(config.directory);
++    }
++    RoomWorkerImage
++    image(std::uint64_t tick = 0, std::uint64_t cursor = 0)
++    {
++        // The coordinator intentionally treats these bytes as opaque.
++        // Real RoomActor/checkpoint validation belongs to the worker
++        // RPC boundary.
++        return {
++            tick,
++            1000 + tick,
++            cursor,
++            "worker-image/" + std::to_string(tick) + "/" +
++                std::to_string(cursor)
++        };
++    }
++    RoomOperation input(std::string id)
++    {
++        return {std::move(id), RoomIngressKind::Input, 0, "axis"};
++    }
++    RoomOperation tick(std::uint64_t n)
++    {
++        return {
++            "tick/" + std::to_string(n),
++            RoomIngressKind::Tick,
++            n,
++            {}
++        };
++    }
++    RoomMigration::Candidate plan(
++        std::vector<RoomDirectoryCommand> commands,
++        std::int64_t now = 1
++    )
++    {
++        auto planned = migration->plan(*committed, commands, now);
++        if (!planned)
++            throw std::runtime_error(
++                "unexpected rejected room candidate " +
++                std::to_string(static_cast<int>(planned.error()))
++            );
++        return std::move(*planned);
++    }
++    DurableStateStore::Result write(
++        std::uint64_t revision,
++        std::vector<DurableStateStore::Mutation> mutations
++    )
++    {
++        auto reply = std::make_shared<
++            std::optional<DurableStateStore::Result>>();
++        if (!store->commit(
++                revision,
++                std::move(mutations),
++                [reply](auto r) { *reply = r; }
++            ))
++            return std::unexpected(
++                DurableStateStore::Error::Capacity
++            );
++        wait([&] { return reply->has_value(); });
++        return **reply;
++    }
++    void commit(
++        std::vector<RoomDirectoryCommand> commands,
++        std::int64_t now = 1
++    )
++    {
++        auto candidate = plan(std::move(commands), now);
++        std::uint64_t acknowledged = candidate.expectedRevision();
++        if (!candidate.mutations().empty())
++        {
++            const auto result = write(
++                candidate.expectedRevision(),
++                candidate.mutations()
++            );
++            if (!result)
++                throw std::runtime_error("journal commit rejected");
++            acknowledged = *result;
++        }
++        const auto published = migration->publish(
++            std::move(candidate),
++            *store,
++            acknowledged
++        );
++        if (!published)
++            throw std::runtime_error(
++                "durable room publication rejected"
++            );
++        committed = *published;
++    }
++    const RoomRouteRecord& room()
++    {
++        return *committed->find(key);
++    }
++    void create()
++    {
++        commit({RoomCreate{key, "source", image()}});
++    }
++    RoomPrepare prepare()
++    {
++        return {
++            key,
++            room().ownerEpoch,
++            room().migrationWatermark + 1,
++            "target",
++            9'000'000'001
++        };
++    }
++    RoomApply apply(
++        std::string owner,
++        std::uint64_t epoch,
++        std::uint64_t n,
++        std::uint64_t cursor,
++        std::vector<RoomAppliedReply> replies
++    )
++    {
++        return {
++            key,
++            std::move(owner),
++            epoch,
++            image(n, cursor),
++            std::move(replies),
++            RoomReplayExtent{
++                room().image.tick + 1,
++                n,
++                "opaque-ordered-replay/" + std::to_string(n)
++            }
++        };
++    }
++    std::string roomStorageKey()
++    {
++        return "room-directory/room/7/19";
++    }
++};
++
++TEST_F(
++    RoomMigrationTest,
++    PublicationWaitsForPhysicalSyncAndComposesAuthorityValues
++)
++{
++    auto candidate = plan({RoomCreate{key, "source", image()}});
++    auto mutations = candidate.mutations();
++    mutations.push_back({"authority/other", "same-batch"});
++    auto result = std::make_shared<
++        std::optional<DurableStateStore::Result>>();
++    holdSync = true;
++    ASSERT_TRUE(store->commit(
++        candidate.expectedRevision(),
++        mutations,
++        [result](auto r) { *result = r; }
++    ));
++    wait([] { return enteredSync.load(); });
++    EXPECT_EQ(committed->size(), 0u);
++    EXPECT_EQ(store->snapshot()->revision, 0u);
++    auto early = migration->publish(std::move(candidate), *store, 1);
++    ASSERT_FALSE(early);
++    EXPECT_EQ(early.error(), Error::NotDurable);
++    EXPECT_FALSE(result->has_value());
++    holdSync = false;
++    syncChanged.notify_all();
++    wait([&] { return result->has_value(); });
++    ASSERT_TRUE(**result);
++    auto published = migration->publish(
++        std::move(candidate),
++        *store,
++        ***result
++    );
++    ASSERT_TRUE(published);
++    const auto consumed = migration->publish(
++        std::move(candidate),
++        *store,
++        ***result
++    );
++    ASSERT_FALSE(consumed);
++    EXPECT_EQ(consumed.error(), Error::Invalid);
++    EXPECT_EQ((*published)->find(key)->owner, "source");
++    EXPECT_EQ(
++        store->snapshot()->values.at("authority/other"),
++        "same-batch"
++    );
++    EXPECT_EQ(committed->size(), 0u);
++}
++
++TEST_F(
++    RoomMigrationTest,
++    NormalHandoffKeepsCutoffBuffersIngressAndFencesOldWorker
++)
++{
++    create();
++    commit(
++        {RoomAccept{key, 1, input("first")},
++         RoomAccept{key, 1, tick(1)}}
++    );
++    const auto p = prepare();
++    commit({p, RoomFreeze{key, p.migration}});
++    EXPECT_EQ(room().handoff->cutoff, 2u);
++    commit(
++        {RoomAccept{key, 1, input("after-freeze")},
++         RoomFreeze{key, p.migration}}
++    );
++    EXPECT_EQ(room().handoff->cutoff, 2u);
++    commit({apply("source", 1, 1, 2, {{1, "accepted"}, {2, {}}})});
++    const auto fingerprint = roomImageFingerprint(key, room().image);
++    commit(
++        {RoomFrozen{key, p.migration, fingerprint},
++         RoomTransferred{key, p.migration, "target", 2, fingerprint},
++         RoomCommit{key, p.migration}}
++    );
++    EXPECT_EQ(room().owner, "target");
++    EXPECT_EQ(room().ownerEpoch, 2u);
++    ASSERT_EQ(room().inbox.size(), 1u);
++    EXPECT_EQ(room().inbox.front().sequence, 3u);
++    auto stale = migration->plan(
++        *committed,
++        {RoomAccept{key, 1, input("stale")}},
++        1
++    );
++    ASSERT_FALSE(stale);
++    EXPECT_EQ(stale.error(), Error::StaleEpoch);
++    commit(
++        {RoomAccept{key, 2, tick(2)},
++         apply("target", 2, 2, 4, {{3, "accepted"}, {4, {}}})}
++    );
++    EXPECT_EQ(room().image.cursor, 4u);
++    EXPECT_TRUE(room().inbox.empty());
++    EXPECT_TRUE(room().receipts.at("first").applied);
++    EXPECT_TRUE(room().receipts.at("after-freeze").applied);
++    const auto saved = room();
++    reopen();
++    EXPECT_EQ(room(), saved);
++}
++
++TEST_F(
++    RoomMigrationTest, EveryPreCommitAbortFencesBothProspectiveOwners
++)
++{
++    create();
++    for (int phase = 0; phase < 4; ++phase)
++    {
++        const auto p = prepare();
++        const auto oldEpoch = room().ownerEpoch;
++        commit({p});
++        if (phase >= 1)
++            commit({RoomFreeze{key, p.migration}});
++        const auto hash = roomImageFingerprint(key, room().image);
++        if (phase >= 2)
++            commit({RoomFrozen{key, p.migration, hash}});
++        if (phase >= 3)
++            commit({RoomTransferred{
++                key,
++                p.migration,
++                "target",
++                oldEpoch + 1,
++                hash
++            }});
++        commit({RoomAbort{key, p.migration}});
++        EXPECT_EQ(room().ownerEpoch, oldEpoch + 2);
++        EXPECT_EQ(room().owner, "source");
++        for (const auto epoch : {oldEpoch, oldEpoch + 1})
++        {
++            auto stale = migration->plan(
++                *committed,
++                {RoomAccept{key, epoch, input("old")}},
++                1
++            );
++            ASSERT_FALSE(stale);
++            EXPECT_EQ(stale.error(), Error::StaleEpoch);
++        }
++        const auto revision = committed->revision();
++        commit({RoomAbort{key, p.migration}});
++        EXPECT_EQ(committed->revision(), revision);
++        reopen();
++    }
++}
++
++TEST_F(
++    RoomMigrationTest,
++    CommittedMigrationRepeatsExactlyAndCannotBeAborted
++)
++{
++    create();
++    const auto p = prepare();
++    const auto hash = roomImageFingerprint(key, room().image);
++    commit(
++        {p,
++         RoomFreeze{key, p.migration, true},
++         RoomTransferred{key, p.migration, "target", 2, hash},
++         RoomCommit{key, p.migration}}
++    );
++    const auto revision = committed->revision();
++    commit(
++        {p,
++         RoomFrozen{key, p.migration, hash},
++         RoomTransferred{key, p.migration, "target", 2, hash},
++         RoomCommit{key, p.migration}}
++    );
++    EXPECT_EQ(committed->revision(), revision);
++    auto changed = p;
++    ++changed.deadline;
++    auto conflict = migration->plan(*committed, {changed}, 1);
++    ASSERT_FALSE(conflict);
++    EXPECT_EQ(conflict.error(), Error::Conflict);
++    auto abort = migration->plan(
++        *committed,
++        {RoomAbort{key, p.migration}},
++        1
++    );
++    ASSERT_FALSE(abort);
++    EXPECT_EQ(abort.error(), Error::Phase);
++    auto badProof = migration->plan(
++        *committed,
++        {RoomFrozen{key, p.migration, "different"}},
++        1
++    );
++    ASSERT_FALSE(badProof);
++    EXPECT_EQ(badProof.error(), Error::Conflict);
++}
++
++TEST_F(
++    RoomMigrationTest,
++    SourceFailureRestoresLastCommittedImageAndKeepsEveryPendingInput
++)
++{
++    create();
++    commit(
++        {RoomAccept{key, 1, input("move")},
++         RoomAccept{key, 1, tick(1)}}
++    );
++    const auto p = prepare();
++    commit({p, RoomFreeze{key, p.migration}});
++    reopen();
++    // No source proposal was acknowledged. Recovery cannot invent its
++    // progress.
++    commit({RoomFreeze{key, p.migration, true}});
++    EXPECT_EQ(room().handoff->cutoff, 0u);
++    EXPECT_EQ(room().image.tick, 0u);
++    ASSERT_EQ(room().inbox.size(), 2u);
++    const auto hash = roomImageFingerprint(key, room().image);
++    commit(
++        {RoomTransferred{key, p.migration, "target", 2, hash},
++         RoomCommit{key, p.migration}}
++    );
++    commit({apply("target", 2, 1, 2, {{1, "applied"}, {2, {}}})});
++    EXPECT_EQ(room().image.tick, 1u);
++    EXPECT_EQ(room().receipts.at("move").response, "applied");
++    const auto revision = committed->revision();
++    commit({RoomAccept{key, 2, input("move")}});
++    EXPECT_EQ(committed->revision(), revision);
++    EXPECT_EQ(room().nextSequence, 3u);
++}
++
++TEST_F(
++    RoomMigrationTest,
++    RestartAtEveryPhasePreservesBudgetCursorAndImmutableImage
++)
++{
++    create();
++    const auto p = prepare();
++    commit({p});
++    const auto check = [&]
++    {
++        const auto saved = room();
++        const auto revision = committed->revision();
++        reopen();
++        EXPECT_EQ(room(), saved);
++        EXPECT_EQ(committed->revision(), revision);
++        EXPECT_EQ(room().handoff->deadline, p.deadline);
++    };
++    check();
++    commit({RoomFreeze{key, p.migration}});
++    check();
++    const auto hash = roomImageFingerprint(key, room().image);
++    commit({RoomFrozen{key, p.migration, hash}});
++    check();
++    commit({RoomTransferred{key, p.migration, "target", 2, hash}});
++    check();
++    commit({RoomCommit{key, p.migration}});
++    check();
++}
++
++TEST_F(
++    RoomMigrationTest,
++    PendingReceiptCannotExpireAndRetryNeverRenewsItsDeadline
++)
++{
++    close();
++    limits.receiptRetentionNanos = 10;
++    migration = std::make_unique<RoomMigration>(limits, "same-boot");
++    open();
++    create();
++    commit({RoomAccept{key, 1, input("one")}}, 1);
++    const auto expires = room().receipts.at("one").expiresAt;
++    commit(
++        {RoomPruneReceipts{key}, RoomAccept{key, 1, input("one")}},
++        100
++    );
++    EXPECT_EQ(room().receipts.size(), 1u);
++    EXPECT_EQ(room().receipts.at("one").expiresAt, expires);
++    RoomApply
++        applied{key, "source", 1, image(0, 1), {{1, "done"}}, {}};
++    commit({applied, RoomPruneReceipts{key}}, 100);
++    EXPECT_TRUE(room().receipts.empty());
++    EXPECT_EQ(room().image.cursor, 1u);
++}
++
++TEST_F(RoomMigrationTest, CapacityAndConflictingDedupAreAtomic)
++{
++    close();
++    limits.maxInbox = 2;
++    limits.maxReceipts = 2;
++    migration = std::make_unique<RoomMigration>(limits, "same-boot");
++    open();
++    create();
++    commit({RoomAccept{key, 1, input("one")}});
++    const auto before = room();
++    auto full = migration->plan(
++        *committed,
++        {RoomAccept{key, 1, input("two")},
++         RoomAccept{key, 1, input("three")}},
++        1
++    );
++    ASSERT_FALSE(full);
++    EXPECT_EQ(full.error(), Error::Capacity);
++    EXPECT_EQ(room(), before);
++    auto changed = input("one");
++    changed.payload = "different";
++    auto conflict = migration->plan(
++        *committed,
++        {RoomAccept{key, 1, changed}},
++        1
++    );
++    ASSERT_FALSE(conflict);
++    EXPECT_EQ(conflict.error(), Error::Conflict);
++    EXPECT_EQ(store->snapshot()->revision, committed->revision());
++}
++
++TEST_F(
++    RoomMigrationTest,
++    SameRevisionFromAnotherCandidateCannotPublishThisCandidate
++)
++{
++    auto first = plan({RoomCreate{key, "source", image()}});
++    auto other = plan({RoomCreate{{8, 19}, "other", image()}});
++    auto result = write(other.expectedRevision(), other.mutations());
++    ASSERT_TRUE(result);
++    auto wrong = migration
++                     ->publish(std::move(first), *store, *result);
++    ASSERT_FALSE(wrong);
++    EXPECT_EQ(wrong.error(), Error::NotDurable);
++    auto correct = migration
++                       ->publish(std::move(other), *store, *result);
++    ASSERT_TRUE(correct);
++    EXPECT_FALSE((*correct)->find(key));
++}
++
++TEST_F(
++    RoomMigrationTest,
++    OtherDirectoryWritesCannotHideBehindMatchingCandidateMutations
++)
++{
++    commit(
++        {RoomCreate{key, "source", image()},
++         RoomCreate{{8, 19}, "source", image()}}
++    );
++    auto first = plan({RoomAccept{key, 1, input("first")}});
++    auto second = plan({RoomAccept{{8, 19}, 1, input("second")}});
++    auto mutations = first.mutations();
++    mutations.insert(
++        mutations.end(),
++        second.mutations().begin(),
++        second.mutations().end()
++    );
++    const auto result = write(
++        first.expectedRevision(),
++        std::move(mutations)
++    );
++    ASSERT_TRUE(result);
++    auto wrong = migration
++                     ->publish(std::move(first), *store, *result);
++    ASSERT_FALSE(wrong);
++    EXPECT_EQ(wrong.error(), Error::NotDurable);
++    auto actual = migration->load(*store);
++    ASSERT_TRUE(actual);
++    EXPECT_EQ((*actual)->find(key)->inbox.size(), 1u);
++    EXPECT_EQ((*actual)->find({8, 19})->inbox.size(), 1u);
++}
++
++TEST_F(
++    RoomMigrationTest, StoreCasConflictDoesNotPublishAnyCandidateState
++)
++{
++    auto candidate = plan({RoomCreate{key, "source", image()}});
++    auto result = write(1, candidate.mutations());
++    ASSERT_FALSE(result);
++    EXPECT_EQ(result.error(), DurableStateStore::Error::Conflict);
++    auto unpublished = migration
++                           ->publish(std::move(candidate), *store, 1);
++    ASSERT_FALSE(unpublished);
++    EXPECT_EQ(committed->size(), 0u);
++    EXPECT_EQ(store->snapshot()->revision, 0u);
++}
++
++TEST_F(
++    RoomMigrationTest, UnknownSyncOutcomeQuarantinesUntilActualReopen
++)
++{
++    create();
++    const auto old = committed;
++    auto candidate = plan({RoomAccept{key, 1, input("once")}});
++    failSync = true;
++    const auto result = write(
++        candidate.expectedRevision(),
++        candidate.mutations()
++    );
++    ASSERT_FALSE(result);
++    EXPECT_EQ(
++        result.error(),
++        DurableStateStore::Error::OutcomeUnknown
++    );
++    EXPECT_TRUE(store->stats().poisoned);
++    EXPECT_FALSE(migration->publish(
++        std::move(candidate),
++        *store,
++        candidate.expectedRevision() + 1
++    ));
++    EXPECT_FALSE(migration->load(*store));
++    EXPECT_TRUE(old->find(key)->inbox.empty());
++    reopen();
++    ASSERT_EQ(room().inbox.size(), 1u);
++    const auto revision = committed->revision();
++    commit({RoomAccept{key, 1, input("once")}});
++    EXPECT_EQ(committed->revision(), revision);
++    EXPECT_EQ(room().nextSequence, 2u);
++}
++
++TEST_F(
++    RoomMigrationTest, BootMismatchAndWellFormedCorruptionFailClosed
++)
++{
++    create();
++    RoomMigration other(limits, "different-boot");
++    auto boot = other.load(*store);
++    ASSERT_FALSE(boot);
++    EXPECT_EQ(boot.error(), Error::BootMismatch);
++    arena::lobby_state::DirectoryRoom record;
++    ASSERT_TRUE(record.ParseFromString(
++        store->snapshot()->values.at(roomStorageKey())
++    ));
++    record.set_next_sequence(0);
++    ASSERT_TRUE(write(
++        store->snapshot()->revision,
++        {{roomStorageKey(), record.SerializeAsString()}}
++    ));
++    const auto bad = migration->load(*store);
++    ASSERT_FALSE(bad);
++    EXPECT_EQ(bad.error(), Error::Invalid);
++    EXPECT_TRUE(committed->find(key));
++}
++
++TEST_F(
++    RoomMigrationTest,
++    MissingReplayExtentAndEpochExhaustionAreRejected
++)
++{
++    create();
++    commit({RoomAccept{key, 1, tick(1)}});
++    commit({apply("source", 1, 1, 1, {{1, {}}})});
++    reopen();
++    const auto replay = "room-directory/replay/7/19/1";
++    ASSERT_TRUE(
++        write(store->snapshot()->revision, {{replay, std::nullopt}})
++    );
++    EXPECT_FALSE(migration->load(*store));
++    // Restore the exact extent; changing only ownership high water is
++    // a valid recovery image that must not wrap when Prepare reserves
++    // two epochs.
++    arena::lobby_state::DirectoryReplay extent;
++    extent.set_version(1);
++    extent.set_room_id(7);
++    extent.set_incarnation(19);
++    extent.set_first_tick(1);
++    extent.set_last_tick(1);
++    extent.set_payload("opaque-ordered-replay/1");
++    arena::lobby_state::DirectoryRoom record;
++    ASSERT_TRUE(record.ParseFromString(
++        store->snapshot()->values.at(roomStorageKey())
++    ));
++    record.set_owner_epoch(
++        std::numeric_limits<std::uint64_t>::max() - 1
++    );
++    ASSERT_TRUE(write(
++        store->snapshot()->revision,
++        {{replay, extent.SerializeAsString()},
++         {roomStorageKey(), record.SerializeAsString()}}
++    ));
++    const auto restored = migration->load(*store);
++    ASSERT_TRUE(restored);
++    committed = *restored;
++    auto exhausted = migration->plan(*committed, {prepare()}, 1);
++    ASSERT_FALSE(exhausted);
++    EXPECT_EQ(exhausted.error(), Error::Exhausted);
++}
++TEST(
++    RoomMigrationConfigTest,
++    FullWireNodeBudgetIncludesPendingReceiptsAndHandoff
++)
++{
++    RoomDirectoryLimits bounds;
++    bounds.maxInbox = 16384;
++    bounds.maxReceipts = 32765;
++    EXPECT_NO_THROW(RoomMigration(bounds, "boot"));
++    ++bounds.maxReceipts;
++    EXPECT_THROW(
++        RoomMigration(bounds, "boot"),
++        std::invalid_argument
++    );
++    bounds.maxInbox = bounds.maxReceipts = 25000;
++    EXPECT_THROW(
++        RoomMigration(bounds, "boot"),
++        std::invalid_argument
++    );
++}
++
++TEST_F(RoomMigrationTest, OnePublicRoomCannotHaveTwoLiveIncarnations)
++{
++    auto split = migration->plan(
++        *committed,
++        {RoomCreate{key, "source", image()},
++         RoomCreate{{7, 20}, "other", image()}},
++        1
++    );
++    ASSERT_FALSE(split);
++    EXPECT_EQ(split.error(), Error::Conflict);
++    EXPECT_EQ(committed->size(), 0u);
++    create();
++    auto second = migration->plan(
++        *committed,
++        {RoomCreate{{7, 20}, "other", image()}},
++        1
++    );
++    ASSERT_FALSE(second);
++    EXPECT_EQ(second.error(), Error::Conflict);
++    arena::lobby_state::DirectoryRoom forged;
++    ASSERT_TRUE(forged.ParseFromString(
++        store->snapshot()->values.at(roomStorageKey())
++    ));
++    forged.set_incarnation(20);
++    ASSERT_TRUE(write(
++        store->snapshot()->revision,
++        {{"room-directory/room/7/20", forged.SerializeAsString()}}
++    ));
++    const auto invalid = migration->load(*store);
++    ASSERT_FALSE(invalid);
++    EXPECT_EQ(invalid.error(), Error::Invalid);
++    EXPECT_EQ(committed->size(), 1u);
++}
++
++TEST_F(
++    RoomMigrationTest,
++    NoopSharesExactlyOneAuthorityCasAndConsumesOnlyAfterValidation
++)
++{
++    create();
++    const auto before = committed;
++    auto candidate = plan({RoomCreate{key, "source", image()}});
++    ASSERT_TRUE(candidate.mutations().empty());
++    ASSERT_TRUE(write(
++        candidate.expectedRevision(),
++        {{"authority/metadata", "committed-with-retry"}}
++    ));
++    const auto revision = store->snapshot()->revision;
++    const auto result = migration->publish(
++        std::move(candidate),
++        *store,
++        revision
++    );
++    ASSERT_TRUE(result);
++    EXPECT_EQ((*result)->revision(), revision);
++    EXPECT_EQ(before->revision() + 1, revision);
++    EXPECT_EQ(before->find(key)->image, (*result)->find(key)->image);
++    auto skipped = migration->plan(
++        *before,
++        {RoomCreate{key, "source", image()}},
++        1
++    );
++    ASSERT_TRUE(skipped);
++    ASSERT_TRUE(
++        write(revision, {{"authority/metadata", "one-more-revision"}})
++    );
++    const auto wrong = migration->publish(
++        std::move(*skipped),
++        *store,
++        revision + 1
++    );
++    ASSERT_FALSE(wrong);
++    EXPECT_EQ(wrong.error(), Error::NotDurable);
++}
++
++TEST_F(
++    RoomMigrationTest,
++    ReplayCapacityCannotPersistAStateThatRecoveryRejects
++)
++{
++    close();
++    config.maxKeys = 100000;
++    open();
++    create();
++    constexpr std::uint64_t count = 65536;
++    for (std::uint64_t start = 1; start <= count; start += count / 2)
++    {
++        std::vector<DurableStateStore::Mutation> mutations;
++        mutations.reserve(count / 2 + 1);
++        for (auto n = start; n < start + count / 2; ++n)
++        {
++            arena::lobby_state::DirectoryReplay replay;
++            replay.set_version(1);
++            replay.set_room_id(7);
++            replay.set_incarnation(19);
++            replay.set_first_tick(n);
++            replay.set_last_tick(n);
++            replay.set_payload("opaque");
++            mutations.push_back(
++                {"room-directory/replay/7/19/" + std::to_string(n),
++                 replay.SerializeAsString()}
++            );
++        }
++        if (start > 1)
++        {
++            arena::lobby_state::DirectoryRoom record;
++            ASSERT_TRUE(record.ParseFromString(
++                store->snapshot()->values.at(roomStorageKey())
++            ));
++            record.set_next_sequence(count + 1);
++            record.set_admitted_tick(count);
++            record.mutable_image()->set_tick(count);
++            record.mutable_image()->set_cursor(count);
++            record.mutable_image()->set_checksum(123);
++            record.mutable_image()->set_checkpoint(
++                "seeded-worker-image"
++            );
++            mutations.push_back(
++                {roomStorageKey(), record.SerializeAsString()}
++            );
++        }
++        ASSERT_TRUE(
++            write(store->snapshot()->revision, std::move(mutations))
++        );
++    }
++    auto restored = migration->load(*store);
++    ASSERT_TRUE(restored);
++    committed = *restored;
++    commit({RoomAccept{key, 1, tick(count + 1)}});
++    const auto revision = committed->revision();
++    const auto over = migration->plan(
++        *committed,
++        {apply("source", 1, count + 1, count + 1, {{count + 1, {}}})},
++        1
++    );
++    ASSERT_FALSE(over);
++    EXPECT_EQ(over.error(), Error::Capacity);
++    EXPECT_EQ(store->snapshot()->revision, revision);
++    EXPECT_EQ(room().image.tick, count);
++    ASSERT_EQ(room().inbox.size(), 1u);
++    EXPECT_TRUE(migration->load(*store));
++}
++} // namespace
+\ No newline at end of file

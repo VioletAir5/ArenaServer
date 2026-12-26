@@ -1,0 +1,62 @@
+--- a/services/room/worker/src/RoomWorker.cpp
++++ b/services/room/worker/src/RoomWorker.cpp
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <atomic>
+ #include <charconv>
++#include <cstdio>
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -35,6 +36,19 @@
+ using Server = arena::internal_rpc::Server;
+ using Journal = arena::persistence::AtomicJournal;
+ using Status = arena::rpc::Status;
++void traceWorker(const char* stage, const arena::rpc::Request& request,
++                 const arena::internal_rpc::Context& context, int status = -1) noexcept
++{
++    const auto id = request.request_id();
++    if (request.method() != "room.retire" || (id != 1 && id % 64 != 0)) return;
++    std::fprintf(stderr, "[TEST-DIAG] path stage=worker.%s rpc=%llu mono_ns=%lld deadline_ns=%lld realtime_ms=%lld wire_deadline_ms=%llu status=%d\n", stage,
++        static_cast<unsigned long long>(id),
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()),
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(context.deadline.time_since_epoch()).count()),
++        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()),
++        static_cast<unsigned long long>(request.deadline_unix_ms()), status);
++}
++
+ struct Rejected
+ {
+     Status status;
+@@ -550,6 +564,7 @@
+         }
+         if (running)
+             busy = false;
++        traceWorker("finish", job->request, job->context, static_cast<int>(result.status()));
+         auto completion = std::move(job->completion);
+         try
+         {
+@@ -1068,6 +1083,7 @@
+     }
+     void hint(const std::shared_ptr<Job>& job, bool retire)
+     {
++        traceWorker("hint_begin", job->request, job->context);
+         const auto request = parse<pb::HintRequest>(*job);
+         check(
+             request.owner_epoch() && request.directory_revision() &&
+@@ -1453,6 +1469,7 @@
+         Server::Completion completion
+     )
+     {
++        traceWorker("admit", request, context);
+         auto cancelled = std::make_shared<std::atomic<bool>>(false);
+         auto job = std::make_shared<Job>(
+             Job{std::move(request),
+@@ -1556,6 +1573,7 @@
+                 strand,
+                 [self = shared_from_this(), job]
+                 {
++                    traceWorker("owner_enter", job->request, job->context);
+                     try
+                     {
+                         if (job->operations)

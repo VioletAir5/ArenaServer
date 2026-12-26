@@ -1,0 +1,52 @@
+--- passed-ingress-business-errors/normal.py
++++ control-maintenance/normal.py
+@@ -1,10 +1,10 @@
+ #!/usr/bin/env python3
+ """Prepare a pinned plan; native work requires an explicit --execute --plan PATH."""
+ import pathlib,subprocess,json,hashlib,shlex,os,time,datetime,signal,traceback,re,argparse,xml.etree.ElementTree as ET
+-ROOT=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-ingress-business-errors')
++ROOT=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-control-maintenance-eligibility')
+ CAN=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+-CACHE=ROOT/'.cache/ingress-business-errors'
+-HEAD='3d68d9b34875221eb9b50e89f328b06e03ef8721'
++CACHE=ROOT/'.cache/control-maintenance'
++HEAD='a939c39705562ba0cd4ab60d83d64b75afd82859'
+ REF=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-registry-restore-index-reuse/.cache/registry-restore-validation/continuation-20261106-182959/evidence.json')
+ PROD={'authority':['LobbyAuthority.cpp','RoomIngress.cpp'],'service':['LobbyService.cpp'],'coordinator':['RoomCoordinator.cpp'],'archiver':['ReplayArchiver.cpp']}
+ SUITES=[('AH','arena_lobby_authority_tests','LobbyAuthorityTest.cpp'),('Service','arena_lobby_service_tests','LobbyServiceTest.cpp'),('Co','arena_lobby_room_coordinator_tests','RoomCoordinatorTest.cpp')]
+@@ -37,6 +37,8 @@
+  return result
+ def prepare():
+  assert read(['git','rev-parse','HEAD'])==HEAD
++ assert sha(ROOT/'services/lobby/src/LobbyAuthority.cpp')=='0716172beccaf03f12e9dd0bacd0449f251dc5c09ace06dda20245c3c3830427'
++ assert sha(ROOT/'tests/lobby/LobbyAuthorityTest.cpp')=='afda4ccc14457cd986ce96d0619aec32b204a9a95e9ce10b71d51defe45c7ac8'
+  ref=json.loads(REF.read_text());cc=json.loads((CAN/'build/compile_commands.json').read_text())
+  plan={'state':'SOURCE_ONLY_PLAN_NOT_RUN','base':HEAD,'root':str(ROOT),'canonical':str(CAN),'runner':str(pathlib.Path(__file__).resolve()),'runner_sha256':sha(__file__),'reference':str(REF),'reference_sha256':sha(REF),'sources':sources(),'compiles':[],'archives':[],'links':[],'inherited':{},'inventories':{},'timeouts':{'global_seconds':900,'compile_seconds':240,'link_seconds':90,'suite_seconds':180},'scope':'Three ordinary component gtest executables only; no real service, PostgreSQL, process restart fault, benchmark, new sanitizer or product wrapper.'}
+  for key,names in PROD.items():
+@@ -57,9 +59,9 @@
+      q=str(pathlib.Path(a[i]).resolve());a[i]=q;plan['inherited'][q]={'sha256':sha(q),'members':members(q) if q.endswith('.a') else []}
+   if label=='Co':a.append('-Wl,--wrap=fdatasync')
+   a.append('-Wl,-Map={OUT}/'+label+'.map');plan['links'].append({'label':label,'argv':a,'cwd':str(cwd),'binary':'{OUT}/'+label})
+- assert [len(plan['inventories'][k]) for k,_,_ in SUITES]==[76,32,37]
+- union=[n for v in plan['inventories'].values() for n in v];assert len(union)==len(set(union))==145
+- plan['union_unique']=145
++ assert [len(plan['inventories'][k]) for k,_,_ in SUITES]==[79,32,37]
++ union=[n for v in plan['inventories'].values() for n in v];assert len(union)==len(set(union))==148
++ plan['union_unique']=148
+  plan['closure']={'inherited_archives':sum(p.endswith('.a') for p in plan['inherited']),'inherited_archive_members':sum(len(v['members']) for v in plan['inherited'].values()),'fresh_archives':4,'fresh_archive_members':sum(len(v['members']) for v in plan['archives']),'fresh_translation_units':len(plan['compiles']),'fresh_header_callers':['LobbyAuthority.cpp','RoomIngress.cpp','LobbyService.cpp','RoomCoordinator.cpp','ReplayArchiver.cpp','LobbyAuthorityTest.cpp','LobbyServiceTest.cpp','RoomCoordinatorTest.cpp'],'actual_dependency_proof':'Each freshly generated .d must name the isolated LobbyAuthority.h; all such users in this link closure are fresh. No inherited archive contains these replaced members; LobbyService and AH archive construction use only the listed actual fresh members.'}
+  path=CACHE/('plan-'+stamp()+'.json');path.write_text(json.dumps(plan,indent=2)+'\n');print(json.dumps({'plan':str(path),'sha256':sha(path),'closure':plan['closure'],'inventories':{k:len(v) for k,v in plan['inventories'].items()}}));return path
+ 
+@@ -126,11 +128,11 @@
+     elif line.startswith('  ') and suite:names.append(suite+line.strip().split(' #')[0])
+    assert sorted(names)==sorted(plan['inventories'][label])
+    xml=out/(label+'.xml');rc=run('run-'+label,[binary,'--gtest_output=xml:'+str(xml)],out,plan['timeouts']['suite_seconds'],allow_failure=True);r=ET.parse(xml).getroot();cases=r.findall('.//testcase');result={'tests':int(r.attrib['tests']),'failures':int(r.attrib['failures']),'errors':int(r.attrib.get('errors',0)),'disabled':int(r.attrib.get('disabled',0)),'skipped':sum(c.find('skipped') is not None for c in cases),'names':[c.attrib['classname']+'.'+c.attrib['name'] for c in cases]};e['test_results'][label]=result;assert rc==0 and result['tests']==len(names) and result['failures']==result['errors']==result['disabled']==result['skipped']==0;assert sorted(result['names'])==sorted(names)
+-  union=[n for v in e['test_results'].values() for n in v['names']];assert len(union)==len(set(union))==145;e['union_unique']=145;e['state']='ORDINARY_145_PASS'
++  union=[n for v in e['test_results'].values() for n in v['names']];assert len(union)==len(set(union))==148;e['union_unique']=148;e['state']='ORDINARY_148_PASS'
+  except BaseException:e['state']='FAILED_PRESERVED';e['traceback']=traceback.format_exc()
+  finally:
+   e['sources_after']=sources();e['sources_stable']=e['sources_before']==e['sources_after'];e['head_after']=read(['git','rev-parse','HEAD']);e['dependencies_stable']=all(sha(p)==h for p,h in e.get('dependency_hashes',{}).items());e['inherited_stable']=all(sha(p)==v['sha256'] for p,v in plan['inherited'].items());e['objects_stable']=all(sha(p)==h for p,h in e.get('objects',{}).items());e['archives_stable']=all(sha(p)==v['sha256'] for p,v in e.get('archives',{}).items());e['binaries_stable']=all(sha(p)==h for p,h in e.get('binaries',{}).items());e['parent_after']=resources();e['parent_fds_stable']=e['parent_before']['fds']==e['parent_after']['fds'];e['parent_threads_stable']=e['parent_before']['threads']==e['parent_after']['threads'];e['all_children_gone']=all(x.get('pid_gone') and not x.get('remaining_group') for x in e['commands']);save();print(json.dumps({'state':e['state'],'evidence':str(out/'evidence.json'),'all_children_gone':e['all_children_gone']}),flush=True)
+- assert e['state']=='ORDINARY_145_PASS'
++ assert e['state']=='ORDINARY_148_PASS'
+  assert all(e[k] for k in ['sources_stable','dependencies_stable','inherited_stable','objects_stable','archives_stable','binaries_stable','parent_fds_stable','parent_threads_stable','all_children_gone']);assert e['head_after']==plan['base']
+ if __name__=='__main__':
+  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--prepare',action='store_true');parser.add_argument('--execute',action='store_true');parser.add_argument('--plan',type=pathlib.Path);args=parser.parse_args();assert args.prepare != args.execute,'choose only --prepare or --execute --plan PATH'

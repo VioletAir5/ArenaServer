@@ -1,0 +1,66 @@
+--- RoomCoordinatorTest.before-j4-stop-cancellation-fixture-fix.cpp
++++ RoomCoordinatorTest.cpp
+@@ -5353,14 +5353,45 @@
+                      .applied);
+     s.coordinator->stop();
+     EXPECT_FALSE(s.coordinator->stats().stopped);
++    // Client stop cancels the local Hint RPC even while its remote
++    // reply is held. The already-submitted Data WAL must still drain.
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return stats.rpcInflight == 0 &&
++                   stats.cacheHintInflight == 0;
++        }
++    ));
++    EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
++    EXPECT_GT(s.coordinator->stats().walInflight, 0u);
++    EXPECT_FALSE(s.coordinator->stats().stopped);
++    EXPECT_EQ(s.authority->snapshot()->revision, heldRevision);
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(first)->image,
++        before->directory->find(first)->image
++    );
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(second)->image,
++        before->directory->find(second)->image
++    );
++    EXPECT_FALSE(s.authority->snapshot()
++                     ->directory->find(first)
++                     ->receipts.at(firstInput)
++                     .applied);
++    EXPECT_FALSE(s.authority->snapshot()
++                     ->directory->find(second)
++                     ->receipts.at(secondInput)
++                     .applied);
+     pause.release();
+     ASSERT_TRUE(s.until(
+         [&]
+         {
+             const auto stats = s.coordinator->stats();
+-            return stats.dataBytes == 0 && stats.walInflight == 0 &&
+-                   stats.inflight == 1 &&
+-                   stats.cacheHintInflight == 1;
++            return stats.stopped && stats.dataBytes == 0 &&
++                   stats.walInflight == 0 && stats.inflight == 0 &&
++                   stats.rpcInflight == 0 &&
++                   stats.cacheHintInflight == 0;
+         }
+     ));
+     EXPECT_TRUE(s.authority->snapshot()
+@@ -5371,11 +5402,10 @@
+                     ->directory->find(second)
+                     ->receipts.at(secondInput)
+                     .applied);
+-    EXPECT_FALSE(s.coordinator->stats().stopped);
+-    EXPECT_EQ(s.coordinator->stats().cacheHintInflight, 1u);
++    // These late proxy bytes are cleanup only; the local RPC already
++    // completed exactly once through cancellation.
+     proxy.release();
+-    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().stopped; }
+-    ));
++    EXPECT_TRUE(s.coordinator->stats().stopped);
+     EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
+     EXPECT_EQ(s.coordinator->stats().cacheHintInflight, 0u);
+     EXPECT_EQ(s.coordinator->stats().rejected, rejected);

@@ -1,0 +1,535 @@
+diff --git a/services/lobby/src/IngressQos.h b/services/lobby/src/IngressQos.h
+index 1dcb97a..225af35 100644
+--- a/services/lobby/src/IngressQos.h
++++ b/services/lobby/src/IngressQos.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "lobby/LobbyAuthority.h"
++#include "room/RoomWire.h"
+ 
+ namespace service::lobby::detail
+ {
+@@ -41,12 +42,15 @@ public:
+         Member member;
+         /// Refunded only when physical admission is rolled back.
+         bool tokenSpent{false};
++        /// Restored only if the same locked admission never queued.
++        std::uint64_t previousInput{0};
+     };
+     struct Decision
+     {
+         /// Retained until the admitted caller's callback returns.
+         std::optional<Loan> loan;
+-        /// This offer exceeded an already pressured member's quota.
++        /// Quota exhaustion or an unresolved real refusal blocked
++        /// this offer.
+         bool rejected{false};
+         /// Actual global pressure activated this member's policy.
+         bool activated{false};
+@@ -67,6 +71,19 @@ public:
+     {
+         Decision result;
+         const auto* index = current(source);
++        if (!index && ingress.kind == Ingress::Kind::Input &&
++            std::any_of(
++                m_members.begin(),
++                m_members.end(),
++                [](const auto& row)
++                { return row.second.refusedInput != 0; }
++            ))
++        {
++            // Lost optional index storage cannot bypass an armed
++            // fence.
++            result.rejected = true;
++            return result;
++        }
+         const auto member = index ? index->classify(ingress)
+                                   : std::nullopt;
+         if (!member)
+@@ -75,6 +92,17 @@ public:
+         if (found != m_members.end())
+         {
+             auto& bucket = found->second;
++            if (exactInput(ingress, *member) && bucket.refusedInput)
++            {
++                if (index->appliedInput(*member) >=
++                    bucket.refusedInput)
++                    bucket.refusedInput = 0;
++                else if (ingress.sequence > bucket.refusedInput)
++                {
++                    result.rejected = true;
++                    return result;
++                }
++            }
+             if (bucket.degraded && !bucket.pending &&
+                 elapsed(now, bucket.lastAttempt, quietPeriod))
+             {
+@@ -126,13 +154,23 @@ public:
+                 }
+                 if (bucket.pending >= burst || !bucket.tokens)
+                 {
++                    rememberRefusal(bucket, *index, *member, ingress);
+                     result.rejected = true;
+                     return result;
+                 }
+             }
+         }
+         if (globalFull)
++        {
++            if (found != m_members.end())
++                rememberRefusal(
++                    found->second,
++                    *index,
++                    *member,
++                    ingress
++                );
+             return result;
++        }
+         try
+         {
+             if (found == m_members.end())
+@@ -142,7 +180,14 @@ public:
+             if (spent)
+                 --bucket.tokens;
+             ++bucket.pending;
+-            result.loan.emplace(Loan{*member, spent});
++            result.loan.emplace(
++                Loan{*member, spent, bucket.highestInput}
++            );
++            if (exactInput(ingress, *member))
++                bucket.highestInput = std::max(
++                    bucket.highestInput,
++                    ingress.sequence
++                );
+         }
+         catch (...)
+         {
+@@ -163,10 +208,14 @@ public:
+             return;
+         auto& bucket = found->second;
+         --bucket.pending;
++        if (rollback)
++            bucket.highestInput = loan.previousInput;
+         if (rollback && loan.tokenSpent && bucket.degraded)
+             bucket.tokens = std::min(burst, bucket.tokens + 1);
+-        if (!bucket.pending && (!bucket.degraded || !m_index ||
+-                                !m_index->contains(loan.member)))
++        if (!bucket.pending &&
++            ((!bucket.degraded && !bucket.refusedInput) ||
++             (!m_index && !bucket.refusedInput) ||
++             (m_index && !m_index->contains(loan.member))))
+             m_members.erase(found);
+     }
+ 
+@@ -190,6 +239,11 @@ private:
+         Clock::time_point lastAttempt{};
+         /// Last policy refill, independent of domain lease clocks.
+         Clock::time_point refilled{};
++        /// Historical physical admissions, not an Applied watermark.
++        std::uint64_t highestInput{0};
++        /// Earliest real adjacent refusal; only durable actor
++        /// progress clears it.
++        std::uint64_t refusedInput{0};
+     };
+     struct Index
+     {
+@@ -350,6 +404,67 @@ private:
+                 value.roomEpoch};
+         }
+ 
++        /** @brief Reads only exact committed membership progress.
++         * @param[in] member Current room lifetime and logical
++         * membership.
++         */
++        std::uint64_t appliedInput(const Member& member
++        ) const noexcept
++        {
++            const auto image = source->roomImages.find(
++                std::get<0>(member)
++            );
++            if (image == source->roomImages.end())
++                return 0;
++            for (const auto& player : image->second->actor.players)
++                if (player.member.playerId.value() ==
++                        std::get<1>(member) &&
++                    player.member.sessionId.value() ==
++                        std::get<2>(member) &&
++                    player.member.epoch == std::get<3>(member))
++                    return player.sequence;
++            return 0;
++        }
++
++        /** @brief Excludes already durable inbox admissions from a
++         * refusal.
++         * @param[in] member Exact room and logical membership.
++         */
++        std::uint64_t knownInput(const Member& member) const
++        {
++            auto highest = appliedInput(member);
++            const auto* route = source->directory
++                                    ? source->directory->find(
++                                          std::get<0>(member)
++                                      )
++                                    : nullptr;
++            if (!route)
++                return highest;
++            for (const auto& entry : route->inbox)
++            {
++                if (entry.operation.kind != RoomIngressKind::Input)
++                    continue;
++                const auto
++                    command = service::room::wire::decodeCommand(
++                        entry.operation.payload
++                    );
++                if (command &&
++                    command->kind ==
++                        service::room::RuntimeCommandKind::Input &&
++                    command->caller &&
++                    command->incarnation ==
++                        std::get<0>(member).incarnation &&
++                    command->caller->member.playerId.value() ==
++                        std::get<1>(member) &&
++                    command->caller->member.sessionId.value() ==
++                        std::get<2>(member) &&
++                    command->caller->member.epoch ==
++                        std::get<3>(member))
++                    highest = std::max(highest, command->sequence);
++            }
++            return highest;
++        }
++
+         /** @brief Checks a logical generation without authorizing it.
+          * @param[in] member Exact borrowed loan identity.
+          */
+@@ -363,6 +478,60 @@ private:
+         }
+     };
+ 
++    /** @brief Restricts refusal state to the exact valid Input
++     * identity.
++     * @param[in] ingress Original intent, still subject to owner
++     * authorization.
++     * @param[in] member Committed identity classified by the existing
++     * index.
++     */
++    static bool
++    exactInput(const Ingress& ingress, const Member& member) noexcept
++    {
++        return ingress.kind == Ingress::Kind::Input &&
++               ingress.sequence &&
++               ingress.actorIncarnation ==
++                   std::get<0>(member).incarnation &&
++               ingress.membershipEpoch == std::get<3>(member) &&
++               ingress.dx >= -1 && ingress.dx <= 1 &&
++               ingress.dy >= -1 && ingress.dy <= 1;
++    }
++
++    /** @brief Records only an actual pre-admission resource refusal.
++     * @param[in,out] bucket Already tracked member; no new map
++     * allocation.
++     * @param[in] index Exact currently published identity source.
++     * @param[in] member Exact current logical generation.
++     * @param[in] ingress Original refused attempt.
++     */
++    static void rememberRefusal(
++        Bucket& bucket,
++        const Index& index,
++        const Member& member,
++        const Ingress& ingress
++    ) noexcept
++    {
++        if (!exactInput(ingress, member))
++            return;
++        try
++        {
++            const auto known = std::max(
++                bucket.highestInput,
++                index.knownInput(member)
++            );
++            if (known != UINT64_MAX &&
++                ingress.sequence == known + 1 &&
++                (!bucket.refusedInput ||
++                 ingress.sequence < bucket.refusedInput))
++                bucket.refusedInput = ingress.sequence;
++        }
++        catch (...)
++        {
++            // Optional decoding cannot manufacture a sequence
++            // reservation.
++        }
++    }
++
+     /** @brief Compares policy time without signed subtraction
+      * overflow.
+      * @param[in] now Independent steady policy time.
+@@ -421,7 +590,7 @@ private:
+             // Optional indexing fails back to the original global
+             // bound. Keep only exact outstanding physical loans.
+             for (auto it = m_members.begin(); it != m_members.end();)
+-                if (!it->second.pending)
++                if (!it->second.pending && !it->second.refusedInput)
+                     it = m_members.erase(it);
+                 else
+                     ++it;
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index 55c17c7..1615195 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "lobby/AckLatencyHistogram.h"
+ #include "lobby/LegacyRoomImport.h"
++#include "lobby/Protocol.h"
+ #include "lobby/ReplayArchive.h"
+ #include "lobby/ReplayArchiver.h"
+ #include "lobby_state.pb.h"
+@@ -9040,7 +9041,11 @@ TEST_F(
+     ));
+     const auto drained = authority->snapshot();
+     auto first = enqueue(input(ids[0], 7, 65));
+-    auto second = enqueue(input(ids[0], 7, 66));
++    // The actual refusal of 65 fences larger sequences. Exact retries
++    // remain possible, but cancelled 1..64 are never declared
++    // Applied.
++    auto second = enqueue(input(ids[0], 7, 65));
++    capacity(input(ids[0], 7, 66), callbacks);
+     capacity(input(ids[0], 7, 67), callbacks);
+     auto malformed = input(ids[0], 7, 68);
+     malformed.actorIncarnation = malformed.membershipEpoch =
+@@ -9136,6 +9141,235 @@ TEST_F(
+                     .applied);
+ }
+ 
++class IngressPrefixTest : public IngressQosTest
++{
++protected:
++    std::uint64_t sequence(RoomIdentity id, std::uint64_t player)
++    {
++        for (const auto& entry :
++             authority->snapshot()->roomImages.at(id)->actor.players)
++            if (entry.member.playerId.value() == player)
++                return entry.sequence;
++        throw std::runtime_error("prefix fixture member missing");
++    }
++
++    Pending typedApply(RoomIdentity id)
++    {
++        const auto source = authority->snapshot();
++        const auto* route = source->directory->find(id);
++        auto cutoff = std::find_if(
++            route->inbox.begin(),
++            route->inbox.end(),
++            [](const auto& entry)
++            { return entry.operation.kind == RoomIngressKind::Tick; }
++        );
++        if (cutoff == route->inbox.end())
++            throw std::runtime_error("prefix cutoff missing");
++        auto context = service::room::wire::decodeCutoff(
++            cutoff->operation.payload
++        );
++        if (!context)
++            throw std::runtime_error("prefix cutoff invalid");
++        for (auto it = route->inbox.begin(); it != cutoff; ++it)
++        {
++            auto command = service::room::wire::decodeCommand(
++                it->operation.payload
++            );
++            if (!command)
++                throw std::runtime_error("prefix command invalid");
++            context->commands.push_back(std::move(*command));
++        }
++        auto proposal = service::room::RoomRuntime::step(
++            *source->roomImages.at(id),
++            *context
++        );
++        if (!proposal)
++            throw std::runtime_error("prefix real runtime rejected");
++        auto applied = prepareAcceptedCutoff(id);
++        for (std::size_t i = 0; i < context->commands.size(); ++i)
++        {
++            const auto& actual = proposal->results[i];
++            if (actual.error || !actual.input)
++                throw std::runtime_error(
++                    "prefix expected real Input result"
++                );
++            arena::room::CommandResult result;
++            result.set_input(
++                static_cast<arena::room::InputStatus>(*actual.input)
++            );
++            auto reply = encodeRoomReply(
++                context->commands[i],
++                result,
++                proposal->image
++            );
++            if (!reply)
++                throw std::runtime_error(
++                    "prefix real public reply rejected"
++                );
++            applied.replies[i].response = reply->SerializeAsString();
++        }
++        return submit(
++            [applied](auto& work, auto capture)
++            {
++                work.roomChanges.push_back(applied);
++                capture(pong());
++            }
++        );
++    }
++
++    arena::protocol::RoomInputStatus result(
++        RoomIdentity id, const Authority::RoomIngressReceipt& receipt
++    )
++    {
++        const auto& saved = authority->snapshot()
++                                ->directory->find(id)
++                                ->receipts.at(
++                                    std::to_string(receipt.sequence)
++                                );
++        if (!saved.applied)
++            throw std::runtime_error("prefix receipt not durable");
++        arena::protocol::Envelope reply;
++        if (!reply.ParseFromString(saved.response) ||
++            !reply.has_room_input_response())
++            throw std::runtime_error(
++                "prefix actual Input reply missing"
++            );
++        return reply.room_input_response().result();
++    }
++};
++
++TEST_F(
++    IngressPrefixTest,
++    RealRefusalFencesSuccessorsUntilMissingInputIsDurablyApplied
++)
++{
++    config.maxRoomPending = 64;
++    const auto ids = populatedRooms();
++    holdWal();
++    ReleaseWal release;
++    auto writing = blocker();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    std::vector<PendingIngress> prefix;
++    for (unsigned n = 1; n <= 64; ++n)
++        prefix.push_back(enqueue(input(ids[0], 7, n)));
++    const auto callbacks = std::make_shared<unsigned>(0);
++    capacity(input(ids[0], 7, 65), callbacks);
++    capacity(input(ids[1], 9, 1), callbacks);
++    authority->requestTick();
++    unblockSync();
++    ASSERT_TRUE(await(writing));
++    for (auto& pending : prefix)
++    {
++        const auto accepted = awaitIngress(pending);
++        ASSERT_TRUE(accepted);
++        ASSERT_TRUE(accepted->receipt);
++    }
++    for (const auto id : ids)
++    {
++        auto applied = typedApply(id);
++        ASSERT_TRUE(await(applied));
++    }
++    ASSERT_EQ(sequence(ids[0], 7), 64u);
++    ASSERT_EQ(authority->stats().roomPending, 0u);
++    // Actual capacity has returned, but larger Inputs cannot
++    // repair 65.
++    capacity(input(ids[0], 7, 66), callbacks);
++    auto missing = enqueue(input(ids[0], 7, 65));
++    auto unrelated = enqueue(input(ids[1], 9, 1));
++    authority->requestTick();
++    auto accepted = awaitIngress(missing);
++    const auto other = awaitIngress(unrelated);
++    ASSERT_TRUE(accepted);
++    ASSERT_TRUE(accepted->receipt);
++    ASSERT_TRUE(other);
++    ASSERT_TRUE(other->receipt);
++    EXPECT_EQ(sequence(ids[0], 7), 64u);
++    capacity(input(ids[0], 7, 66), callbacks);
++    holdWal();
++    auto applied = typedApply(ids[0]);
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(sequence(ids[0], 7), 64u);
++    capacity(input(ids[0], 7, 66), callbacks);
++    unblockSync();
++    ASSERT_TRUE(await(applied));
++    EXPECT_EQ(sequence(ids[0], 7), 65u);
++    EXPECT_EQ(
++        result(ids[0], *accepted->receipt),
++        arena::protocol::ROOM_INPUT_APPLIED
++    );
++    auto appliedOther = typedApply(ids[1]);
++    ASSERT_TRUE(await(appliedOther));
++    EXPECT_EQ(sequence(ids[1], 9), 1u);
++    EXPECT_EQ(
++        result(ids[1], *other->receipt),
++        arena::protocol::ROOM_INPUT_APPLIED
++    );
++    auto successor = enqueue(input(ids[0], 7, 66));
++    authority->requestTick();
++    auto final = awaitIngress(successor);
++    ASSERT_TRUE(final);
++    ASSERT_TRUE(final->receipt);
++    auto finalApply = typedApply(ids[0]);
++    ASSERT_TRUE(await(finalApply));
++    EXPECT_EQ(sequence(ids[0], 7), 66u);
++    EXPECT_EQ(
++        result(ids[0], *final->receipt),
++        arena::protocol::ROOM_INPUT_APPLIED
++    );
++    EXPECT_EQ(*callbacks, 0u);
++}
++
++TEST_F(
++    IngressPrefixTest,
++    HealthyOutOfOrderAndCanonicalGapKeepTheirOriginalRuntimeResults
++)
++{
++    const auto ids = populatedRooms();
++    auto second = enqueue(input(ids[0], 7, 2));
++    auto first = enqueue(input(ids[0], 7, 1));
++    authority->requestTick();
++    const auto a = awaitIngress(first), b = awaitIngress(second);
++    ASSERT_TRUE(a);
++    ASSERT_TRUE(a->receipt);
++    ASSERT_TRUE(b);
++    ASSERT_TRUE(b->receipt);
++    auto both = typedApply(ids[0]);
++    ASSERT_TRUE(await(both));
++    EXPECT_EQ(sequence(ids[0], 7), 2u);
++    EXPECT_EQ(
++        result(ids[0], *a->receipt),
++        arena::protocol::ROOM_INPUT_APPLIED
++    );
++    EXPECT_EQ(
++        result(ids[0], *b->receipt),
++        arena::protocol::ROOM_INPUT_APPLIED
++    );
++    auto ahead = enqueue(input(ids[0], 7, 4));
++    authority->requestTick();
++    const auto gap = awaitIngress(ahead);
++    ASSERT_TRUE(gap);
++    ASSERT_TRUE(gap->receipt);
++    auto rejected = typedApply(ids[0]);
++    ASSERT_TRUE(await(rejected));
++    EXPECT_EQ(sequence(ids[0], 7), 2u);
++    EXPECT_EQ(
++        result(ids[0], *gap->receipt),
++        arena::protocol::ROOM_INPUT_GAP
++    );
++    auto missing = enqueue(input(ids[0], 7, 3));
++    authority->requestTick();
++    const auto accepted = awaitIngress(missing);
++    ASSERT_TRUE(accepted);
++    ASSERT_TRUE(accepted->receipt);
++    auto applied = typedApply(ids[0]);
++    ASSERT_TRUE(await(applied));
++    EXPECT_EQ(sequence(ids[0], 7), 3u);
++    EXPECT_EQ(
++        result(ids[0], *accepted->receipt),
++        arena::protocol::ROOM_INPUT_APPLIED
++    );
++}
++
+ TEST_F(
+     IngressQosTest,
+     CancelledCompletionRetainsItsOwnPressureLoanUntilReturn

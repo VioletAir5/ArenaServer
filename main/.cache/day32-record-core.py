@@ -1,0 +1,8 @@
+from pathlib import Path
+import hashlib,json,subprocess
+main=Path('/home/wzt/ArenaServer');root=main/'.cache/worktrees/day32-config'
+files=['shared/CMakeLists.txt','shared/include/runtime/RuntimeConfig.h','shared/src/runtime/RuntimeConfig.cpp','shared/proto/runtime_config.proto','tests/CMakeLists.txt','tests/shared/runtime/CMakeLists.txt','tests/shared/runtime/RuntimeConfigTest.cpp']
+report={'day':32,'status':'in progress; configuration core only, no real routing/health integration yet','worktree':str(root),'branch':'codex/day32-config','baseline':'647cf896b6f36de220c3ea6bc3b523533bac308a','committed':False,'core_tests':{'passed':6,'failed':0,'command':'ctest --test-dir '+str(root/'build')+' -R ^RuntimeConfigTest --output-on-failure','log':str(main/'.cache/day32-config-core-2.log'),'concurrent_reads':10000,'publications':1000,'inconsistent_snapshots':0},'source_hashes':{p:hashlib.sha256((root/p).read_bytes()).hexdigest() for p in files},'remaining':['Python mirror with same protobuf and strict validation','Per-admission C++ RPC endpoint selection and actual Gateway PersistentStorage integration','Bounded background reload and SIGHUP','Independent alive/ready health and not-ready admission gate','Real two-Storage discovery, rollback, draining and invalid-file integration acceptance','Commit/merge/push through normal workflow, then graph refresh']}
+(main/'.cache/day32-worktree.json').write_text(json.dumps(report,indent=2)+'\n')
+print(json.dumps({k:report[k] for k in ['day','status','worktree','branch','core_tests']},indent=2))
+print(subprocess.check_output(['git','status','--short'],cwd=root,text=True))

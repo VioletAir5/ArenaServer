@@ -1,0 +1,40 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/recovery-charge-normal/normal.before-v3-inline-schema.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/recovery-charge-normal/normal.py
+@@ -12,6 +12,8 @@
+ SOURCE=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight')
+ PRIOR=SOURCE/'.cache/inherited-metadata-normal-v3/normal-20261107-193146-181984/evidence.json'
+ PRIOR_QA=SOURCE/'.cache/inherited-metadata-normal-v3/normal-20261107-193146-181984/root-qa286-audit.json'
++PRIOR_PLAN=SOURCE/'.cache/inherited-metadata-normal-v3/plan.json'
++PRIOR_PLAN_SHA='aa38d4d52dc778cebf30a6fab3d3d7a5708adeed2ff2fa49fda522a35371cdbd'
+ QA=Path(SPEC['qa_manifest']) if SPEC['qa_manifest'] else None
+ PROD=Path(SPEC['production_review']) if SPEC['production_review'] else None
+ CHANGED=SPEC['changed_paths'] or []
+@@ -57,7 +59,7 @@
+     assert SPEC['status']=='FROZEN_SOURCE_SCOPE_ROOT_REVIEWED' and QA and PROD and SPEC['independent_production_review'] and CHANGED and CPP and SPEC['expected_compile_sources'] and SPEC['archive_targets'],'UNBOUND: final Atomic/AH source, inventory and existing/newborn dependency scope must be explicitly reviewed first'
+     assert git('rev-parse','HEAD')==BASE and not git('status','--porcelain','--untracked-files=no')
+     assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=SOURCE,text=True).strip()==BASE
+-    inv=inventories();prior=json.loads(PRIOR.read_text());old_journal=json.loads((CACHE/'baseline-journal-inventory.json').read_text())['names']
++    inv=inventories();prior=json.loads(PRIOR.read_text());assert sha(PRIOR_PLAN)==PRIOR_PLAN_SHA;prior_plan=json.loads(PRIOR_PLAN.read_text());old_journal=json.loads((CACHE/'baseline-journal-inventory.json').read_text())['names']
+     assert SPEC['focused_case'] and SPEC['focused_case'] in inv['journal'] and SPEC['focused_case'] not in old_journal
+     assert set(CPP)==set(ALL_CPP),'All eight suites must run now; no retained-case substitution'
+     assert sum(len(v) for v in prior['actual_cases'].values())==286
+@@ -65,8 +67,8 @@
+     assert len(old_journal)==31 and set(old_journal).issubset(inv['journal']),'Original31 Journal names must be retained'
+     assert all(sha(SOURCE/p)==h for p,h in SPEC['candidate_source_pins'].items()),'Final source freeze differs'
+     a=tracked(ROOT);b=tracked(SOURCE);assert a.keys()==b.keys();different=[p for p in a if a[p]!=b[p]];assert sorted(different)==sorted(CHANGED)
+-    frozen={**prior['source_after'],**{p:b[p] for p in CHANGED}};assert all(sha(SOURCE/p)==h for p,h in frozen.items())
+-    artifacts=dict(prior['artifacts']);artifacts={p:h for p,h in artifacts.items() if Path(p).is_relative_to(BUILD)};assert all(sha(p)==h for p,h in artifacts.items())
++    frozen={**prior['source_pins'],**{p:b[p] for p in CHANGED}};assert all(sha(SOURCE/p)==h for p,h in frozen.items())
++    artifacts={**prior_plan['artifacts_before'],**prior['current_mutable_artifact_pins']};artifacts={p:h for p,h in artifacts.items() if Path(p).is_relative_to(BUILD)};assert all(sha(p)==h for p,h in artifacts.items())
+     source_units=SPEC['expected_compile_sources'];objects={};affected={};newborn_units={}
+     for u in json.loads((BUILD/'compile_commands.json').read_text()):
+         av=shlex.split(u['command']);op=Path(av[av.index('-o')+1]);obj=(Path(u['directory'])/op).resolve()
+@@ -92,7 +94,7 @@
+     current_count=sum(len(inv[k]) for k in CPP);retained_count=sum(len(x['names']) for x in retained.values());matrix_count=current_count+retained_count
+     for label,row in retained.items():
+         assert sha(row['xml'])==row['sha256'];t=ET.parse(row['xml']);assert not t.findall('.//failure') and not t.findall('.//error') and not t.findall('.//skipped') and sorted(row['names'])==sorted(inv[label])
+-    refs=[PRIOR,PRIOR_QA,QA,PROD,Path(SPEC['independent_production_review']),BINDING]+[Path(p) for p in SPEC['additional_reviews']];pins={str(p):sha(p) for p in refs};pins.update({str(SOURCE/p):h for p,h in frozen.items()});pins.update({str(p):sha(p) for p in [Path('/home/wzt/ArenaServer/.clang-format'),Path('/usr/local/bin/cmake'),Path('/usr/bin/g++-15'),Path('/usr/bin/ar'),Path('/usr/bin/ranlib'),CACHE/'baseline-journal-inventory.json',BUILD/'CMakeCache.txt',BUILD/'compile_commands.json']})
++    refs=[PRIOR,PRIOR_PLAN,PRIOR_QA,QA,PROD,Path(SPEC['independent_production_review']),BINDING]+[Path(p) for p in SPEC['additional_reviews']];pins={str(p):sha(p) for p in refs};pins.update({str(SOURCE/p):h for p,h in frozen.items()});pins.update({str(p):sha(p) for p in [Path('/home/wzt/ArenaServer/.clang-format'),Path('/usr/local/bin/cmake'),Path('/usr/bin/g++-15'),Path('/usr/bin/ar'),Path('/usr/bin/ranlib'),CACHE/'baseline-journal-inventory.json',BUILD/'CMakeCache.txt',BUILD/'compile_commands.json']})
+     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid());out=CACHE/('normal-'+stamp)
+     commands=[{'name':'incremental_build','kind':'metadata','timeout_s':600,'argv':['/usr/local/bin/cmake','--build',str(BUILD),'--target',*[x[1] for x in CPP.values()],'ArenaLobby','--parallel','2','--verbose']}]
+     _,focused_target,focused_folder,focused_timeout=ALL_CPP['journal']

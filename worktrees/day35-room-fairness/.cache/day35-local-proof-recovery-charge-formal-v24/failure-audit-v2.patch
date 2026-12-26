@@ -1,0 +1,87 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-local-proof-recovery-charge-formal-v24/failure-audit.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-local-proof-recovery-charge-formal-v24/failure-audit-v2.py
+@@ -8,7 +8,7 @@
+ ROOT=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+ BASE=Path(__file__).resolve().parent
+ COMMIT = 'ae4e4db41bfee17c86954fcb8f8d75cca3f4d72c'
+-BINDINGS=BASE/'failure-audit-bindings.json'
++BINDINGS=BASE/'failure-audit-v2-bindings.json'
+ DEPLOYMENT=BASE/'explicit-deployment.json'
+ def sha(p):
+     digest=hashlib.sha256()
+@@ -39,7 +39,7 @@
+ BUILD=Path(binding['build']).resolve();BUILD_SHA=binding['build_evidence_sha256'];DEFAULT_RUN=Path(binding['run']).resolve();DEFAULT_CLOCK=Path(binding['clock_run']).resolve()
+ run=args.run.resolve() if args.run else DEFAULT_RUN;clock=args.clock_run.resolve() if args.clock_run else DEFAULT_CLOCK
+ assert run==DEFAULT_RUN and clock==DEFAULT_CLOCK and run.parent==clock.parent==BUILD.parent==BASE
+-out=run/'sealed-failure-audit-v24.json';assert not out.exists(),'Never overwrite prior audit'
++out=run/'sealed-failure-audit-v24-v2.json';assert not out.exists(),'Never overwrite prior audit'
+ assert sha(run/'evidence.json')==binding['native_evidence_sha256'] and sha(clock/'evidence.json')==binding['clock_evidence_sha256'] and sha(binding['outer_launch'])==binding['outer_launch_sha256'],'Bound terminal evidence drift'
+ e=json.loads((run/'evidence.json').read_text());w=json.loads((clock/'evidence.json').read_text())
+ assert e.get('native_exit') is not None and not e.get('raw_files_may_still_grow') and e.get('all_processes_gone') and e.get('all_threads_gone') and e.get('group_gone'),'Terminal native required before reading raw'
+@@ -47,12 +47,25 @@
+ assert e.get('native_exit')==3 and not e.get('native_original_gates_met') and not e.get('formal_slo'), 'Failure-only auditor requires an actual terminal native gate failure; not a success or pending-run verifier'
+ inputs=[run/'evidence.json',clock/'evidence.json',run/'native.log',run/'trace.stderr.log',run/'clocks.csv',run/'state/resources.csv',clock/'timex.csv',clock/'supervisor-output.log',clock/'sidecar-output.log']
+ input_before={str(p):sha(p) for p in inputs};checks={};issues=[]
+-outer_launch=Path(binding['outer_launch']).resolve();outer=json.loads(outer_launch.read_text());assert outer['status']=='WRAPPER_TERMINAL_INSPECT_NATIVE_EVIDENCE' and outer['rc'] in (0,1) and outer['resource_before']==outer['resource_after'] and outer['resources_balanced'] is True;inputs.extend([outer_launch,args.bindings,DEPLOYMENT]);input_before.update({str(q):sha(q) for q in [outer_launch,args.bindings,DEPLOYMENT]})
++outer_launch=Path(binding['outer_launch']).resolve();outer=json.loads(outer_launch.read_text());outer_modern=outer.get('status')=='ROOT_WRAPPER_RETURNED';outer_legacy=outer.get('status')=='WRAPPER_TERMINAL_INSPECT_NATIVE_EVIDENCE';outer_rc=outer.get('wrapper_rc') if outer_modern else outer.get('rc');inputs.extend([outer_launch,args.bindings,DEPLOYMENT]);input_before.update({str(q):sha(q) for q in [outer_launch,args.bindings,DEPLOYMENT]})
+ def check(k,value):
+     checks[k]=bool(value)
+     if not value:issues.append(k)
+ source_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();clean=not subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=ROOT,text=True).strip()
+-check('outer_wrapper_exit_matches_supervisor',outer['rc']==w.get('supervisor_rc'))
++def approved_outer_argv(argv):
++    if not isinstance(argv,list) or not all(isinstance(x,str) for x in argv):return False
++    approved=(BASE/'run-with-clock.py').resolve()
++    offset=2 if len(argv)>1 and Path(argv[1]).resolve()==approved else (1 if argv and Path(argv[0]).resolve()==approved else None)
++    if offset is None:return False
++    tail=argv[offset:]
++    if len(tail)%2:return False
++    pairs=dict(zip(tail[::2],tail[1::2]))
++    return len(pairs)==len(tail)//2 and set(pairs)<=set(['--commit','--build-dir','--profile']) and pairs.get('--commit')==COMMIT and bool(pairs.get('--build-dir')) and Path(pairs['--build-dir']).resolve()==BUILD and pairs.get('--profile','formal')=='formal'
++check('outer_launch_terminal_schema', (outer_modern or outer_legacy) and type(outer_rc) is int and outer_rc in (0,1))
++if outer_modern:
++    check('outer_argv_binds_approved_wrapper_commit_build',approved_outer_argv(outer.get('argv')))
++    check('outer_observer_hash_matches_actual_wrapper',outer.get('observer_sha256')==w.get('observer_plan_sha')==sha(BASE/'observer-plan.json'))
++check('outer_wrapper_exit_matches_supervisor',outer_rc==w.get('supervisor_rc'))
+ check('source_current_committed_clean',source_head==COMMIT==e['source_commit']==w['source_commit'] and clean)
+ built=json.loads((BUILD/'evidence.json').read_text());check('actual_successful_build_binding',sha(BUILD/'evidence.json')==BUILD_SHA==e.get('actual_build_evidence_sha') and built['source_commit']==COMMIT and built['status']=='BUILT_NOT_RUN' and built['ELF_sha']==binding['ELF_sha256']==e.get('actual_ELF_sha') and Path(built['ELF']).resolve()==Path(binding['ELF']).resolve() and sha(built['ELF'])==built['ELF_sha'])
+ pin_sets=[e.get(k) for k in ['actual_hashes_before','tracked_hashes_before','actual_hashes_after','tracked_hashes_after']];pins=pin_sets[1] or {};check('four_pin_snapshots_agree',all(v==pins for v in pin_sets))
+@@ -87,13 +100,18 @@
+ check('natural_terminal_status_preserved',w.get('sidecar_rc')==0 and ((e.get('native_exit')==3 and w.get('supervisor_rc')==1 and result.get('accepted')==0) or (e.get('native_exit')==0 and w.get('supervisor_rc')==0 and result.get('accepted')==1)))
+ check('no_force_no_signals_physical_close',not e.get('forced') and not e.get('signals_sent') and not e.get('ungraceful_close') and e.get('native_physical_close_proven') and result.get('physical_closed')==1)
+ check('FD_threads_closed',e.get('fd_before')==e.get('fd_after') and e.get('threads_before')==e.get('threads_after') and result.get('fd_before')==result.get('fd_after') and result.get('threads_before')==result.get('threads_after'))
+-outer_identities=[outer['identity'],outer['child_identity']]
++outer_identities=[outer.get('identity'),outer.get('child_identity')] if outer_legacy else [];outer_identities=[x for x in outer_identities if x]
+ identities=list(w.get('owned',[]))+[e.get('native_identity')]+e.get('observed_processes',[])+e.get('observed_threads',[])+outer_identities;identities=[x for x in identities if x]
+ outer_birth_observations=[]
+ for old_identity in outer_identities:
+     now=proc(old_identity['pid']);outer_birth_observations.append({'recorded':old_identity,'current_PID_identity':now,'recorded_birth_gone':now is None or now['starttoken']!=old_identity['starttoken']})
+-check('outer_wrapper_closed',all(x['recorded_birth_gone'] for x in outer_birth_observations) and outer['child_birth_gone'] is True)
+-check('outer_resource_balance_no_signals',outer['resources_balanced'] is True and outer['resource_before']==outer['resource_after'] and not outer['signals'])
++outer_root_pid=outer.get('root_pid');outer_root_current=proc(outer_root_pid) if type(outer_root_pid) is int and outer_root_pid>0 else None
++outer_root_absent=type(outer_root_pid) is int and outer_root_pid>0 and outer_root_current is None
++outer_root_observation={'recorded_PID':outer_root_pid,'current_PID_identity':outer_root_current,'PID_absent':outer_root_absent,'birth_token_available':False} if outer_modern else None
++if outer_modern:check('outer_Root_PID_absent',outer_root_absent)
++check('outer_wrapper_closed',(outer_root_absent and w.get('all_owned_gone') is True) if outer_modern else bool(outer_birth_observations) and all(x['recorded_birth_gone'] for x in outer_birth_observations) and outer.get('child_birth_gone') is True)
++outer_resources_available=isinstance(outer.get('resource_before'),dict) and bool(outer.get('resource_before')) and isinstance(outer.get('resource_after'),dict) and bool(outer.get('resource_after')) and 'resources_balanced' in outer
++check('outer_resource_balance_no_signals',outer_resources_available and outer.get('resources_balanced') is True and outer.get('resource_before')==outer.get('resource_after') and 'signals' in outer and not outer.get('signals'))
+ live=[];groups={int(x['pgid']) for x in identities if x.get('pgid')}
+ for x in identities:
+     now=proc(x['pid'])
+@@ -176,13 +194,13 @@
+ check('selected_seen_missing_and_samples_qualification',result.get('seen',-1)+result.get('missing',-1)==result.get('expected')==1200000 and result.get('sample_count')==result.get('seen') and result.get('late_selected',-1)<=result.get('seen',-2))
+ check('sealed_hard_acceptance_failure_explicit',not strict and not bool(e.get('formal_slo')) and result.get('accepted')==0 and e.get('native_exit')==3)
+ input_after={str(p):sha(p) for p in inputs};check('original_inputs_unchanged',input_before==input_after)
+-closure={'native_exit':e.get('native_exit'),'supervisor_exit':w.get('supervisor_rc'),'sidecar_exit':w.get('sidecar_rc'),'all_recorded_birth_identities':identities,'live_owned_ID_or_PGID':live,'observer_gaps':w.get('observer_gaps'),'supervisor_FD_before_after':[e.get('fd_before'),e.get('fd_after')],'supervisor_threads_before_after':[e.get('threads_before'),e.get('threads_after')],'native_FD_before_after':[result.get('fd_before'),result.get('fd_after')],'native_threads_before_after':[result.get('threads_before'),result.get('threads_after')],'forced':e.get('forced'),'signals_sent':e.get('signals_sent'),'scope_limit':e.get('identity_scope_limit'),'launch_metadata_source':'Original bound V24 launch metadata; no synthetic identities or timestamps.','outer_runner_and_wrapper_gone':checks['outer_wrapper_closed'],'outer_wrapper_resources_before_after':[outer['resource_before'],outer['resource_after']],'outer_raw_identities':outer_identities,'outer_birth_observations':outer_birth_observations,'outer_recorded_child_birth_gone':outer['child_birth_gone']}
++closure={'native_exit':e.get('native_exit'),'supervisor_exit':w.get('supervisor_rc'),'sidecar_exit':w.get('sidecar_rc'),'all_recorded_birth_identities':identities,'live_owned_ID_or_PGID':live,'observer_gaps':w.get('observer_gaps'),'supervisor_FD_before_after':[e.get('fd_before'),e.get('fd_after')],'supervisor_threads_before_after':[e.get('threads_before'),e.get('threads_after')],'native_FD_before_after':[result.get('fd_before'),result.get('fd_after')],'native_threads_before_after':[result.get('threads_before'),result.get('threads_after')],'forced':e.get('forced'),'signals_sent':e.get('signals_sent'),'scope_limit':e.get('identity_scope_limit'),'launch_metadata_source':'Original bound V24 launch metadata; no synthetic identities or timestamps.','outer_runner_and_wrapper_gone':checks['outer_wrapper_closed'],'outer_wrapper_resources_before_after':[outer.get('resource_before'),outer.get('resource_after')],'outer_resources_available':outer_resources_available,'outer_launch_schema':outer.get('status'),'outer_Root_PID_observation':outer_root_observation,'outer_identity_scope':'ROOT_WRAPPER_RETURNED has PID-only Root closure plus recorded wrapper-owned child births; outer Root/wrapper birth tokens and parent resources are unavailable' if outer_modern else 'Original legacy recorded birth identities','outer_raw_identities':outer_identities,'outer_birth_observations':outer_birth_observations,'outer_recorded_child_birth_gone':outer.get('child_birth_gone')}
+ status='SEALED_V24_FAILURE_AUDIT_COMPLETE_HARD_GATE_FAIL_PRESERVED' if all(checks.values()) else 'SEALED_V24_FAILURE_AUDIT_GAPS_PRESERVED'
+ audit={'status':status,'formal_slo':False,'source_commit':COMMIT,'tracked_worktree_clean':clean,'run':str(run),'checks':checks,'issues':issues,'input_sha256':input_before,'audit_script_sha256':sha(__file__),'pins':{'actual_count':len(pins),'independently_rehashed_count':len(pins),'mismatches':mismatches,'four_recorded_snapshots_equal':checks['four_pin_snapshots_agree']},'normal':normal,'original_gate_observations':gates,'native_original_gates_met':e.get('native_original_gates_met'),'independently_reconstructed_strict_gates_met':strict,'hot_conservation':{**conservation,'raw':hot,'raw_errors':raw.get('HOT_FINAL_ERROR'),'exclusive_WAL_terminal_classes':wal_classification,'source_interpretation':wal_classification_source},'co_measure_vs_close':co,'qos_observations':qos,'resources':resources,'queue_depth':queue,'explicit_capacity':capacity,'data_credit_observations':credit,'bindings_sha256':sha(args.bindings),'barriers':{'OWNERS_BARRIER':owners,'PHYSICAL_BARRIER':physical},'closure':closure,'clock_analysis':clock_analysis,'native_error_lines':errors,'failure_stage':failure_stage,'acceptance':'Original strict gate remains authoritative; incomplete selected cohort means P99 unavailable. Aggregate normal callbacks are not selected samples. This is one component PID/twoWorkerobjects/internalRPC, not publicGateway/multiprocess acceptance.'}
+ out.write_text(json.dumps(audit,indent=2)+'\n')
+ summary={'status':'DAY35_ORIGINAL_HARD_ACCEPTANCE_NOT_PASSED' if not strict else 'COMPONENT_NATIVE_GATES_MET_PRODUCTION_SCOPE_PENDING','source_commit':COMMIT,'normal':normal,'hot':hot,'resources':resources,'queue_depth':queue,'explicit_capacity':capacity,'data_credit_observations':credit,'Co_public_counters':co,'QoS_public_counters':qos,'cleanup':closure,'native_original_gates_met':e.get('native_original_gates_met'),'independent_audit_checks_pass':all(checks.values()),'audit':str(out),'audit_sha256':sha(out),'clock_caveat':clock_analysis['interpretation'],'clock_actual_observations':{k:clock_analysis[k] for k in ['original_phase_boundaries_ns','first_sample','last_sample','clock_sample_count','all_adjacent_pairs_scanned','full_span','within_original_window_span','realtime_backward_step_count','realtime_backward_steps','max_MONO_sample_gap_ns','local_RAW_over_MONO_min_max_median','tick_us_values','freq_ppm_range']},'clock_actual_rate_parameter_changes':len(changes),'scope':'Single component PID/twoRoomWorkerobjects/internalRPC; publicGateway connection peak unavailable. All sampled resource maxima are lower bounds. No causal comparison to prior instrumented/uninstrumented runs.'}
+-summary_path=run/'sealed-failure-summary-v24.json'
+-if summary_path.exists():summary_path=run/'sealed-failure-summary-v24.offline-audit.json'
++summary_path=run/'sealed-failure-summary-v24-v2.json'
++if summary_path.exists():summary_path=run/'sealed-failure-summary-v24-v2.offline-audit.json'
+ assert not summary_path.exists(),'Never overwrite prior summary'
+ summary_path.write_text(json.dumps(summary,indent=2)+'\n')
+ print(json.dumps({'status':status,'audit':str(out),'audit_sha256':sha(out),'summary':str(summary_path),'summary_sha256':sha(summary_path),'checks_pass':all(checks.values()),'issues':issues,'normal':normal,'resources':resources,'hot':hot,'clock_backward_steps':len(backs),'clock_large_discontinuities':len(steps),'all_owned_gone':not live},indent=2))

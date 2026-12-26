@@ -1,0 +1,102 @@
+--- services/lobby/src/LobbyAuthority.cpp
++++ LobbyAuthority.diag.cpp
+@@ -2,7 +2,9 @@
+  * @brief Syncs complete disposable Lobby candidates before
+  * publication and replies.
+  */
+-#include "lobby/LobbyAuthority.h"
++/* ACK-DIAG-BEGIN:Ah-include */
++#include "/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic/AckBatchCounts.private.h"
++/* ACK-DIAG-END:Ah-include */#include "lobby/LobbyAuthority.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1027,7 +1029,9 @@
+ }
+ 
+ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+-{
++{/* ACK-DIAG-BEGIN:Ah-counts */
++    ack_batch_diag::Ah diagAck;
++/* ACK-DIAG-END:Ah-counts */
+     /** @brief Owns one optional wake callback independently of its
+      * caller. */
+     struct Publication
+@@ -1174,7 +1178,9 @@
+         )));
+     }
+     struct Batch
+-    {
++    {/* ACK-DIAG-BEGIN:AH-batch-scalars */
++        std::size_t diagClass{2}, diagCommands{0}, diagTicks{0}, diagApplies{0};
++/* ACK-DIAG-END:AH-batch-scalars */
+         std::shared_ptr<Snapshot> snapshot;
+         std::optional<RoomMigration::Candidate> directoryCandidate;
+         std::vector<std::shared_ptr<Job>> jobs;
+@@ -2923,7 +2929,10 @@
+                             );
+                         }
+                     }
+-                    if (!self->completeScheduling(
++/* ACK-DIAG-BEGIN:AH-success-ACK */
++                    self->diagAck.ack(batch->diagClass, batch->jobs.size(),
++                        batch->diagCommands, batch->diagTicks, batch->diagApplies);
++/* ACK-DIAG-END:AH-success-ACK */                    if (!self->completeScheduling(
+                             *batch,
+                             Clock::now()
+                         ))
+@@ -3498,7 +3507,19 @@
+                 roomOnly
+                     ? std::move(roomDirectoryCandidate)
+                     : std::move(candidate->m_aux->directoryCandidate);
+-            batch->jobs = jobs;
++            batch->jobs = jobs;/* ACK-DIAG-BEGIN:AH-final-shape */
++            // Closed request family, independent of fast/full implementation mode.
++            batch->diagClass = jobs.empty() ? 3 : ingressBatch ? 0
++                : std::all_of(jobs.begin(), jobs.end(), [](const auto& job) {
++                    return bool(job->roomBuilder); }) ? 1 : 2;
++            batch->diagCommands = changes.size();
++            for (const auto& command : changes)
++            {
++                if (const auto* accepted = std::get_if<RoomAccept>(&command))
++                    batch->diagTicks += accepted->operation.kind == RoomIngressKind::Tick;
++                batch->diagApplies += std::holds_alternative<RoomApply>(command);
++            }
++/* ACK-DIAG-END:AH-final-shape */
+             batch->replies.reserve(jobs.size());
+             for (auto& slot : slots)
+                 batch->replies.push_back(
+@@ -4238,9 +4259,14 @@
+         tickTimer.cancel(ignored);
+         recoveryDrained();
+         if (!store)
+-        {
++        {/* ACK-DIAG-BEGIN:AH-no-store-unlock-open */
++            {
++/* ACK-DIAG-END:AH-no-store-unlock-open */
+             std::lock_guard lock(mutex);
+-            counts.stopped = true;
++            counts.stopped = true;/* ACK-DIAG-BEGIN:AH-no-store-footer */
++            }
++            diagAck.dump("AH", "OWNER_STOPPED");
++/* ACK-DIAG-END:AH-no-store-footer */
+             return;
+         }
+         store->stop();
+@@ -4250,9 +4276,14 @@
+     {
+         const bool recovered = recoveryDrained();
+         if (store->stats().closed && recovered)
+-        {
++        {/* ACK-DIAG-BEGIN:AH-closed-unlock-open */
++            {
++/* ACK-DIAG-END:AH-closed-unlock-open */
+             std::lock_guard lock(mutex);
+-            counts.stopped = true;
++            counts.stopped = true;/* ACK-DIAG-BEGIN:AH-closed-footer */
++            }
++            diagAck.dump("AH", "OWNER_STOPPED");
++/* ACK-DIAG-END:AH-closed-footer */
+             return;
+         }
+         try

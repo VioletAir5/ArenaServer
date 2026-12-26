@@ -1,0 +1,188 @@
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -5075,30 +5075,39 @@
+     s.coordinatorBatch = 64;
+     s.coordinatorProbe = 1000ms;
+     s.openCoordinator(128);
++    const auto advanceClock =
++        [&](std::chrono::milliseconds lead = 0ms)
++    {
++        const auto
++            elapsed = std::chrono::ceil<std::chrono::milliseconds>(
++                          Authority::Clock::now() - s.origin + lead
++            )
++                          .count();
++        s.elapsed = std::max(s.elapsed.load(), elapsed);
++    };
+     std::vector<RoomIdentity> rooms;
++    const auto addPending = [&](auto& work, std::uint64_t room)
++    {
++        auto* pending = work.meta.add_pending_rooms();
++        pending->set_room_id(room);
++        pending->set_incarnation(
++            work.meta.incarnation_high_water() + 1
++        );
++        work.meta.set_incarnation_high_water(pending->incarnation());
++        pending->set_created_unix_ms(1700000000000);
++        pending->set_deadline_nanos(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                work.now.time_since_epoch() + 10s
++            )
++                .count()
++        );
++        rooms.push_back({room, pending->incarnation()});
++    };
+     s.transact(
+         [&](auto& work, auto complete)
+         {
+-            for (std::uint64_t room = 1; room <= 129; ++room)
+-            {
+-                auto* pending = work.meta.add_pending_rooms();
+-                pending->set_room_id(room);
+-                pending->set_incarnation(
+-                    work.meta.incarnation_high_water() + 1
+-                );
+-                work.meta.set_incarnation_high_water(
+-                    pending->incarnation()
+-                );
+-                pending->set_created_unix_ms(1700000000000);
+-                pending->set_deadline_nanos(
+-                    std::chrono::duration_cast<
+-                        std::chrono::nanoseconds>(
+-                        work.now.time_since_epoch() + 10s
+-                    )
+-                        .count()
+-                );
+-                rooms.push_back({room, pending->incarnation()});
+-            }
++            for (std::uint64_t room = 1; room <= 128; ++room)
++                addPending(work, room);
+             Stack::capture(complete);
+         }
+     );
+@@ -5107,11 +5116,7 @@
+     ASSERT_TRUE(s.until(
+         [&]
+         {
+-            s.elapsed = std::chrono::duration_cast<
+-                            std::chrono::milliseconds>(
+-                            Authority::Clock::now() - s.origin
+-            )
+-                            .count();
++            advanceClock();
+             const auto current = s.authority->snapshot();
+             return std::all_of(
+                 rooms.begin(),
+@@ -5193,13 +5198,28 @@
+     }();
+     for (std::size_t i = 0; i < 128; ++i)
+     {
+-        s.elapsed = std::chrono::duration_cast<
+-                        std::chrono::milliseconds>(
+-                        Authority::Clock::now() - s.origin
+-        )
+-                        .count();
++        advanceClock();
+         s.join(rooms[i], rooms[i].room);
+     }
++    // This reservation starts after the large bootstrap. Its original
++    // production deadline remains valid for the measured migration.
++    advanceClock();
++    s.transact(
++        [&](auto& work, auto complete)
++        {
++            addPending(work, 129);
++            Stack::capture(complete);
++        }
++    );
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            advanceClock();
++            return s.authority->snapshot()->directory->find(
++                       rooms.back()
++                   ) != nullptr;
++        }
++    ));
+     // Keep the actual pending reservation for room129. Authority's
+     // existing manualPending guard excludes it from the pulse while
+     // its already-created Active directory route can migrate.
+@@ -5207,10 +5227,7 @@
+     // Authority deadlines use the real steady clock. Qualify the
+     // injected domain clock after the large bootstrap, keeping every
+     // unchanged one-second Action deadline in the real future.
+-    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+-                    Authority::Clock::now() - s.origin + 3s
+-    )
+-                    .count();
++    advanceClock(1s);
+     ASSERT_GT(s.now() + 1s, Authority::Clock::now());
+     const auto qualified = s.authority->snapshot();
+     ASSERT_EQ(qualified->meta.pending_rooms_size(), 1);
+@@ -5281,10 +5298,13 @@
+     ));
+     // Complete a genuine first pulse with this same Coordinator and
+     // proxies. Do not discard its installed-owner cache between the
+-    // warm and measured pulses. Warm-up rejects remain observable.
++    // warm and measured pulses. Keep new work deadlines live while
++    // waiting for the real replies. The next tick still needs an
++    // explicit request because this fixture disables automatic ticks.
+     ASSERT_TRUE(s.until(
+         [&]
+         {
++            advanceClock();
+             const auto current = s.authority->snapshot();
+             const auto stats = s.coordinator->stats();
+             return stats.ready && stats.healthyWorkers == 2 &&
+@@ -5301,7 +5321,8 @@
+                                       ->image.logicalTick == 1;
+                        }
+                    );
+-        }
++        },
++        6s
+     ));
+     const auto warm = s.authority->snapshot();
+     const auto warmStats = s.coordinator->stats();
+@@ -5348,13 +5369,14 @@
+     ASSERT_EQ(warmStats.applied, 128u);
+     ASSERT_TRUE(a.heldMatching.empty());
+     ASSERT_TRUE(b.heldMatching.empty());
+-    // Qualify a monotonic local candidate before changing the domain
+-    // clock. The original reservation and receipt deadlines never
+-    // renew.
++    // Queued Actions capture their deadline before the exclusive WAL
++    // is released. Allow instrumented callbacks to finish while
++    // preserving the original reservation and receipt deadlines.
++    constexpr auto measuredClockLead = 3s;
+     const auto candidateElapsed = std::max<std::int64_t>(
+         s.elapsed.load(),
+         std::chrono::ceil<std::chrono::milliseconds>(
+-            Authority::Clock::now() - s.origin
++            Authority::Clock::now() - s.origin + measuredClockLead
+         )
+             .count()
+     );
+--- a/tests/lobby/HotOfferServiceTest.cpp
++++ b/tests/lobby/HotOfferServiceTest.cpp
+@@ -1289,13 +1289,18 @@
+         LobbyService::Result<arena::lobby::ExecuteReply>>>();
+     auto accepted = h.service->execute(
+         input(manifest.hot, 1),
+-        {Clock::now() + 1s,
++        {Clock::now() + 4s,
+          "hot-real-wal-failure",
+          {"gateway", "lobby"}},
+         [reply](auto value) { reply->emplace(std::move(value)); }
+     );
+     ASSERT_TRUE(accepted);
+-    ASSERT_TRUE(h.until([&] { return lobbySyncHeld.load(); }));
++    ASSERT_TRUE(h.until(
++        [&] { return lobbySyncHeld.load() || reply->has_value(); }
++    ));
++    ASSERT_TRUE(lobbySyncHeld.load())
++        << "Execute completed before the WAL hook, status="
++        << (**reply ? rpc::OK : (**reply).error());
+     EXPECT_EQ(hotStatus(h).counts.offered, 1u);
+     EXPECT_EQ(hotStatus(h).counts.apiAccepted, 1u);
+     failLobbySync = true;

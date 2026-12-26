@@ -1,0 +1,134 @@
+diff --git a/tests/lobby/ServiceSupervisorTest.py b/tests/lobby/ServiceSupervisorTest.py
+index b67140e..46078a1 100644
+--- a/tests/lobby/ServiceSupervisorTest.py
++++ b/tests/lobby/ServiceSupervisorTest.py
+@@ -572,6 +572,107 @@ class ServiceSupervisorTest(unittest.TestCase):
+         self.assert_joined()
+         self.assert_private_and_redacted()
+ 
++    def operations_module(self):
++        name = "arena_supervisor_operations_contract"
++        spec = importlib.util.spec_from_file_location(name, ROOT / "tools/runtime/RunServices.py")
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[name] = module
++        self.addCleanup(sys.modules.pop, name, None)
++        spec.loader.exec_module(module)
++        return module
++
++    def test_optional_operations_token_configuration_is_lobby_only_and_absent_compatible(self):
++        module = self.operations_module()
++        args = module.arguments(self.command()[2:])
++        original = module.configuration(args, self.environment)
++        original_children = {spec.role: spec for spec in original.specs}
++        for child in original_children.values():
++            self.assertNotIn("ARENA_OPERATIONS_TOKEN", child.environment)
++        # Exact accepted byte boundaries; neither changes existing role settings.
++        for token in ("operations-" + "x" * 21, "operations-" + "x" * 245):
++            self.secret_values.append(token)
++            with self.subTest(token_bytes=len(token.encode())):
++                configured = module.configuration(args, dict(self.environment, ARENA_OPERATIONS_TOKEN=token))
++                for child in configured.specs:
++                    expected = dict(original_children[child.role].environment)
++                    if child.role == "lobby":
++                        expected["ARENA_OPERATIONS_TOKEN"] = token
++                    self.assertEqual(child.environment, expected)
++                    self.assertEqual(child.command, original_children[child.role].command)
++                    self.assertFalse(any(token in argument for argument in child.command))
++                    self.assertNotIn(token, repr(child))
++                self.assertNotIn(token, repr(configured))
++                self.assertEqual(configured.ports, original.ports)
++
++    def test_optional_operations_token_invalid_configuration_never_echoes_value(self):
++        module = self.operations_module()
++        args = module.arguments(self.command()[2:])
++        cases = (("none", None), ("non-string", 7), ("empty", ""),
++                 ("short", "x" * 31), ("long", "x" * 257),
++                 ("newline", "x" * 31 + "\n"), ("nul", "x" * 31 + "\0"),
++                 ("del", "x" * 31 + "\x7f"))
++        for label, token in cases:
++            with self.subTest(kind=label):
++                with self.assertRaises(module.ConfigurationError) as caught:
++                    module.configuration(args, dict(self.environment, ARENA_OPERATIONS_TOKEN=token))
++                self.assertIn("ARENA_OPERATIONS_TOKEN", str(caught.exception))
++                if isinstance(token, str) and token:
++                    self.assertNotIn(token, str(caught.exception))
++
++    def test_optional_operations_token_conflicts_keep_existing_error_classification(self):
++        module = self.operations_module()
++        args = module.arguments(self.command()[2:])
++        for name in (*module.TOKENS, "ARENA_JWT_KEY"):
++            with self.subTest(conflicting_name=name):
++                with self.assertRaises(module.ConfigurationError) as caught:
++                    module.configuration(args, dict(self.environment,
++                        ARENA_OPERATIONS_TOKEN=self.environment[name]))
++                self.assertEqual(str(caught.exception), "role credentials and signer key must differ")
++                self.assertNotIn(self.environment[name], str(caught.exception))
++
++    def test_optional_operations_token_survives_lobby_reload_restart_without_leaking(self):
++        token = secrets.token_hex(32)
++        self.secret_values.append(token)
++        environment = dict(self.environment, ARENA_OPERATIONS_TOKEN=token)
++        runtime = self.root / "operations-runtime.json"
++        runtime.write_text("{}")
++        process = self.start(extra=("--lobby-runtime-config", str(runtime)), environment=environment)
++        self.ready(process)
++        pids = self.initial_pids()
++        process.send_signal(signal.SIGHUP)
++        self.until(lambda: any(row["event"] == "reload" for row in self.fixture_rows("lobby")))
++        os.kill(pids["lobby"], signal.SIGKILL)
++        self.until(lambda: any(row["event"] == "recovered" and row.get("role") == "lobby"
++                               for row in self.rows()))
++        self.assert_bystanders_alive(pids, {"lobby"})
++        for role in ROLES:
++            environments = [row for row in self.fixture_rows(role) if row["event"] == "environment"]
++            self.assertEqual(len(environments), 2 if role == "lobby" else 1)
++            for row in environments:
++                self.assertEqual("ARENA_OPERATIONS_TOKEN" in row["names"], role == "lobby")
++        self.stop(process)
++        self.assert_private_and_redacted()
++        for path in self.state.rglob("*"):
++            if path.is_file():
++                self.assertNotIn(token.encode(), path.read_bytes())
++
++    def test_optional_operations_token_rejection_starts_no_child_and_stays_redacted(self):
++        cases = (("short", "x" * 31), ("long", "x" * 257),
++                 ("newline", "x" * 31 + "\n"),
++                 ("conflicting-signer", self.environment["ARENA_JWT_KEY"]))
++        for label, token in cases:
++            self.secret_values.append(token)
++            with self.subTest(kind=label):
++                process = self.start(environment=dict(self.environment, ARENA_OPERATIONS_TOKEN=token))
++                self.assertEqual(process.wait(timeout=4), 2)
++                self.assertFalse(any(row["event"] == "started" for row in self.rows()))
++                text = self.output.read_text()
++                for value in self.secret_values:
++                    self.assertNotIn(value, text)
++                expected = ("role credentials and signer key must differ" if label == "conflicting-signer"
++                            else "ARENA_OPERATIONS_TOKEN")
++                self.assertIn(expected, text)
++
+     def test_public_log_directory_is_rejected_without_chmod_or_children(self):
+         self.logs.mkdir()
+         self.logs.chmod(0o755)
+diff --git a/tools/runtime/RunServices.py b/tools/runtime/RunServices.py
+index 6c3d1eb..e44f310 100644
+--- a/tools/runtime/RunServices.py
++++ b/tools/runtime/RunServices.py
+@@ -269,6 +269,8 @@ def configuration(args, environment):
+     workers = bounded_int(args.storage_workers, 16, "storage workers")
+     credentials = {name: secret(environment, name) for name in TOKENS}
+     credentials["ARENA_JWT_KEY"] = secret(environment, "ARENA_JWT_KEY", 4096)
++    if "ARENA_OPERATIONS_TOKEN" in environment:
++        credentials["ARENA_OPERATIONS_TOKEN"] = secret(environment, "ARENA_OPERATIONS_TOKEN")
+     if len(set(credentials.values())) != len(credentials):
+         raise ConfigurationError("role credentials and signer key must differ")
+     pg = {}
+@@ -341,6 +343,8 @@ def configuration(args, environment):
+                          ARENA_ROOM_NODES=json.dumps([
+                              {"nodeId": node, "host": "127.0.0.1", "port": port}
+                              for node, port in nodes.items()], separators=(",", ":")))
++            if "ARENA_OPERATIONS_TOKEN" in credentials:
++                child["ARENA_OPERATIONS_TOKEN"] = credentials["ARENA_OPERATIONS_TOKEN"]
+             command = (str(binaries[role]),)
+         else:
+             child.update(ARENA_TCP_PORT=str(ports[role]),

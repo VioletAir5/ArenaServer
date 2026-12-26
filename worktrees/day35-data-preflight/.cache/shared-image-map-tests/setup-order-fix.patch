@@ -1,0 +1,18 @@
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -8822,10 +8822,14 @@
+     AcceptPruneAndEmptyShareImageMapOnlyAfterTheirRealWalAck
+ )
+ {
+-    config.directoryLimits.maxCommands = 2;
+     open();
+     const auto id = match();
+     ready(id);
++    // Ready setup needs three commands; recover with the original
++    // two-command budget before the target transactions.
++    close();
++    config.directoryLimits.maxCommands = 2;
++    open();
+     auto lifetime = std::make_shared<int>(0);
+     PendingIngress warm{
+         std::make_shared<std::optional<IngressResult>>(),

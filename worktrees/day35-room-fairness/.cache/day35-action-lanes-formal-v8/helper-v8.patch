@@ -1,0 +1,82 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-co-attribution-formal-v7/managed-hot-entry.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-action-lanes-formal-v8/managed-hot-entry.cpp
+@@ -31,6 +31,10 @@
+ using Authority = LobbyAuthority;
+ using Mono = std::chrono::steady_clock;
+ // Same default maxBatch formula as LobbyService::coordinatorConfig.
++std::size_t componentCoordinatorInflight()
++{
++    return RoomCoordinator::Config{}.maxInflight;
++}
+ std::size_t productionCoordinatorMaxBatch()
+ {
+     const Authority::Config defaults;
+@@ -257,7 +261,8 @@
+                "poisoned,archive_closed,owner_generation,coordinator_counter_available,"
+                "authority_journal_counter_available,coordinator_rejected,"
+                "worker_a_dropped,worker_b_dropped,authority_journal_conflicts,"
+-               "authority_journal_rejected,authority_journal_io_failures\n";
++               "authority_journal_rejected,authority_journal_io_failures,"
++               "coordinator_queued_data_actions,coordinator_queued_control_actions\n";
+     }
+     void sample(const char* phase)
+     {
+@@ -300,7 +305,9 @@
+                 << wa.dropped << ',' << wb.dropped << ','
+                 << observedAuthority.journal.conflicts << ','
+                 << observedAuthority.journal.rejected << ','
+-                << observedAuthority.journal.ioFailures << '\n';
++                << observedAuthority.journal.ioFailures << ','
++                << observedCoordinator.queuedDataActions << ','
++                << observedCoordinator.queuedControlActions << '\n';
+         samples.flush();
+     }
+     template <class P>
+@@ -373,7 +380,7 @@
+              {boost::asio::ip::address_v4::loopback(), a->port()}},
+             {"room-b",
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+-        co.maxInflight = 128;
++        co.maxInflight = componentCoordinatorInflight();
+         // Match LobbyService::coordinatorConfig maxBatch only. The
+         // historical v5 helper inherited the Config default of 128.
+         co.maxBatch = productionMaxBatch;
+@@ -1298,6 +1305,8 @@
+                   << " owner_generation=" << ownerGeneration
+                   << " coordinator_present=" << bool(coordinator)
+                   << " coordinator_rejected=" << co.rejected
++                  << " queued_data_actions=" << co.queuedDataActions
++                  << " queued_control_actions=" << co.queuedControlActions
+                   << " authority_present=" << bool(authority)
+                   << " authority_journal_conflicts=" << au.journal.conflicts
+                   << " authority_journal_rejected=" << au.journal.rejected
+@@ -1526,6 +1535,10 @@
+                   << " coordinator_observed=" << finalCoordinatorObserved
+                   << " coordinator_rejected="
+                   << (finalCoordinatorObserved ? finalCoordinator.rejected : 0)
++                  << " queued_data_actions="
++                  << (finalCoordinatorObserved ? finalCoordinator.queuedDataActions : 0)
++                  << " queued_control_actions="
++                  << (finalCoordinatorObserved ? finalCoordinator.queuedControlActions : 0)
+                   << " worker_a_present=" << bool(a)
+                   << " worker_b_present=" << bool(b)
+                   << " worker_a_dropped=" << wa.dropped
+@@ -1572,11 +1585,16 @@
+                  "room_ingress_at_tick=1 generic_control_flood=0 "
+                  "coordinator_max_batch="
+               << productionCoordinatorMaxBatch()
+-              << " historical_v5_max_batch=128 "
++              << " historical_v5_max_batch=128 coordinator_max_inflight="
++              << componentCoordinatorInflight()
++              << " coordinator_data_action_cap=" << 2 * componentCoordinatorInflight()
++              << " coordinator_control_action_cap=" << componentCoordinatorInflight()
++              << " coordinator_total_action_cap=" << 3 * componentCoordinatorInflight()
++              << " historical_shared_action_cap=256 "
+                  "production_max_batch_equivalent=1 "
+                  "component_counters_are_hot_business_classifications=0 "
+                  "worker_journal_conflicts_public_stats_available=0 "
+-                 "private_journal_instance_trace=0 private_co_attribution=1 "
++                 "private_journal_instance_trace=0 private_co_attribution=0 "
+                  "formal_profile="
+               << Formal << " measure_seconds=" << MeasureSeconds
+               << " formal_slo=0" << std::endl;

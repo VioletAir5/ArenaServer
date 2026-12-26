@@ -1,0 +1,5 @@
+Requirement: The Day 58 pinned container and supported native host use the same timer implementation.
+Reproduction: The pinned image rejects steady_timer::cancel(error_code&) in OwnerScheduler and RuntimeControl.
+Change: Translate the documented system_error from cancel() into the existing error_code on the original owner.
+Preserve: Queued wait completion, operation_aborted, socket cancellation, and the callers' existing error handling.
+Acceptance: Pinned container compiles, native affected timing and cleanup tests pass, normal private startup and shutdown work.

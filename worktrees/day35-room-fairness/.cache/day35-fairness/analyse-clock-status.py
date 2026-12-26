@@ -1,0 +1,13 @@
+from pathlib import Path
+import csv,json,hashlib,collections,statistics
+root=Path.cwd();out=root/'.cache/day35-fairness/native-clock-status-20261104-155012';clocks=[{k:int(v) for k,v in row.items()} for row in csv.DictReader((out/'raw-clock.csv').open())];rows=[]
+for row in csv.DictReader((out/'native-before-stop.csv').open()):
+ for k in ['sent','call_start_mono_ns','complete_mono_ns','original_mono_budget_ns','wire_deadline_unix_ms','observed_wall_ns']:row[k]=int(row[k])
+ row['elapsed_ms']=(row['complete_mono_ns']-row['call_start_mono_ns'])/1e6;row['budget_ms']=row['original_mono_budget_ns']/1e6;row['wall_after_wire_deadline_ms']=row['observed_wall_ns']/1e6-row['wire_deadline_unix_ms'];rows.append(row)
+steps=[x for x in clocks if abs(x['offset_step_ns'])>=1_000_000];groups=[]
+for (boundary,method,status),items in __import__('itertools').groupby(sorted(rows,key=lambda x:(x['boundary'],x['method'],x['status'])),key=lambda x:(x['boundary'],x['method'],x['status'])):
+ items=list(items);groups.append(dict(boundary=boundary,method=method,status=status,count=len(items),elapsed_min_ms=min(r['elapsed_ms'] for r in items),elapsed_median_ms=statistics.median(r['elapsed_ms'] for r in items),elapsed_max_ms=max(r['elapsed_ms'] for r in items),budget_min_ms=min(r['budget_ms'] for r in items),budget_max_ms=max(r['budget_ms'] for r in items)))
+early=[r for r in rows if r['status']=='DEADLINE_EXCEEDED' and r['elapsed_ms']+1 <r['budget_ms']]
+for r in early:r['overlapping_clock_steps']=[x for x in steps if r['call_start_mono_ns']-20_000_000<=x['mono_ns']<=r['complete_mono_ns']+20_000_000]
+report=dict(scope='separate cache-instrumented diagnostic, no2s SLO window, unmodified budgets/deadlines',raw_clock=dict(samples=len(clocks),start=clocks[0],end=clocks[-1],step_abs_max_ms=max(abs(r['offset_step_ns']) for r in clocks)/1e6,offset_span_ms=(max(r['offset_ns'] for r in clocks)-min(r['offset_ns'] for r in clocks))/1e6,steps_over_1ms=steps),native_sample_count=len(rows),groups=groups,deadline_boundaries=dict(collections.Counter(r['boundary'] for r in rows if r['status']=='DEADLINE_EXCEEDED')),early_deadline_count=len(early),early_with_clock_step_count=sum(bool(r['overlapping_clock_steps']) for r in early),early_examples=early[:10],input_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [out/'raw-clock.csv',out/'native-before-stop.csv',out/'rpc-status-before-stop.csv']})
+(out/'clock-native-audit.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2)[:17000])

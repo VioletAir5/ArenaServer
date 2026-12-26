@@ -1,0 +1,18 @@
+--- v13/run-with-clock.py
++++ v14/run-with-clock.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Optional read-only mode0 clock observer around the unchanged-guard v13 component supervisor."""
++"""Optional read-only mode0 clock observer around the unchanged-guard v14 component supervisor."""
+ from pathlib import Path
+ import argparse, datetime, hashlib, json, os, subprocess, sys
+ C = Path(__file__).resolve().parent
+@@ -45,7 +45,7 @@
+ for path, expected in observer['prepared_files'].items():
+     assert sha(path) == expected, path
+ assert sha(C / 'clock-sidecar.py') == '43aaf10e8f10e3864d5e6fc35c7768dc9f8d6ec36f70dcaabcd8029ae76ddc80'
+-run = C / ('clock-launch-v13-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++run = C / ('clock-launch-v14-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ run.mkdir()
+ record = {'status': 'OBSERVER_PREFLIGHT', 'source_commit': args.commit, 'build': str(build),
+           'formal_slo': False, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,

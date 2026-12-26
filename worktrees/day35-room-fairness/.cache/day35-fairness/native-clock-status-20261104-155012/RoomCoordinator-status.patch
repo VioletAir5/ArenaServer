@@ -1,0 +1,64 @@
+--- base377/RoomCoordinator.cpp
++++ cache-only/RoomCoordinator-status.cpp
+@@ -24,6 +24,37 @@
+ #include "lobby/Protocol.h"
+ #include "room/RoomWire.h"
+ 
++#include <fstream>
++#include <type_traits>
++namespace {
++std::atomic<std::uint64_t> day35RpcCounts[2][6][13]{};
++std::atomic<std::uint64_t> day35CentralCounts[2][13]{};
++template<class T> constexpr unsigned day35ReplyKind(){
++ if constexpr(std::is_same_v<T,arena::room::CreateReply>)return 0;
++ if constexpr(std::is_same_v<T,arena::room::CacheReceipt>)return 1;
++ if constexpr(std::is_same_v<T,arena::room::ExecuteReply>)return 2;
++ if constexpr(std::is_same_v<T,arena::room::HealthReply>)return 3;
++ if constexpr(std::is_same_v<T,arena::room::StageReceipt>)return 4;
++ return 5;
++}
++template<class T> void day35RecordRpc(bool immediate,arena::rpc::Status status){
++ if(static_cast<unsigned>(status)<13)day35RpcCounts[immediate][day35ReplyKind<T>()][status].fetch_add(1,std::memory_order_relaxed);
++}
++void day35RecordCentral(bool ok,arena::rpc::Status status){
++ if(static_cast<unsigned>(status)<13)day35CentralCounts[ok][status].fetch_add(1,std::memory_order_relaxed);
++}
++}
++extern "C" void day35_reset_rpc_counters(){
++ for(auto& phase:day35RpcCounts)for(auto& reply:phase)for(auto& status:reply)status.store(0,std::memory_order_relaxed);
++ for(auto& ok:day35CentralCounts)for(auto& status:ok)status.store(0,std::memory_order_relaxed);
++}
++extern "C" void day35_dump_rpc_counters(const char* filename){
++ const char* names[]={"CreateReply","CacheReceipt","ExecuteReply","HealthReply","StageReceipt","Other"};
++ std::ofstream out(filename);out<<"boundary,reply_kind,status,count,central_ok\n";
++ for(unsigned phase=0;phase<2;++phase)for(unsigned kind=0;kind<6;++kind)for(unsigned status=0;status<13;++status){auto n=day35RpcCounts[phase][kind][status].load(std::memory_order_relaxed);if(n)out<<(phase?"immediate_admission":"typed_callback")<<','<<names[kind]<<','<<arena::rpc::Status_Name(static_cast<arena::rpc::Status>(status))<<','<<n<<",\n";}
++ for(unsigned ok=0;ok<2;++ok)for(unsigned status=0;status<13;++status){auto n=day35CentralCounts[ok][status].load(std::memory_order_relaxed);if(n)out<<"authority_action,All,"<<arena::rpc::Status_Name(static_cast<arena::rpc::Status>(status))<<','<<n<<','<<ok<<'\n';}
++}
++
+ namespace service::lobby
+ {
+ namespace
+@@ -469,6 +500,7 @@
+                             RoomClient::Result<Reply> result
+                         ) mutable
+         {
++            day35RecordRpc<Reply>(false, result ? arena::rpc::OK : result.error());
+             boost::asio::post(
+                 self->strand,
+                 [self,
+@@ -506,6 +538,7 @@
+         }
+         if (!admitted)
+         {
++            day35RecordRpc<Reply>(true, admitted.error());
+             --transports;
+             try
+             {
+@@ -530,6 +563,7 @@
+                            )
+         {
+             JobScope scope(*self, token);
++            day35RecordCentral(ok, status);
+             completion(ok, status);
+         };
+ 

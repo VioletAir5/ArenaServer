@@ -1,0 +1,11 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic/ordinary.before-placeholder-case-fix.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic/ordinary.py
+@@ -30,7 +30,7 @@
+     result=[]
+     for token in argv:
+         token=token.replace('<OUT>',str(out))
+-        for label,path in derived.items():token=token.replace('<DIAG_'+label.upper()+'_CPP>',path)
++        for label,path in derived.items():token=token.replace('<DIAG_'+label+'_CPP>',path)
+         assert '<OUT>' not in token and '<DIAG_' not in token
+         result.append(token)
+     return result

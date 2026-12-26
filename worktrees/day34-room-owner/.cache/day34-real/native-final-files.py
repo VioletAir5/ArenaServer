@@ -1,0 +1,3 @@
+from pathlib import Path
+import subprocess,json
+root=Path.cwd();names=set(subprocess.check_output(['git','diff','--name-only','--diff-filter=ACMR'],text=True).splitlines());names.update(subprocess.check_output(['git','ls-files','--others','--exclude-standard'],text=True).splitlines());names=sorted(n for n in names if Path(n).suffix in ('.cpp','.h','.c') and Path(n).is_file());(root/'.cache/day34-real/native-final-files.json').write_text(json.dumps(names));print(len(names))

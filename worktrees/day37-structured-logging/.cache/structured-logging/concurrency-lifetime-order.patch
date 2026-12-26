@@ -1,0 +1,24 @@
+--- tested-8362/StructuredLogTest.cpp
++++ current-850a/StructuredLogTest.cpp
+@@ -749,6 +749,10 @@
+     ASSERT_EQ(log.emit(first), EmitResult::Queued);
+ 
+     std::thread drainer, producer;
++    DrainResult firstDrain, competingDrain;
++    std::array<EmitResult, 4> emitted{};
++    Stats beforeClose, afterClose;
++    std::exception_ptr producerFailure;
+     struct ReleaseAndJoin
+     {
+         std::promise<void>& release;
+@@ -769,10 +773,6 @@
+             finish();
+         }
+     } cleanup{release, gateReleased, drainer, producer};
+-    DrainResult firstDrain, competingDrain;
+-    std::array<EmitResult, 4> emitted{};
+-    Stats beforeClose, afterClose;
+-    std::exception_ptr producerFailure;
+     drainer = std::thread([&] { firstDrain = log.drain(1); });
+     // This bound only guarantees cleanup on a broken synchronization
+     // contract.

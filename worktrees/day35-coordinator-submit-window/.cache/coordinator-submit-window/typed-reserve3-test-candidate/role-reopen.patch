@@ -1,0 +1,11 @@
+--- before6895
++++ after
+@@ -7174,6 +7174,8 @@
+     EXPECT_EQ(order->size(), generic.size() + 2);
+     closeArchiver();
+     const auto committed = authority->snapshot();
++    close();
++    ASSERT_FALSE(authority);
+     open();
+     EXPECT_EQ(authority->snapshot()->revision, committed->revision);
+     for (std::size_t n = 0; n < ids.size(); ++n)

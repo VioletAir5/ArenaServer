@@ -1,0 +1,154 @@
+# .understandignore — patterns for files/dirs to exclude from analysis
+# Syntax: same as .gitignore (globs, # comments, ! negation, trailing / for dirs)
+# Lines below are suggestions — uncomment to activate.
+# Use ! prefix to force-include something excluded by defaults.
+#
+# Built-in defaults (always excluded unless negated):
+#   node_modules/, .git/, dist/, build/, obj/, *.lock, *.min.js, etc.
+#
+
+# --- From .gitignore (uncomment to exclude) ---
+
+# *.d
+# *.slo
+# *.lo
+# *.o
+# *.obj
+# *.gch
+# *.pch
+# *.ilk
+# *.pdb
+# *.so
+# *.dylib
+# *.dll
+# *.so.*
+# *.mod
+# *.smod
+# *.lai
+# *.la
+# *.a
+# *.lib
+# *.exe
+# *.out
+# *.app
+# Build/
+# build-*/
+# CMakeFiles/
+# CMakeCache.txt
+# cmake_install.cmake
+# Makefile
+# install_manifest.txt
+# compile_commands.json
+# *.tmp
+# *.bak
+# *.swp
+# vcpkg_installed/
+# *.dwo
+# Testing/
+# local-notes
+# .clang-format
+# .clangd
+# AGENTS.md
+
+# --- Detected directories (uncomment to exclude) ---
+
+# docs/
+# tests/
+
+# --- Test file patterns (uncomment to exclude) ---
+
+# JS / TS
+# *.test.*
+# *.spec.*
+# *.snap
+# C# / .NET
+# **/*Tests.cs
+# **/*Test.cs
+# **/*Fixture.cs
+# **/*.Tests.csproj
+# Java / Kotlin
+# **/src/test/**
+# **/*Test.java
+# **/*IT.java
+# **/*Spec.kt
+# Go
+# **/*_test.go
+# C++
+# **/*_test.cc
+# **/*_test.cpp
+# **/*_test.cxx
+# **/*Test.cc
+# **/*Test.cpp
+# **/*_unittest.cc
+# **/*_unittest.cpp
+# **/*_browsertest.cc
+# **/*_benchmark.cc
+# **/*Benchmark.cpp
+# Python
+# **/test_*.py
+# **/*_test.py
+# **/tests.py
+# **/conftest.py
+# Rust
+# **/tests.rs
+# **/test_*.rs
+# **/*_test.rs
+# **/bench_*.rs
+# **/*_bench.rs
+# Ruby
+# **/*_spec.rb
+# **/*_test.rb
+# **/test_*.rb
+# **/spec_helper.rb
+# **/test_helper.rb
+# **/rails_helper.rb
+# Swift
+# **/Tests/**/*.swift
+# **/Specs/**/*.swift
+
+# --- ArenaServer 源码图谱范围：保留生产代码、测试、配置、协议和迁移 ---
+build*/
+Build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+node_modules/
+_deps/
+third_party/
+third-party/
+vendor/
+vcpkg_installed/
+.git/
+.cache/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+Testing/
+docs/
+local-notes/
+reports/
+tmp/
+temp/
+.ua/
+.understand-anything/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.exe
+*.dwo
+*.pyc
+*.log
+*.tmp
+*.bak
+*.swp
+*.zip
+*.tar
+*.tgz
+tools/gateway_inspect/captures/
+tools/gateway_inspect/reports/
+tools/gateway_inspect/output/

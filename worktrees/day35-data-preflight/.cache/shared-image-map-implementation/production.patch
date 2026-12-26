@@ -1,0 +1,252 @@
+diff --git a/services/lobby/include/lobby/LobbyAuthority.h b/services/lobby/include/lobby/LobbyAuthority.h
+index 7996b27..bfe5e90 100644
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -134,11 +134,22 @@ public:
+     private:
+         struct CoreBacking;
+         struct DomainBacking;
++        struct ImageBacking;
+         friend struct State;
+-        explicit Snapshot(std::shared_ptr<const DomainBacking>);
++        /** @brief Binds views to a retained domain and immutable
++         * images.
++         * @param[in] domain Nonnull retained domain owner.
++         * @param[in] images Nonnull complete image-map owner.
++         */
++        Snapshot(
++            std::shared_ptr<const DomainBacking> domain,
++            std::shared_ptr<const ImageBacking> images
++        );
+         /// Declared before the public references that borrow this
+         /// owner.
+         std::shared_ptr<const DomainBacking> m_domain;
++        /// Standalone immutable map; never retains a parent Snapshot.
++        std::shared_ptr<const ImageBacking> m_images;
+ 
+     public:
+         Snapshot(const Snapshot&);
+@@ -153,9 +164,11 @@ public:
+         /// reference.
+         const arena::lobby_meta::Metadata& meta;
+         std::shared_ptr<const RoomDirectory> directory;
+-        std::map<
++        /// Immutable image-map view retained independently of earlier
++        /// Snapshots, including after copying or moving this view.
++        const std::map<
+             RoomIdentity,
+-            std::shared_ptr<const service::room::RuntimeImage>>
++            std::shared_ptr<const service::room::RuntimeImage>>&
+             roomImages;
+     };
+     struct WorkingState
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index be33a9a..9284e4a 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -822,6 +822,12 @@ std::vector<RoomPublicationEvent> roomPublicationEvents(
+     const LobbyAuthority::Snapshot& after
+ )
+ {
++    // The same immutable map has identical membership and images, so
++    // tick, phase and newly present result predicates are all false.
++    // A managed previous image also exists: the legacy-Core branch
++    // below is unreachable even when Core/Meta changed independently.
++    if (&before.roomImages == &after.roomImages)
++        return {};
+     std::vector<RoomPublicationEvent> events;
+     for (const auto& [id, image] : after.roomImages)
+     {
+@@ -948,32 +954,54 @@ struct LobbyAuthority::Snapshot::DomainBacking
+     /// Exact metadata bytes sealed before journal admission.
+     std::string encodedMeta;
+ };
++/** @brief Owns a complete projection without a parent Snapshot chain.
++ */
++struct LobbyAuthority::Snapshot::ImageBacking
++{
++    /// Immutable map values once the constructor returns.
++    Images values;
++    /** @brief Moves one fully prepared projection into its leaf
++     * owner.
++     * @param[in] projected Complete decoded or shared-image
++     * projection.
++     */
++    explicit ImageBacking(Images projected)
++        : values(std::move(projected))
++    {
++    }
++};
+ LobbyAuthority::Snapshot::Snapshot(
+-    std::shared_ptr<const DomainBacking> domain
++    std::shared_ptr<const DomainBacking> domain,
++    std::shared_ptr<const ImageBacking> images
+ )
+     : m_domain(std::move(domain))
++    , m_images(std::move(images))
+     , core(m_domain->core->core)
+     , meta(m_domain->meta)
++    , roomImages(m_images->values)
+ {
+ }
+ LobbyAuthority::Snapshot::Snapshot(const Snapshot& other)
+     : m_domain(other.m_domain)
++    , m_images(other.m_images)
+     , revision(other.revision)
+     , core(m_domain->core->core)
+     , meta(m_domain->meta)
+     , directory(other.directory)
+-    , roomImages(other.roomImages)
++    , roomImages(m_images->values)
+ {
+ }
+ LobbyAuthority::Snapshot::Snapshot(Snapshot&& other) noexcept
+     : m_domain(other.m_domain)
++    , m_images(other.m_images)
+     , revision(other.revision)
+     , core(m_domain->core->core)
+     , meta(m_domain->meta)
+     , directory(std::move(other.directory))
+-    , roomImages(std::move(other.roomImages))
++    , roomImages(m_images->values)
+ {
+-    // Moving a view must not orphan its readable domain references.
++    // Moving a view keeps both domain and image-map references
++    // readable.
+ }
+ 
+ struct LobbyAuthority::WorkingState::Auxiliary
+@@ -1166,12 +1194,50 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         /// seals it.
+         std::shared_ptr<Snapshot::CoreBacking> core;
+     };
+-    static std::shared_ptr<Snapshot>
+-    makeSnapshot(std::shared_ptr<const Snapshot::DomainBacking> domain
++    /** @brief Retains immutable owners before binding public views.
++     * @param[in] domain Retained domain owner.
++     * @param[in] images Complete image-map owner.
++     */
++    static std::shared_ptr<Snapshot> makeSnapshot(
++        std::shared_ptr<const Snapshot::DomainBacking> domain,
++        std::shared_ptr<const Snapshot::ImageBacking> images
+     )
+     {
+-        return std::shared_ptr<Snapshot>(new Snapshot(std::move(domain
+-        )));
++        return std::shared_ptr<Snapshot>(
++            new Snapshot(std::move(domain), std::move(images))
++        );
++    }
++    /** @brief Reuses only projections preserved by every planned
++     * command.
++     * @param[in] planned Exact successful directory plan.
++     * @param[in] previous Committed source retained by this
++     * transaction.
++     * @param[in] changes Commands used to produce the successful
++     * plan.
++     */
++    static std::shared_ptr<const Snapshot::ImageBacking> imageBacking(
++        const RoomDirectory& planned,
++        const Snapshot* previous,
++        const std::vector<RoomDirectoryCommand>& changes
++    )
++    {
++        if (previous && previous->directory && previous->m_images &&
++            std::all_of(
++                changes.begin(),
++                changes.end(),
++                [](const auto& command)
++                {
++                    return std::holds_alternative<RoomAccept>(command
++                           ) ||
++                           std::holds_alternative<RoomPruneReceipts>(
++                               command
++                           );
++                }
++            ))
++            return previous->m_images;
++        return std::make_shared<const Snapshot::ImageBacking>(
++            projectImages(planned, previous)
++        );
+     }
+     struct Batch
+     {
+@@ -1369,14 +1435,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 "room-only directory candidate rejected"
+             );
+         auto result = makeSnapshot(
+-            domain ? std::move(domain) : source->m_domain
++            domain ? std::move(domain) : source->m_domain,
++            imageBacking(planned->planned(), source.get(), changes)
+         );
+         result->revision = source->revision + 1;
+         result->directory = source->directory;
+-        result->roomImages = projectImages(
+-            planned->planned(),
+-            source.get()
+-        );
+         // Core/meta are the exact validated immutable values. Changed
+         // images still pass the complete cross-domain consistency
+         // check.
+@@ -2456,8 +2519,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         auto core = std::make_shared<Snapshot::CoreBacking>();
+         auto domain = std::make_shared<Snapshot::DomainBacking>();
+         domain->core = core;
+-        auto result = makeSnapshot(domain);
+-        result->revision = revision;
+         core->core.registry = std::move(registry);
+         core->core.queue = candidate.queue->checkpoint();
+         candidate.legacyRooms
+@@ -2527,13 +2588,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         }
+         normalizeLegacy(candidate.legacyRooms);
+         core->core.rooms = candidate.legacyRooms;
+-        result
+-            ->directory = baseDirectory; // Bound to the actual synced
+-                                         // directory after ACK.
+-        result->roomImages = projectImages(
+-            planned->planned(),
+-            candidate.base.get()
++        auto result = makeSnapshot(
++            domain,
++            std::make_shared<const Snapshot::ImageBacking>(
++                projectImages(
++                    planned->planned(),
++                    candidate.base.get()
++                )
++            )
+         );
++        result->revision = revision;
++        // Bound to the actual synced directory after ACK.
++        result->directory = baseDirectory;
+         if (previous)
+         {
+             for (const auto id : planned->planned().ids())
+@@ -4155,8 +4221,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 );
+             auto domain = std::make_shared<Snapshot::DomainBacking>();
+             domain->core = coreBacking;
+-            auto snapshot = makeSnapshot(domain);
+-            snapshot->revision = durable->revision;
+             if (!decoded ||
+                 !domain->meta.ParseFromString(metadata->second))
+                 throw std::invalid_argument(
+@@ -4166,11 +4230,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             coreBacking->encodedCore = core->second;
+             coreBacking.reset();
+             domain->encodedMeta = metadata->second;
+-            snapshot->directory = *directory;
+-            snapshot->roomImages = projectImages(
+-                **directory,
+-                nullptr
++            auto snapshot = makeSnapshot(
++                domain,
++                std::make_shared<const Snapshot::ImageBacking>(
++                    projectImages(**directory, nullptr)
++                )
+             );
++            snapshot->revision = durable->revision;
++            snapshot->directory = *directory;
+             if (!validMetadata(*snapshot, config))
+                 throw std::invalid_argument(
+                     "authority metadata or boot identity mismatch"

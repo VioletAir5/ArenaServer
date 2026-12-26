@@ -1,0 +1,80 @@
+--- services/room/worker/src/RoomWorker.cpp
++++ RoomWorker.diag.cpp
+@@ -2,7 +2,9 @@
+  * @brief Runs authenticated Room proposals and durable,
+  * non-authoritative cache loans.
+  */
+-#include "room/RoomWorker.h"
++/* ACK-DIAG-BEGIN:Worker-include */
++#include "/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic/AckBatchCounts.private.h"
++/* ACK-DIAG-END:Worker-include */#include "room/RoomWorker.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -188,7 +190,9 @@
+ } // namespace
+ 
+ struct RoomWorker::State : std::enable_shared_from_this<State>
+-{
++{/* ACK-DIAG-BEGIN:Worker-counts */
++    ack_batch_diag::Worker diagAck;
++/* ACK-DIAG-END:Worker-counts */
+     struct Numbers
+     {
+         std::size_t routes{0}, active{0}, stages{0}, bytes{0};
+@@ -396,9 +400,12 @@
+             if (!journal->commit(
+                     journal->snapshot()->revision,
+                     std::move(batch),
+-                    [self = shared_from_this(), recovery](auto result)
++                    [self = shared_from_this(), recovery/* ACK-DIAG-BEGIN:Worker-bootstrap-capture */, diagCount = count/* ACK-DIAG-END:Worker-bootstrap-capture */](auto result)
+                     {
+-                        if (!result)
++/* ACK-DIAG-BEGIN:Worker-bootstrap-ACK */
++                        if (result)
++                            self->diagAck.ack(6, diagCount, 0);
++/* ACK-DIAG-END:Worker-bootstrap-ACK */                        if (!result)
+                             self->recoveryFailed();
+                         else
+                             self->writeRecovery(recovery);
+@@ -668,18 +675,25 @@
+             else
+                 candidate->erase(mutation.key);
+         }
+-        const bool accepted = journal->commit(
++/* ACK-DIAG-BEGIN:Worker-mutation-count */
++        const auto diagCount = mutations.size();
++/* ACK-DIAG-END:Worker-mutation-count */        const bool accepted = journal->commit(
+             revision,
+             std::move(mutations),
+             [self = shared_from_this(),
+              job,
+              next,
+-             candidate,
++             candidate,/* ACK-DIAG-BEGIN:Worker-job-capture */
++             diagCount,/* ACK-DIAG-END:Worker-job-capture */
+              reply = std::move(reply)](auto result) mutable
+             {
+                 if (result)
+                 {
+-                    self->values.swap(*candidate);
++                    self->values.swap(*candidate);/* ACK-DIAG-BEGIN:Worker-success-ACK */
++                    self->diagAck.ack(
++                        ack_batch_diag::workerMethod(job->request.method()),
++                        diagCount, job->operations);
++/* ACK-DIAG-END:Worker-success-ACK */
+                     {
+                         std::lock_guard lock(self->mutex);
+                         self->numbers = next;
+@@ -1313,7 +1327,10 @@
+         if (!count && !busy)
+         {
+             pool->shutdown();
+-            poolStopped.store(true);
++            poolStopped.store(true);/* ACK-DIAG-BEGIN:Worker-owner-drained */
++            // ACK counters are sealed; physical closure is a separate barrier.
++            diagAck.dump("Worker", "ACK_OWNER_DRAINED");
++/* ACK-DIAG-END:Worker-owner-drained */
+         }
+     }
+     /** @brief Serial cache transitions and fair immutable computation

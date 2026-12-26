@@ -1,0 +1,53 @@
+--- before
++++ after
+@@ -24,6 +24,15 @@
+ #include "lobby/LegacyRoomImport.h"
+ #include "lobby/Protocol.h"
+ #include "room/RoomWire.h"
++
++extern "C"
++{
++    std::atomic<std::uint64_t> day35_receipt_probe_room{0};
++    std::atomic<std::uint64_t> day35_receipt_probe_incarnation{0};
++    std::atomic<std::uint64_t> day35_receipt_probe_visits{0};
++    std::atomic<std::uint64_t> day35_receipt_probe_reuses{0};
++}
++static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+ 
+ namespace service::lobby
+ {
+@@ -623,10 +632,34 @@
+                                   (!cached->nextFuture ||
+                                    nowNanos < *cached->nextFuture);
+             if (reusable)
++            {
++                if (id.room == day35_receipt_probe_room.load(
++                                   std::memory_order_relaxed
++                               ) &&
++                    id.incarnation ==
++                        day35_receipt_probe_incarnation.load(
++                            std::memory_order_relaxed
++                        ))
++                    day35_receipt_probe_reuses.fetch_add(
++                        1,
++                        std::memory_order_relaxed
++                    );
+                 memo = *cached;
++            }
+             else
+                 for (const auto& [key, receipt] : route->receipts)
+                 {
++                    if (id.room == day35_receipt_probe_room.load(
++                                       std::memory_order_relaxed
++                                   ) &&
++                        id.incarnation ==
++                            day35_receipt_probe_incarnation.load(
++                                std::memory_order_relaxed
++                            ))
++                        day35_receipt_probe_visits.fetch_add(
++                            1,
++                            std::memory_order_relaxed
++                        );
+                     (void)key;
+                     if (!receipt.applied)
+                         continue;

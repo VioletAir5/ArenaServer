@@ -1,0 +1,29 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-a939-phase-profiler/trace.h
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-a939-phase-profiler-v2/trace.h
+@@ -15,7 +15,7 @@
+ 
+ namespace day35trace
+ {
+-constexpr std::uint32_t capacity = 262144;
++constexpr std::uint32_t capacity = 524288;
+ constexpr std::uint32_t invalidIndex = UINT32_MAX;
+ enum Kind : std::uint64_t
+ {
+@@ -88,7 +88,7 @@
+     ~Storage() noexcept;
+ };
+ inline Storage storage;
+-static_assert(sizeof(Storage) < 32ULL * 1024 * 1024);
++static_assert(sizeof(Storage) < 64ULL * 1024 * 1024);
+ struct Thread
+ {
+     std::uint64_t pid{static_cast<std::uint64_t>(::getpid())};
+@@ -422,7 +422,7 @@
+ // also fit this bound.
+ static_assert(
+     sizeof(Storage) + 32ULL * (sizeof(QueueLinks) + 4096ULL * 16) <
+-    32ULL * 1024 * 1024
++    64ULL * 1024 * 1024
+ );
+ inline void
+ waitRow(Kind kind, const JobInfo& info, std::uint64_t start) noexcept

@@ -1,0 +1,41 @@
+--- CMakeLists.txt.base
++++ CMakeLists.txt
+@@ -69,3 +69,38 @@
+     set_tests_properties(RpcTracePython PROPERTIES TIMEOUT 45
+         FIXTURES_REQUIRED rpc_trace_xml LABELS "integration;rpc;logging")
+ endif()
++
++# This target does not inherit arena_tests' production executable dependencies.
++add_executable(arena_rpc_business_trace_probe EXCLUDE_FROM_ALL BusinessTraceProbe.cpp)
++target_link_libraries(arena_rpc_business_trace_probe PRIVATE
++    arena_gateway arena_lobby_service arena_room_worker)
++target_compile_options(arena_rpc_business_trace_probe PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++target_link_options(arena_rpc_business_trace_probe PRIVATE
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++option(ARENA_ENABLE_BUSINESS_TRACE_TESTS "Run actual Gateway/Lobby to private-PG Storage trace fixture" OFF)
++set(ARENA_BUSINESS_TRACE_POSTGRES_LIB "" CACHE PATH "Optional relocated PostgreSQL runtime library directory")
++if(ARENA_ENABLE_BUSINESS_TRACE_TESTS)
++    if(NOT UNIX OR NOT ARENA_ENABLE_RPC_TESTS OR NOT ARENA_ENABLE_POSTGRES_TESTS)
++        message(FATAL_ERROR "Business trace fixture requires Linux/WSL, ARENA_ENABLE_RPC_TESTS and ARENA_ENABLE_POSTGRES_TESTS")
++    endif()
++    set(business_trace_python "${rpc_python}")
++    if(ARENA_POSTGRES_TEST_PYTHON)
++        set(business_trace_python "${ARENA_POSTGRES_TEST_PYTHON}")
++    endif()
++    set(business_trace_args --repository-root "${PROJECT_SOURCE_DIR}"
++        --descriptor "${PROJECT_BINARY_DIR}/shared/generated/rpc.desc"
++        --probe "$<TARGET_FILE:arena_rpc_business_trace_probe>"
++        --pg-bin "${ARENA_POSTGRES_BIN}"
++        --out-root "${CMAKE_CURRENT_BINARY_DIR}/business-trace-runs")
++    if(ARENA_POSTGRES_SHARE)
++        list(APPEND business_trace_args --pg-share "${ARENA_POSTGRES_SHARE}")
++    endif()
++    if(ARENA_BUSINESS_TRACE_POSTGRES_LIB)
++        list(APPEND business_trace_args --pg-lib "${ARENA_BUSINESS_TRACE_POSTGRES_LIB}")
++    endif()
++    add_test(NAME BusinessRpcTrace COMMAND "${business_trace_python}"
++        "${CMAKE_CURRENT_SOURCE_DIR}/BusinessTraceIntegrationTest.py" ${business_trace_args})
++    set_tests_properties(BusinessRpcTrace PROPERTIES TIMEOUT 420 RUN_SERIAL TRUE
++        LABELS "integration;rpc;logging;storage;postgresql")
++endif()

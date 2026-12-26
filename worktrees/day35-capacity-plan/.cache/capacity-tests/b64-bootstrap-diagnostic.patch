@@ -1,0 +1,80 @@
+--- RoomCoordinatorTest.before-b64-bootstrap-diagnostic.cpp
++++ RoomCoordinatorTest.cpp
+@@ -4375,7 +4375,76 @@
+             );
+         },
+         10s
+-    ));
++    )) <<
++        [&]
++    {
++        const auto current = s.authority->snapshot();
++        const auto ah = s.authority->stats();
++        const auto co = s.coordinator->stats();
++        const auto domainNow = s.now();
++        const auto realNow = Authority::Clock::now();
++        std::string missing;
++        for (const auto id : rooms)
++        {
++            if (!current->directory->find(id))
++                missing += std::to_string(id.room) + "/" +
++                           std::to_string(id.incarnation) + ",";
++        }
++        const auto nanos = [](const auto value)
++        {
++            return std::chrono::duration_cast<
++                       std::chrono::nanoseconds>(value)
++                .count();
++        };
++        return "directory=" +
++               std::to_string(current->directory->size()) +
++               " missing_ids=" + missing + " pending_meta=" +
++               std::to_string(current->meta.pending_rooms_size()) +
++               " ah_pending=" + std::to_string(ah.pending) +
++               " ah_room_pending=" + std::to_string(ah.roomPending) +
++               " ah_rejected=" + std::to_string(ah.rejected) +
++               " ah_cancelled=" + std::to_string(ah.cancelled) +
++               " ah_failed=" + std::to_string(ah.failed) +
++               " ah_committed=" + std::to_string(ah.committed) +
++               " journal_pending=" +
++               std::to_string(ah.journal.pending) +
++               " journal_committed=" +
++               std::to_string(ah.journal.committed) +
++               " journal_rejected=" +
++               std::to_string(ah.journal.rejected) +
++               " journal_conflicts=" +
++               std::to_string(ah.journal.conflicts) +
++               " journal_io_failures=" +
++               std::to_string(ah.journal.ioFailures) +
++               " journal_delivery_failures=" +
++               std::to_string(ah.journal.deliveryFailures) +
++               " journal_callback_failures=" +
++               std::to_string(ah.journal.callbackFailures) +
++               " journal_poisoned=" +
++               std::to_string(ah.journal.poisoned) +
++               " co_ready=" + std::to_string(co.ready) +
++               " co_healthy_workers=" +
++               std::to_string(co.healthyWorkers) +
++               " co_created=" + std::to_string(co.created) +
++               " co_applied=" + std::to_string(co.applied) +
++               " co_migrated=" + std::to_string(co.migrated) +
++               " co_rpc=" + std::to_string(co.rpcInflight) +
++               " co_inflight=" + std::to_string(co.inflight) +
++               " co_wal=" + std::to_string(co.walInflight) +
++               " co_queued_data=" +
++               std::to_string(co.queuedDataActions) +
++               " co_queued_control=" +
++               std::to_string(co.queuedControlActions) +
++               " co_rejected=" + std::to_string(co.rejected) +
++               " domain_now_ns=" +
++               std::to_string(nanos(domainNow.time_since_epoch())) +
++               " real_now_ns=" +
++               std::to_string(nanos(realNow.time_since_epoch())) +
++               " domain_minus_real_ns=" +
++               std::to_string(nanos(domainNow - realNow)) +
++               " action_deadline_slack_ns=" +
++               std::to_string(nanos(domainNow + 1s - realNow));
++    }();
+     for (std::size_t i = 0; i < 128; ++i)
+         s.join(rooms[i], rooms[i].room);
+     // Keep the actual pending reservation for room129. Authority's

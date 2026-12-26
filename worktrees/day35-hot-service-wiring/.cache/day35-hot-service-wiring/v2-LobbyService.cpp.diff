@@ -1,0 +1,67 @@
+--- v1/services/lobby/src/LobbyService.cpp
++++ v2/services/lobby/src/LobbyService.cpp
+@@ -22,6 +22,7 @@
+ #include <boost/asio/strand.hpp>
+ 
+ #include "HotOfferAudit.h"
++#include "HotReceiptSweep.h"
+ #include "NormalAckObserver.h"
+ #include "RoomCapacityPlan.h"
+ #include "RoomIngress.h"
+@@ -290,7 +291,7 @@
+     std::weak_ptr<const RoomRouteRecord> record;
+     std::uint64_t lastWal{0}, turns{0}, lookups{0}, skips{0},
+         changes{0}, callExceptions{0};
+-    std::size_t cursor{0}, remaining{0};
++    detail::HotReceiptSweep sweep;
+     std::string key;
+     wire::Envelope decoded;
+ 
+@@ -554,9 +555,9 @@
+                     add(changes, audit);
+                 record = current;
+                 lastWal = wal;
+-                remaining = audit.awaitingCount();
+-            }
+-            if (!remaining)
++                sweep.begin(audit.awaitingCount());
++            }
++            if (!sweep.pending())
+             {
+                 add(skips, audit);
+                 return;
+@@ -565,18 +566,20 @@
+                 identity.room
+             );
+             for (std::size_t checked = 0;
+-                 checked < budget && remaining &&
++                 checked < budget && sweep.pending() &&
+                  audit.awaitingCount();
+                  ++checked)
+             {
+-                cursor %= audit.awaitingCount();
+-                const auto selected = audit.awaiting(cursor);
++                const auto position = sweep.next(audit.awaitingCount()
++                );
++                const auto selected = position
++                                          ? audit.awaiting(*position)
++                                          : std::nullopt;
+                 if (!selected)
+                 {
+                     audit.exception();
+                     return;
+                 }
+-                --remaining;
+                 auto result = HotAudit::Receipt::Missing;
+                 if (route)
+                 {
+@@ -617,8 +620,7 @@
+                     selected->operationSequence,
+                     result
+                 );
+-                if (audit.awaitingCount() == count)
+-                    ++cursor;
++                sweep.observed(count, audit.awaitingCount());
+             }
+         }
+         catch (...)

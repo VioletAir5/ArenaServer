@@ -1,0 +1,36 @@
+--- v4/managed-hot-entry.cpp
++++ v5/managed-hot-entry.cpp
+@@ -1570,6 +1570,21 @@
+                        before == after &&
+                        threadsBefore == threadsAfter;
+     std::cout << "HOT_FINAL offered=" << hot->offered
++              << " callbacks_pending=" << hot->callbacksPending
++              << " api_accepted=" << hot->apiAccepted
++              << " api_rejected=" << hot->apiRejected
++              << " ingress_rejected=" << hot->ingressRejected
++              << " completion_rejected=" << hot->completionRejected
++              << " audit_overflow=" << hot->auditOverflow
++              << " unknown_receipts=" << hot->unknownReceipts
++              << " duplicate=" << hot->duplicate
++              << " stale=" << hot->stale
++              << " conflict=" << hot->conflict
++              << " not_member=" << hot->notMember
++              << " invalid=" << hot->invalid
++              << " domain_reject=" << hot->domainReject
++              << " worker_overload=" << hot->workerOverload
++              << " malformed_receipt=" << hot->malformedReceipt
+               << " confirmed_in_window=" << hot->confirmedInWindow
+               << " boundary_unknown=" << hot->boundaryUnknown
+               << " outside_window=" << hot->outsideWindow
+@@ -1580,6 +1595,11 @@
+               << " generator_missed=" << hot->generatorMissed
+               << " unknown=" << hot->unknown << " retried=0"
+               << std::endl;
++    for (std::size_t i = 0; i != hot->apiErrors.size(); ++i)
++        std::cout << "HOT_FINAL_ERROR error_enum=" << i
++                  << " synchronous=" << hot->apiErrors[i]
++                  << " completion=" << hot->completionErrors[i]
++                  << std::endl;
+     std::cout << "BRIDGE_RESULT accepted=" << valid
+               << " expected=" << Collector::expected << " seen="
+               << (observer.cohort ? observer.cohort->seen() : 0)

@@ -1,0 +1,16 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-hot-service-wiring/tests/lobby/HotOfferServiceTest.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-hot-service-wiring/.cache/day35-hot-service-wiring/co-worker-flow-diagnostic/HotOfferServiceDiagnostic.cpp
+@@ -1,3 +1,4 @@
++#include "Day35FlowDiagnostic.h"
+ #include <unistd.h>
+ 
+ #include <algorithm>
+@@ -1077,6 +1078,8 @@
+     {
+         Harness h;
+         const auto manifest = seedNormalAckRooms(h);
++        (void)ArenaDay35FlowReset(manifest.hot.room,manifest.hot.incarnation);
++        struct DiagnosticExit {~DiagnosticExit(){ArenaDay35FlowRead("before-Harness-stop");}} diagnosticExit;
+         h.start();
+         const auto normal = arm(h, manifest);
+         ASSERT_TRUE(normal);

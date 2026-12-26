@@ -1,0 +1,354 @@
+--- services/lobby/src/LobbyAuthority.cpp
++++ CACHE/LobbyAuthority.phase.cpp
+@@ -1,9 +1,13 @@
++#include "PhaseTiming.hpp"
++extern "C" std::uint64_t
++day35_authority_phase_variant_marker() noexcept
++{
++    return 0xd350a11000000001ULL;
++}
+ /** @file
+  * @brief Syncs complete disposable Lobby candidates before
+  * publication and replies.
+  */
+-#include "lobby/LobbyAuthority.h"
+-
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -27,6 +31,7 @@
+ #include <spdlog/spdlog.h>
+ 
+ #include "lobby/LegacyRoomImport.h"
++#include "lobby/LobbyAuthority.h"
+ #include "lobby/ReplayArchive.h"
+ #include "room/RoomWire.h"
+ #include "storage.pb.h"
+@@ -106,6 +111,8 @@
+     const RoomDirectory* prepared = nullptr
+ )
+ {
++    ::arena::day35_phase::Scope day35Scope{
++        ::arena::day35_phase::Phase::ValidMetadata};
+     const auto& meta = saved.meta;
+     if (!known(meta) || meta.version() != 1 ||
+         meta.boot_id() != config.bootId ||
+@@ -734,6 +741,8 @@
+     const LobbyAuthority::Snapshot* previous
+ )
+ {
++    ::arena::day35_phase::Scope day35Scope{
++        ::arena::day35_phase::Phase::ProjectImages};
+     Images images;
+     for (const auto id : directory.ids())
+     {
+@@ -1188,41 +1197,72 @@
+         std::int64_t wall
+     ) const
+     {
+-        if (maintenanceRequested != maintenanceCommitted ||
+-            !current.m_domain || !current.core.distributedRooms ||
+-            !current.core.rooms.actors.empty() ||
+-            !current.core.rooms.matches.empty() ||
+-            current.core.queue.metrics.queued ||
+-            (current.core.queue.lastNow &&
+-             now < *current.core.queue.lastNow))
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::GateEntered
++        );
++        if (::arena::day35_phase::reject(
++                ::arena::day35_phase::Counter::Maintenance,
++                maintenanceRequested != maintenanceCommitted
++            ) ||
++            ::arena::day35_phase::reject(
++                ::arena::day35_phase::Counter::CorePolicy,
++                !current.m_domain || !current.core.distributedRooms ||
++                    !current.core.rooms.actors.empty() ||
++                    !current.core.rooms.matches.empty() ||
++                    current.core.queue.metrics.queued ||
++                    (current.core.queue.lastNow &&
++                     now < *current.core.queue.lastNow)
++            ))
+             return false;
+         for (const auto& entry : current.core.registry.entries)
+-            if (entry.expiresAt <= wall ||
+-                (entry.snapshot.graceDeadline &&
+-                 now >= *entry.snapshot.graceDeadline))
++            if (::arena::day35_phase::reject(
++                    ::arena::day35_phase::Counter::RegistryDue,
++                    (entry.expiresAt <= wall ||
++                     (entry.snapshot.graceDeadline &&
++                      now >= *entry.snapshot.graceDeadline))
++                ))
+                 return false;
+         for (const auto& entry : current.core.queue.entries)
+-            if (entry.reclaimFrom && elapsed(
+-                                         now,
+-                                         *entry.reclaimFrom,
+-                                         config.queue.retention
+-                                     ))
++            if (::arena::day35_phase::reject(
++                    ::arena::day35_phase::Counter::QueueRetention,
++                    (entry.reclaimFrom && elapsed(
++                                              now,
++                                              *entry.reclaimFrom,
++                                              config.queue.retention
++                                          ))
++                ))
+                 return false;
+         for (const auto& transport : current.meta.transports())
+-            if (transport.lease_deadline_nanos() <= nanos(now))
++            if (::arena::day35_phase::reject(
++                    ::arena::day35_phase::Counter::TransportDue,
++                    (transport.lease_deadline_nanos() <= nanos(now))
++                ))
+                 return false;
+         for (const auto& receipt : current.meta.receipts())
+-            if (receipt.expires_nanos() <= nanos(now))
++            if (::arena::day35_phase::reject(
++                    ::arena::day35_phase::Counter::ReceiptDue,
++                    (receipt.expires_nanos() <= nanos(now))
++                ))
+                 return false;
+         for (const auto& pending : current.meta.pending_rooms())
+-            if (pending.deadline_nanos() <= nanos(now))
++            if (::arena::day35_phase::reject(
++                    ::arena::day35_phase::Counter::PendingDue,
++                    (pending.deadline_nanos() <= nanos(now))
++                ))
+                 return false;
+         for (const auto& delivery : current.meta.settlements())
+-            if (delivery.phase() ==
+-                    arena::lobby_meta::SettlementDelivery::
+-                        ACKNOWLEDGED &&
+-                delivery.retention_deadline_nanos() <= nanos(now))
++            if (::arena::day35_phase::reject(
++                    ::arena::day35_phase::Counter::SettlementDue,
++                    (delivery.phase() ==
++                         arena::lobby_meta::SettlementDelivery::
++                             ACKNOWLEDGED &&
++                     delivery.retention_deadline_nanos() <= nanos(now)
++                    )
++                ))
+                 return false;
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::GateAccepted
++        );
+         return true;
+     }
+     std::shared_ptr<Snapshot> freezeRooms(
+@@ -1232,6 +1272,8 @@
+         std::optional<RoomMigration::Candidate>& directoryCandidate
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::FreezeRooms};
+         auto planned = migration.plan(
+             *source->directory,
+             changes,
+@@ -1655,6 +1697,8 @@
+         const Batch& batch, Clock::time_point acknowledged
+     ) noexcept
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CompleteScheduling};
+         for (const auto& admitted : batch.scheduled)
+         {
+             const auto found = schedules.find(admitted.room);
+@@ -2721,6 +2765,8 @@
+     }
+     void transact(std::vector<std::shared_ptr<Job>> jobs, bool tick)
+     {
++        ::arena::day35_phase::Scope day35Txn{
++            ::arena::day35_phase::Phase::AuthorityNonRoomTransaction};
+         const auto maintenanceThrough = tick ? maintenanceRequested
+                                              : 0;
+         const bool maintenance = tick && maintenanceThrough >
+@@ -2741,6 +2787,9 @@
+             if (maintenance && jobs.empty() &&
+                 !tickWork(*source, frozen.now, frozen.wall))
+             {
++                ::arena::day35_phase::count(
++                    ::arena::day35_phase::Counter::MaintenanceNoop
++                );
+                 maintenanceCommitted = maintenanceThrough;
+                 resume();
+                 return;
+@@ -2754,19 +2803,21 @@
+                 throw std::invalid_argument(
+                     "invalid authority wall clock"
+                 );
+-            const bool roomOnly = std::all_of(
+-                                      jobs.begin(),
+-                                      jobs.end(),
+-                                      [](const auto& job) {
+-                                          return bool(job->roomBuilder
+-                                          );
+-                                      }
+-                                  ) &&
+-                                  canUseRoomOnly(
+-                                      *source,
+-                                      frozen.now,
+-                                      frozen.wall
+-                                  );
++            const bool
++                roomOnly = ::arena::day35_phase::allTyped(std::all_of(
++                               jobs.begin(),
++                               jobs.end(),
++                               [](const auto& job)
++                               { return bool(job->roomBuilder); }
++                           )) &&
++                           canUseRoomOnly(
++                               *source,
++                               frozen.now,
++                               frozen.wall
++                           );
++            if (roomOnly)
++                day35Txn.reclassify(::arena::day35_phase::Phase::
++                                        AuthorityRoomTransaction);
+             std::unique_ptr<WorkingState> candidate;
+             std::vector<RoomDirectoryCommand> roomChanges;
+             if (!roomOnly)
+--- services/lobby/src/RoomCoordinator.cpp
++++ CACHE/RoomCoordinator.phase.cpp
+@@ -1,9 +1,13 @@
++#include "PhaseTiming.hpp"
++extern "C" std::uint64_t
++day35_coordinator_phase_variant_marker() noexcept
++{
++    return 0xd350c00000000001ULL;
++}
+ /** @file
+  * @brief Joins exact Room worker proposals to the single Lobby
+  * transaction owner.
+  */
+-#include "lobby/RoomCoordinator.h"
+-
+ #include <algorithm>
+ #include <atomic>
+ #include <deque>
+@@ -22,6 +26,7 @@
+ 
+ #include "lobby/LegacyRoomImport.h"
+ #include "lobby/Protocol.h"
++#include "lobby/RoomCoordinator.h"
+ #include "room/RoomWire.h"
+ 
+ namespace service::lobby
+@@ -588,6 +593,8 @@
+      * Authority WAL. */
+     void flush()
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorFlush};
+         if (writing || actions.empty())
+             return;
+         auto batch = std::make_shared<
+@@ -1725,6 +1732,18 @@
+         std::uint64_t epoch = 0
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorEligible};
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::EligibleRunningSum,
++            running.size()
++        );
++        ::arena::day35_phase::maximum(
++            ::arena::day35_phase::counters[static_cast<unsigned>(
++                ::arena::day35_phase::Counter::EligibleRunningMax
++            )],
++            running.size()
++        );
+         if (lane == Lane::Control && owner.empty())
+         {
+             const auto snapshot = authority.snapshot();
+@@ -1745,25 +1764,50 @@
+                 ++count;
+             if (job == key || (lane == Lane::Control &&
+                                job.lane == lane && job.room == id))
++            {
++                ::arena::day35_phase::count(
++                    ::arena::day35_phase::Counter::EligibleDuplicate
++                );
+                 return false;
++            }
+         }
+         if (count >= (lane == Lane::Data ? 2 * config.maxInflight
+                                          : config.maxInflight))
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleCapacity
++            );
+             return false;
++        }
+         const auto found = retry.find(key);
+         if (found != retry.end() && Mono::now() < found->second)
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleRetry
++            );
+             return false;
++        }
+         if (nextToken == UINT64_MAX)
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleToken
++            );
+             return false;
++        }
+         retry.erase(key);
+         currentJob = ++nextToken;
+         running.emplace(currentJob, std::move(key));
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::EligibleAccepted
++        );
+         return true;
+     }
+     void schedule(
+         const std::shared_ptr<const Authority::Snapshot>& snapshot
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorSchedule};
+         if (!snapshot || !snapshot->directory)
+             return;
+         std::erase_if(
+@@ -2140,6 +2184,8 @@
+     }
+     void pass() noexcept
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorPass};
+         try
+         {
+             if (stopping.load())
+--- .cache/release66-diagnostic/native-release66-co128-manual2s.cpp
++++ CACHE/native-co128-phase.cpp
+@@ -1,3 +1,4 @@
++#include "PhaseTiming.hpp"
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -129,7 +130,7 @@
+  const auto after=future.get();driver.join();
+  std::ofstream rows(output/"rooms.csv");rows<<"room,incarnation,base_logical,end_logical,base_physical,end_physical,expected,durable_logical,durable_physical,unacknowledged_due,inbox\n";
+  Metrics m;for(std::size_t i=0;i<Rooms;++i){auto identity=id(i);const auto* old=before->directory->find(identity);const auto* next=after->directory->find(identity);if(!old||!next||next->image.logicalTick<old->image.logicalTick||next->image.tick<old->image.tick)throw std::runtime_error("canonical route missing or rolled back");auto logical=next->image.logicalTick-old->image.logicalTick,physical=next->image.tick-old->image.tick;auto missing=Ticks>logical?Ticks-logical:0;m.logical+=logical;m.physical+=physical;m.missing+=missing;m.min=std::min(m.min,logical);m.max=std::max(m.max,logical);m.advanced+=logical>0;rows<<identity.room<<','<<identity.incarnation<<','<<old->image.logicalTick<<','<<next->image.logicalTick<<','<<old->image.tick<<','<<next->image.tick<<','<<Ticks<<','<<logical<<','<<physical<<','<<missing<<','<<next->inbox.size()<<'\n';}
+- auto expectedEnd=std::chrono::duration_cast<std::chrono::nanoseconds>((anchor+Ticks*50ms+10ms).time_since_epoch()).count();
++ auto expectedEnd=std::chrono::duration_cast<std::chrono::nanoseconds>((anchor+Ticks*50ms+10ms).time_since_epoch()).count();::arena::day35_phase::noteCapture(capturedAt.load(),expectedEnd);
+  std::cout<<"MEASUREMENT expected_due="<<Rooms*Ticks<<" actual_signals="<<signals.load()<<" durable_logical="<<m.logical<<" durable_physical="<<m.physical<<" missing="<<m.missing<<" advanced_rooms="<<m.advanced<<" min="<<m.min<<" max="<<m.max<<" snapshot_revision="<<after->revision<<" observer_lateness_ns="<<(capturedAt.load()-expectedEnd)<<" p99_ms=unavailable"<<std::endl;
+  debugState();return m;
+  }
+@@ -166,10 +167,10 @@
+  }
+  ~Harness(){if(!physicallyClosed)close();}
+ };
+-int main(int argc,char** argv){
++int main(int argc,char** argv){::arena::day35_phase::markers(day35_authority_phase_variant_marker(),day35_coordinator_phase_variant_marker());
+  if(argc!=2)return 64;std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount(),threadsBefore=taskCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
+  std::cout<<"PROCESS pid="<<getpid()<<" fd_before="<<before<<" owner_now_ns="<<ownerNanos()<<" mono_now_ns="<<monoNanos()<<std::endl;
+- {Harness h(output);try{h.open();h.bootstrap();h.warmup();result=h.measure();ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();peakFD=h.peakFD;peakRSS=h.peakRSS;if(!closed){std::cout<<"CLOSE_FAILURE graceful=0 closed=0 reason=physical_barrier_guard p99_ms=unavailable"<<std::endl;std::_Exit(3);}}
++ {Harness h(output);try{h.open();h.bootstrap();h.warmup();::arena::day35_phase::snapshot(0);result=h.measure();::arena::day35_phase::snapshot(1);ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();if(closed){::arena::day35_phase::snapshot(2);::arena::day35_phase::dump(output);}peakFD=h.peakFD;peakRSS=h.peakRSS;if(!closed){std::cout<<"CLOSE_FAILURE graceful=0 closed=0 reason=physical_barrier_guard p99_ms=unavailable"<<std::endl;std::_Exit(3);}}
+  const auto after=fdCount(),threadsAfter=taskCount();std::cout<<"RESULT ran="<<ran<<" missing="<<result.missing<<" durable_logical="<<result.logical<<" durable_physical="<<result.physical<<" expected_due=40000 closed="<<closed<<" fd_before="<<before<<" fd_after="<<after<<" threads_before="<<threadsBefore<<" threads_after="<<threadsAfter<<" fd_peak="<<peakFD<<" rss_peak_kb="<<peakRSS<<" hwm_kb="<<statusValue("VmHWM:")<<" pid="<<getpid()<<" p99_ms=unavailable"<<std::endl;
+  return !ran||!closed||before!=after||threadsBefore!=threadsAfter?3:result.missing?2:0;
+ }

@@ -1,0 +1,107 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-quota-profile-v17/run-perf-clock-mono.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j64-profile-v19/run-perf-clock-mono.py
+@@ -1,33 +1,41 @@
+ #!/usr/bin/env python3
+-"""Draft: unchanged formal supervisor plus owned-target perf/read-only clock observers.
++"""Unchanged J64 formal supervisor plus owned-target perf/read-only clock observers.
+ No offline decode is run. Root must authorize this diagnostic separately.
+ """
+ from pathlib import Path
+ import argparse,datetime,hashlib,json,os,selectors,signal,subprocess,sys,time,traceback
+ D=Path(__file__).resolve().parent
+-C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-quota-formal-v17')
++C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j64-capacity-formal-v19')
+ sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+ a=argparse.ArgumentParser();a.add_argument('--commit',required=True);a.add_argument('--build-dir',required=True,type=Path);args=a.parse_args()
+ plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text());observer=json.loads((D/'observerplan.json').read_text())
+ assert args.commit==plan['source_commit']==built['source_commit']
+-assert built['status']=='BUILT_NOT_RUN' and built['profile']==plan['profile'] and built['plan_sha']==sha(C/'plan.json')
++assert built['status']=='BUILT_NOT_RUN' and built['plan_sha']==sha(C/'plan.json')
++assert built['all_repo_objects_from_fresh_build'] and built['source_stable'] and not built['forced'] and not built['business_run']
++assert built['fresh_TU_count']==built['complete_linked_TUs']==53 and built['current_recompiled_TU_count']==1 and built['retained_compatible_TU_count']==52 and len(built['objects'])==53
++assert args.commit==observer['expected_commit'] and str(build)==observer['expected_build_dir']
++assert sha(C/'plan.json')==observer['capacity_plan_sha'] and sha(build/'evidence.json')==observer['build_evidence_sha'] and built['ELF_sha']==observer['ELF_sha']
++assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=plan['root'],text=True).strip()==args.commit and not subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=plan['root'],text=True).strip()
+ assert sha(built['ELF'])==built['ELF_sha']
+-bound=json.loads((C/'observer-plan.json').read_text())
++bound=json.loads((C/'observer-plan.json').read_text());assert sha(C/'observer-plan.json')==observer['bound_observer_sha']
+ assert args.commit==bound['source_commit'] and str(build)==bound['approved_build_dir']
+ assert sha(build/'evidence.json')==bound['approved_build_evidence_sha'] and built['ELF_sha']==bound['approved_ELF_sha']
+ for p,v in plan['prepared_files'].items():assert sha(C/p)==v,p
+ assert sha(observer['perf_path'])==observer['perf_sha']
+ assert sha(C/'clock-sidecar.py')==observer['clock_sidecar_sha']
+ assert sha(__file__)==observer['wrapper_sha']
++assert bound['guard_seconds']==300 and bound['profiles']['formal']==observer['expected_formal_profile']
++assert sha(C/'managed-hot-entry.cpp')==observer['helper_sha']
++for p,h in plan['pins'].items():assert sha(p)==h,p
+ O=D/('perf-clock-mono-launch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
+-E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False}
++E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False,'actual_build_evidence_sha':observer['build_evidence_sha'],'actual_ELF_sha':observer['ELF_sha'],'capacity_plan_sha':observer['capacity_plan_sha'],'closure_current_TUs':1,'closure_retained_TUs':52,'closure_origin_TUs':53}
+ perf=clock=supervisor=None;native=None;perf_id=clock_id=None;perf_log=clock_log=None
+ 
+ def save():(O/'evidence.json').write_text(json.dumps(E,indent=2)+'\n')
+ def info(pid):
+  try:
+   p=Path('/proc',str(pid));stat=(p/'stat').read_text();f=stat[stat.rindex(')')+2:].split();status=(p/'status').read_text().splitlines()
+-  return {'pid':pid,'tgid':int(next(s.split()[1] for s in status if s.startswith('Tgid:'))),'pgid':int(f[2]),'sid':int(f[3]),'starttoken':int(f[19]),'exe':str((p/'exe').resolve())}
++  return {'pid':pid,'tgid':int(next(s.split()[1] for s in status if s.startswith('Tgid:'))),'pgid':int(f[2]),'sid':int(f[3]),'ppid':int(f[1]),'starttoken':int(f[19]),'exe':str((p/'exe').resolve())}
+  except (FileNotFoundError,ProcessLookupError):return None
+ def same(x):
+  n=info(x['pid']);return bool(n and n['tgid']==x['tgid'] and n['starttoken']==x['starttoken'])
+@@ -40,7 +48,10 @@
+  assert native is None
+  assert message['pid']==message['tgid']
+  n=info(message['pid']);assert n and n['pid']==n['tgid']==message['pid'] and n['pgid']==n['sid']==n['pid']
+- assert n['exe']==str(Path(built['ELF']).resolve())
++ assert int(message['starttoken'])==n['starttoken'],'RUNNING birth token differs from current owned native'
++ assert n['ppid']==supervisor.pid,'Native is not this owned supervisor direct child'
++ assert message['exe']==n['exe']==str(Path(built['ELF']).resolve())
++ assert Path(message['out']).resolve().parent==C and Path(message['out']).name.startswith('supervised-formal-v19-')
+  # The only attach PID comes from THIS Popen supervisor's newly-created native.
+  native={**n,'role':'native_owned_by_this_supervisor'};E['owned_children'].append(native)
+  E['native_RUNNING_message']=message;E['native_identity_verified_mono_ns']=time.monotonic_ns()
+@@ -91,7 +102,8 @@
+   except subprocess.TimeoutExpired:
+    if same(perf_id):
+     E['perf_signal']={'signal':'SIGINT','pid':perf.pid,'verified_starttoken':perf_id['starttoken'],'mono_ns':time.monotonic_ns()}
+-    os.kill(perf.pid,signal.SIGINT)
++    try:os.kill(perf.pid,signal.SIGINT)
++    except ProcessLookupError:E['perf_SIGINT_raced_natural_exit']=True
+    try:E['perf_rc']=perf.wait(timeout=3)
+    except subprocess.TimeoutExpired:E['observer_gaps'].append('owned_perf_did_not_exit_after_SIGINT')
+   E.setdefault('perf_observed_exit_mono_ns',time.monotonic_ns())
+@@ -119,15 +131,31 @@
+  # Never signal the business native or its supervisor here.
+  # Only bounded observer cleanup, with exact owned identity checks.
+  if perf and perf.poll() is None and perf_id and same(perf_id):
+-  E['perf_cleanup_signal']={'signal':'SIGINT','pid':perf.pid,'starttoken':perf_id['starttoken']};os.kill(perf.pid,signal.SIGINT)
++  E['perf_cleanup_signal']={'signal':'SIGINT','pid':perf.pid,'starttoken':perf_id['starttoken']}
++  try:os.kill(perf.pid,signal.SIGINT)
++  except ProcessLookupError:E['perf_cleanup_SIGINT_raced_natural_exit']=True
+   try:perf.wait(timeout=3)
+   except subprocess.TimeoutExpired:E['observer_gaps'].append('perf_cleanup_pending_Root_attention')
+  if clock and clock.poll() is None and clock_id and same(clock_id):
+-  E['clock_cleanup_signal']={'signal':'SIGTERM','pid':clock.pid,'starttoken':clock_id['starttoken']};os.kill(clock.pid,signal.SIGTERM)
++  E['clock_cleanup_signal']={'signal':'SIGTERM','pid':clock.pid,'starttoken':clock_id['starttoken']}
++  try:os.kill(clock.pid,signal.SIGTERM)
++  except ProcessLookupError:E['clock_cleanup_TERM_raced_natural_exit']=True
+   try:clock.wait(timeout=3)
+   except subprocess.TimeoutExpired:E['observer_gaps'].append('clock_cleanup_pending_Root_attention')
+  if perf_log:perf_log.close()
+  if clock_log:clock_log.close()
+- E['final_owned_gone']={x['role']:not same(x) for x in E['owned_children']};save()
++ E['final_owned_gone']={x['role']:not same(x) for x in E['owned_children']}
++ E['final_owned_group_members']=[]
++ groups={x['pgid'] for x in E['owned_children']}
++ for p in Path('/proc').iterdir():
++  if not p.name.isdecimal():continue
++  try:
++   stat=(p/'stat').read_text().rsplit(')',1)[1].split()
++   if int(stat[2]) not in groups:continue
++   n=info(int(p.name))
++   if n:E['final_owned_group_members'].append(n)
++  except (FileNotFoundError,ProcessLookupError,PermissionError):continue
++ if not all(E['final_owned_gone'].values()) or E['final_owned_group_members']:E['observer_gaps'].append('owned_identity_or_group_residue_requires_Root_attention')
++ save()
+  print(json.dumps({'status':E['status'],'out':str(O),'supervisor_rc':E.get('supervisor_rc'),'profile_partial':E['profile_partial'],'observer_gaps':E['observer_gaps'],'final_owned_gone':E['final_owned_gone']}),flush=True)
+ raise SystemExit(E.get('supervisor_rc',1) or (1 if E['observer_gaps'] else 0))

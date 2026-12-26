@@ -1,0 +1,14 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-data-preflight-formal-v18/managed-hot-entry.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j64-capacity-formal-v19/managed-hot-entry.cpp
+@@ -38,9 +38,9 @@
+ const std::array<RoomClient::WorkerProfile, 2>& deploymentProfiles()
+ {
+     static const std::array<RoomClient::WorkerProfile, 2> profiles{{
+-        {"room-a", 256, 16, 16 * 1024 * 1024, 65536,
++        {"room-a", 64, 16, 16 * 1024 * 1024, 65536,
+          4, 256 * 1024, 1028, 257},
+-        {"room-b", 256, 16, 16 * 1024 * 1024, 65536,
++        {"room-b", 64, 16, 16 * 1024 * 1024, 65536,
+          4, 256 * 1024, 1028, 257}}};
+     return profiles;
+ }

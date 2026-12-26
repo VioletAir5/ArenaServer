@@ -1,0 +1,6 @@
+ArenaServer v0.4: durable match and settlement pipeline
+
+Source: f3e847e4f264b416b003eea5f89d824467c32a12
+Normal acceptance: 716/716 passed; Release focused acceptance: 175/175 passed.
+Repository acceptance: 12 groups, no outstanding pool loans or idle transactions.
+Recovery covers fsynced terminal-result jobs; active Room recovery remains planned.

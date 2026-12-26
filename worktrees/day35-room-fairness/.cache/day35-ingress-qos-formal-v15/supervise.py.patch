@@ -1,0 +1,25 @@
+--- v14/supervise.py
++++ v15/supervise.py
+@@ -16,11 +16,11 @@
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-formal-v14-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-formal-v15-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+ E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'v14-uninstrumented-coordinator-submit-window-single-component', 'signals_sent': [],
++     'supervisor_version': 'v15-uninstrumented-ingress-qos-single-component', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+@@ -277,7 +277,7 @@
+     E['co_attribution_instances'] = None
+     E['co_attribution_conservation'] = None
+     E['trace_diagnostic_complete'] = None
+-    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V14'
++    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V15'
+     E['worker_journal_conflicts_available'] = False
+     E['trace_journals'] = None
+     E['trace_completeness_is_separate_from_original_native_gates'] = True

@@ -1,0 +1,280 @@
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -6881,3 +6881,277 @@
+     EXPECT_EQ(inputCount(*after, id), inputCount(*before, id) + 2);
+     recordWitnessAndRecover(after);
+ }
++
++TEST_F(
++    LobbyAuthorityTest,
++    GenericSaturationLeavesTwoRealApplyPublicationsAndArchiveCredit
++)
++{
++    config.maxPending = 4;
++    const auto archived = archiveSource();
++    const auto other = manual(55);
++    const std::array ids{archived, other};
++    milliseconds += 50;
++    authority->requestTick();
++    ASSERT_TRUE(until(
++        [&]
++        {
++            const auto current = authority->snapshot();
++            return std::all_of(
++                ids.begin(),
++                ids.end(),
++                [&](const auto id)
++                {
++                    const auto* route = current->directory->find(id);
++                    return std::any_of(
++                        route->inbox.begin(),
++                        route->inbox.end(),
++                        [](const auto& input) {
++                            return input.operation.kind ==
++                                   RoomIngressKind::Tick;
++                        }
++                    );
++                }
++            );
++        }
++    ));
++    const std::array applies{
++        prepareAcceptedCutoff(ids[0]),
++        prepareAcceptedCutoff(ids[1])};
++    const auto before = authority->snapshot();
++    holdWal();
++    struct ReleaseHeldWal
++    {
++        ~ReleaseHeldWal()
++        {
++            holdNextSync = false;
++            unblockSync();
++        }
++    } releaseHeldWal;
++    auto order = std::make_shared<std::vector<std::string>>();
++    std::vector<Pending> generic;
++    const auto enqueueGeneric = [&]
++    {
++        Pending item{std::make_shared<std::optional<Result>>(), {}};
++        auto admitted = authority->submit(
++            [](auto& work, auto capture)
++            {
++                work.meta.set_reserved_epoch(
++                    work.meta.reserved_epoch() + 1
++                );
++                capture(pong());
++            },
++            Authority::Clock::now() + 3s,
++            [result = item.result, order](Result value)
++            {
++                order->push_back("generic");
++                result->emplace(std::move(value));
++            }
++        );
++        if (admitted)
++        {
++            item.cancel = std::move(*admitted);
++            generic.push_back(std::move(item));
++        }
++        return admitted;
++    };
++    ASSERT_TRUE(enqueueGeneric());
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    for (std::size_t n = 0; n < config.maxPending; ++n)
++    {
++        auto admitted = enqueueGeneric();
++        if (!admitted)
++        {
++            EXPECT_EQ(admitted.error(), Authority::Error::Capacity);
++            break;
++        }
++    }
++    RecordProperty(
++        "generic_admitted_at_capacity",
++        static_cast<int>(generic.size())
++    );
++    EXPECT_EQ(generic.size(), 1u);
++    EXPECT_GE(authority->stats().rejected, 1u);
++    auto publisherAdmitted = std::make_shared<bool>(false);
++    Pending callbackProbe{
++        std::make_shared<std::optional<Result>>(),
++        {}};
++    const auto probeResult = callbackProbe.result;
++    std::array<Pending, 2> published;
++    std::array<bool, 2> admittedApply{};
++    for (std::size_t n = 0; n < applies.size(); ++n)
++    {
++        Pending item{std::make_shared<std::optional<Result>>(), {}};
++        auto admitted = authority->submitRooms(
++            {1, config.journal.maxRecordBytes},
++            [apply = applies[n]](const auto&, auto, auto) {
++                return Authority::RoomDelta{{apply}, pong()};
++            },
++            Authority::Clock::now() + 3s,
++            [this,
++             n,
++             result = item.result,
++             order,
++             publisherAdmitted,
++             probeResult](Result value)
++            {
++                EXPECT_TRUE(value);
++                EXPECT_FALSE(order->empty());
++                if (n == 0)
++                {
++                    EXPECT_EQ(order->back(), "generic");
++                    if (*publisherAdmitted)
++                    {
++                        // This callback still owns its physical
++                        // credit; the second Apply and real publisher
++                        // retain the other two typed credits in FIFO
++                        // order.
++                        EXPECT_EQ(authority->stats().pending, 3u);
++                        auto probe = authority->submit(
++                            [](auto&, auto capture)
++                            { capture(pong()); },
++                            Authority::Clock::now() + 3s,
++                            [probeResult](Result result) {
++                                probeResult->emplace(std::move(result)
++                                );
++                            }
++                        );
++                        EXPECT_TRUE(probe);
++                        EXPECT_EQ(authority->stats().pending, 4u);
++                        auto full = authority->submitRooms(
++                            {1, 64},
++                            [](const auto&, auto, auto) {
++                                return Authority::RoomDelta{
++                                    {},
++                                    pong()};
++                            },
++                            Authority::Clock::now() + 3s,
++                            [](Result)
++                            {
++                                ADD_FAILURE()
++                                    << "credit released before Apply "
++                                       "callback returned";
++                            }
++                        );
++                        EXPECT_FALSE(full);
++                        if (!full)
++                            EXPECT_EQ(
++                                full.error(),
++                                Authority::Error::Capacity
++                            );
++                    }
++                }
++                else
++                    EXPECT_EQ(order->back(), "apply0");
++                order->push_back(n == 0 ? "apply0" : "apply1");
++                result->emplace(std::move(value));
++            }
++        );
++        admittedApply[n] = bool(admitted);
++        EXPECT_TRUE(admitted);
++        if (admitted)
++            item.cancel = std::move(*admitted);
++        published[n] = std::move(item);
++    }
++    RecordProperty(
++        "two_real_apply_publications_admitted",
++        admittedApply[0] && admittedApply[1]
++    );
++    const auto beforePublisher = generic.size() +
++                                 unsigned(admittedApply[0]) +
++                                 unsigned(admittedApply[1]);
++    startArchiver(archiverConfig());
++    EXPECT_TRUE(until(
++        [&]
++        {
++            return archives->stats().written == 1 &&
++                   (authority->stats().pending > beforePublisher ||
++                    archiver->stats().rejected > 0);
++        }
++    ));
++    *publisherAdmitted = authority->stats().pending > beforePublisher;
++    RecordProperty(
++        "real_archive_publisher_admitted_after_two_apply",
++        *publisherAdmitted
++    );
++    EXPECT_TRUE(*publisherAdmitted);
++    EXPECT_EQ(authority->stats().pending, config.maxPending);
++    auto extra = authority->submitRooms(
++        {1, 64},
++        [other](const auto&, auto, auto) {
++            return Authority::RoomDelta{
++                {RoomPruneReceipts{other}},
++                pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [](Result)
++        { ADD_FAILURE() << "full four-credit admission called back"; }
++    );
++    EXPECT_FALSE(extra);
++    if (!extra)
++        EXPECT_EQ(extra.error(), Authority::Error::Capacity);
++    EXPECT_EQ(authority->snapshot(), before);
++    for (const auto& item : published)
++        EXPECT_FALSE(item.result->has_value());
++    for (const auto& item : generic)
++        EXPECT_FALSE(item.result->has_value());
++    EXPECT_FALSE(before->directory->archive(archived));
++    // Cancelled after the actual generic WAL began: its loan and
++    // durable-success callback must both survive until the real ACK.
++    generic.front().cancel();
++    EXPECT_EQ(authority->stats().pending, config.maxPending);
++    unblockSync();
++    std::uint64_t lastGenericRevision = 0;
++    for (auto& item : generic)
++    {
++        auto result = await(item);
++        EXPECT_TRUE(result);
++        if (result)
++            lastGenericRevision = result->committed->revision;
++    }
++    for (std::size_t n = 0; n < published.size(); ++n)
++        if (admittedApply[n])
++        {
++            auto result = await(published[n]);
++            ASSERT_TRUE(result);
++            EXPECT_GT(
++                result->committed->revision,
++                lastGenericRevision
++            );
++            const auto* route = result->committed->directory->find(
++                ids[n]
++            );
++            EXPECT_EQ(route->image, applies[n].image);
++            EXPECT_TRUE(route->inbox.empty());
++        }
++    if (*publisherAdmitted)
++        EXPECT_TRUE(await(callbackProbe));
++    EXPECT_TRUE(until(
++        [&]
++        {
++            return authority->snapshot()->directory->archive(archived
++                   ) &&
++                   archiver->stats().pending == 0 &&
++                   authority->stats().pending == 0;
++        }
++    ));
++    EXPECT_FALSE(archiver->stats().failed);
++    EXPECT_EQ(archiver->stats().rejected, 0u);
++    EXPECT_EQ(order->size(), generic.size() + 2);
++    closeArchiver();
++    const auto committed = authority->snapshot();
++    open();
++    EXPECT_EQ(authority->snapshot()->revision, committed->revision);
++    for (std::size_t n = 0; n < ids.size(); ++n)
++        EXPECT_EQ(
++            authority->snapshot()->directory->find(ids[n])->image,
++            applies[n].image
++        );
++    EXPECT_TRUE(authority->snapshot()->directory->archive(archived));
++    EXPECT_EQ(authority->stats().pending, 0u);
++    close();
++    archives->stop();
++    ASSERT_TRUE(until([&] { return archives->stats().closed; }));
++    EXPECT_EQ(archives->stats().pending, 0u);
++    EXPECT_EQ(archives->stats().pendingBytes, 0u);
++}

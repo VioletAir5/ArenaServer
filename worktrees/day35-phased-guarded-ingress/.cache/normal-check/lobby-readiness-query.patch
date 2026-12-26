@@ -1,0 +1,92 @@
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -536,6 +536,8 @@
+     /** @brief Closes admission and drains physical I/O without
+      * blocking its caller. */
+     void stop() noexcept;
++    /** @brief Reads admission readiness from any thread. */
++    bool ready() const noexcept;
+     Stats stats() const noexcept;
+ 
+ private:
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -5829,6 +5829,11 @@
+     return state->migration
+         .selectArchives(*source->directory, budget, after);
+ }
++bool LobbyAuthority::ready() const noexcept
++{
++    std::lock_guard lock(m_state->mutex);
++    return m_state->counts.ready;
++}
+ LobbyAuthority::Stats LobbyAuthority::stats() const noexcept
+ {
+     std::lock_guard lock(m_state->mutex);
+--- a/services/lobby/src/LobbyService.cpp
++++ b/services/lobby/src/LobbyService.cpp
+@@ -1653,7 +1653,7 @@
+                             self->retire(job, status);
+                             return;
+                         }
+-                        if (!self->authority->stats().ready)
++                        if (!self->authority->ready())
+                         {
+                             if (self->hotOffers &&
+                                 self->hotOffers->selected(job->execute
+@@ -1949,7 +1949,7 @@
+                                 progress.stopRequested)
+                                 result = std::unexpected(rpc::CONFLICT
+                                 );
+-                            else if (!self->authority->stats().ready || !snapshot)
++                            else if (!self->authority->ready() || !snapshot)
+                                 result = std::unexpected(
+                                     rpc::UNAVAILABLE
+                                 );
+@@ -3610,7 +3610,7 @@
+         retire(job, status);
+         return;
+     }
+-    if (!authority->stats().ready)
++    if (!authority->ready())
+     {
+         job->roomWait = Job::RoomWait::None;
+         retire(job, rpc::UNAVAILABLE);
+@@ -3861,7 +3861,7 @@
+         *entry.reclaimFrom > now ||
+         *entry.reclaimFrom < Clock::time_point{} ||
+         now - *entry.reclaimFrom >= queue.policy.retention ||
+-        !authority->stats().ready)
++        !authority->ready())
+         return false;
+     const auto wall = config.authority.wallNow();
+     const auto*
+@@ -4136,7 +4136,7 @@
+         if (!stopping.load())
+         {
+             probes();
+-            if (authority->stats().ready)
++            if (authority->ready())
+             {
+                 reserveIds();
+                 settlements();
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -1086,7 +1086,7 @@
+         counts.stopping = stopping.load();
+         counts.ready = !counts.stopping && healthy && snapshot &&
+                        snapshot->core.rooms.actors.empty() &&
+-                       authority->stats().ready;
++                       authority->ready();
+         counts.stopped = counts.stopping && stopEntered &&
+                          !timerPending && !submissionCount &&
+                          dataActions.empty() &&
+@@ -3849,7 +3849,7 @@
+             JobScope scope(*this, 0);
+             probeNodes();
+             const auto snapshot = authority->snapshot();
+-            if (authority->stats().ready)
++            if (authority->ready())
+                 schedule(snapshot);
+             if (snapshot && snapshot->directory)
+             {

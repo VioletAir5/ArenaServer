@@ -1,0 +1,7 @@
+feat(gateway): persist matches and recover durable settlements
+
+Fence asynchronous authentication by request lifetime, reserve durable ticket IDs, and commit full frozen match facts before publishing Room results. Serialize absent match result identities inside the repository to prevent speculative-insert and mutable unique-index lock cycles.
+
+Persist bounded result retry budgets across Gateway crashes, support authorized historical result lookup, and run an optional deduplicated outbox publisher.
+
+Keep contention acceptance aligned with terminal lock_timeout classification. Advance transport fixture JWT time using steady elapsed time so host wall-clock corrections cannot put freshly issued test tokens in the future. Production JWT validation and transaction retry budgets are unchanged.

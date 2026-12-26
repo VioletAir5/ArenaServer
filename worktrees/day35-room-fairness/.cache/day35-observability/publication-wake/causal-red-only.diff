@@ -1,0 +1,10 @@
+--- GREEN/RoomCoordinator.cpp
++++ RED/notification-disabled.cpp
+@@ -2417,7 +2417,6 @@
+                 refresh();
+                 return;
+             }
+-            watchPublications();
+             JobScope scope(*this, 0);
+             probeNodes();
+             const auto snapshot = authority.snapshot();

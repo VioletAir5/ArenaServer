@@ -1,0 +1,4 @@
+from pathlib import Path
+p=Path('/home/wzt/ArenaServer/tests/storage/DeadlineCancellationTest.py')
+s=p.read_text().replace("            require(time.monotonic() < end, message)", "            if time.monotonic() >= end:\n                self.report['failure_socket_fds'] = {str(p): os.readlink(p) for p in Path('/proc/self/fd').iterdir() if p.exists() and os.readlink(p).startswith('socket:[')}\n                self.report['failure_tcp_sockets'] = Path('/proc/self/net/tcp').read_text()\n                self.report['failure_unix_sockets'] = Path('/proc/self/net/unix').read_text()\n                require(False, message)")
+p.write_text(s)

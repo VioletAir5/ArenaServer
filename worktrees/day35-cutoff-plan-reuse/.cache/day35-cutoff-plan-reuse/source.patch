@@ -1,0 +1,608 @@
+diff --git a/services/lobby/include/lobby/RoomMigration.h b/services/lobby/include/lobby/RoomMigration.h
+index f6a010a..21fafca 100644
+--- a/services/lobby/include/lobby/RoomMigration.h
++++ b/services/lobby/include/lobby/RoomMigration.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <expected>
++#include <span>
+ #include <utility>
+ #include <variant>
+ 
+@@ -195,6 +196,11 @@ public:
+         std::shared_ptr<RoomDirectory> m_planned;
+         std::vector<AtomicJournal::Mutation> m_mutations;
+         std::uint64_t m_expected{0};
++        /// Prefix operations already checked against maxCommands.
++        std::size_t m_commandCount{0};
++        /// One frozen clock shared by the prefix and generated
++        /// suffix.
++        std::int64_t m_now{0};
+     };
+ 
+     /** @brief Checks finite bounds and the same-Linux-boot identity.
+@@ -254,6 +260,17 @@ public:
+         const std::vector<RoomDirectoryCommand>&,
+         std::int64_t nowNanos
+     ) const;
++    /** @brief Consumes a validated prefix and interprets only a
++     * closed Tick Accept suffix at the same frozen time. The prefix
++     * is consumed even on failure; its original durable predecessor,
++     * command budget and canonical writes remain authoritative.
++     * Retained immutable records are never modified in place.
++     */
++    std::expected<Candidate, Error> extendTicks(
++        Candidate&&,
++        std::span<const RoomDirectoryCommand>,
++        std::int64_t nowNanos
++    ) const;
+     /** @brief Validates the actual synced version and all owned bytes
+      * on the owner. A no-op may share one authority CAS at base + 1.
+      * Success consumes the candidate; failure preserves it for
+@@ -266,6 +283,12 @@ public:
+     ) const noexcept;
+ 
+ private:
++    std::expected<Candidate, Error> planImpl(
++        const RoomDirectory&,
++        std::span<const RoomDirectoryCommand>,
++        std::int64_t,
++        Candidate* prefix
++    ) const;
+     RoomDirectoryLimits m_limits;
+     std::string m_boot;
+     /// Borrowed through this planner lifetime. publish() never
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index 17f1a62..826a700 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -3672,14 +3672,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 }
+                 if (changes.size() != priorChanges)
+                 {
+-                    // One final directory plan retains every original
+-                    // guard and validates the measured replacements
+-                    // together.
+-                    auto finalDirectory = migration.plan(
+-                        *source->directory,
+-                        changes,
+-                        nanos(frozen.now)
+-                    );
++                    // Check the borrowed proof before consuming its
++                    // immutable prefix candidate.
+                     // Both freeze paths established metadata
+                     // validity, by full validation or the closed
+                     // inherited proof. Generated Tick Accepts only
+@@ -3702,6 +3696,25 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                                            priorChanges,
+                                            nanos(frozen.now)
+                                        );
++                    auto finalDirectory =
++                        reuse ? migration.extendTicks(
++                                    std::move(*preparedDirectory),
++                                    std::span(changes).subspan(
++                                        priorChanges
++                                    ),
++                                    nanos(frozen.now)
++                                )
++                              : migration.plan(
++                                    *source->directory,
++                                    changes,
++                                    nanos(frozen.now)
++                                );
++                    if (!finalDirectory && reuse)
++                        finalDirectory = migration.plan(
++                            *source->directory,
++                            changes,
++                            nanos(frozen.now)
++                        );
+                     if (!finalDirectory ||
+                         (!reuse && !validMetadata(
+                                        *next,
+diff --git a/services/lobby/src/RoomMigration.cpp b/services/lobby/src/RoomMigration.cpp
+index b894911..ed15572 100644
+--- a/services/lobby/src/RoomMigration.cpp
++++ b/services/lobby/src/RoomMigration.cpp
+@@ -1186,6 +1186,55 @@ RoomMigration::plan(
+     const std::vector<RoomDirectoryCommand>& commands,
+     std::int64_t now
+ ) const
++{
++    return planImpl(base, commands, now, nullptr);
++}
++
++std::expected<RoomMigration::Candidate, RoomMigration::Error>
++RoomMigration::extendTicks(
++    Candidate&& prepared,
++    std::span<const RoomDirectoryCommand> suffix,
++    std::int64_t now
++) const
++try
++{
++    auto prefix = std::move(prepared);
++    if (!prefix.m_planned || prefix.m_now != now ||
++        !prefix.m_planned->m_durable ||
++        prefix.m_expected != prefix.m_planned->m_durable->revision ||
++        prefix.m_planned->m_boot != m_boot ||
++        prefix.m_planned->m_limits != m_limits)
++        return std::unexpected(Error::Invalid);
++    if (prefix.m_commandCount > m_limits.maxCommands ||
++        suffix.size() > m_limits.maxCommands - prefix.m_commandCount)
++        return std::unexpected(Error::Capacity);
++    for (const auto& command : suffix)
++    {
++        const auto* accepted = std::get_if<RoomAccept>(&command);
++        if (!accepted ||
++            accepted->operation.kind != RoomIngressKind::Tick)
++            return std::unexpected(Error::Invalid);
++    }
++    if (suffix.empty())
++        return std::move(prefix);
++    return planImpl(*prefix.m_planned, suffix, now, &prefix);
++}
++catch (const std::bad_alloc&)
++{
++    return std::unexpected(Error::Capacity);
++}
++catch (...)
++{
++    return std::unexpected(Error::Invalid);
++}
++
++std::expected<RoomMigration::Candidate, RoomMigration::Error>
++RoomMigration::planImpl(
++    const RoomDirectory& base,
++    std::span<const RoomDirectoryCommand> commands,
++    std::int64_t now,
++    Candidate* prefix
++) const
+ {
+     if (base.m_boot != m_boot || base.m_limits != m_limits ||
+         !base.m_durable || now < 0)
+@@ -1199,6 +1248,12 @@ RoomMigration::plan(
+             new RoomDirectory(base)
+         );
+         std::map<std::string, std::optional<std::string>> writes;
++        if (prefix)
++            for (auto& mutation : prefix->m_mutations)
++                writes.emplace(
++                    std::move(mutation.key),
++                    std::move(mutation.value)
++                );
+         std::shared_ptr<RoomDirectory::Routes> detachedRoutes;
+         // Only this disposable plan owns mutable records. Repeated
+         // commands use the preceding command's validated state
+@@ -1877,12 +1932,17 @@ RoomMigration::plan(
+         if (archiveChanges)
+             next->m_archives = std::move(archiveChanges);
+         Candidate candidate;
+-        candidate.m_expected = base.revision();
++        candidate.m_expected = prefix ? prefix->m_expected
++                                      : base.revision();
++        candidate.m_commandCount = commands.size() +
++                                   (prefix ? prefix->m_commandCount
++                                           : 0);
++        candidate.m_now = now;
+         if (!writes.empty())
+         {
+-            if (base.revision() == maximum)
++            if (candidate.m_expected == maximum)
+                 return std::unexpected(Error::Exhausted);
+-            next->m_revision = base.revision() + 1;
++            next->m_revision = candidate.m_expected + 1;
+             const auto oldMeta = base.m_durable->values.find(
+                 std::string(metaKey)
+             );
+@@ -1919,8 +1979,11 @@ RoomMigration::plan(
+         auto replayRecords = base.m_replayRecords;
+         if (replayRecords > itemLimit)
+             return std::unexpected(Error::Capacity);
++        // A closed Tick suffix cannot add or remove replay records.
++        // Its prefix already accounted for every replay/archive
++        // write.
+         for (const auto& [key, value] : writes)
+-            if (key.starts_with(replayPrefix))
++            if (!prefix && key.starts_with(replayPrefix))
+             {
+                 const bool existed = base.m_durable->values.contains(
+                     key
+diff --git a/tests/lobby/RoomMigrationTest.cpp b/tests/lobby/RoomMigrationTest.cpp
+index 1a13130..cd6ec3f 100644
+--- a/tests/lobby/RoomMigrationTest.cpp
++++ b/tests/lobby/RoomMigrationTest.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <unistd.h>
+ 
++#include <array>
+ #include <atomic>
+ #include <cerrno>
+ #include <chrono>
+@@ -3052,6 +3053,386 @@ TEST_F(
+ 
+ #include "../../services/lobby/src/CutoffBudget.h"
+ 
++class TickPlanReuseTest : public RoomMigrationTest
++{
++protected:
++    static void sameCandidate(
++        const RoomMigration::Candidate& actual,
++        const RoomMigration::Candidate& reference
++    )
++    {
++        EXPECT_EQ(
++            actual.expectedRevision(),
++            reference.expectedRevision()
++        );
++        EXPECT_EQ(
++            actual.planned().revision(),
++            reference.planned().revision()
++        );
++        EXPECT_EQ(
++            actual.planned().controlRevision(),
++            reference.planned().controlRevision()
++        );
++        ASSERT_EQ(
++            actual.mutations().size(),
++            reference.mutations().size()
++        );
++        for (std::size_t n = 0; n < actual.mutations().size(); ++n)
++        {
++            EXPECT_EQ(
++                actual.mutations()[n].key,
++                reference.mutations()[n].key
++            );
++            EXPECT_EQ(
++                actual.mutations()[n].value,
++                reference.mutations()[n].value
++            );
++        }
++        ASSERT_EQ(actual.planned().ids(), reference.planned().ids());
++        for (const auto id : actual.planned().ids())
++            EXPECT_EQ(
++                *actual.planned().find(id),
++                *reference.planned().find(id)
++            );
++    }
++
++    std::expected<RoomMigration::Candidate, Error> extend(
++        const std::vector<RoomDirectoryCommand>& prefix,
++        const std::vector<RoomDirectoryCommand>& suffix,
++        std::int64_t now = 7
++    )
++    {
++        auto seed = migration->plan(*committed, prefix, now);
++        if (!seed)
++            return std::unexpected(seed.error());
++        return migration->extendTicks(std::move(*seed), suffix, now);
++    }
++};
++
++TEST_F(
++    TickPlanReuseTest,
++    SameRoomPrefixKeepsCanonicalBytesAndRealWalFence
++)
++{
++    create();
++    const auto base = committed;
++    const std::vector<RoomDirectoryCommand> prefix{
++        RoomAccept{key, 1, input("first")}};
++    const std::vector<RoomDirectoryCommand> suffix{
++        RoomAccept{key, 1, tick(1)}};
++    auto all = prefix;
++    all.insert(all.end(), suffix.begin(), suffix.end());
++    auto reference = migration->plan(*base, all, 7);
++    auto seed = migration->plan(*base, prefix, 7);
++    ASSERT_TRUE(reference);
++    ASSERT_TRUE(seed);
++    const auto prefixRecord = seed->planned().weakRecord(key).lock();
++    ASSERT_TRUE(prefixRecord);
++    const auto prefixValue = *prefixRecord;
++    auto actual = migration->extendTicks(std::move(*seed), suffix, 7);
++    ASSERT_TRUE(actual);
++    sameCandidate(*actual, *reference);
++    EXPECT_EQ(*prefixRecord, prefixValue);
++    EXPECT_TRUE(base->find(key)->inbox.empty());
++    ASSERT_EQ(actual->planned().find(key)->inbox.size(), 2u);
++
++    auto result = std::make_shared<
++        std::optional<AtomicJournal::Result>>();
++    holdSync = true;
++    ASSERT_TRUE(store->commit(
++        actual->expectedRevision(),
++        actual->mutations(),
++        [result](auto value) { result->emplace(std::move(value)); }
++    ));
++    wait([] { return enteredSync.load(); });
++    EXPECT_FALSE(result->has_value());
++    EXPECT_EQ(store->snapshot()->revision, base->revision());
++    const auto early = migration->publish(
++        std::move(*actual),
++        *store,
++        base->revision() + 1
++    );
++    ASSERT_FALSE(early);
++    EXPECT_EQ(early.error(), Error::NotDurable);
++    holdSync = false;
++    syncChanged.notify_all();
++    wait([&] { return result->has_value(); });
++    ASSERT_TRUE(**result);
++    auto published = migration->publish(
++        std::move(*actual),
++        *store,
++        ***result
++    );
++    ASSERT_TRUE(published);
++    committed = *published;
++    EXPECT_EQ(*committed->find(key), *reference->planned().find(key));
++    const auto final = *committed->find(key);
++    reopen();
++    EXPECT_EQ(room(), final);
++    EXPECT_EQ(*prefixRecord, prefixValue);
++    EXPECT_TRUE(base->find(key)->inbox.empty());
++}
++
++TEST_F(
++    TickPlanReuseTest, ReplayAndControlPrefixShareOnlyOneDurableCas
++)
++{
++    create();
++    const RoomIdentity other{8, 20};
++    commit({RoomCreate{other, "other", image()}});
++    commit({RoomAccept{key, 1, tick(1)}});
++    const auto base = committed;
++    const auto original = *base->find(key);
++    const std::vector<RoomDirectoryCommand> prefix{
++        apply("source", 1, 1, 1, {{1, {}}}),
++        RoomPrepare{other, 1, 1, "target", 1000}};
++    const std::vector<RoomDirectoryCommand> suffix{
++        RoomAccept{other, 1, tick(1)}};
++    auto all = prefix;
++    all.insert(all.end(), suffix.begin(), suffix.end());
++    auto reference = migration->plan(*base, all, 7);
++    auto actual = extend(prefix, suffix);
++    ASSERT_TRUE(reference);
++    ASSERT_TRUE(actual);
++    sameCandidate(*actual, *reference);
++    EXPECT_EQ(
++        actual->planned().controlRevision(),
++        base->revision() + 1
++    );
++    EXPECT_EQ(actual->expectedRevision(), base->revision());
++    const auto ack = write(
++        actual->expectedRevision(),
++        actual->mutations()
++    );
++    ASSERT_TRUE(ack);
++    ASSERT_EQ(*ack, base->revision() + 1);
++    auto published = migration
++                         ->publish(std::move(*actual), *store, *ack);
++    ASSERT_TRUE(published);
++    committed = *published;
++    const auto first = *committed->find(key);
++    const auto second = *committed->find(other);
++    EXPECT_EQ(*base->find(key), original);
++    EXPECT_EQ(base->find(key)->image.tick, 0u);
++    reopen();
++    EXPECT_EQ(room(), first);
++    EXPECT_EQ(*committed->find(other), second);
++}
++
++TEST_F(
++    TickPlanReuseTest,
++    DifferentialPropertiesCoverPrefixOverlaysAndTickFailures
++)
++{
++    create();
++    const std::array rooms{
++        key,
++        RoomIdentity{8, 20},
++        RoomIdentity{9, 21}};
++    commit(
++        {RoomCreate{rooms[1], "other", image()},
++         RoomCreate{rooms[2], "third", image()}}
++    );
++    const auto base = committed;
++    std::uint64_t random = 0x8b73d9a45ULL;
++    const auto next = [&]()
++    {
++        random = random * 6364136223846793005ULL +
++                 1442695040888963407ULL;
++        return random;
++    };
++    for (unsigned trial = 0; trial != 48; ++trial)
++    {
++        SCOPED_TRACE(trial);
++        std::vector<RoomDirectoryCommand> prefix, suffix;
++        const auto count = next() % 17;
++        for (std::size_t n = 0; n < count; ++n)
++        {
++            const auto id = rooms[next() % rooms.size()];
++            if (next() % 4 == 0)
++                prefix.emplace_back(RoomPruneReceipts{id});
++            else
++            {
++                auto operation = input(
++                    "case/" + std::to_string(trial) + "/" +
++                    std::to_string(n)
++                );
++                const std::array<std::size_t, 5> sizes{
++                    1,
++                    127,
++                    128,
++                    1024,
++                    16383};
++                operation.payload.assign(
++                    sizes[next() % sizes.size()],
++                    'x'
++                );
++                prefix.emplace_back(
++                    RoomAccept{id, 1, std::move(operation)}
++                );
++                if (next() % 3 == 0)
++                    prefix.push_back(prefix.back());
++            }
++        }
++        for (const auto id : rooms)
++            if (next() % 2)
++                suffix.emplace_back(RoomAccept{id, 1, tick(1)});
++        if (suffix.empty())
++            suffix.emplace_back(RoomAccept{key, 1, tick(1)});
++        if (trial % 7 == 0)
++            std::get<RoomAccept>(suffix.front()).epoch = 2;
++        if (trial % 5 == 0)
++            suffix.push_back(suffix.back());
++        auto all = prefix;
++        all.insert(all.end(), suffix.begin(), suffix.end());
++        auto reference = migration->plan(*base, all, 7);
++        auto actual = extend(prefix, suffix);
++        ASSERT_EQ(bool(actual), bool(reference));
++        if (reference)
++            sameCandidate(*actual, *reference);
++        else
++            EXPECT_EQ(actual.error(), reference.error());
++        EXPECT_EQ(committed, base);
++        for (const auto id : rooms)
++            EXPECT_TRUE(base->find(id)->inbox.empty());
++    }
++}
++
++TEST_F(
++    TickPlanReuseTest,
++    ClosedSuffixKeepsOriginalCommandAndRoomCapacityErrors
++)
++{
++    close();
++    limits.maxCommands = 2;
++    limits.maxInbox = 2;
++    limits.maxReceipts = 2;
++    migration = std::make_unique<RoomMigration>(limits, "same-boot");
++    open();
++    create();
++    const auto base = committed;
++    const std::vector<RoomDirectoryCommand> prefix{
++        RoomAccept{key, 1, input("first")}};
++    const auto compareFailure =
++        [&](std::vector<RoomDirectoryCommand> suffix)
++    {
++        auto all = prefix;
++        all.insert(all.end(), suffix.begin(), suffix.end());
++        auto reference = migration->plan(*base, all, 7);
++        auto actual = extend(prefix, suffix);
++        ASSERT_FALSE(reference);
++        ASSERT_FALSE(actual);
++        EXPECT_EQ(actual.error(), reference.error());
++        EXPECT_EQ(committed, base);
++        EXPECT_TRUE(base->find(key)->inbox.empty());
++    };
++    compareFailure(
++        {RoomAccept{key, 1, tick(1)}, RoomAccept{key, 1, tick(1)}}
++    );
++    compareFailure({RoomAccept{key, 9, tick(1)}});
++    commit({RoomAccept{key, 1, input("retained")}});
++    auto seed = plan(prefix, 7);
++    const std::vector<RoomDirectoryCommand> suffix{
++        RoomAccept{key, 1, tick(1)}};
++    auto all = prefix;
++    all.insert(all.end(), suffix.begin(), suffix.end());
++    auto reference = migration->plan(*committed, all, 7);
++    auto actual = migration->extendTicks(std::move(seed), suffix, 7);
++    ASSERT_FALSE(reference);
++    ASSERT_FALSE(actual);
++    EXPECT_EQ(reference.error(), Error::Capacity);
++    EXPECT_EQ(actual.error(), reference.error());
++}
++
++TEST_F(
++    TickPlanReuseTest,
++    RefusesDifferentClockOrNonTickAndNeverPublishesPrefix
++)
++{
++    create();
++    const auto base = committed;
++    const std::vector<RoomDirectoryCommand> prefix{
++        RoomAccept{key, 1, input("prefix")}};
++    {
++        auto seed = plan(prefix, 7);
++        const std::vector<RoomDirectoryCommand> suffix{
++            RoomAccept{key, 1, tick(1)}};
++        auto actual = migration
++                          ->extendTicks(std::move(seed), suffix, 8);
++        ASSERT_FALSE(actual);
++        EXPECT_EQ(actual.error(), Error::Invalid);
++        EXPECT_FALSE(migration->publish(
++            std::move(seed),
++            *store,
++            base->revision()
++        ));
++    }
++    {
++        auto seed = plan(prefix, 7);
++        const std::vector<RoomDirectoryCommand> suffix{
++            RoomAccept{key, 1, input("not-a-cutoff")}};
++        auto actual = migration
++                          ->extendTicks(std::move(seed), suffix, 7);
++        ASSERT_FALSE(actual);
++        EXPECT_EQ(actual.error(), Error::Invalid);
++    }
++    EXPECT_EQ(store->snapshot()->revision, base->revision());
++    EXPECT_TRUE(base->find(key)->inbox.empty());
++    auto seed = plan(prefix, 7);
++    const std::vector<RoomDirectoryCommand> empty;
++    auto actual = migration->extendTicks(std::move(seed), empty, 7);
++    auto reference = migration->plan(*base, prefix, 7);
++    ASSERT_TRUE(actual);
++    ASSERT_TRUE(reference);
++    sameCandidate(*actual, *reference);
++}
++
++TEST_F(TickPlanReuseTest, StaleCasCannotPublishReusedPrefix)
++{
++    create();
++    const auto base = committed;
++    const std::vector<RoomDirectoryCommand> prefix{
++        RoomAccept{key, 1, input("prefix")}};
++    const std::vector<RoomDirectoryCommand> suffix{
++        RoomAccept{key, 1, tick(1)}};
++    auto stale = extend(prefix, suffix);
++    ASSERT_TRUE(stale);
++    ASSERT_TRUE(
++        write(base->revision(), {{"authority/other", "advanced"}})
++    );
++    const auto rejected = write(
++        stale->expectedRevision(),
++        stale->mutations()
++    );
++    ASSERT_FALSE(rejected);
++    EXPECT_EQ(rejected.error(), AtomicJournal::Error::Conflict);
++    EXPECT_FALSE(migration->publish(
++        std::move(*stale),
++        *store,
++        store->snapshot()->revision
++    ));
++    EXPECT_TRUE(base->find(key)->inbox.empty());
++    reopen();
++    auto actual = extend(prefix, suffix);
++    ASSERT_TRUE(actual);
++    const auto accepted = write(
++        actual->expectedRevision(),
++        actual->mutations()
++    );
++    ASSERT_TRUE(accepted);
++    auto published = migration->publish(
++        std::move(*actual),
++        *store,
++        *accepted
++    );
++    ASSERT_TRUE(published);
++    committed = *published;
++    const auto final = room();
++    reopen();
++    EXPECT_EQ(room(), final);
++    EXPECT_TRUE(base->find(key)->inbox.empty());
++}
++
+ TEST_F(
+     RoomMigrationTest,
+     AcceptCostMatchesFullPlannerAndNeverChangesItsSeed

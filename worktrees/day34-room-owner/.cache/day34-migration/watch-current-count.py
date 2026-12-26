@@ -1,0 +1,7 @@
+from pathlib import Path
+import json,time,datetime,os
+root=Path.cwd();out=root/'.cache/day34-migration/real-count1000-20261104-112942';process=json.loads((out/'process.json').read_text());pid=process['pid'];live=Path(f'/proc/{pid}').exists();progress_path=root/'build/tests/lobby/room-migration-process-report.progress.json';progress=None
+if progress_path.exists() and progress_path.stat().st_mtime>=process['started_unix']:
+ d=json.loads(progress_path.read_text());progress={k:v for k,v in d.items() if k not in ['source_hashes','samples','archives','rooms']}
+print(json.dumps(dict(utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),ctest_pid=pid,live=live,progress=progress),indent=2))
+p=Path('/home/wzt/ArenaServer/.cache/64day-progress.json');d=json.loads(p.read_text());a=d['active_work'];a['current_discovery']=dict(status='passed ordinary complete',cases=10,seconds=46.668,source_and_binary_stable=True,parent_fd='5to5',evidence=str(root/'.cache/day34-real/discovery-normal-20261104-112750/evidence.json'));a['current_count1000']=dict(status='running',session_id=17326,process=process,output=str(out),progress=progress,source_and_binary_hashes='persisted before, afterpending',expected=1000,clock_fixture='same-rate civil origin shared acrossall6roles');a['source_freeze']='allproduct/tests/readme/binaries frozen during formal1000; noagents/profilers/builds/otherloads';d['updated_unix_ns']=time.time_ns();p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')

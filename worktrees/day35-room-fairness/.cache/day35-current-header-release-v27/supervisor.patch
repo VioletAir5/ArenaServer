@@ -1,0 +1,48 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-current-production-release-v26/supervise.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-current-header-release-v27/supervise.py
+@@ -16,11 +16,11 @@
+ build_dir = args.build_dir.resolve()
+ built = json.loads((build_dir / 'evidence.json').read_text())
+ elf = Path(built['ELF']).resolve()
+-O = C / ('supervised-formal-v26-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++O = C / ('supervised-formal-v27-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ O.mkdir()
+ E = {'status': 'PREFLIGHT', 'source_commit': args.commit, 'formal_slo': False, 'forced': False,
+      'guard_seconds': 300, 'profile': 'formal', 'build': str(build_dir),
+-     'supervisor_version': 'v26-current-production-uninstrumented-single-component', 'signals_sent': [],
++     'supervisor_version': 'v27-current-header-affected-rebuild-single-component', 'signals_sent': [],
+      'component_scope': 'One C++ helper TGID, 1000normal+1hot,2002sessions; two RoomWorker objects in that same PID. No production multiprocess service runner, database or fault injection.'}
+ P = None
+ identity = None
+@@ -168,13 +168,18 @@
+ 
+ try:
+     assert built['status'] == 'BUILT_NOT_RUN' and built['source_commit'] == args.commit
+-    assert built['actual_current_compile_executions'] == 3 and built['qualified_available_origins'] == 53 and built['retained_qualified_available'] == 50
+-    assert built['actual_project_link_origins'] == 36 and len(built['selected_project_archive_members']) == 32 and built['forbidden_old_members_not_extracted']
+-    assert not built['helper_recompiled'] and built['source_stable'] and not built['business_run'] and not built['forced']
++    counts = plan['expected_counts']
++    assert built['expected_counts'] == counts and built['actual_current_compile_executions'] == counts['fresh_total']
++    assert built['qualified_available_origins'] == 53 and built['retained_qualified_available'] == counts['retained_available']
++    assert built['actual_project_link_origins'] == 36 and len(built['selected_project_archive_members']) == counts['retained_AR_members'] and built['forbidden_old_members_not_extracted']
++    assert built['current_linked_TU_count'] == counts['fresh_linked'] and built['unlinked_current_production_TU_count'] == counts['fresh_unlinked_production']
++    assert built['helper_recompiled'] and built['current_new_helper_TU_count'] == counts['fresh_helper'] == 1
++    assert len(built['MMD_proofs']) == counts['fresh_total'] and all(plan['dependency_rebuild_delta']['observed_header'] in proof['actual_dependencies'] for proof in built['MMD_proofs'].values())
++    assert built['source_stable'] and not built['business_run'] and not built['forced']
+     assert built['all23archives_readonly'] and not built['protected_archive_or_object_writes'] and not built['diagnostic_only']
+     assert sha(C / 'build-plan.json') == built['plan_sha256']
+     # Root must bind the real successful build and one future run.
+-    assert observer['state'] == 'ROOT_APPROVED_SINGLE_CURRENT_PRODUCTION_FORMAL_RUN' and observer['approved_run'] is True
++    assert observer['state'] == 'ROOT_APPROVED_SINGLE_CURRENT_HEADER_FORMAL_RUN' and observer['approved_run'] is True
+     assert plan['normal_commit_binding']['commit'] == args.commit and plan['normal_commit_binding']['ordinary_unique_current'] == 193
+     assert observer.get('approved_build_dir') and observer.get('approved_build_evidence_sha') and observer.get('approved_ELF_sha'), 'Root build binding required before RUN'
+     assert str(build_dir) == observer['approved_build_dir']
+@@ -282,7 +287,7 @@
+     E['co_attribution_instances'] = None
+     E['co_attribution_conservation'] = None
+     E['trace_diagnostic_complete'] = None
+-    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V26'
++    E['cold_diagnostics_status'] = 'NOT_AVAILABLE_UNINSTRUMENTED_V27'
+     E['worker_journal_conflicts_available'] = False
+     E['trace_journals'] = None
+     E['trace_completeness_is_separate_from_original_native_gates'] = True

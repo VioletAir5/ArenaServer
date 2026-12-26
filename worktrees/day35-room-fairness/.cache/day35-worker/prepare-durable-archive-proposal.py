@@ -1,0 +1,78 @@
+from pathlib import Path
+import json
+base=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-worker')
+p={
+ 'stage':'READ ONLY minimal durable-archive candidate; no source changes/build/test performed',
+ 'recommendation':'More appropriate than opaque containers for the10ms goal because history leaves the hot AtomicJournal snapshot; higher crash-consistency plumbing is real and must be tested. This is not a measured latency claim.',
+ 'minimum_new_components':{
+  'ReplayArchiveStore':'one concrete Lobby-owned storage component, one disk writer, bounded queue, immutable raw packs and typed durable receipts; no new I* hierarchy, no RoomActor/kernel calls',
+  'ArchiveController':'small owner-strand coordinator selecting committed old keys, submitting one pack, then one Authority CAS. Reuse Authority submit/Completion and exact RoomMigration namespace publish proof.',
+  'RoomMigration':'one per-room archive command plus private archive-head records and load range support; does not open files or decode physics',
+  'ReplayArchive':'existing structural/physics consumer expanded to accept validated archive records followed by live WAL tail. Same original payload decoders and absolute tick desync reports.'},
+ 'data_and_file_layout':{
+  'eligible':'Only existing room-directory/replay/ singleton extents whose lastTick < current RoomIdentity physical image.tick. Keep the current last physical tick key forever while it remains current, including Retired/frozen terminal rooms. Legacy replay/ prefix remains unchanged.',
+  'pack':'One immutable pack may group up to64room ranges, up to4096exactkey/value records, and1MiB bytes. Each group contains RoomIdentity, from/to ticks and previous per-room archive reference; each entry stores original WAL key and entire original DirectoryReplay value EXACTLY.',
+  'file':'private owned replay-archive directory; temp O_EXCL|O_NOFOLLOW0600, strict generated leaf name, versioned header/count/lengths, per-entry identity/range metadata and checksum, SHA256 digest/footer; final name derived from digest. File codec never rewrites inner ReplayLog.',
+  'head':'One WAL key room-directory/archive/<room>/<incarnation> stores version, initialTick, archivedThrough, cumulative counts/bytes and (packDigest,groupIndex) head reference. Pack group stores previous reference. This keeps hot metadata O(room count) rather than an ever-growing list of files.',
+  'no_global_head_needed':'Shared packs are immutable; each room follows its own linked group history. One serial controller prepares/publishes a pack atomically for all its groups. Startup memoizes each unique pack validation; GC follows every committed room head, including retired lifetimes.'},
+ 'commit_protocol':[
+  'Select only already ACK-published canonical WAL keys. Copy bounded exact key/value bytes and prior per-room archive heads; release whole Snapshot references before disk work. Do not use proposals or pre-WAL worker results.',
+  'Disk writer serializes pack, writes all bytes, fdatasyncs file, publishes with atomic no-clobber link/rename, fsyncs archive directory, then constructs a typed immutable durable receipt. No receipt before all durability steps.',
+  'On owner, submit a single Authority transaction containing all per-room archive commands. Require each source key still exists and value is EXACT byte-equal to receipt; identities/contiguous spans/prior archive heads unchanged; selected end remains strictly before current physical tick. Snapshot source revision alone is not sufficient and must not require an old global revision to still be current.',
+  'Same WAL batch stores all updated heads and deletes precisely those matched replay keys. Room image, owner/session fences, inbox and receipts remain unchanged. AtomicJournal fdatasync ACK publishes that batch normally; existing verifiesNamespaceTransition proves exact archive-head/deletion writes.',
+  'Before that CAS ACK the inline WAL is authoritative even though the file is durable; after ACK the durable head plus immutable files and remaining live tail are authoritative. Lost current-image RoomApply still finds its unchanged final singleton key and compares exact original replay bytes.'
+ ],
+ 'small_per_room_command':{
+  'shape':'RoomArchivePublish { room, priorHead, durablePackReceipt, groupIndex }; receipt exposes exact original records from verified storage job. Typed receipt factory is private to ArchiveStore; arbitrary path/hash strings do not authorize deletion.',
+  'atomicity':'One pack includes at most64rooms so <=64commands stays within existing command/batch budgets. Plan uses writes-first overlay if several commands touch archive state in one batch. One controller permits one unpublished pack at a time, avoiding speculative predecessor chains and unnecessary orphan generation.',
+  'CAS_failure':'If unrelated Authority revisions advance, re-evaluate exact-key/head conditions against current WorkingState. If a conflict/capacity/deadline prevents publish, do not delete anything; retain/retry the same durable receipt within a finite budget or classify file orphan only after outcome is definitive.',
+  'controlRevision':'Archive updates do not change route owner/lifecycle/handoff/image. They must not trigger fake owner-control revisions or invalidate cache grants.'},
+ 'load_and_replay':[
+  'Recover canonical WAL first. Parse archive-head metadata with strict versions, IDs, bounds and safe generated references. RoomMigration verifies live WAL extents start at archivedThrough+1, or initialTick+1 if no archive head, and end at current image.tick; latest singleton still present when image.tick>initialTick.',
+  'Before readiness, concrete ArchiveStore read validation follows committed head chains, verifies each referenced file exists with safe ownership/type, exact length/digest and group index/identity; checked ranges cover initialTick+1..archivedThrough with no cycle/gap/overlap. Missing/corrupt referenced data fails startup; never silently falls back to truncated history.',
+  'ReplayArchive consumes unchanged legacy prefix, then archive groups in forward order, then live WAL singleton tail. Reuse current full checkpoint/config continuity checks, member roster, ordered accepted/rejected inputs and every physical checksum; structural startup checking stays separate from full offline RoomActor replay.',
+  'Do not flatten all historical records into an extra vector merely to read files. A bounded per-pack iterator/visitor feeds the existing extent consumer. Offline exporter can retain its per-room ReplayLog result initially, but must enforce explicit aggregate2M tick/byte limits and report peak RSS.',
+  'Current snapshot-only inspect/assemble callers remain valid for old states. If archive heads exist without a validated archive view, return an explicit unavailable/incomplete-history error rather than success. Add concrete overload/reader parameters, not virtual provider families.',
+  'CLI remains offline under the stopped Lobby journal lock; obtain archive ownership/read lock too, and use the same explicit limits as service. Old legacyv1 and directoryv2 formats stay readable; public .arena export format stays unchanged.'
+ ],
+ 'crash_and_orphan_rules':{
+  'before_file_durable':'No receipt/no deletion; inline keys survive. Partial temp files are unreferenced.',
+  'after_file_durable_before_CAS':'Unreferenced complete pack is safe orphan; original inline data remains. Reuse exact same receipt on retry rather than rewrite file.',
+  'CAS_failed_definitively':'Mark pack eligible for orphan collection once no pending receipt/reader lease uses it. Never collect a file merely because one owner callback timed out.',
+  'CAS_outcome_unknown':'Journal quarantines writes. Keep pack and hot data accounting; do not GC against the last ACK snapshot. Reopen canonical WAL first to determine whether the manifest/deletions actually committed.',
+  'after_CAS_ACK':'Referenced file is protected from GC; it was already file+directory synced. Recovery selects complete old inline state or complete new manifest state.',
+  'startup_GC':'Under exclusive ownership and trusted recovered WAL, mark every pack reachable from every archive head (retired rooms included), memoize shared packs, then collect safe unreferenced final files and temp files. Validate strict owned names/files and fsync directory after unlink; budget is released only after physical cleanup succeeds.',
+  'runtime_GC':'Exclude every in-flight/pending/uncertain receipt and active reader lease; avoid aggressive online GC in the first slice. After a definitive failed publish, a bounded owner instruction may remove that known orphan; startup GC is the backstop.',
+  'failed_GC':'Keep bytes charged and surface disk/cleanup failure. Do not claim free capacity or delete referenced history.'},
+ 'bounded_admission':{
+  'disk':'maxArchiveBytes includes referenced packs + complete orphans + temps + reserved worst-case output, not only manifest-listed bytes. Suggested finite test budget1GiB, explicit configurable hard ceiling, no automatic history deletion when full.',
+  'memory':'maxPackBytes1MiB, maxRecords4096, maxRoomGroups64; one unpublished pack+bounded pending receipt copies. Keep input/receipt buffers charged until physical writer and owner CAS resolution, not cancellation. Avoid pinning whole historical snapshots in queued jobs.',
+  'backpressure':'Before accepting a new pack reserve its byte/file budget. Disk-full or queue-full yields explicit error and keeps inline history. Continue ordinary ticks from bounded WAL headroom during short stalls; if all persistence capacity is exhausted, report unavailable/failed SLO rather than silently drop ticks, shorten runs or freeze rooms and call it success.',
+  'service_memory_estimate':'For1member0input,1000latest singleton keys≈0.26MB; at0.5s archive lag another10000records≈2.61MB (size+128 lower-bound charge), plus current room/receipt/core state roughly20..30MB and O(1000)archive heads. This can keep hot state near default32MiB but must measure actual string capacities/headroom before choosing32 vs64MiB. It removes the opaque-container ~141MB historical resident payload.',
+  'disk_throughput_estimate':'Steady sample100B DirectoryReplay value+33Bkey+9Bframing≈142B/record,20krecords/s≈2.84MB/s;70s≈198.8MB before group/footer overhead and hot inputs. Grouping64rooms avoids1000individual file+directory syncs/s. Actual pack age/CAS throughput and backlog still need isolated measurement.'},
+ 'thread_ownership_and_close':{
+  'owner':'Authority/controller strand owns selection, head states and CAS orchestration; never blocks on file IO. Producers only copy bounded immutable bytes. Queue/stat accounting protected by mutex/atomics.',
+  'writer':'One storage thread owns file descriptors and writes/syncs/publishes. Its job contains raw values, not RoomActor/registry/connection pointers. Only physical completion produces durable receipt.',
+  'completion':'Prefer the proven per-job notification prepared before IO acceptance, avoiding recurring timer allocation after an accepted disk operation; completion runs on owner. General Asio allocator boundaries are not magically solved by this feature.',
+  'close':'Fence selection/admission, finish accepted physical writes, either resolve receipt CAS or preserve orphan/unknown files without deletion, then asynchronously drain storage deliveries. Keep wrapper/owner executor alive until writerStopped and physical jobs/completions are zero; join from app shutdown after closed, never wait for active fsync on latency owner or detach a writer.',
+  'unknown_IO':'Write/sync/rename/dirsync failures never produce success receipt. Final-name visibility without successful dirsync is still uncertain; inline WAL remains authoritative. Preserve counted files for safe restart/cleanup and bounded retry policy.',
+  'shutdown_order':'Stop archive selection before Authority/WAL destruction; an already accepted archive file may finish after ingress closes, but any unpublishable receipt becomes retained orphan. Keep journal/archive locks until their actual workers have drained so offline export/GC cannot race shutdown.'},
+ 'reuse_audit':{
+  'AtomicJournal':'Reuse syscall/secure-open/CRC/bounded completion/OutcomeUnknown patterns and exact namespace proof. Do NOT use one ever-growing archive AtomicJournal map: it repeats the same full-snapshot history-copy defect. Its normal ACK is not a substitute for syncing a separate new archive file and directory.',
+  'ReplayArchive':'Reuse semantic decode/ordering/checkpoint/checksum/desync logic and public replay writer format; factor extent consumption rather than duplicate simulation.',
+  'ReplayRecorder':'Useful bounded queue/accounting/part-file patterns only. append true means queue admission; finish has no durable callback and stop joins. Existing finished rename+fstream flush is insufficient to authorize WAL pruning.',
+  'ReplayWriter':'Can serialize offline exported archives. Current finish onlyflush/close, no fdatasync or directorysync; a new raw-pack writer needs explicit durability. Do not retrofit synchronous file IO into RoomMigration.'},
+ 'comparison':{
+  'opaque_container':'Smaller immediate patch, single-WAL crash protocol, exact raw bytes retained;70s~141MB replay residence, tail replay-write factor~16.5 and all history copied in every Journal snapshot.',
+  'durable_archive':'More code: writer+receipt+per-room heads+reader/GC+two-stage commit tests. Each historical record written once to archive, then a small WAL deletion/head batch; no repeated tail history rewriting, hot-snapshot memory depends on backlog not total match age.',
+  'judgment':'Direct archive is the more suitable next architectural slice if the goal remains1000rooms20Hz with10ms canonical ACK lag. It removes a known growing cost instead of only moving a finite capacity cliff. Still cannot promise the SLO: live per-room receipt serialization/WAL frequency and actual fdatasync latency remain separate bottlenecks.'},
+ 'hard_tests_before_claiming_done':[
+  'Physical file sync barrier proves no manifest/deletion before durable receipt; directorysync failure yields no deletion.',
+  'Exact original key/value mismatch or changed prior archive head rejects CAS with no partial deletion; latest physical tick always kept, current-image lostACK replay remains byte-exact.',
+  'Crash beforewrite/duringwrite/afterfsync/afterrename/beforedirsync/afterreceipt/beforeCAS/afterunknownCAS/afterACK; reopen finds complete original history, no gap/doubleapply.',
+  'Orphan GC never removes referenced/shared/inflight/unknown files; disk and memory budgets include orphans/temps and stay bounded under no-backoff retries.',
+  'Manifest cycle/missingfile/wrongdigest/wrongroom/incarnation/gap/overlap/invalidpart fail readiness; deterministic valid replay still reports absolute mismatch tick.',
+  'Stop/cancel during real held fsync retains loans/FDs until physical completion; noowner blocking500ms, selfjoin, detachedthreads or callbacks after destruction.',
+  'Full70s1.4M normal physical ticks plushot inputs retained and live/replay identical; record archive lag, hot-state byte capacities, RSS, writer queue, copy CPU, WAL compaction and total disk writes; no missing due ticks.'
+ ]}
+(base/'durable-replay-archive-proposal.json').write_text(json.dumps(p,ensure_ascii=False,indent=2)+'\n');print(str(base/'durable-replay-archive-proposal.json'))

@@ -1,0 +1,239 @@
+BasedOnStyle: LLVM
+
+# ============================================================
+# Basic formatting
+# ============================================================
+
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+
+ColumnLimit: 70
+
+# ============================================================
+# Braces
+# ============================================================
+
+# Allman style:
+#
+# void func()
+# {
+# }
+#
+# if (condition)
+# {
+# }
+BreakBeforeBraces: Allman
+
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+
+# ============================================================
+# Pointer / Reference
+# ============================================================
+
+# int* ptr;
+# const std::string& value;
+PointerAlignment: Left
+ReferenceAlignment: Left
+DerivePointerAlignment: false
+
+# ============================================================
+# Parentheses / Spaces
+# ============================================================
+
+# if (condition)
+# while (condition)
+# for (...)
+SpaceBeforeParens: ControlStatements
+
+SpacesInParentheses: false
+SpacesInSquareBrackets: false
+
+# ============================================================
+# Include sorting
+# ============================================================
+
+SortIncludes: true
+IncludeBlocks: Regroup
+
+IncludeCategories:
+  # ==========================================================
+  # 1. Linux / POSIX / BSD / networking / system headers
+  # ==========================================================
+
+  # Headers with directory prefixes:
+  # <sys/socket.h>
+  # <arpa/inet.h>
+  # <netinet/in.h>
+  # <linux/...>
+  - Regex: '^<(arpa|net|netinet|sys|linux|bits|asm|endian)/'
+    Priority: 1
+
+  # Common POSIX / libc headers:
+  # <unistd.h>
+  # <fcntl.h>
+  # <pthread.h>
+  # <signal.h>
+  - Regex: '^<(aio|alloca|assert|complex|cpio|dirent|dlfcn|elf|endian|envz|err|error|execinfo|fcntl|features|fnmatch|fstab|fts|ftw|glob|grp|iconv|ifaddrs|langinfo|libgen|link|locale|malloc|math|mcheck|memory|mntent|monetary|mqueue|netdb|nl_types|paths|poll|printf|pthread|pwd|regex|resolv|sched|search|semaphore|setjmp|sgtty|shadow|signal|spawn|stdio|stdlib|string|strings|stropts|syslog|tar|termio|termios|tgmath|threads|time|ttyent|uchar|ucontext|ulimit|unistd|utime|utmp|utmpx|values|wait|wchar|wctype|wordexp)\.h>'
+    Priority: 1
+
+  # ==========================================================
+  # 2. C++ standard library
+  # ==========================================================
+
+  - Regex: '^<(algorithm|any|array|atomic|barrier|bit|bitset|cassert|ccomplex|cctype|cerrno|cfenv|cfloat|charconv|chrono|cinttypes|ciso646|climits|clocale|cmath|codecvt|compare|complex|concepts|condition_variable|coroutine|csetjmp|csignal|cstdarg|cstdbool|cstddef|cstdint|cstdio|cstdlib|cstring|ctgmath|ctime|cuchar|cwchar|cwctype|deque|exception|execution|expected|filesystem|format|forward_list|fstream|functional|future|initializer_list|iomanip|ios|iosfwd|iostream|istream|iterator|latch|limits|list|map|memory|memory_resource|mutex|new|numbers|numeric|optional|ostream|print|queue|random|ranges|ratio|regex|scoped_allocator|semaphore|set|shared_mutex|source_location|span|sstream|stack|stdexcept|stop_token|streambuf|string|string_view|syncstream|system_error|thread|tuple|type_traits|typeindex|typeinfo|unordered_map|unordered_set|utility|valarray|variant|vector|version)>$'
+    Priority: 2
+
+  # ==========================================================
+  # 3. Common third-party libraries
+  # ==========================================================
+
+  # Google Test / Google Mock
+  - Regex: '^<(gtest|gmock)/'
+    Priority: 3
+
+  # Boost
+  - Regex: '^<boost/'
+    Priority: 3
+
+  # fmt
+  - Regex: '^<fmt/'
+    Priority: 3
+
+  # spdlog
+  - Regex: '^<spdlog/'
+    Priority: 3
+
+  # OpenSSL
+  - Regex: '^<openssl/'
+    Priority: 3
+
+  # hiredis
+  - Regex: '^<hiredis/'
+    Priority: 3
+
+  # libevent
+  - Regex: '^<event2/'
+    Priority: 3
+
+  # libuv
+  - Regex: '^<uv\.h>$'
+    Priority: 3
+
+  # protobuf
+  - Regex: '^<google/protobuf/'
+    Priority: 3
+
+  # gRPC
+  - Regex: '^<grpc(pp)?/'
+    Priority: 3
+
+  # nlohmann/json
+  - Regex: '^<nlohmann/'
+    Priority: 3
+
+  # Eigen
+  - Regex: '^<Eigen/'
+    Priority: 3
+
+  # OpenCV
+  - Regex: '^<opencv2/'
+    Priority: 3
+
+  # Abseil
+  - Regex: '^<absl/'
+    Priority: 3
+
+  # Folly
+  - Regex: '^<folly/'
+    Priority: 3
+
+  # Catch2
+  - Regex: '^<catch2/'
+    Priority: 3
+
+  # Google Benchmark
+  - Regex: '^<benchmark/'
+    Priority: 3
+
+  # yaml-cpp
+  - Regex: '^<yaml-cpp/'
+    Priority: 3
+
+  # SQLite
+  - Regex: '^<sqlite3\.h>$'
+    Priority: 3
+
+  # MySQL
+  - Regex: '^<(mysql|mysqlx)/'
+    Priority: 3
+
+  # curl
+  - Regex: '^<curl/'
+    Priority: 3
+
+  # ==========================================================
+  # 4. Other external <...> headers
+  # ==========================================================
+
+  - Regex: '^<'
+    Priority: 4
+
+  # ==========================================================
+  # 5. ArenaServer internal headers
+  # ==========================================================
+
+  - Regex: '^"(net|os|concurrent|base|core|server|protocol|util|utils)/'
+    Priority: 5
+
+  # Other quoted local headers
+  - Regex: '^"'
+    Priority: 6
+
+# ============================================================
+# Namespace
+# ============================================================
+
+NamespaceIndentation: None
+FixNamespaceComments: true
+
+# ============================================================
+# Class formatting
+# ============================================================
+
+AccessModifierOffset: -4
+
+# ============================================================
+# Constructors
+# ============================================================
+
+ConstructorInitializerIndentWidth: 4
+BreakConstructorInitializers: BeforeComma
+
+# ============================================================
+# Function arguments / parameters
+# ============================================================
+
+BinPackArguments: false
+AllowAllArgumentsOnNextLine: false
+BinPackParameters: false
+
+AlignAfterOpenBracket: BlockIndent
+AlignOperands: Align
+PenaltyBreakAssignment: 500
+PenaltyBreakBeforeFirstCallParameter: 0
+
+# ============================================================
+# C++ initialization
+# ============================================================
+
+Cpp11BracedListStyle: true
+
+# ============================================================
+# Comments
+# ============================================================
+
+ReflowComments: true

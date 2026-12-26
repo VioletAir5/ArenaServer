@@ -1,0 +1,59 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-derived-formal-v25/run-with-clock.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-drop-diagnostic/run-with-clock.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Optional read-only mode0 clock observer around the unchanged-guard v25 component supervisor."""
++"""Diagnostic-only clock wrapper; original workload/guards unchanged; overhead unmeasured, never SLO."""
+ from pathlib import Path
+ import argparse, datetime, hashlib, json, os, subprocess, sys
+ C = Path(__file__).resolve().parent
+@@ -32,7 +32,8 @@
+ a.add_argument('--commit', required=True)
+ a.add_argument('--build-dir', type=Path, required=True)
+ args = a.parse_args()
+-observer = json.loads((C / 'observer-plan.json').read_text())
++observer = json.loads((C / 'runtime-plan.json').read_text())
++plan = json.loads((C / 'build-plan.json').read_text())
+ build = args.build_dir.resolve()
+ e = json.loads((build / 'evidence.json').read_text())
+ assert args.commit == observer['source_commit'] == e['source_commit']
+@@ -40,16 +41,25 @@
+ assert str(build) == observer['approved_build_dir']
+ assert sha(build / 'evidence.json') == observer['approved_build_evidence_sha']
+ assert e['ELF_sha'] == observer['approved_ELF_sha']
+-assert e['plan_sha'] == sha(C / 'plan.json')
+-assert e['status'] == 'BUILT_NOT_RUN' and e['fresh_TU_count'] > 1 and e['all_repo_objects_from_fresh_build'] and e['source_stable']
++assert e['plan_sha256'] == sha(C / 'build-plan.json') == observer['approved_plan_sha']
++assert e['status'] == 'BUILT_NOT_RUN' and e['diagnostic_only'] is True and e['formal_SLO'] is False and e['source_stable']
++assert e['actual_current_compile_executions'] == 2 and e['retained_qualified_available'] == 51 and e['qualified_available_origins'] == 53
++assert e['actual_project_link_origins'] == e['complete_linked_TUs'] == 36 and e['retained_actual_project_origins'] == 34
++assert e['helper_recompiled'] is False and e['production_archive_or_object_writes'] is False and e['all23archives_readonly'] is True
++assert e['forbidden_old_members_not_extracted'] and e['readonly_input_guards_terminal'] and e['source_and_baseline_stable']
++assert e['parent_resources_stable'] and not e['all_owned_groups_remaining'] and not e['business_run']
++assert e['objects'][plan['baseline_helper']] == plan['baseline_helper_sha256']
++assert any(row['object'] == plan['baseline_helper'] and row['fresh_in_this_invocation'] is False for row in e['compile_rows'])
++assert observer['diagnostic_only'] is True and observer['instrumentation_overhead_unmeasured'] is True and observer['formal_slo'] is False
++assert observer['approved_run'] is True and observer['state'] == 'ROOT_BOUND_DIAGNOSTIC_RUNTIME_SINGLE_RUN'
+ for path, expected in observer['prepared_files'].items():
+     assert sha(path) == expected, path
+ assert sha(C / 'clock-sidecar.py') == '43aaf10e8f10e3864d5e6fc35c7768dc9f8d6ec36f70dcaabcd8029ae76ddc80'
+-run = C / ('clock-launch-v25-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
++run = C / ('clock-launch-j256-drop-diagnostic-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'))
+ run.mkdir()
+ record = {'status': 'OBSERVER_PREFLIGHT', 'source_commit': args.commit, 'build': str(build),
+-          'formal_slo': False, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,
+-          'observer_plan_sha': sha(C / 'observer-plan.json'), 'wrapper_source_sha': sha(__file__),
++          'formal_slo': False, 'diagnostic_only': True, 'ordinary_test_evidence': False, 'extra_clock_instrumentation': True, 'instrumentation_overhead_unmeasured': True,
++          'observer_plan_sha': sha(C / 'runtime-plan.json'), 'wrapper_source_sha': sha(__file__),
+           'sidecar_source_sha': sha(C / 'clock-sidecar.py'), 'owned': [], 'observer_gaps': [],
+           'scope': 'Single native component TGID plus supervisor and optional read-only clock observer. No perf or fault injection.'}
+ def save():
+@@ -99,7 +109,7 @@
+ record['all_owned_gone'] = bool(record['owned']) and all(record['final_owned_gone'])
+ if not record['all_owned_gone']:
+     record['observer_gaps'].append('owned_observer_or_component_identity_residual_requires_root_handling')
+-record['observer_plan_stable'] = sha(C / 'observer-plan.json') == record['observer_plan_sha']
++record['observer_plan_stable'] = sha(C / 'runtime-plan.json') == record['observer_plan_sha']
+ record['status'] = 'COMPONENT_DIAGNOSTIC_TERMINAL_ORIGINAL_GATES_PRESERVED' if record['all_owned_gone'] and not record['observer_gaps'] else 'OBSERVER_GAP_PRESERVED'
+ save()
+ print(json.dumps({'wrapper_evidence': str(run / 'evidence.json'), 'supervisor_rc': record['supervisor_rc'],

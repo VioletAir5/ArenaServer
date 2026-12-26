@@ -1,0 +1,214 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-action-lanes-formal-v8/managed-hot-entry.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-typed-ingress-formal-v9/managed-hot-entry.cpp
+@@ -458,8 +458,8 @@
+         std::copy_n(identities.begin(), Rooms, result.begin());
+         return result;
+     }
+-    /** @brief Rechecks the actual registry binding before every
+-     * accepted command. This trusted component entry mirrors
++    /** @brief Bootstrap-only setup rechecks the actual registry binding.
++     * HOT offers use the real submitIngress API. This setup mirrors
+      * LobbyService's bounded room ingress; it does not exercise
+      * Gateway authentication or public RPC admission.
+      */
+@@ -863,7 +863,7 @@
+     }
+ 
+     /** @brief Starts a fixed-rate, no-retry input producer before
+-     * trusted T0. Every actual Authority::submit call offers exactly
++     * trusted T0. Every actual Authority::submitIngress call offers exactly
+      * one input. The sequence is its unique scheduled ordinal, not a
+      * sequence invented after overload. Rejected earlier ordinals may
+      * therefore cause genuine Actor Gap results; these do not count
+@@ -875,10 +875,57 @@
+             throw std::logic_error("producer already started");
+         const auto begin = observer.start, end = observer.end;
+         const auto identity = identities.back();
++        // Freeze authenticated values from the real durable bootstrap.
++        // submitIngress rechecks their authority on every command.
++        const auto bootstrap = authority->snapshot();
++        const auto image = bootstrap->roomImages.find(identity);
++        if (image == bootstrap->roomImages.end() ||
++            !image->second->managed ||
++            image->second->managed->phase != service::room::RuntimePhase::Playing ||
++            image->second->actor.incarnation != identity.incarnation)
++            throw std::runtime_error("typed hot bootstrap is not Playing");
++        const auto& member = image->second->managed->allocation.members[0];
++        const auto entry = std::find_if(
++            bootstrap->core.registry.entries.begin(),
++            bootstrap->core.registry.entries.end(),
++            [&](const auto& value) { return value.snapshot.playerId == member.playerId; });
++        if (entry == bootstrap->core.registry.entries.end() ||
++            entry->snapshot.presence != Presence::Online || !entry->leaseValid ||
++            !entry->snapshot.roomId || entry->snapshot.roomId->value() != identity.room ||
++            entry->snapshot.sessionId != member.sessionId ||
++            entry->snapshot.roomEpoch != member.epoch ||
++            entry->binding.playerId != member.playerId ||
++            entry->binding.epoch != entry->snapshot.epoch ||
++            entry->binding.connectionId != entry->snapshot.connectionId)
++            throw std::runtime_error("typed hot bootstrap registry binding is not current");
++        Authority::RoomIngress authenticated;
++        authenticated.kind = Authority::RoomIngress::Kind::Input;
++        authenticated.player = member.playerId.value();
++        authenticated.sessionEpoch = entry->snapshot.epoch;
++        authenticated.actorIncarnation = image->second->actor.incarnation;
++        authenticated.membershipEpoch = member.epoch;
++        // LobbyService::Config's actual default trusted lease policy.
++        authenticated.transportLease = 1000ms;
++        std::size_t bindings = 0;
++        for (const auto& transport : bootstrap->meta.transports())
++            if (transport.player_id() == authenticated.player &&
++                transport.epoch() == authenticated.sessionEpoch &&
++                transport.handle() == entry->binding.connectionId)
++            {
++                if (transport.token_expires_at_unix() <= wallNow() ||
++                    transport.lease_deadline_nanos() <= monoNanos())
++                    throw std::runtime_error("typed hot bootstrap transport is expired");
++                authenticated.gatewayInstance = transport.gateway_instance();
++                authenticated.externalConnection = transport.connection_id();
++                ++bindings;
++            }
++        if (bindings != 1 || authenticated.gatewayInstance.empty() ||
++            !authenticated.externalConnection)
++            throw std::runtime_error("typed hot bootstrap transport is not unique");
+         auto counts = hotCounts;
+         Authority* const target = authority.get();
+         hotProducer = std::thread(
+-            [counts, target, identity, begin, end]
++            [counts, target, identity, authenticated = std::move(authenticated), begin, end]
+             {
+                 constexpr std::uint64_t TotalOffers = HotRate *
+                                                       MeasureSeconds;
+@@ -948,81 +995,12 @@
+                         // Construct the bounded callbacks before
+                         // counting an API call. A construction
+                         // exception never invents an actual offer.
+-                        Authority::Mutation mutation =
+-                            [counts,
+-                             index,
+-                             identity,
+-                             sequence](auto& work, auto cb)
+-                        {
+-                            const auto image = work.base->roomImages
+-                                                   .find(identity);
+-                            if (image ==
+-                                    work.base->roomImages.end() ||
+-                                !image->second->managed ||
+-                                image->second->managed->phase !=
+-                                    service::room::RuntimePhase::
+-                                        Playing)
+-                            {
+-                                cb(std::unexpected(
+-                                    arena::protocol::ERR_UNAVAILABLE
+-                                ));
+-                                return;
+-                            }
+-                            service::room::RuntimeCommand command;
+-                            command.kind = service::room::
+-                                RuntimeCommandKind::Input;
+-                            command.sequence = sequence;
+-                            command.dx = sequence % 2 ? 1 : -1;
+-                            command.dy = 0;
+-                            const auto player = image->second->managed
+-                                                    ->allocation
+-                                                    .members[0]
+-                                                    .playerId.value();
+-                            if (!appendCommand(
+-                                    work,
+-                                    identity,
+-                                    player,
+-                                    command
+-                                ))
+-                            {
+-                                cb(std::unexpected(
+-                                    arena::protocol::ERR_UNAVAILABLE
+-                                ));
+-                                return;
+-                            }
+-                            if (index != HotCounts::Slots)
+-                            {
+-                                auto& slot = counts->slots[index];
+-                                if (slot.offeredSequence !=
+-                                        sequence ||
+-                                    slot.phase.load(
+-                                        std::memory_order_acquire
+-                                    ) != HotCounts::Submitted)
+-                                    throw std::runtime_error(
+-                                        "hot cell generation mismatch"
+-                                    );
+-                                const auto& id = std::get<RoomAccept>(
+-                                                     work.roomChanges
+-                                                         .back()
+-                                )
+-                                                     .operation.id;
+-                                const auto parsed = std::from_chars(
+-                                    id.data(),
+-                                    id.data() + id.size(),
+-                                    slot.operationSequence
+-                                );
+-                                if (parsed.ec != std::errc{} ||
+-                                    parsed.ptr !=
+-                                        id.data() + id.size())
+-                                    throw std::runtime_error(
+-                                        "invalid assigned operation "
+-                                        "key"
+-                                    );
+-                            }
+-                            capture(std::move(cb));
+-                        };
+-                        Authority::Completion completion =
+-                            [counts, index, sequence](auto committed)
++                        auto input = authenticated;
++                        input.sequence = sequence;
++                        input.dx = sequence % 2 ? 1 : -1;
++                        input.dy = 0;
++                        Authority::IngressCompletion completion =
++                            [counts, index, identity, sequence](auto committed)
+                         {
+                             --counts->callbacksPending;
+                             if (index != HotCounts::Slots &&
+@@ -1036,11 +1014,24 @@
+                                 ++counts->unknown;
+                                 return;
+                             }
+-                            if (committed && committed->reply)
++                            if (committed && committed->commit.reply)
+                             {
+                                 ++counts->walAdmitted;
++                                if (!committed->receipt ||
++                                    committed->receipt->room != identity ||
++                                    !committed->receipt->sequence)
++                                {
++                                    ++counts->unknown;
++                                    ++counts->unknownReceipts;
++                                    if (index != HotCounts::Slots)
++                                        counts->slots[index].phase.store(
++                                            HotCounts::Free, std::memory_order_release);
++                                    return;
++                                }
+                                 if (index != HotCounts::Slots)
+                                 {
++                                    // The selector is published only by the actual WAL-ACK callback.
++                                    counts->slots[index].operationSequence = committed->receipt->sequence;
+                                     counts->slots[index].phase.store(
+                                         HotCounts::AwaitReceipt,
+                                         std::memory_order_release
+@@ -1094,8 +1085,8 @@
+                             release();
+                             break;
+                         }
+-                        auto admitted = target->submit(
+-                            std::move(mutation), deadline, std::move(completion), true);
++                        auto admitted = target->submitIngress(
++                            std::move(input), deadline, std::move(completion));
+                         const auto submitAfter = Mono::now();
+                         // Gross actual calls are distinct from calls proven inside
+                         // [T0,T1). A preemption spanning T1 invalidates the run.
+@@ -1583,6 +1574,7 @@
+               << " hot_rooms=" << HotRooms
+               << " trusted_component_entry=1 public_gateway_auth=0 "
+                  "room_ingress_at_tick=1 generic_control_flood=0 "
++                 "typed_public_room_ingress=1 hot_transport_lease_ms=1000 "
+                  "coordinator_max_batch="
+               << productionCoordinatorMaxBatch()
+               << " historical_v5_max_batch=128 coordinator_max_inflight="

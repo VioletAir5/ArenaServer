@@ -1,0 +1,185 @@
+--- BusinessTraceProbe.cpp.original
++++ BusinessTraceProbe.cpp
+@@ -1,3 +1,5 @@
++#include <unistd.h>
++
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
+@@ -42,12 +44,15 @@
+ constexpr std::string_view
+     credential = "PASSWORD_CANARY_TRACE37_0123456789";
+ 
+-void require(bool value)
++class Qualification : public std::runtime_error
++{
++public:
++    using std::runtime_error::runtime_error;
++};
++void require(bool value, const char* stage = "fixture qualification")
+ {
+     if (!value)
+-        throw std::runtime_error(
+-            "business trace fixture qualification failed"
+-        );
++        throw Qualification(stage);
+ }
+ std::int64_t civilNow()
+ {
+@@ -81,6 +86,10 @@
+     }
+     void send(std::span<const std::byte> bytes) override
+     {
++        require(
++            output.size() + bytes.size() <= 256 * 1024,
++            "public output bound"
++        );
+         output.append(
+             reinterpret_cast<const char*>(bytes.data()),
+             bytes.size()
+@@ -215,7 +224,9 @@
+     std::shared_ptr<gw::LobbyClient> client;
+     std::vector<std::unique_ptr<Gateway>> gateways;
+     std::vector<std::string> roots;
+-    std::vector<std::uint64_t> revisions;
++    std::vector<std::uint64_t> revisions, lobbyHops;
++    std::vector<arena::rpc::Status> selectedStatuses;
++    std::uint64_t authorityCommitsAtLogin{0};
+     bool closed{false};
+ 
+     bool until(const std::function<bool()>& ready)
+@@ -227,6 +238,10 @@
+                 gateway->flush();
+             io.restart();
+             io.run_for(2ms);
++            if (gatewayLog)
++                gatewayLog->drain(64);
++            if (lobbyLog)
++                lobbyLog->drain(64);
+             if (ready())
+                 return true;
+         } while (Clock::now() < end);
+@@ -248,6 +263,10 @@
+                 arena::logging::StructuredLog::Config{role, 256, 1},
+                 [&bytes](std::string_view data)
+                 {
++                    require(
++                        bytes.size() + data.size() <= 2 * 1024 * 1024,
++                        "diagnostic output bound"
++                    );
+                     bytes.append(data);
+                     return arena::logging::WriteResult{
+                         data.size(),
+@@ -437,8 +456,21 @@
+                     context.correlationId
+                 );
+                 require(bool(root));
++                require(
++                    context.servicePath ==
++                        std::vector<std::string>{"gateway", "lobby"},
++                    "Lobby parent service path"
++                );
+                 roots.emplace_back(root->view());
+-                require(typed.message().request_id() == 17);
++                lobbyHops.push_back(request.request_id());
++                require(
++                    lobbyHops.back() != 0,
++                    "Lobby physical hop ID"
++                );
++                require(
++                    typed.message().request_id() == 17,
++                    "client ID preserved"
++                );
+             }
+             auto accepted = (lobby.get()->*method)(
+                 std::move(typed),
+@@ -471,6 +503,10 @@
+                             ))
+                             response.set_status(arena::rpc::INTERNAL);
+                     }
++                    if constexpr (std::is_same_v<
++                                      Request,
++                                      arena::lobby::ExecuteRequest>)
++                        selectedStatuses.push_back(response.status());
+                     done(std::move(response));
+                 }
+             );
+@@ -500,7 +536,26 @@
+                 revisions.back() > 0
+             );
+         }
+-        require(roots[0] != roots[1]);
++        require(
++            roots[0] != roots[1],
++            "distinct roots for repeated client ID"
++        );
++        require(
++            revisions[1] > revisions[0],
++            "ordered durable login revisions"
++        );
++        require(
++            selectedStatuses ==
++                std::vector<arena::rpc::Status>{
++                    arena::rpc::OK,
++                    arena::rpc::OK},
++            "selected Lobby statuses"
++        );
++        authorityCommitsAtLogin = lobby->stats().authority.committed;
++        require(
++            authorityCommitsAtLogin > 0,
++            "real Authority WAL commits"
++        );
+         close();
+         gatewayLog->drain(4096);
+         lobbyLog->drain(4096);
+@@ -510,7 +565,13 @@
+         );
+         require(
+             gatewayLog->stats().dropped == 0 &&
+-            lobbyLog->stats().dropped == 0
++            lobbyLog->stats().dropped == 0 &&
++            gatewayLog->stats().suppressed == 0 &&
++            lobbyLog->stats().suppressed == 0 &&
++            gatewayLog->stats().healthy &&
++            lobbyLog->stats().healthy &&
++            !gatewayLog->stats().counterOverflow &&
++            !lobbyLog->stats().counterOverflow
+         );
+         save(output / "gateway.ndjson", gatewayBytes);
+         save(output / "lobby.ndjson", lobbyBytes);
+@@ -520,8 +581,14 @@
+             roots[0] + "\",\"" + roots[1] +
+             "\"],\"physical_closed\":true,\"committed_revisions\":[" +
+             std::to_string(revisions[0]) + "," +
+-            std::to_string(revisions[1]) +
+-            "],\"auth_boundary\":\"collaborator fixture, not "
++            std::to_string(revisions[1]) + "],\"lobby_hops\":[" +
++            std::to_string(lobbyHops[0]) + "," +
++            std::to_string(lobbyHops[1]) +
++            "],\"selected_rpc_statuses\":[0,0],\"authority_commits_"
++            "at_login\":" +
++            std::to_string(authorityCommitsAtLogin) +
++            ",\"native_pid\":" + std::to_string(::getpid()) +
++            ",\"auth_boundary\":\"collaborator fixture, not "
+             "production signer\",\"gateway_transport\":\"memory "
+             "transport; real dispatcher/routes\"}\n";
+         save(output / "probe.json", report);
+@@ -623,9 +690,17 @@
+         fixture.run();
+         return 0;
+     }
++    catch (const Qualification& error)
++    {
++        // Only fixture-authored stage labels can reach diagnostics.
++        std::cerr << "business trace fixture failed: " << error.what()
++                  << '\n';
++        return 3;
++    }
+     catch (...)
+     {
+-        std::cerr << "business trace fixture failed\n";
++        std::cerr << "business trace fixture failed with an "
++                     "unclassified exception\n";
+         return 3;
+     }
+ }

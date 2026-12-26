@@ -1,0 +1,7 @@
+from pathlib import Path
+import difflib,json,re,hashlib
+root=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness');cache=root/'.cache/day35-observability';p=root/'tests/architecture/BoundaryContractTest.py';s=p.read_text();old=r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\)\s*\);';new=r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\s*\)\s*\);';assert s.count(old)==1
+candidate=s.replace(old,new);(cache/'BoundaryContract.whitespace.py').write_text(candidate)
+(cache/'boundary-whitespace.patch').write_text(''.join(difflib.unified_diff(s.splitlines(True),candidate.splitlines(True),fromfile='a/tests/architecture/BoundaryContractTest.py',tofile='b/tests/architecture/BoundaryContractTest.py')))
+source=(root/'services/room/worker/src/RoomWorker.cpp').read_text();assert len(re.findall(new,source))==1 and len(re.findall(old,source))==0
+print(json.dumps({'cache_only':True,'matches_formatted_real_source':1,'changes':'one whitespace wildcard between parseMessage close and bool close in actual mutant fixture regex; rejection expectations/case count untouched','source_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'candidate_sha256':hashlib.sha256(candidate.encode()).hexdigest()},indent=2))

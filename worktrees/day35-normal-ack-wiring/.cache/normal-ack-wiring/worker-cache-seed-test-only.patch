@@ -1,0 +1,104 @@
+--- before-f40c9351.cpp
++++ after-schema-correct.cpp
+@@ -24,6 +24,7 @@
+ #include <gtest/gtest.h>
+ 
+ #include "lobby/ReplayArchive.h"
++#include "lobby/RoomClient.h"
+ #include "room/RoomWire.h"
+ #include "room/RoomWorker.h"
+ #include "rpc/Server.h"
+@@ -1238,6 +1239,10 @@
+             throw std::runtime_error("NORMAL seed replay history "
+                                      "count differs from exact cohort"
+             );
++        // Recovered same-process ownership includes the real private
++        // cache. Install canonical images through the production RPC
++        // before starting the observer; this creates no NORMAL ACK.
++        RoomClient installer(h.io.get_executor(), h.config.rooms);
+         for (const auto& tail : *histories)
+         {
+             const auto* route = directory->find(
+@@ -1261,7 +1266,76 @@
+                     service::room::RuntimePhase::Playing)
+                 throw std::runtime_error("NORMAL seed replay tail is "
+                                          "not a valid Playing image");
+-        }
++            const auto packed = service::room::wire::packImage(
++                *image,
++                route->image.cursor
++            );
++            if (!packed ||
++                packed->opaque() != route->image.checkpoint ||
++                packed->physical_tick() != route->image.tick ||
++                packed->logical_tick() != route->image.logicalTick ||
++                packed->checksum() != route->image.checksum ||
++                route->owner != owner)
++                throw std::runtime_error(
++                    "NORMAL canonical activation image differs"
++                );
++            arena::room::ActivateRequest request;
++            request.set_version(1);
++            request.set_worker_id(owner);
++            request.set_owner_epoch(route->ownerEpoch);
++            request.set_directory_revision(directory->revision());
++            *request.mutable_image() = *packed;
++            auto installed = std::make_shared<std::optional<
++                RoomClient::Result<arena::room::CacheReceipt>>>();
++            const auto accepted = installer.activate(
++                std::move(request),
++                {Clock::now() + 1s,
++                 "normal-seed-activate",
++                 {"lobby"}},
++                [installed](auto value)
++                { installed->emplace(std::move(value)); }
++            );
++            if (!accepted ||
++                !h.until([&] { return installed->has_value(); }) ||
++                !**installed)
++                throw std::runtime_error(
++                    "NORMAL actual Worker activation was not "
++                    "acknowledged"
++                );
++            const auto& receipt = ***installed;
++            // The real CacheReceipt carries the image fingerprint,
++            // which binds physical tick/checksum and all opaque
++            // bytes.
++            if (receipt.version() != 1 ||
++                receipt.worker_id() != owner || !receipt.active() ||
++                receipt.owner_epoch() != route->ownerEpoch ||
++                receipt.directory_revision() !=
++                    directory->revision() ||
++                receipt.room_id() != route->identity.room ||
++                receipt.incarnation() !=
++                    route->identity.incarnation ||
++                receipt.cursor() != route->image.cursor ||
++                receipt.logical_tick() != route->image.logicalTick ||
++                receipt.fingerprint() != packed->fingerprint())
++                throw std::runtime_error("NORMAL Worker receipt "
++                                         "differs from canonical seed"
++                );
++        }
++        installer.stop();
++        if (!h.until(
++                [&]
++                {
++                    return !installer.inflight() &&
++                           !h.workers[0]->stats().activeJobs &&
++                           !h.workers[0]->stats().journalPending &&
++                           !h.workers[0]->stats().rpcActive &&
++                           !h.workers[0]->stats().rpcPeers;
++                }
++            ) ||
++            h.workers[0]->stats().activeRoutes != count)
++            throw std::runtime_error(
++                "NORMAL exact Worker cache did not physically settle"
++            );
+         store.stop();
+         if (!h.until([&] { return store.stats().closed; }))
+             throw std::runtime_error(
+@@ -3474,4 +3548,4 @@
+ }
+ 
+ } // namespace
+-} // namespace service::lobby+} // namespace service::lobby

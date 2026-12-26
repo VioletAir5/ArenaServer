@@ -1,0 +1,742 @@
+diff --git a/tests/lobby/RoomCoordinatorTest.cpp b/tests/lobby/RoomCoordinatorTest.cpp
+index 37163b6..d1893b4 100644
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -587,7 +587,7 @@ struct Stack
+         else if (!discovery->publish(*snapshot))
+             throw std::runtime_error("discovery publication failed");
+     }
+-    void openCoordinator()
++    void openCoordinator(std::size_t transportInflight = 64)
+     {
+         RoomCoordinator::Config config;
+         config.client.token = std::string(48, 'R');
+@@ -597,7 +597,7 @@ struct Stack
+              {boost::asio::ip::address_v4::loopback(), a->port()}},
+             {"room-b",
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+-        config.client.maxInflight = 64;
++        config.client.maxInflight = transportInflight;
+         config.maxInflight = coordinatorInflight;
+         config.maxBatch = coordinatorBatch;
+         config.poll = coordinatorPoll;
+@@ -3626,13 +3626,35 @@ void exerciseActionLaneRetention(bool stopWithFullControl)
+             }
+         );
+     };
++    const auto releaseRoom = [&](RoomIdentity id)
++    {
++        for (auto* proxy : {&a, &b})
++            for (auto it = proxy->heldMatching.begin();
++                 it != proxy->heldMatching.end();
++                 ++it)
++            {
++                arena::rpc::Response response;
++                arena::room::ExecuteReply reply;
++                if (!response.ParseFromString((*it)->response) ||
++                    !reply.ParseFromString(response.payload()))
++                    throw std::runtime_error(
++                        "real held Execute reply malformed"
++                    );
++                if (reply.image().room_id() == id.room &&
++                    reply.image().incarnation() == id.incarnation)
++                {
++                    auto peer = std::move(*it);
++                    proxy->heldMatching.erase(it);
++                    peer->send();
++                    return true;
++                }
++            }
++        return false;
++    };
+     LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+     if (stopWithFullControl)
+     {
+-        if (!a.heldMatching.empty())
+-            a.releaseMatching();
+-        else
+-            b.releaseMatching();
++        ASSERT_TRUE(releaseRoom(first));
+     }
+     else
+     {
+@@ -3673,8 +3695,15 @@ void exerciseActionLaneRetention(bool stopWithFullControl)
+         [&]
+         { return s.coordinator->stats().queuedControlActions == 1; }
+     ));
+-    a.releaseAllMatching();
+-    b.releaseAllMatching();
++    if (!stopWithFullControl)
++    {
++        ASSERT_TRUE(releaseRoom(first));
++        ASSERT_TRUE(s.until(
++            [&]
++            { return s.coordinator->stats().queuedDataActions == 1; }
++        ));
++    }
++    ASSERT_TRUE(releaseRoom(second));
+     const auto wantedData = stopWithFullControl ? 1U : 2U;
+     const bool retained = s.until(
+         [&]
+@@ -3710,9 +3739,8 @@ void exerciseActionLaneRetention(bool stopWithFullControl)
+         EXPECT_EQ(s.coordinator->stats().migrations, 1U);
+         EXPECT_EQ(admin->calls, 0U);
+         a.holdAllMatching = b.holdAllMatching = false;
+-        // Admin consumed Control. With batch1 and both lanes queued,
+-        // the next WAL must be Data, then Control, then the other
+-        // retained Data.
++        // Room7 Data is first. Its queued same-room Prune cannot use
++        // the free slot until this Apply's real WAL ACK is delivered.
+         ASSERT_TRUE(pause.releaseAndRearm());
+         ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+         EXPECT_EQ(s.coordinator->stats().queuedDataActions, 1U);
+@@ -3732,10 +3760,16 @@ void exerciseActionLaneRetention(bool stopWithFullControl)
+         EXPECT_EQ(prepared->ownerEpoch, beforeAdmin.ownerEpoch);
+         ASSERT_TRUE(pause.releaseAndRearm());
+         ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+-        EXPECT_EQ(s.coordinator->stats().queuedDataActions, 1U);
+-        EXPECT_EQ(s.coordinator->stats().queuedControlActions, 0U)
+-            << "Control must consume a batch before the second ready "
+-               "Data";
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                const auto stats = s.coordinator->stats();
++                return stats.queuedDataActions == 0 &&
++                       stats.queuedControlActions == 0 &&
++                       stats.walInflight == 2;
++            }
++        ));
++        EXPECT_EQ(s.authority->stats().pending, 2U);
+         const auto afterFirstData = s.authority->snapshot();
+         const auto appliedCount = [&](const auto& current)
+         {
+@@ -3749,12 +3783,15 @@ void exerciseActionLaneRetention(bool stopWithFullControl)
+         EXPECT_EQ(appliedCount(afterFirstData), 1U);
+         EXPECT_TRUE(afterFirstData->directory->find(first)
+                         ->receipts.contains(expired));
+-        ASSERT_TRUE(pause.releaseAndRearm());
+-        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+-        const auto afterControl = s.authority->snapshot();
+-        EXPECT_FALSE(afterControl->directory->find(first)
+-                         ->receipts.contains(expired));
+-        EXPECT_EQ(appliedCount(afterControl), 1U);
++        // Pure Prune7 and disjoint Data8 now occupy both slots and
++        // may share one Authority transaction. Neither is visible
++        // before that transaction's actual WAL ACK.
++        EXPECT_TRUE(afterFirstData->directory->find(first)
++                        ->receipts.at(firstPending)
++                        .applied);
++        EXPECT_FALSE(afterFirstData->directory->find(second)
++                         ->receipts.at(secondPending)
++                         .applied);
+         pause.release();
+         ASSERT_TRUE(s.until(
+             [&]
+@@ -3856,3 +3893,606 @@ TEST(
+ {
+     exerciseActionLaneRetention(true);
+ }
++
++namespace
++{
++enum class SubmitWindowScenario
++{
++    Drain,
++    Stop,
++    RejectSecond,
++    SameRoomPrune
++};
++void exerciseRealSubmitWindow(SubmitWindowScenario scenario)
++{
++    Stack s;
++    const auto first = s.manual(7, 1), second = s.manual(8, 2);
++    const auto third = scenario == SubmitWindowScenario::RejectSecond
++                           ? RoomIdentity{}
++                           : s.manual(9, 3);
++    s.stopCoordinator();
++    const auto firstInput = s.input(first, 1, 1);
++    const auto secondInput = s.input(second, 1, 2);
++    const auto thirdInput = third.room ? s.input(third, 1, 3)
++                                       : std::string{};
++    std::string expired;
++    if (scenario == SubmitWindowScenario::SameRoomPrune)
++    {
++        const auto* route = s.authority->snapshot()->directory->find(
++            first
++        );
++        std::optional<std::int64_t> expiry;
++        for (const auto& [key, receipt] : route->receipts)
++            if (receipt.applied &&
++                (!expiry || receipt.expiresAt < *expiry))
++            {
++                expiry = receipt.expiresAt;
++                expired = key;
++            }
++        ASSERT_TRUE(expiry);
++        s.elapsed = std::chrono::duration_cast<
++                        std::chrono::milliseconds>(
++                        Authority::Clock::time_point(
++                            std::chrono::nanoseconds(*expiry)
++                        ) -
++                        s.origin
++                    )
++                        .count() -
++                    1;
++    }
++    else
++        s.elapsed += 50;
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto current = s.authority->snapshot();
++            for (const auto id : {first, second, third})
++                if (id.room)
++                {
++                    const auto* route = current->directory->find(id);
++                    if (!std::any_of(
++                            route->inbox.begin(),
++                            route->inbox.end(),
++                            [](const auto& input) {
++                                return input.operation.kind ==
++                                       RoomIngressKind::Tick;
++                            }
++                        ))
++                        return false;
++                }
++            return true;
++        }
++    ));
++    if (scenario == SubmitWindowScenario::RejectSecond)
++    {
++        s.authority->stop();
++        ASSERT_TRUE(
++            s.until([&] { return s.authority->stats().stopped; })
++        );
++        ASSERT_TRUE(s.authority->stats().journal.closed);
++        s.authority.reset();
++        Authority::Config config;
++        config.bootId = "same-test-boot";
++        config.journal.directory = s.directory / "lobby";
++        config.autoTicks = false;
++        config.rooms.maxPendingPerRoom = 256;
++        config.rooms.maxRooms = 32;
++        config.maxPending = 1;
++        config.now = [&] { return s.now(); };
++        config.wallNow = [] { return std::int64_t{1700000000}; };
++        s.authority = std::make_unique<Authority>(
++            s.io.get_executor(),
++            std::move(config)
++        );
++        ASSERT_TRUE(s.until([&] { return s.authority->stats().ready; }
++        ));
++    }
++    const auto before = s.authority->snapshot();
++    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
++    struct StopBeforeProxies
++    {
++        Stack& stack;
++        ~StopBeforeProxies()
++        {
++            stack.stopCoordinator();
++        }
++    } stop{s};
++    a.holdAllMatching = b.holdAllMatching = true;
++    s.proxyA = a.port();
++    s.proxyB = b.port();
++    s.reload();
++    s.coordinatorInflight = 2;
++    s.coordinatorBatch = 1;
++    s.coordinatorProbe = 1000ms;
++    s.openCoordinator();
++    const auto roomCount = third.room ? 3u : 2u;
++    ASSERT_TRUE(s.until(
++        [&] {
++            return a.heldMatching.size() + b.heldMatching.size() ==
++                   roomCount;
++        }
++    ));
++    auto releaseRoom = [&](RoomIdentity id)
++    {
++        for (auto* proxy : {&a, &b})
++            for (auto it = proxy->heldMatching.begin();
++                 it != proxy->heldMatching.end();
++                 ++it)
++            {
++                arena::rpc::Response response;
++                arena::room::ExecuteReply reply;
++                if (!response.ParseFromString((*it)->response) ||
++                    !reply.ParseFromString(response.payload()))
++                    throw std::runtime_error(
++                        "real held Execute reply malformed"
++                    );
++                if (reply.image().room_id() == id.room &&
++                    reply.image().incarnation() == id.incarnation)
++                {
++                    auto peer = std::move(*it);
++                    proxy->heldMatching.erase(it);
++                    peer->send();
++                    return true;
++                }
++            }
++        return false;
++    };
++    const auto
++        submittedFirst = scenario ==
++                                 SubmitWindowScenario::SameRoomPrune
++                             ? second
++                         : scenario ==
++                                 SubmitWindowScenario::RejectSecond
++                             ? first
++                             : third;
++    const auto
++        submittedSecond = scenario ==
++                                  SubmitWindowScenario::RejectSecond
++                              ? second
++                              : first;
++    const auto
++        queuedThird = scenario == SubmitWindowScenario::SameRoomPrune
++                          ? third
++                          : second;
++    const auto keyFor = [&](RoomIdentity id) -> const std::string&
++    {
++        return id == first    ? firstInput
++               : id == second ? secondInput
++                              : thirdInput;
++    };
++    const auto applied = [&](RoomIdentity id)
++    {
++        return s.authority->snapshot()
++            ->directory->find(id)
++            ->receipts.at(keyFor(id))
++            .applied;
++    };
++    const auto rejectedBefore = s.coordinator->stats().rejected;
++    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
++    ASSERT_TRUE(releaseRoom(submittedFirst));
++    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++    ASSERT_TRUE(releaseRoom(submittedSecond));
++    const auto expectedAuthorityPending =
++        scenario == SubmitWindowScenario::RejectSecond ? 1u : 2u;
++    const bool two = s.until(
++        [&]
++        {
++            return s.coordinator->stats().walInflight == 2 &&
++                   s.authority->stats().pending ==
++                       expectedAuthorityPending;
++        },
++        300ms
++    );
++    ::testing::Test::RecordProperty(
++        "two_submissions_before_first_wal_ack",
++        two ? "1" : "0"
++    );
++    EXPECT_TRUE(two
++    ) << "Two disjoint calculated replies must own two bounded "
++         "submissions before the first ACK";
++    if (!two)
++    {
++        // Preserve the baseline failure while allowing every actual
++        // callback to drain.
++        pause.release();
++        a.holdAllMatching = b.holdAllMatching = false;
++        a.releaseAllMatching();
++        b.releaseAllMatching();
++        s.stopCoordinator();
++        return;
++    }
++    EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
++    EXPECT_FALSE(applied(first));
++    EXPECT_FALSE(applied(second));
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(first)->image,
++        before->directory->find(first)->image
++    );
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(second)->image,
++        before->directory->find(second)->image
++    );
++    if (scenario == SubmitWindowScenario::RejectSecond)
++    {
++        EXPECT_EQ(s.coordinator->stats().queuedDataActions, 0u);
++        EXPECT_GE(s.coordinator->stats().inflight, 2u);
++        s.coordinator->stop();
++        EXPECT_TRUE(
++            s.until([&] { return s.coordinator->stats().stopping; })
++        );
++        EXPECT_FALSE(s.coordinator->stats().stopped);
++        EXPECT_EQ(s.coordinator->stats().walInflight, 2u);
++        EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
++        pause.release();
++        ASSERT_TRUE(
++            s.until([&] { return s.coordinator->stats().stopped; })
++        );
++        EXPECT_TRUE(applied(first));
++        EXPECT_FALSE(applied(second));
++        EXPECT_EQ(
++            s.coordinator->stats().rejected,
++            rejectedBefore + 1
++        );
++        EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
++        EXPECT_EQ(s.coordinator->stats().inflight, 0u);
++        return;
++    }
++    if (scenario == SubmitWindowScenario::SameRoomPrune)
++    {
++        s.elapsed += 2;
++        ASSERT_LE(
++            before->directory->find(first)
++                ->receipts.at(expired)
++                .expiresAt,
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                s.now().time_since_epoch()
++            )
++                .count()
++        );
++        s.coordinator->wake();
++        ASSERT_TRUE(s.until(
++            [&] {
++                return s.coordinator->stats().queuedControlActions ==
++                       1;
++            }
++        ));
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        // A third real completion forces another owner pass while
++        // room7 still owns the other submitted slot. A free slot is
++        // not permission to overtake its queued Control action.
++        ASSERT_TRUE(releaseRoom(queuedThird));
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                const auto stats = s.coordinator->stats();
++                return stats.queuedDataActions == 1 &&
++                       stats.rpcInflight == 0;
++            }
++        ));
++        EXPECT_TRUE(applied(second));
++        EXPECT_FALSE(applied(first));
++        EXPECT_EQ(s.coordinator->stats().walInflight, 1u)
++            << "The free slot cannot admit Prune for the room "
++               "retained by the other slot";
++        EXPECT_EQ(s.coordinator->stats().queuedControlActions, 1u);
++        EXPECT_EQ(s.authority->stats().pending, 1u);
++        EXPECT_TRUE(s.authority->snapshot()
++                        ->directory->find(first)
++                        ->receipts.contains(expired));
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        EXPECT_TRUE(applied(first));
++        EXPECT_TRUE(s.authority->snapshot()
++                        ->directory->find(first)
++                        ->receipts.contains(expired));
++        EXPECT_EQ(s.coordinator->stats().walInflight, 2u);
++        EXPECT_FALSE(applied(queuedThird));
++        pause.release();
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                return !s.authority->snapshot()
++                            ->directory->find(first)
++                            ->receipts.contains(expired);
++            }
++        ));
++    }
++    else
++    {
++        ASSERT_TRUE(releaseRoom(queuedThird));
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                const auto stats = s.coordinator->stats();
++                return stats.walInflight == 2 &&
++                       stats.queuedDataActions == 1 &&
++                       stats.rpcInflight == 0;
++            }
++        ));
++        EXPECT_EQ(s.authority->stats().pending, 2u);
++        EXPECT_FALSE(applied(queuedThird));
++        if (scenario == SubmitWindowScenario::Stop)
++        {
++            s.coordinator->stop();
++            ASSERT_TRUE(s.until(
++                [&] {
++                    return s.coordinator->stats().queuedDataActions ==
++                           0;
++                }
++            ));
++            EXPECT_FALSE(s.coordinator->stats().stopped);
++            EXPECT_EQ(s.coordinator->stats().walInflight, 2u);
++        }
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        ASSERT_TRUE(s.until([&] { return applied(submittedFirst); }));
++        EXPECT_FALSE(applied(submittedSecond));
++        EXPECT_FALSE(applied(queuedThird));
++        if (scenario == SubmitWindowScenario::Stop)
++        {
++            ASSERT_TRUE(s.until(
++                [&]
++                { return s.coordinator->stats().walInflight == 1; }
++            ));
++            EXPECT_FALSE(s.coordinator->stats().stopped);
++            pause.release();
++            ASSERT_TRUE(s.until(
++                [&] { return s.coordinator->stats().stopped; }
++            ));
++            EXPECT_TRUE(applied(submittedSecond));
++            EXPECT_FALSE(applied(queuedThird));
++            EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
++            EXPECT_EQ(s.coordinator->stats().inflight, 0u);
++            EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
++            return;
++        }
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                return s.coordinator->stats().walInflight == 2 &&
++                       s.coordinator->stats().queuedDataActions == 0;
++            }
++        ));
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        EXPECT_TRUE(applied(submittedSecond));
++        EXPECT_FALSE(applied(queuedThird));
++        pause.release();
++    }
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return applied(first) && applied(second) &&
++                   applied(third) &&
++                   s.coordinator->stats().walInflight == 0;
++        }
++    ));
++    EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
++    s.stopCoordinator();
++}
++} // namespace
++
++TEST(
++    RoomCoordinator,
++    TwoDisjointSubmitsRemainBoundedUntilTheirOwnWalAcknowledgements
++)
++{
++    exerciseRealSubmitWindow(SubmitWindowScenario::Drain);
++}
++TEST(
++    RoomCoordinator,
++    StopRetainsBothSubmittedPhysicalLoansAndCancelsOnlyQueuedThird
++)
++{
++    exerciseRealSubmitWindow(SubmitWindowScenario::Stop);
++}
++TEST(
++    RoomCoordinator,
++    SecondAdmissionRejectWaitsForTheEarlierWalCompletion
++)
++{
++    exerciseRealSubmitWindow(SubmitWindowScenario::RejectSecond);
++}
++TEST(
++    RoomCoordinator,
++    SameRoomPruneCannotUseFreeSlotWhileOtherApplyIsAwaitingAck
++)
++{
++    exerciseRealSubmitWindow(SubmitWindowScenario::SameRoomPrune);
++}
++
++TEST(
++    RoomCoordinator, TwoFullB64SubmissionsShareOneAuthorityTransaction
++)
++{
++    Stack s(129);
++    s.stopCoordinator();
++    s.coordinatorInflight = 128;
++    s.coordinatorBatch = 64;
++    s.coordinatorProbe = 1000ms;
++    s.openCoordinator(128);
++    std::vector<RoomIdentity> rooms;
++    s.transact(
++        [&](auto& work, auto complete)
++        {
++            for (std::uint64_t room = 1; room <= 129; ++room)
++            {
++                auto* pending = work.meta.add_pending_rooms();
++                pending->set_room_id(room);
++                pending->set_incarnation(
++                    work.meta.incarnation_high_water() + 1
++                );
++                work.meta.set_incarnation_high_water(
++                    pending->incarnation()
++                );
++                pending->set_created_unix_ms(1700000000000);
++                pending->set_deadline_nanos(
++                    std::chrono::duration_cast<
++                        std::chrono::nanoseconds>(
++                        work.now.time_since_epoch() + 10s
++                    )
++                        .count()
++                );
++                rooms.push_back({room, pending->incarnation()});
++            }
++            Stack::capture(complete);
++        }
++    );
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto current = s.authority->snapshot();
++            return std::all_of(
++                rooms.begin(),
++                rooms.end(),
++                [&](const auto id)
++                { return current->directory->find(id) != nullptr; }
++            );
++        },
++        10s
++    ));
++    for (std::size_t i = 0; i < 128; ++i)
++        s.join(rooms[i], rooms[i].room);
++    // Keep the actual pending reservation for room129. Authority's
++    // existing manualPending guard excludes it from the pulse while
++    // its already-created Active directory route can migrate.
++    s.stopCoordinator();
++    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
++    struct StopBeforeProxies
++    {
++        Stack& stack;
++        ~StopBeforeProxies()
++        {
++            stack.stopCoordinator();
++        }
++    } stop{s};
++    a.holdAllMatching = b.holdAllMatching = true;
++    s.proxyA = a.port();
++    s.proxyB = b.port();
++    s.reload();
++    s.openCoordinator(128);
++    s.elapsed += 50;
++    s.authority->requestTick();
++    s.coordinator->wake();
++    ASSERT_TRUE(s.until(
++        [&] {
++            return a.heldMatching.size() + b.heldMatching.size() ==
++                   128;
++        },
++        10s
++    ));
++    const auto adminRoom = rooms.back();
++    const auto before = s.authority->snapshot();
++    const auto* admin = before->directory->find(adminRoom);
++    ASSERT_TRUE(admin->inbox.empty());
++    ASSERT_EQ(admin->image.logicalTick, 0u);
++    ASSERT_TRUE(std::any_of(
++        before->meta.pending_rooms().begin(),
++        before->meta.pending_rooms().end(),
++        [&](const auto& pending)
++        {
++            return pending.room_id() == adminRoom.room &&
++                   pending.incarnation() == adminRoom.incarnation;
++        }
++    ));
++    const std::string target = *RoomClient::nodeOf(admin->owner) ==
++                                       "room-a"
++                                   ? "room-b"
++                                   : "room-a";
++    using AdminReply = std::expected<RoomHandoff, arena::rpc::Status>;
++    auto adminResult = std::make_shared<std::optional<AdminReply>>();
++    const auto rejected = s.coordinator->stats().rejected;
++    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
++    ASSERT_TRUE(s.coordinator->startMigration(
++        adminRoom,
++        admin->ownerEpoch,
++        1,
++        target,
++        s.now() + 1s,
++        [adminResult](auto result)
++        { adminResult->emplace(std::move(result)); }
++    ));
++    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++    ASSERT_EQ(s.coordinator->stats().walInflight, 1u);
++    a.releaseAllMatching();
++    b.releaseAllMatching();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return stats.queuedDataActions == 128 &&
++                   stats.rpcInflight == 0;
++        },
++        10s
++    ));
++    EXPECT_EQ(s.coordinator->stats().walInflight, 1u);
++    EXPECT_FALSE(adminResult->has_value());
++    for (std::size_t i = 0; i < 128; ++i)
++        EXPECT_EQ(
++            s.authority->snapshot()->directory->find(rooms[i])->image,
++            before->directory->find(rooms[i])->image
++        );
++    ASSERT_TRUE(pause.releaseAndRearm());
++    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return s.coordinator->stats().walInflight == 2 &&
++                   s.coordinator->stats().queuedDataActions == 0;
++        }
++    ));
++    ASSERT_TRUE(adminResult->has_value());
++    ASSERT_TRUE(**adminResult);
++    const auto prepared = s.authority->snapshot();
++    EXPECT_EQ(prepared->revision, before->revision + 1);
++    EXPECT_EQ(s.authority->stats().pending, 2u);
++    for (std::size_t i = 0; i < 128; ++i)
++        EXPECT_EQ(
++            prepared->directory->find(rooms[i])->image,
++            before->directory->find(rooms[i])->image
++        );
++    // Re-arm the following real WAL: no second Apply transaction may
++    // be needed to publish the other half of the same 128-command
++    // plan.
++    ASSERT_TRUE(pause.releaseAndRearm());
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto current = s.authority->snapshot();
++            return std::all_of(
++                rooms.begin(),
++                rooms.begin() + 128,
++                [&](const auto id) {
++                    return current->directory->find(id)
++                               ->image.logicalTick == 1;
++                }
++            );
++        }
++    ));
++    const auto packed = s.authority->snapshot();
++    EXPECT_EQ(packed->revision, prepared->revision + 1);
++    for (std::size_t i = 0; i < 128; ++i)
++    {
++        const auto* route = packed->directory->find(rooms[i]);
++        EXPECT_GT(
++            route->image.cursor,
++            before->directory->find(rooms[i])->image.cursor
++        );
++        EXPECT_TRUE(route->inbox.empty());
++        EXPECT_EQ(
++            packed->roomImages.at(rooms[i])->actor.players.size(),
++            1u
++        );
++    }
++    RecordProperty("packed_apply_actions", 128);
++    RecordProperty("coordinator_batch_limit", 64);
++    RecordProperty(
++        "authority_revision_delta_for_128_apply",
++        packed->revision - prepared->revision
++    );
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++    pause.release();
++    s.stopCoordinator();
++}

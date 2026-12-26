@@ -1,0 +1,79 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -486,7 +486,7 @@
+                     {
+                         self->done(id);
+                     }
+-                    self->pass();
++                    self->requestPass();
+                 }
+             );
+         };
+@@ -622,7 +622,7 @@
+                             {
+                             }
+                         }
+-                        self->pass();
++                        self->requestPass();
+                     }
+                 );
+             }
+@@ -1945,6 +1945,32 @@
+             }
+         );
+     }
++    /** @brief Batches ready completions behind one existing owner
++     * wake. */
++    void requestPass() noexcept
++    {
++        if (wakePosted.exchange(true))
++            return;
++        try
++        {
++            boost::asio::post(
++                strand,
++                [self = shared_from_this()]
++                {
++                    self->wakePosted.store(false);
++                    self->pass();
++                }
++            );
++        }
++        catch (...)
++        {
++            wakePosted.store(false);
++            // Owner completions may have queued actions; preserve
++            // synchronous drain if posting cannot allocate.
++            if (strand.running_in_this_thread())
++                pass();
++        }
++    }
+     void pass() noexcept
+     {
+         try
+@@ -2031,23 +2057,8 @@
+ void RoomCoordinator::wake() noexcept
+ {
+     const auto state = m_state;
+-    if (state->stopping.load() || state->wakePosted.exchange(true))
+-        return;
+-    try
+-    {
+-        boost::asio::post(
+-            state->strand,
+-            [state]
+-            {
+-                state->wakePosted.store(false);
+-                state->pass();
+-            }
+-        );
+-    }
+-    catch (...)
+-    {
+-        state->wakePosted.store(false);
+-    }
++    if (!state->stopping.load())
++        state->requestPass();
+ }
+ std::expected<RoomCoordinator::Cancellation, Status>
+ RoomCoordinator::startMigration(

@@ -1,0 +1,189 @@
+--- frozen/tests/shared/rpc/BusinessTraceProbe.cpp
++++ candidate/tests/shared/rpc/BusinessTraceProbe.cpp
+@@ -341,6 +341,7 @@
+             std::move(authHandlers)
+         );
+         Lobby::Config config;
++        config.authority.wallNow = civilNow;
+         config.authority.journal.directory = directory / "authority";
+         std::filesystem::create_directories(
+             config.authority.journal.directory
+--- frozen/tests/shared/rpc/BusinessTraceIntegrationTest.py
++++ candidate/tests/shared/rpc/BusinessTraceIntegrationTest.py
+@@ -90,55 +90,56 @@
+     from RpcDiagnosticsTest import strict_record
+ 
+     protocol = Protocol(args.descriptor)
+-    db = Database(kwargs=dict(host=str(cluster.socket), port=5432,
+-        dbname="arena_rpc_trace", user="arena_test", connect_timeout=1,
+-        password="DSN_PASSWORD_CANARY_TRACE37"), min_size=0, max_size=4)
+-    service = StorageService(protocol, db, max_workers=2)
+     chunks, metadata = [], []
+-
+-    def write(data):
+-        require(sum(map(len, chunks)) + len(data) <= 2 * 1024 * 1024,
+-                "Storage diagnostic buffer bound")
+-        chunks.append(bytes(data))
+-        return log.WriteResult(len(data), log.WriteState.Progress)
+-
+-    logger = log.StructuredLog(log.Config(log.Service.Storage, 256, 1), write)
+-    # Observe the real public handler boundary without replacing its business
+-    # implementation, payload, Context, response, repository, or Worker.
+-    handlers = dict(service.handlers)
+-    actual_player = handlers["player.get"]
+-
+-    async def observed_player(payload, context):
+-        trace = log.read_trace_id(context.correlation_id)
+-        require(context.service_path == ("gateway", "lobby", "storage"),
+-                "Storage validated parent path")
+-        row = dict(trace_id=trace.view(), root_request_id=trace.request_id(),
+-                   rpc_request_id=context.request_id,
+-                   service_path=list(context.service_path), selected_status=None)
+-        metadata.append(row)
+-        try:
+-            result = await actual_player(payload, context)
+-        except RpcError as error:
+-            row["selected_status"] = error.status
+-            raise
+-        reply = protocol.message("arena.storage.PlayerGetReply").FromString(result)
+-        request = protocol.message("arena.storage.PlayerGetRequest").FromString(payload)
+-        require(reply.player.player_id == request.player_id and request.player_id in (42, 43),
+-                "real repository player result")
+-        row["repository_identity_matched"] = True
+-        row["selected_status"] = 0
+-        return result
+-
+-    handlers["player.get"] = observed_player
+-    server = Server(protocol, handlers, service="storage",
+-        caller_tokens={"lobby": "s" * 48}, diagnostics=logger)
++    service = server = None
+     process = owned = None
+     readers = []
+     drain_task = None
+     report = dict(passed=False, scope=__doc__, python_storage_pid=os.getpid(),
+                   forced=False, signals=[], storage_metadata=metadata)
+     lifecycle = args.out / "lifecycle.json"
++    db = Database(kwargs=dict(host=str(cluster.socket), port=5432,
++        dbname="arena_rpc_trace", user="arena_test", connect_timeout=1,
++        password="DSN_PASSWORD_CANARY_TRACE37"), min_size=0, max_size=4)
+     try:
++        service = StorageService(protocol, db, max_workers=2)
++
++        def write(data):
++            require(sum(map(len, chunks)) + len(data) <= 2 * 1024 * 1024,
++                    "Storage diagnostic buffer bound")
++            chunks.append(bytes(data))
++            return log.WriteResult(len(data), log.WriteState.Progress)
++
++        logger = log.StructuredLog(log.Config(log.Service.Storage, 256, 1), write)
++        # Observe the real public handler boundary without replacing its business
++        # implementation, payload, Context, response, repository, or Worker.
++        handlers = dict(service.handlers)
++        actual_player = handlers["player.get"]
++
++        async def observed_player(payload, context):
++            trace = log.read_trace_id(context.correlation_id)
++            require(context.service_path == ("gateway", "lobby", "storage"),
++                    "Storage validated parent path")
++            row = dict(trace_id=trace.view(), root_request_id=trace.request_id(),
++                       rpc_request_id=context.request_id,
++                       service_path=list(context.service_path), selected_status=None)
++            metadata.append(row)
++            try:
++                result = await actual_player(payload, context)
++            except RpcError as error:
++                row["selected_status"] = error.status
++                raise
++            reply = protocol.message("arena.storage.PlayerGetReply").FromString(result)
++            request = protocol.message("arena.storage.PlayerGetRequest").FromString(payload)
++            require(reply.player.player_id == request.player_id and request.player_id in (42, 43),
++                    "real repository player result")
++            row["repository_identity_matched"] = True
++            row["selected_status"] = 0
++            return result
++
++        handlers["player.get"] = observed_player
++        server = Server(protocol, handlers, service="storage",
++            caller_tokens={"lobby": "s" * 48}, diagnostics=logger)
+         port = await server.start()
+         service.start()
+ 
+@@ -234,36 +235,52 @@
+                   "No hundred-thousand-errors/s injection or production trace coverage/SLO claim"])
+         return report
+     finally:
+-        if process is not None and process.returncode is None:
+-            if same_birth(owned) and identity(process.pid)["pgid"] == owned["pgid"]:
+-                os.killpg(owned["pgid"], signal.SIGTERM)
+-                report["signals"].append("SIGTERM:owned-native-cleanup")
+-                report["forced"] = True
+-            try:
+-                await asyncio.wait_for(process.wait(), 5)
+-            except asyncio.TimeoutError:
+-                report["residual_identity"] = identity(process.pid)
+-        if drain_task is not None:
+-            drain_task.cancel()
+-            await asyncio.gather(drain_task, return_exceptions=True)
+-        if readers:
+-            try:
+-                report["capture_final"] = await asyncio.wait_for(asyncio.gather(*readers), 5)
+-            except asyncio.TimeoutError:
+-                report["capture_drain_incomplete"] = True
+-                for reader in readers:
+-                    reader.cancel()
+-                await asyncio.gather(*readers, return_exceptions=True)
+-        report["owned_identity"] = owned
+-        report["owned_identity_after"] = identity(owned["pid"]) if owned else None
+-        report["owned_group_after"] = group_members(owned["pgid"]) if owned else []
+         try:
+-            await server.close(grace=1)
++            if process is not None and process.returncode is None:
++                current = identity(process.pid)
++                if (owned and current and current["starttoken"] == owned["starttoken"]
++                        and current["pgid"] == owned["pgid"]):
++                    try:
++                        os.killpg(owned["pgid"], signal.SIGTERM)
++                    except ProcessLookupError:
++                        pass
++                    else:
++                        report["signals"].append("SIGTERM:owned-native-cleanup")
++                        report["forced"] = True
++                try:
++                    await asyncio.wait_for(process.wait(), 5)
++                except asyncio.TimeoutError:
++                    report["residual_identity"] = identity(process.pid)
++            if drain_task is not None:
++                drain_task.cancel()
++                await asyncio.gather(drain_task, return_exceptions=True)
++            if readers:
++                try:
++                    report["capture_final"] = await asyncio.wait_for(asyncio.gather(*readers), 5)
++                except asyncio.TimeoutError:
++                    report["capture_drain_incomplete"] = True
++                    for reader in readers:
++                        reader.cancel()
++                    await asyncio.gather(*readers, return_exceptions=True)
++            report["owned_identity"] = owned
++            report["owned_identity_after"] = identity(owned["pid"]) if owned else None
++            report["owned_group_after"] = group_members(owned["pgid"]) if owned else []
+         finally:
+             try:
+-                await service.close()
++                if server is not None:
++                    await server.close(grace=1)
+             finally:
+-                lifecycle.write_text(json.dumps(report, indent=2) + "\n")
++                try:
++                    if service is not None:
++                        await service.close()
++                finally:
++                    try:
++                        # A constructor failure may leave no Service to own this pool.
++                        # Pool close is idempotent after the normal Service drain.
++                        await asyncio.to_thread(db.close)
++                    finally:
++                        lifecycle.write_text(json.dumps(report, indent=2) + "\n")
++
+ 
+ 
+ def main():

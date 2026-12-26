@@ -1,0 +1,485 @@
+diff --git a/tests/architecture/BoundaryContractTest.py b/tests/architecture/BoundaryContractTest.py
+index d7515fb..56de68a 100644
+--- a/tests/architecture/BoundaryContractTest.py
++++ b/tests/architecture/BoundaryContractTest.py
+@@ -3,6 +3,7 @@
+ import argparse
+ import importlib.util
+ import json
++import re
+ from pathlib import Path
+ import shutil
+ import sys
+@@ -78,6 +79,21 @@ def main():
+           and messages['AuthenticateRequest']['credential_kind'] == ('CredentialKind', 2),
+           'nested enum must not hide its enclosing message fields')
+     cases.append(dict(name='current_production_sources_and_twenty_two_qualified_rpc_contracts', passed=True))
++    worker_source = (root/'services/room/worker/src/RoomWorker.cpp').read_text()
++    cache_before = module._cpp_function.cache_info()
++    original_compute = module._cpp_function(worker_source, 'compute')
++    check(module._cpp_function(worker_source, 'compute') == original_compute,
++          'an exact source cache hit changed its immutable function evidence')
++    changed_source = worker_source.replace('pb::ExecuteReply reply;', 'pb::AlteredReply reply;', 1)
++    check(len(changed_source) == len(worker_source) and changed_source != worker_source,
++          'lexical cache fixture must change bytes without changing source length')
++    changed_compute = module._cpp_function(changed_source, 'compute')
++    cache_after = module._cpp_function.cache_info()
++    check(changed_compute != original_compute and cache_after.hits > cache_before.hits
++          and cache_after.misses > cache_before.misses and cache_after.maxsize == 128,
++          'bounded lexical cache must miss when the actual source bytes change')
++    cases.append(dict(name='lexical_cache_keeps_exact_source_identity', passed=True,
++                      cache_before=cache_before._asdict(), cache_after=cache_after._asdict()))
+ 
+     def mutation(name, mutate, code):
+         with tempfile.TemporaryDirectory(prefix='arena-boundary-') as directory:
+@@ -94,9 +110,112 @@ def main():
+             codes = {item['code'] for item in result['issues']}
+             check(not result['passed'] and code in codes,
+                   f'{name}: expected {code}, got {result["issues"]}')
+-            cases.append(dict(name=name, passed=True, expected_rejection=code,
++            cases.append(dict(name=name, passed=True, scope='full source analyze', expected_rejection=code,
+                               diagnostics=result['issues'], cycles=result['cycles']))
+ 
++    def room_function_change(tree, function, pattern, replacement):
++        path = tree/'services/room/worker/src/RoomWorker.cpp'
++        value = path.read_text()
++        found = module._cpp_function(module._cpp(value), function)
++        check(found, f'Room function fixture is no longer unique: {function}')
++        brace = value.index('{', found[2])
++        end = module._balanced_end(module._cpp(value), brace, '{', '}')
++        body, count = re.subn(pattern, replacement, value[brace + 1:end], count=1)
++        check(count == 1, f'Room function fixture no longer matches {function}: {pattern}')
++        path.write_text(value[:brace + 1] + body + value[end:])
++
++    def room_shape_mutation(name, mutate, code):
++        # These added unit cases exercise the exact native registration seam;
++        # the existing full-source cases still prove analyze() integration.
++        check(code == 'contract_registration_dynamic', 'wrong Room unit diagnostic category')
++        worker_path = 'services/room/worker/src/RoomWorker.cpp'
++        wire_path = 'services/room/worker/src/RoomWire.cpp'
++        with tempfile.TemporaryDirectory(prefix='arena-room-boundary-') as directory:
++            tree = Path(directory)
++            originals = {path: (root/path).read_text() for path in (worker_path, wire_path)}
++            for path, value in originals.items():
++                text(tree/path, value)
++            mutate(tree)
++            sources = {path: (tree/path).read_text() for path in originals}
++            check(sources[worker_path] != originals[worker_path]
++                  and sources[wire_path] == originals[wire_path]
++                  and module._strict_room_wire(sources),
++                  f'{name}: unit must mutate the actual Worker while retaining the real strict codec')
++            registered, handlers, problems = module._native_registrations(sources[worker_path], sources)
++            check(len(problems) == 7 and all(message ==
++                'unsupported native shared-handler dispatch or strict codec dataflow'
++                for _, message in problems), f'{name}: wrong finite dispatch diagnostics: {problems}')
++            check(set(registered) == {'health.ready'} and set(handlers) == {'health.ready'}
++                  and handlers['health.ready'][2] is None,
++                  f'{name}: unsupported shared path accepted a business method or a typed health reply')
++            cases.append(dict(name=name, passed=True, scope='native registration source unit',
++                              expected_rejection=code, diagnostics=problems,
++                              registered_methods=sorted(registered), typed_health_reply=False))
++
++    room_shape_mutation('native_control_consumer_must_use_the_job_popped_from_its_queue',
++        lambda tree: room_function_change(tree, 'pumpControl',
++            r'auto job = std::move\(queue.front\(\)\);', 'auto job = replacementJob;'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_execute_admission_requires_its_exact_literal_branch',
++        lambda tree: room_function_change(tree, 'admit', '"room.execute"', '"room.stage"'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_execute_admission_cannot_use_a_fake_parser',
++        lambda tree: room_function_change(tree, 'admit',
++            r'wire::parseMessage\(', 'wire::fakeParseMessage('),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_execute_admission_cannot_parse_into_an_unused_output',
++        lambda tree: room_function_change(tree, 'admit',
++            r'job->request.payload\(\),\s*request', 'job->request.payload(), unused'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_control_lane_cannot_succeed_before_its_typed_handler',
++        lambda tree: room_function_change(tree, 'admit',
++            r'else\s*self->queue.push_back\(job\);',
++            'else self->finish(job, arena::rpc::OK, false);'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_mailbox_must_forward_the_admitted_job',
++        lambda tree: room_function_change(tree, 'admit',
++            r'mailbox.push_back\(job\)', 'mailbox.push_back(replacementJob)'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_cpu_dispatch_cannot_substitute_another_job',
++        lambda tree: room_function_change(tree, 'pump',
++            r'compute\(\s*job,\s*identity\s*\)', 'compute(replacementJob, identity)'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_prepared_completion_must_capture_the_dispatched_job',
++        lambda tree: room_function_change(tree, 'prepareCompletion',
++            r'completeComputation\(job\)', 'completeComputation(replacementJob)'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_cpu_parser_cannot_trust_a_helper_name',
++        lambda tree: room_function_change(tree, 'compute',
++            r'wire::parseMessage\(', 'wire::fakeParseMessage('),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_cpu_parser_cannot_fill_an_unused_message',
++        lambda tree: room_function_change(tree, 'compute',
++            r'job->request.payload\(\), request', 'job->request.payload(), unused'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_cpu_parser_cannot_ignore_its_failure',
++        lambda tree: room_function_change(tree, 'compute',
++            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\)\s*\);',
++            '(void)wire::parseMessage(job->request.payload(), request);'),
++        'contract_registration_dynamic')
++    mutation('native_cpu_reply_must_match_the_execute_contract',
++        lambda tree: room_function_change(tree, 'compute',
++            r'pb::ExecuteReply reply;', 'pb::HealthReply reply;'),
++        'contract_response')
++    room_shape_mutation('native_cpu_reply_must_use_the_verified_serializer',
++        lambda tree: room_function_change(tree, 'compute',
++            r'return response\(\*job, reply\);', 'return fakeResponse(*job, reply);'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_completion_cannot_return_another_job_response',
++        lambda tree: room_function_change(tree, 'completeComputation',
++            r'std::move\(job->computation->response\)', 'std::move(replacementJob->computation->response)'),
++        'contract_registration_dynamic')
++    room_shape_mutation('native_admitted_frame_cannot_be_aliased_for_mutation',
++        lambda tree: room_function_change(tree, 'qualify',
++            r'check\(journal->stats\(\).accepting, arena::rpc::UNAVAILABLE\);',
++            'check(journal->stats().accepting, arena::rpc::UNAVAILABLE); auto& mutableFrame = job->request;'),
++        'contract_registration_dynamic')
++
++
+     mutation('lobby_includes_room_private_implementation',
+         lambda tree: text(tree/'services/lobby/src/Bad.cpp',
+                           '#include "../../room/src/RoomActor.cpp"\n'), 'private_implementation')
+@@ -425,6 +544,9 @@ def main():
+     report = dict(passed=True, scope='normal source boundary and executable contract acceptance',
+         cases=cases, elapsed_seconds=time.monotonic()-started,
+         source_inventory=baseline['inventory'], baseline_cycles=baseline['cycles'],
++        coverage=dict(full_source_mutations=sum(c.get('scope') == 'full source analyze' for c in cases),
++                      native_registration_units=sum(c.get('scope') == 'native registration source unit' for c in cases),
++                      full_source_baselines=1, lexical_cache_identity=1),
+         baseline_contracts=baseline['contracts'], limitations=baseline['limitations'])
+     args.report.parent.mkdir(parents=True, exist_ok=True)
+     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+diff --git a/tools/architecture/boundary_lint.py b/tools/architecture/boundary_lint.py
+index 44cbf7f..4847176 100644
+--- a/tools/architecture/boundary_lint.py
++++ b/tools/architecture/boundary_lint.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ import argparse
+ import ast
+ from collections import defaultdict
++from functools import lru_cache
+ import json
+ from pathlib import Path, PurePosixPath
+ import re
+@@ -32,6 +33,7 @@ def _owner(path):
+     return bits[1] if bits and bits[0] == "services" and len(bits)>1 else (bits[0] if bits else '')
+ 
+ 
++@lru_cache(maxsize=128)
+ def _cpp(text):
+     """Blank comments while preserving source positions and string contents."""
+     def replace(match):
+@@ -40,6 +42,7 @@ def _cpp(text):
+     return CPP_TOKEN.sub(replace, text)
+ 
+ 
++@lru_cache(maxsize=128)
+ def _cpp_code(text):
+     """Mask literals for code-position discovery while retaining exact offsets."""
+     return CPP_TOKEN.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), _cpp(text))
+@@ -208,6 +211,7 @@ def _cpp_arguments(text):
+     return result
+ 
+ 
++@lru_cache(maxsize=128)
+ def _cpp_function(text, name):
+     """Find one actual definition, not a declaration, call or string decoy."""
+     code = _cpp_code(text)
+@@ -228,6 +232,7 @@ def _compact(text):
+     return re.sub(r'\s+', '', _cpp(text))
+ 
+ 
++@lru_cache(maxsize=128)
+ def _cpp_scope(code, position):
+     """Identify the lexical brace scope of a literal registration or consumer."""
+     stack = []
+@@ -314,50 +319,217 @@ def _strict_room_wire(sources):
+             and 'require(message.SerializeToString(&result));returnresult;' in serialized)
+ 
+ 
++def _native_worker_mailbox(clean, bodies):
++    '''Prove the current immutable Job handoffs; unknown queue code fails closed.
++
++    Exact expressions bind admission, queues, CPU and completion to one Job.
++    Call discovery masks literals; the frame only permits its const getters.
++    '''
++    code = _cpp_code(clean)
++
++    def calls(body, name):
++        result = []
++        for match in re.finditer(r'\b' + re.escape(name) + r'\s*\(', _cpp_code(body)):
++            end = _balanced_end(body, match.end() - 1, '(', ')')
++            result.append(_compact(body[match.start():end + 1]))
++        return result
++
++    def exact_call(body, name, expected):
++        return calls(body, name) == [_compact(expected)]
++
++    job = re.search(r'\bstruct\s+Job\s*\{', code)
++    if not job:
++        return False
++    end = _balanced_end(clean, job.end() - 1, '{', '}')
++    if _compact(clean[job.end():end]) != (
++            'arena::rpc::Requestrequest;arena::internal_rpc::Contextcontext;'
++            'Server::Completioncompletion;std::shared_ptr<std::atomic<bool>>cancelled;'
++            'boolfinished{false};RoomKeyroom{};std::size_tbytes{0},operations{0};'
++            'std::shared_ptr<Computation>computation;'):
++        return False
++    getters = []
++    for match in re.finditer(r'\bjob\s*(?:->|\.)\s*request\b', code):
++        getter = re.match(r'\s*\.\s*(method|payload|ByteSizeLong|request_id|correlation_id)\s*\(\s*\)', code[match.end():])
++        if not getter:
++            return False
++        getters.append(getter.group(1))
++    if sorted(getters) != sorted(['method'] * 2 + ['payload'] * 3 +
++                                ['ByteSizeLong', 'request_id', 'correlation_id']):
++        return False
++    control = bodies['pumpControl'][0]
++    binding = re.search(r'const\s+auto\s*&\s*method\s*=\s*job\s*->\s*request\s*\.\s*method\s*\(\s*\)\s*;', _cpp_code(control))
++    expected_control = '''
++        while (!busy) {
++            if (queue.empty()) {
++                std::size_t count;
++                { std::lock_guard lock(mutex); count = activeJobs; }
++                if (stopping.load() && !count) journal->stop();
++                return;
++            }
++            auto job = std::move(queue.front()); queue.pop_front(); busy = true;
++            try {
++                if (job->cancelled->load()) { finish(job, arena::rpc::CANCELLED); continue; }
++                if (std::chrono::steady_clock::now() >= job->context.deadline) {
++                    finish(job, arena::rpc::DEADLINE_EXCEEDED); continue;
++                }
++                if (!intent() || !journal->stats().accepting) {
++                    finish(job, arena::rpc::UNAVAILABLE); continue;
++                }
++    '''
++    if not binding or _compact(control[:binding.start()]) != _compact(expected_control):
++        return False
++    admission = bodies['admit'][0]
++    boundary = re.search(r'\{\s*std::lock_guard\s+lock\(mutex\);', _cpp_code(admission))
++    expected_admission = '''
++        auto cancelled = std::make_shared<std::atomic<bool>>(false);
++        auto job = std::make_shared<Job>(Job{std::move(request), std::move(context),
++                                           std::move(completion), cancelled});
++        Status rejected = arena::rpc::OK;
++        if (job->request.method() == "room.execute") {
++            pb::ExecuteRequest request;
++            if (!wire::parseMessage(job->request.payload(), request) || !request.has_base())
++                rejected = arena::rpc::INVALID_ARGUMENT;
++            else {
++                job->room = {request.base().room_id(), request.base().incarnation()};
++                job->operations = static_cast<std::size_t>(request.operations_size());
++                job->bytes = job->request.ByteSizeLong();
++                if (!job->operations || job->operations > config.messageBudget)
++                    rejected = arena::rpc::OVERLOADED;
++            }
++        }
++    '''
++    if not boundary or _compact(admission[:boundary.start()]) != _compact(expected_admission):
++        return False
++    expected_post = '''
++        boost::asio::post(strand, [self = shared_from_this(), job] {
++            try {
++                if (job->operations) {
++                    auto& mailbox = self->mailboxes[job->room];
++                    const bool ready = mailbox.empty() && !self->runningRooms.contains(job->room);
++                    if (ready) self->readyRooms.push_back(job->room);
++                    try { mailbox.push_back(job); }
++                    catch (...) { if (ready) self->readyRooms.pop_back(); throw; }
++                } else self->queue.push_back(job);
++            } catch (...) {
++                if (job->operations) {
++                    const auto found = self->mailboxes.find(job->room);
++                    if (found != self->mailboxes.end() && found->second.empty())
++                        self->mailboxes.erase(found);
++                }
++                self->finish(job, arena::rpc::OVERLOADED, false);
++            }
++            self->pump();
++        })
++    '''
++    if not exact_call(admission, 'boost::asio::post', expected_post):
++        return False
++    pump = bodies['pump'][0]
++    expected_prefix = '''
++        pumpControl(); if (stopping.load()) drainMailboxes();
++        try {
++            while (computations.size() < config.computeThreads && !readyRooms.empty()) {
++                const auto room = readyRooms.front(); readyRooms.pop_front();
++                auto found = mailboxes.find(room);
++                if (found == mailboxes.end() || found->second.empty() || runningRooms.contains(room)) continue;
++                auto job = found->second.front(); found->second.pop_front();
++                try {
++                    if (job->cancelled->load()) throw Rejected{arena::rpc::CANCELLED};
++                    if (stopping.load() || !intent()) throw Rejected{arena::rpc::UNAVAILABLE};
++                    if (std::chrono::steady_clock::now() >= job->context.deadline)
++                        throw Rejected{arena::rpc::DEADLINE_EXCEEDED};
++                    qualify(job); const auto identity = workerId; runningRooms.insert(room);
++                    computations.push_back(job);
++                    try { prepareCompletion(job); }
++                    catch (...) { computations.pop_back(); runningRooms.erase(room); throw; }
++                    { std::lock_guard lock(mutex); ++computing; }
++                    try {
++    '''
++    submit = calls(pump, 'pool->submit')
++    submit_at = re.search(r'\bpool\s*->\s*submit\s*\(', _cpp_code(pump))
++    if not submit_at or _compact(pump[:submit_at.start()]) != _compact(expected_prefix):
++        return False
++    expected_submit = '''
++        pool->submit([job, identity]() mutable {
++            auto cell = job->computation;
++            try { cell->response = compute(job, identity); }
++            catch (const Rejected& error) { cell->response.set_status(error.status); }
++            catch (const std::bad_alloc&) { cell->response.set_status(arena::rpc::OVERLOADED); }
++            catch (...) { cell->response.set_status(arena::rpc::INTERNAL); }
++            job.reset(); cell->ready.store(true, std::memory_order_release);
++            boost::system::error_code ignored; cell->wakeup.cancel(ignored);
++        })
++    '''
++    if submit != [_compact(expected_submit)]:
++        return False
++    if _compact(bodies['prepareCompletion'][0]) != _compact('''
++        auto cell = std::make_shared<Computation>(strand);
++        cell->wakeup.expires_at(std::chrono::steady_clock::time_point::max());
++        cell->wakeup.async_wait([self = shared_from_this(), job](auto) { self->completeComputation(job); });
++        job->computation = std::move(cell);
++    '''):
++        return False
++    completed = bodies['completeComputation'][0]
++    selected = re.search(r'\btry\s*\{', _cpp_code(completed))
++    if not selected:
++        return False
++    end = _balanced_end(completed, selected.end() - 1, '{', '}')
++    if _compact(completed[selected.end():end]) != _compact('''
++        qualify(job);
++        if (job->cancelled->load()) finish(job, arena::rpc::CANCELLED, false);
++        else if (stopping.load()) finish(job, arena::rpc::UNAVAILABLE, false);
++        else if (std::chrono::steady_clock::now() >= job->context.deadline)
++            finish(job, arena::rpc::DEADLINE_EXCEEDED, false);
++        else finish(job, std::move(job->computation->response), false);
++    ''') or len(re.findall(r'\breturn\b', _cpp_code(completed))) != 1:
++        return False
++    if not exact_call(completed, 'qualify', 'qualify(job)'):
++        return False
++    if calls(completed, 'finish') != [_compact(value) for value in (
++            'finish(job, arena::rpc::CANCELLED, false)',
++            'finish(job, arena::rpc::UNAVAILABLE, false)',
++            'finish(job, arena::rpc::DEADLINE_EXCEEDED, false)',
++            'finish(job, std::move(job->computation->response), false)',
++            'finish(job, error.status, false)', 'finish(job, arena::rpc::INTERNAL, false)')]:
++        return False
++    # Neither the control consumer nor the CPU consumer may substitute a Job.
++    if len(re.findall(r'\bjob\s*=(?!=)', code)) != 4:
++        return False
++    return True
++
++
+ def _native_worker_dispatch(text, sources):
+-    """Prove the finite Room handler->Job->queue->pump->typed handler path."""
++    """Prove the finite control queue and immutable CPU mailbox dispatch."""
+     clean, code = _cpp(text), _cpp_code(text)
+     aliases = _cpp_aliases(text)
+     problem = 'unsupported native shared-handler dispatch or strict codec dataflow'
+     if aliases.get('pb') != 'arena::room' or 'wire' in aliases or not _strict_room_wire(sources):
+         return {}, problem
+     bodies = {name: _cpp_function(clean, name) for name in
+-              ('admit', 'pump', 'parse', 'response', 'receipt', 'health')}
++              ('admit', 'pump', 'pumpControl', 'qualify', 'compute', 'prepareCompletion',
++               'completeComputation', 'parse', 'response', 'receipt', 'health')}
+     if not all(bodies.values()):
+         return {}, problem
+-    admission = _compact(bodies['admit'][0])
+-    pump = _compact(bodies['pump'][0])
+     parsed = _compact(bodies['parse'][0])
+     serialized = _compact(bodies['response'][0])
+     if (not re.search(r'\btemplate\s*<\s*class\s+Message\s*>\s*Message\s*$', bodies['parse'][1])
+             or not parsed.startswith('Messagevalue;autoparsed=wire::parseMessage(job.request.payload(),value);')
+             or 'if(!parsed)throwRejected{codecStatus(parsed.error())};' not in parsed
+             or not parsed.endswith('returnvalue;')
++            or len(re.findall(r'\breturn\b', _cpp_code(bodies['parse'][0]))) != 1
+             or 'r.set_payload(decoded(wire::serializeMessage(message)));' not in serialized
+             or not serialized.endswith('returnr;')
+-            or 'autojob=std::make_shared<Job>(Job{std::move(request),std::move(context),std::move(completion),cancelled});' not in admission
+-            or len(re.findall(r'\brequest\b', _cpp_code(bodies['admit'][0]))) != 1
+-            or 'self->queue.push_back(job);' not in admission or 'self->pump();' not in admission
+-            or 'autojob=std::move(queue.front());queue.pop_front();' not in pump
+-            or len(re.findall(r'job\s*->\s*request\b', code)) != 1):
++            or len(re.findall(r'\breturn\b', _cpp_code(bodies['response'][0]))) != 1
++            or not _native_worker_mailbox(clean, bodies)):
+         return {}, problem
+     for function, signature in (('parse', 'parse(constJob&job)const'),
+-                                ('response', 'response(constJob&job,constMessage&message)const')):
++                                ('response', 'response(constJob&job,constMessage&message)')):
+         at = bodies[function][2]
+         if _compact(clean[at:clean.find('{', at)]) != signature:
+             return {}, problem
+-    job = re.search(r'\bstruct\s+Job\s*\{', code)
+-    if not job:
+-        return {}, problem
+-    end = _balanced_end(clean, job.end() - 1, '{', '}')
+-    if _compact(clean[job.end():end]) != ('arena::rpc::Requestrequest;'
+-            'arena::internal_rpc::Contextcontext;Server::Completioncompletion;'
+-            'std::shared_ptr<std::atomic<bool>>cancelled;boolfinished{false};'):
+-        return {}, problem
+-    binding = re.search(r'const\s+auto\s*&\s*(\w+)\s*=\s*job\s*->\s*request\s*\.\s*method\s*\(\s*\)\s*;', bodies['pump'][0])
++    binding = re.search(r'const\s+auto\s*&\s*(\w+)\s*=\s*job\s*->\s*request\s*\.\s*method\s*\(\s*\)\s*;', bodies['pumpControl'][0])
+     if not binding:
+         return {}, problem
+-    tail = bodies['pump'][0][binding.end():]
++    tail = bodies['pumpControl'][0][binding.end():]
+     tail = tail[:tail.find('}')].strip()
+     selector = re.escape(binding.group(1))
+     branch = re.compile(r'(?:else\s+)?if\s*\(\s*' + selector +
+@@ -416,6 +588,22 @@ def _native_worker_dispatch(text, sources):
+         if len(requests) != 1 or emitted is None:
+             return {}, problem
+         result[method] = (_cpp_type(requests[0], aliases), emitted, body[0])
++    compute = bodies['compute'][0]
++    request = re.search(r'\b((?:\w+::)+\w+)\s+request\s*;', _cpp_code(compute))
++    qualified = re.findall(r'\bparse\s*<\s*((?:\w+::)+\w+)\s*>\s*\(\s*\*job\s*\)', _cpp_code(bodies['qualify'][0]))
++    if (not request or qualified != [request.group(1)]
++            or not _compact(compute).startswith(_compact('''
++                pb::ExecuteRequest request;
++                check(bool(wire::parseMessage(job->request.payload(), request)));
++            '''))
++            or len(re.findall(r'\bwire\s*::\s*parseMessage\s*\(', _cpp_code(compute))) != 1
++            or not _compact(compute).endswith('returnresponse(*job,reply);')
++            or len(re.findall(r'\breturn\b', _cpp_code(compute))) != 1):
++        return {}, problem
++    emitted = response_types(compute)
++    if emitted is None:
++        return {}, problem
++    result['room.execute'] = (_cpp_type(request.group(1), aliases), emitted, compute)
+     health = bodies['health'][0]
+     emitted = response_types(health)
+     if emitted is None or 'Jobjob{request,{},{},{}};' not in _compact(health):
+@@ -702,7 +890,8 @@ def analyze(root, contract_path=None, policy_path=None):
+                 candidate=(PurePosixPath(path).parent/name).as_posix()
+                 # Resolve relative ../ paths without requiring the included file
+                 # to exist on the host's native path syntax.
+-                candidate=Path(root/candidate).resolve().relative_to(root).as_posix() if Path(root/candidate).resolve().is_relative_to(root) else ''
++                resolved_candidate=(root/candidate).resolve()
++                candidate=resolved_candidate.relative_to(root).as_posix() if resolved_candidate.is_relative_to(root) else ''
+                 target=candidate if candidate in sources else include_index.get(name)
+                 if target:
+                     includes.append(dict(source=path,target=target,line=line))
+@@ -738,8 +927,9 @@ def analyze(root, contract_path=None, policy_path=None):
+             except SyntaxError as error:
+                 issue('parse_error',path,error.lineno or 1,str(error))
+                 continue
+-            docs={id(node.value) for node in ast.walk(tree) if isinstance(node,ast.Expr) and isinstance(node.value,ast.Constant) and isinstance(node.value.value,str)}
+-            for node in ast.walk(tree):
++            nodes=list(ast.walk(tree))
++            docs={id(node.value) for node in nodes if isinstance(node,ast.Expr) and isinstance(node.value,ast.Constant) and isinstance(node.value.value,str)}
++            for node in nodes:
+                 for module in _module_path(node,path):
+                     first=module.split('.')[0]
+                     if first in policy['database_driver_modules'] and not is_sql_allowed:

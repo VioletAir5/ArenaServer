@@ -1,0 +1,3 @@
+from pathlib import Path
+import json,time
+p=Path('/home/wzt/ArenaServer/.cache/64day-progress.json');d=json.loads(p.read_text());a=d['active_work'];a['interrupted_remainder'].update(status='failed',passed=50,failed=['RuntimeConfigDiscovery'],sources_unchanged=True,binaries_unchanged=True,evidence='.cache/day34-real/interrupted-remainder-20261104-103241/evidence.json');a['current_failure']=dict(case='no_ready_route_and_reversible_quiesce',symptom='published dependency readiness did not recover within3s;Auth/Storage ready,Lobby/Gateway notready atconfig5',status='read-only diagnosis ongoing; no gate relaxed');d['updated_unix_ns']=time.time_ns();p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n');print('recorded normal51 RED')

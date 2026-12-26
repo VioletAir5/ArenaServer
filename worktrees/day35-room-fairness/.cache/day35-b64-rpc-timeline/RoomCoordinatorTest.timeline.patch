@@ -1,0 +1,228 @@
+--- original-9131
++++ private-timeline
+@@ -1,4 +1,7 @@
+ #include "lobby/RoomCoordinator.h"
++// [DEBUG-D35-B64] BEGIN
++#include "Timeline.h"
++// [DEBUG-D35-B64] END
+ 
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -147,6 +150,9 @@
+         Tcp::socket front, back;
+         std::array<unsigned char, 4> header{};
+         std::string request, response, method;
++// [DEBUG-D35-B64] BEGIN
++        std::uint64_t diagRequestId{0};
++        // [DEBUG-D35-B64] END
+         bool closed{false};
+         Peer(ReplyProxy& value)
+             : owner(value)
+@@ -198,6 +204,21 @@
+                                 return;
+                             }
+                             self->method = parsed.method();
++// [DEBUG-D35-B64] BEGIN
++                            if (b64_timeline::enabled() &&
++                                self->method == "room.execute")
++                            {
++                                self->diagRequestId = parsed
++                                                          .request_id(
++                                                          );
++                                b64_timeline::record(
++                                    b64_timeline::Kind::ProxyParsed,
++                                    self->diagRequestId,
++                                    0,
++                                    0
++                                );
++                            }
++                            // [DEBUG-D35-B64] END
+                             if (self->method == "room.execute")
+                                 ++self->owner.executeAttempts;
+                             if (self->method == "room.activate")
+@@ -308,6 +329,17 @@
+                                 self->close();
+                                 return;
+                             }
++// [DEBUG-D35-B64] BEGIN
++                            if (b64_timeline::enabled() &&
++                                self->method == "room.execute")
++                                b64_timeline::record(
++                                    b64_timeline::Kind::ProxyReply,
++                                    self->diagRequestId,
++                                    0,
++                                    0,
++                                    -1
++                                );
++                            // [DEBUG-D35-B64] END
+                             if (self->method == "health.ready")
+                             {
+                                 ++self->owner.probes;
+@@ -337,6 +369,21 @@
+                                 self->send();
+                                 return;
+                             }
++// [DEBUG-D35-B64] BEGIN
++                            if (b64_timeline::enabled() &&
++                                self->method == "room.execute")
++                                b64_timeline::record(
++                                    b64_timeline::Kind::ProxyReply,
++                                    self->diagRequestId,
++                                    0,
++                                    0,
++                                    static_cast<std::int32_t>(
++                                        parsed.status()
++                                    ),
++                                    parsed.request_id(),
++                                    1
++                                );
++                            // [DEBUG-D35-B64] END
+                             if (self->method == "room.freeze")
+                             {
+                                 arena::room::CacheReceipt receipt;
+@@ -360,6 +407,18 @@
+                                 ++self->owner.executions;
+                                 if (self->owner.holdAllMatching)
+                                 {
++// [DEBUG-D35-B64] BEGIN
++                                    if (b64_timeline::enabled() &&
++                                        self->method ==
++                                            "room.execute")
++                                        b64_timeline::record(
++                                            b64_timeline::Kind::
++                                                ProxyHeld,
++                                            self->diagRequestId,
++                                            0,
++                                            0
++                                        );
++                                    // [DEBUG-D35-B64] END
+                                     self->owner.heldMatching
+                                         .push_back(self);
+                                     return;
+@@ -380,6 +439,15 @@
+         void send()
+         {
+             auto self = shared_from_this();
++// [DEBUG-D35-B64] BEGIN
++            if (b64_timeline::enabled() && method == "room.execute")
++                b64_timeline::record(
++                    b64_timeline::Kind::ProxySend,
++                    diagRequestId,
++                    0,
++                    0
++                );
++            // [DEBUG-D35-B64] END
+             response.insert(
+                 0,
+                 reinterpret_cast<const char*>(header.data()),
+@@ -388,7 +456,19 @@
+             boost::asio::async_write(
+                 front,
+                 boost::asio::buffer(response),
+-                [self](auto, auto) { self->close(); }
++                [self](auto error, auto) { 
++// [DEBUG-D35-B64] BEGIN
++                    if (b64_timeline::enabled() &&
++                        self->method == "room.execute")
++                        b64_timeline::record(
++                            b64_timeline::Kind::ProxySendCompletion,
++                            self->diagRequestId,
++                            0,
++                            0,
++                            error.value()
++                        );
++                    // [DEBUG-D35-B64] END
++self->close(); }
+             );
+         }
+     };
+@@ -4347,6 +4427,9 @@
+     RoomCoordinator, TwoFullB64SubmissionsShareOneAuthorityTransaction
+ )
+ {
++// [DEBUG-D35-B64] BEGIN
++    b64_timeline::Guard diagnosticTimeline;
++    // [DEBUG-D35-B64] END
+     Stack s(129);
+     s.stopCoordinator();
+     s.coordinatorInflight = 128;
+@@ -4557,6 +4640,9 @@
+             return stats.ready && stats.healthyWorkers == 2;
+         }
+     ));
++// [DEBUG-D35-B64] BEGIN
++    b64_timeline::setPhase(1);
++    // [DEBUG-D35-B64] END
+     // Complete a genuine first pulse with this same Coordinator and
+     // proxies. Do not discard its installed-owner cache between the
+     // warm and measured pulses. Warm-up rejects remain observable.
+@@ -4581,6 +4667,9 @@
+                    );
+         }
+     ));
++// [DEBUG-D35-B64] BEGIN
++    b64_timeline::setPhase(2);
++    // [DEBUG-D35-B64] END
+     const auto warm = s.authority->snapshot();
+     const auto warmStats = s.coordinator->stats();
+     const auto warmActivations = a.activations.size() +
+@@ -4662,6 +4751,9 @@
+                     << "expired receipt room=" << id.room
+                     << " key=" << key;
+     s.elapsed = candidateElapsed;
++// [DEBUG-D35-B64] BEGIN
++    b64_timeline::setPhase(3);
++    // [DEBUG-D35-B64] END
+     a.holdAllMatching = b.holdAllMatching = true;
+     s.authority->requestTick();
+     s.coordinator->wake();
+@@ -4688,6 +4780,9 @@
+                    s.authority->stats().pending == 0;
+         }
+     ));
++// [DEBUG-D35-B64] BEGIN
++    b64_timeline::setPhase(4);
++    // [DEBUG-D35-B64] END
+     ASSERT_EQ(s.coordinator->stats().queuedDataActions, 0u);
+     ASSERT_EQ(s.coordinator->stats().queuedControlActions, 0u);
+     ASSERT_EQ(s.coordinator->stats().walInflight, 0u);
+@@ -4766,6 +4861,10 @@
+                    adminResult->has_value();
+         }
+     );
++// [DEBUG-D35-B64] BEGIN
++    if (lobbySyncEntered.load())
++        b64_timeline::setPhase(5);
++    // [DEBUG-D35-B64] END
+     RecordProperty("admin_wal_gate_diagnostic", adminDiagnostic());
+     ASSERT_TRUE(adminSettled && lobbySyncEntered.load())
+         << adminDiagnostic();
+@@ -4775,6 +4874,9 @@
+     // Release each real response while pumping. The exclusive WAL
+     // retains its Action without artificially holding its RPC for the
+     // transport's entire one-second timeout.
++// [DEBUG-D35-B64] BEGIN
++    b64_timeline::setPhase(6);
++    // [DEBUG-D35-B64] END
+     const bool queued = s.until(
+         [&]
+         {
+@@ -4792,6 +4894,18 @@
+                             "malformed/non-OK held Execute response";
+                     else
+                     {
++// [DEBUG-D35-B64] BEGIN
++                        b64_timeline::record(
++                            b64_timeline::Kind::StreamDecode,
++                            peer->diagRequestId,
++                            reply.image().room_id(),
++                            reply.image().incarnation(),
++                            static_cast<std::int32_t>(response.status(
++                            )),
++                            reply.image().cursor(),
++                            reply.owner_epoch()
++                        );
++                        // [DEBUG-D35-B64] END
+                         const RoomIdentity id{
+                             reply.image().room_id(),
+                             reply.image().incarnation()};

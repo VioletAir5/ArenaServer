@@ -1,0 +1,1426 @@
+diff --git a/services/lobby/app/main.cpp b/services/lobby/app/main.cpp
+index d654942..8035699 100644
+--- a/services/lobby/app/main.cpp
++++ b/services/lobby/app/main.cpp
+@@ -118,6 +118,91 @@ std::vector<service::lobby::RoomClient::Node> roomNodes()
+     return result;
+ }
+ 
++/** @brief Parses an explicit same-deployment Worker resource profile.
++ * Profiles are operator assertions, not inferred from utilization or
++ * Health.
++ */
++std::vector<service::lobby::RoomClient::WorkerProfile>
++workerProfiles()
++{
++    const auto* configured = std::getenv("ARENA_ROOM_WORKER_PROFILES"
++    );
++    if (!configured)
++        return {};
++    const std::string_view text(configured);
++    google::protobuf::ListValue values;
++    if (text.empty() || text.size() > 65536 ||
++        !google::protobuf::util::JsonStringToMessage(
++             std::string(text),
++             &values
++        )
++             .ok() ||
++        values.values_size() < 1 || values.values_size() > 128)
++        throw std::invalid_argument("invalid Worker capacity profiles"
++        );
++    std::vector<service::lobby::RoomClient::WorkerProfile> result;
++    result.reserve(static_cast<std::size_t>(values.values_size()));
++    for (const auto& value : values.values())
++    {
++        if (value.kind_case() !=
++            google::protobuf::Value::kStructValue)
++            throw std::invalid_argument("invalid Worker capacity row"
++            );
++        const auto& fields = value.struct_value().fields();
++        if (fields.size() != 9 || !fields.contains("nodeId") ||
++            fields.at("nodeId").kind_case() !=
++                google::protobuf::Value::kStringValue)
++            throw std::invalid_argument(
++                "invalid Worker capacity fields"
++            );
++        service::lobby::RoomClient::WorkerProfile profile;
++        profile.nodeId = fields.at("nodeId").string_value();
++        const auto number = [&](const char* key, std::size_t limit)
++        {
++            const auto found = fields.find(key);
++            if (found == fields.end() ||
++                found->second.kind_case() !=
++                    google::protobuf::Value::kNumberValue)
++                throw std::invalid_argument(
++                    "invalid Worker capacity value"
++                );
++            const auto value = found->second.number_value();
++            if (!(value >= 1 && value <= static_cast<double>(limit)))
++                throw std::invalid_argument(
++                    "invalid Worker capacity bound"
++                );
++            const auto integer = static_cast<std::size_t>(value);
++            if (value != static_cast<double>(integer))
++                throw std::invalid_argument(
++                    "fractional Worker capacity"
++                );
++            return integer;
++        };
++        profile.maxInflight = number("maxInflight", 256);
++        profile.computeThreads = number("computeThreads", 32);
++        profile.maxPendingBytes = number(
++            "maxPendingBytes",
++            16 * 1024 * 1024
++        );
++        profile.maxPendingOperations = number(
++            "maxPendingOperations",
++            65536
++        );
++        profile.maxRoomJobs = number("maxRoomJobs", 256);
++        profile.maxRoomPendingBytes = number(
++            "maxRoomPendingBytes",
++            16 * 1024 * 1024
++        );
++        profile.maxRoomPendingOperations = number(
++            "maxRoomPendingOperations",
++            65536
++        );
++        profile.messageBudget = number("messageBudget", 257);
++        result.push_back(std::move(profile));
++    }
++    return result;
++}
++
+ /** @brief Fences absolute steady deadlines to the Linux boot that
+  * created them. */
+ std::string bootIdentity()
+@@ -236,6 +321,17 @@ try
+     );
+     config.storage.runtime = store;
+     config.rooms.nodes = roomNodes();
++    config.rooms.workerProfiles = workerProfiles();
++    config.coordinatorDataBytes = setting(
++        "ARENA_LOBBY_COORDINATOR_DATA_BYTES",
++        512 * 1024 * 1024,
++        1024 * 1024 * 1024
++    );
++    config.authority.directoryLimits.maxCommands = setting(
++        "ARENA_LOBBY_ROOM_COMMANDS",
++        128,
++        65536
++    );
+     config.rooms.token = required("ARENA_ROOM_TOKEN", true);
+     config.rooms.runtime = store;
+     auto gatewayToken = required("ARENA_LOBBY_TOKEN", true);
+diff --git a/services/lobby/include/lobby/LobbyService.h b/services/lobby/include/lobby/LobbyService.h
+index 7b042c7..abc245f 100644
+--- a/services/lobby/include/lobby/LobbyService.h
++++ b/services/lobby/include/lobby/LobbyService.h
+@@ -53,6 +53,8 @@ public:
+         StorageClient::Config storage;
+         /// Exact Room nodes; private worker journals remain separate.
+         RoomClient::Config rooms;
++        /// Explicit Coordinator Data capture budget, at most one GiB.
++        std::size_t coordinatorDataBytes{512 * 1024 * 1024};
+         /// Business jobs, including cancelled physical operations
+         /// awaiting cleanup.
+         std::size_t maxJobs{128};
+diff --git a/services/lobby/include/lobby/RoomClient.h b/services/lobby/include/lobby/RoomClient.h
+index 8720719..6df2900 100644
+--- a/services/lobby/include/lobby/RoomClient.h
++++ b/services/lobby/include/lobby/RoomClient.h
+@@ -35,6 +35,28 @@ public:
+         boost::asio::ip::tcp::endpoint
+             endpoint; ///< Exact loopback route.
+     };
++    /** @brief Describes the actual same-deployment Worker limits.
++     * This operator profile does not infer capacity from Health
++     * statistics.
++     */
++    struct WorkerProfile
++    {
++        /// Exact configured physical node identity.
++        std::string nodeId;
++        /// Total Worker handler loans and independent CPU slots.
++        std::size_t maxInflight{32}, computeThreads{4};
++        /// Global retained Execute request-byte and operation
++        /// credits.
++        std::size_t maxPendingBytes{4 * 1024 * 1024};
++        std::size_t maxPendingOperations{8192};
++        /// Per-room physical jobs, request bytes and ordered
++        /// operations.
++        std::size_t maxRoomJobs{4};
++        std::size_t maxRoomPendingBytes{256 * 1024};
++        std::size_t maxRoomPendingOperations{1028};
++        /// Maximum complete cutoff operations dispatched per visit.
++        std::size_t messageBudget{257};
++    };
+     struct Config
+     {
+         std::vector<Node>
+@@ -50,6 +72,9 @@ public:
+         /// Per-call child budget clipped to the inherited parent
+         /// deadline.
+         std::chrono::milliseconds timeout{1000};
++        /// Explicit actual Worker configuration, one entry per node.
++        /// Empty retains legacy caller-selected limits.
++        std::vector<WorkerProfile> workerProfiles;
+     };
+     template <class T>
+     using Result = std::expected<T, arena::rpc::Status>;
+diff --git a/services/lobby/include/lobby/RoomCoordinator.h b/services/lobby/include/lobby/RoomCoordinator.h
+index 7d2cbfb..5c3d22f 100644
+--- a/services/lobby/include/lobby/RoomCoordinator.h
++++ b/services/lobby/include/lobby/RoomCoordinator.h
+@@ -47,6 +47,10 @@ public:
+         /// batch. Authority may compose multiple batches into one
+         /// durable write.
+         std::size_t maxBatch{128};
++        /// Physical Data captures across RPC, queue, WAL and callback
++        /// return. At most one GiB; this is an application credit,
++        /// not an RSS claim.
++        std::size_t maxDataBytes{512 * 1024 * 1024};
+         /// Bounded background scheduling interval.
+         std::chrono::milliseconds poll{10};
+         /// Qualified per-node worker-instance probe interval.
+@@ -82,6 +86,10 @@ public:
+         /// Control/Admin Actions waiting for selection; excludes the
+         /// submitted batches.
+         std::size_t queuedControlActions{0};
++        /// Current and peak reserved Data capture-credit charge.
++        std::size_t dataBytes{0}, dataBytesPeak{0};
++        /// Explicit pre-copy Data byte-credit refusals.
++        std::uint64_t dataByteRejected{0};
+         /// Qualified current process instances, never inferred from
+         /// endpoints.
+         std::size_t healthyWorkers{0};
+diff --git a/services/lobby/src/LobbyService.cpp b/services/lobby/src/LobbyService.cpp
+index 31498a1..99314ca 100644
+--- a/services/lobby/src/LobbyService.cpp
++++ b/services/lobby/src/LobbyService.cpp
+@@ -20,6 +20,7 @@
+ #include <boost/asio/steady_timer.hpp>
+ #include <boost/asio/strand.hpp>
+ 
++#include "RoomCapacityPlan.h"
+ #include "RoomIngress.h"
+ #include "lobby/Protocol.h"
+ #include "lobby/RoomCoordinator.h"
+@@ -223,8 +224,24 @@ bool executeShape(const arena::lobby::ExecuteRequest& request)
+ 
+ LobbyService::Config validated(LobbyService::Config config)
+ {
+-    if (config.authority.archiveStore || !config.maxJobs ||
+-        config.maxJobs > 4096 || config.transportLease < 100ms ||
++    const bool profileValid = config.rooms.workerProfiles.empty() ||
++                              (detail::CapacityPlan::derive(
++                                   config.rooms.workerProfiles,
++                                   config.authority.directoryLimits
++                                       .maxCommands,
++                                   config.coordinatorDataBytes
++                               )
++                                   .has_value() &&
++                               detail::CapacityPlan::matches(
++                                   config.rooms.workerProfiles,
++                                   config.rooms.nodes
++                               ));
++    if (!profileValid || config.authority.archiveStore ||
++        !config.coordinatorDataBytes ||
++        config.coordinatorDataBytes >
++            detail::CapacityPlan::maxDataBytes ||
++        !config.maxJobs || config.maxJobs > 4096 ||
++        config.transportLease < 100ms ||
+         config.transportLease > 30s || config.receiptRetention < 1s ||
+         config.receiptRetention > 1h ||
+         !config.settlementMaxAttempts ||
+@@ -331,6 +348,7 @@ coordinatorConfig(const LobbyService::Config& config)
+ {
+     RoomCoordinator::Config result;
+     result.client = config.rooms;
++    result.maxDataBytes = config.coordinatorDataBytes;
+     result.policy.actor = config.authority.rooms.actor;
+     result.policy.maxCommands = config.authority.rooms
+                                     .maxPendingPerRoom;
+@@ -345,7 +363,10 @@ coordinatorConfig(const LobbyService::Config& config)
+             .count();
+     result.maxBatch = std::max<std::size_t>(
+         1,
+-        config.authority.directoryLimits.maxCommands / 2
++        std::min(
++            detail::CapacityPlan::maxBatch,
++            config.authority.directoryLimits.maxCommands / 2
++        )
+     );
+     result.now = config.authority.now;
+     result.wallNow = config.authority.wallNow;
+diff --git a/services/lobby/src/RoomClient.cpp b/services/lobby/src/RoomClient.cpp
+index 767649c..bd695b0 100644
+--- a/services/lobby/src/RoomClient.cpp
++++ b/services/lobby/src/RoomClient.cpp
+@@ -10,6 +10,7 @@
+ #include <stdexcept>
+ #include <utility>
+ 
++#include "RoomCapacityPlan.h"
+ #include "room/RoomWire.h"
+ #include "security/SecureErase.h"
+ 
+@@ -41,12 +42,27 @@ RoomClient::Config validated(RoomClient::Config c)
+     std::set<std::string> names;
+     bool valid = !c.nodes.empty() && c.nodes.size() <= 128 &&
+                  c.token.size() >= 32 && c.token.size() <= 256 &&
+-                 c.maxInflight && c.maxInflight <= 4096 &&
+                  c.timeout >= 1ms && c.timeout <= 1000ms;
+     for (const auto& n : c.nodes)
+         valid = valid && nodeName(n.id) &&
+                 names.insert(n.id).second && n.endpoint.port() &&
+                 n.endpoint.address().is_loopback();
++    if (!c.workerProfiles.empty())
++    {
++        const auto plan = detail::CapacityPlan::derive(
++            c.workerProfiles,
++            1,
++            detail::CapacityPlan::maxDataBytes
++        );
++        valid = valid && bool(plan) &&
++                detail::CapacityPlan::matches(
++                    c.workerProfiles,
++                    c.nodes
++                );
++        if (plan)
++            c.maxInflight = plan->transports;
++    }
++    valid = valid && c.maxInflight && c.maxInflight <= 4096;
+     if (!valid)
+     {
+         arena::security::eraseSecret(c.token);
+@@ -56,6 +72,7 @@ RoomClient::Config validated(RoomClient::Config c)
+     }
+     return c;
+ }
++
+ bool image(const proto::Image& x)
+ {
+     return static_cast<bool>(wire::unpackImage(x));
+diff --git a/services/lobby/src/RoomCoordinator.cpp b/services/lobby/src/RoomCoordinator.cpp
+index 663f2d8..8fc4ea8 100644
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -14,6 +14,7 @@
+ #include <optional>
+ #include <set>
+ #include <stdexcept>
++#include <type_traits>
+ #include <utility>
+ 
+ #include <boost/asio/post.hpp>
+@@ -21,6 +22,7 @@
+ #include <boost/asio/strand.hpp>
+ #include <openssl/crypto.h>
+ 
++#include "RoomCapacityPlan.h"
+ #include "RoomJobIndex.h"
+ #include "lobby/LegacyRoomImport.h"
+ #include "lobby/Protocol.h"
+@@ -238,6 +240,46 @@ std::string publicReply(
+         throw std::invalid_argument("invalid bounded room receipt");
+     return bytes;
+ }
++/** @brief Qualifies explicit capacities before any client/resource
++ * construction.
++ * @param[in] config Caller policy; empty profiles retain legacy
++ * counts.
++ * @param[in] commands Actual Authority command limit.
++ */
++RoomCoordinator::Config
++capacityConfig(RoomCoordinator::Config config, std::size_t commands)
++{
++    if (!config.maxDataBytes ||
++        config.maxDataBytes > detail::CapacityPlan::maxDataBytes)
++        throw std::invalid_argument(
++            "invalid Coordinator Data byte budget"
++        );
++    if (!config.client.workerProfiles.empty())
++    {
++        const auto plan = detail::CapacityPlan::derive(
++            config.client.workerProfiles,
++            commands,
++            config.maxDataBytes
++        );
++        if (!plan || !detail::CapacityPlan::matches(
++                         config.client.workerProfiles,
++                         config.client.nodes
++                     ))
++            throw std::invalid_argument(
++                "invalid Worker capacity profile"
++            );
++        config.maxInflight = plan->inflight;
++        config.maxBatch = plan->batch;
++        config.client.maxInflight = plan->transports;
++    }
++    if (!config.maxInflight ||
++        config.maxInflight > detail::CapacityPlan::maxInflight ||
++        !config.maxBatch ||
++        config.maxBatch > detail::CapacityPlan::maxBatch)
++        throw std::invalid_argument("invalid Coordinator count budget"
++        );
++    return config;
++}
+ } // namespace
+ 
+ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+@@ -375,8 +417,20 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         /// snapshot owner.
+         std::vector<ReceiptMemo> receipts;
+     };
++    /** @brief Pre-registers one bounded RPC result for owner
++     * delivery. */
++    struct RpcDelivery
++    {
++        /// 0 pending, 1 producer publishing, 2 fully initialized.
++        std::atomic<unsigned> state{0};
++        /// Only an explicit credits-first payload bundle is captured.
++        std::function<void()> consume;
++    };
+     struct Action
+     {
++        /// One pre-copy Data reservation shared with its original
++        /// RPC/job.
++        std::shared_ptr<detail::CapacityCredits::Loan> dataLoan;
+         RoomIdentity room;
+         bool isolated{false};
+         /// Only ordinary Apply and receipt Prune may overlap another
+@@ -454,16 +508,23 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         Config value
+     )
+         : authority(owner)
+-        , config(std::move(value))
++        , config(capacityConfig(
++              std::move(value), owner.roomBudgetLimits().commands
++          ))
+         , strand(boost::asio::make_strand(executor))
+         , timer(strand)
++        , dataCredits(std::make_shared<detail::CapacityCredits>(
++              config.maxDataBytes
++          ))
+         , client(executor, config.client)
+         , controlClient(executor, config.client)
+         , hintClient(executor, config.client)
+     {
+         if (!executor || !config.now || !config.wallNow ||
+-            !config.maxInflight || config.maxInflight > 256 ||
+-            !config.maxBatch || config.maxBatch > 128 ||
++            !config.maxInflight ||
++            config.maxInflight > detail::CapacityPlan::maxInflight ||
++            !config.maxBatch ||
++            config.maxBatch > detail::CapacityPlan::maxBatch ||
+             config.poll < std::chrono::milliseconds(1) ||
+             config.poll > std::chrono::milliseconds(100) ||
+             config.probe < std::chrono::milliseconds(10) ||
+@@ -739,6 +800,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                              hintClient.inflight();
+         counts.inflight = running.size() + transports;
+         counts.walInflight = submissionCount;
++        counts.dataBytes = dataCredits->used();
++        counts.dataBytesPeak = dataCredits->peak();
++        counts.dataByteRejected = dataCredits->rejected();
+         counts.cacheHintPending = pendingHints.size();
+         counts.cacheHintInflight = hintTransports;
+         counts.healthyWorkers = healthy;
+@@ -751,13 +815,15 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                          !submissionCount && dataActions.empty() &&
+                          controlActions.empty() && running.empty() &&
+                          !transports && !counts.migrations &&
+-                         !wakePosted.load();
++                         !wakePosted.load() && !dataCredits->used() &&
++                         rpcDeliveries.empty();
+     }
+     void done(RoomIdentity id, bool success = false)
+     {
+         auto key = running.release(currentJob, id);
+         if (!key)
+             return;
++        dataLoans.erase(currentJob);
+         if (!success)
+         {
+             try
+@@ -776,75 +842,290 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+             ++counts.rejected;
+         }
+     }
++    /** @brief Returns one exact-instance Data transport ledger.
++     * The remote Worker remains authoritative for its joint/lane
++     * guards.
++     * @param[in] owner Exact canonical node:instance identity.
++     */
++    std::shared_ptr<detail::CapacityCredits>
++    workerRpcBudget(const std::string& owner)
++    {
++        if (config.client.workerProfiles.empty())
++            return {};
++        if (const auto found = workerRpcCredits.find(owner);
++            found != workerRpcCredits.end())
++            return found->second;
++        const auto node = RoomClient::nodeOf(owner);
++        if (!node)
++            return {};
++        const auto profile = std::find_if(
++            config.client.workerProfiles.begin(),
++            config.client.workerProfiles.end(),
++            [&](const auto& value) { return value.nodeId == *node; }
++        );
++        if (profile == config.client.workerProfiles.end())
++            return {};
++        // Reserve one remote Data tail and one Worker control slot
++        // where possible. This is scheduling slack, not proof that a
++        // remote callback has ended.
++        const auto slots = std::max<std::size_t>(
++            1,
++            profile->maxInflight > 2 ? profile->maxInflight - 2 : 1
++        );
++        // New generations first collect idle old instances. Cache
++        // hits do not rescan; owner passes also collect after
++        // off-owner releases.
++        pruneWorkerRpcBudgets();
++        auto ledger = std::make_shared<detail::CapacityCredits>(slots
++        );
++        workerRpcCredits.emplace(owner, ledger);
++        return ledger;
++    }
++    /** @brief Leaves continuation room before copying a new Data
++     * source.
++     * @param[in] owner Exact worker instance, independent of owner
++     * epoch.
++     */
++    bool canStartDataRpc(const std::string& owner)
++    {
++        if (config.client.workerProfiles.empty())
++            return true;
++        const auto ledger = workerRpcBudget(owner);
++        if (!ledger)
++            return false;
++        const auto freshLimit = std::max<std::size_t>(
++            1,
++            ledger->limit() - 1
++        );
++        return ledger->used() < freshLimit;
++    }
++    /** @brief Removes idle old instances without invalidating
++     * retained slots. */
++    void pruneWorkerRpcBudgets()
++    {
++        for (auto it = workerRpcCredits.begin();
++             it != workerRpcCredits.end();)
++        {
++            const bool current = std::any_of(
++                health.begin(),
++                health.end(),
++                [&](const auto& value)
++                { return value.second.worker == it->first; }
++            );
++            if (!it->second->used() && (!current || stopping.load()))
++                it = workerRpcCredits.erase(it);
++            else
++                ++it;
++        }
++    }
+     RoomClient& jobClient()
+     {
+         const auto* found = running.find(currentJob);
+         return found && found->lane == Lane::Data ? client
+                                                   : controlClient;
+     }
+-    /** @brief Keeps the physical RPC loan until its owner
+-     * continuation executes. */
++    /** @brief Keeps credits until the owned RPC payload is destroyed.
++     */
+     template <class Reply, class Start, class Completion>
+     void rpc(RoomIdentity id, Start start, Completion completion)
+     {
+-        auto handler = std::make_shared<Completion>(
++        const auto token = currentJob;
++        const auto foundLoan = dataLoans.find(token);
++        const auto loan = foundLoan == dataLoans.end()
++                              ? std::shared_ptr<
++                                    detail::CapacityCredits::Loan>{}
++                              : foundLoan->second;
++        const auto* job = running.find(token);
++        const bool profiledData = job && job->lane == Lane::Data &&
++                                  !config.client.workerProfiles.empty(
++                                  );
++        const auto workerBudget = profiledData
++                                      ? workerRpcBudget(job->owner)
++                                      : nullptr;
++        const auto rpcSlot = workerBudget ? workerBudget->acquire(1)
++                                          : nullptr;
++        /** @brief Reverse member destruction releases credits last.
++         */
++        struct Capture
++        {
++            /// These declarations precede every charged owning
++            /// payload.
++            const std::shared_ptr<detail::CapacityCredits::Loan>
++                dataLoan, rpcSlot;
++            const std::shared_ptr<State> owner;
++            const RoomIdentity room;
++            const Token token;
++            /// Handler and result die before either credit can be
++            /// returned.
++            Completion handler;
++            std::optional<RoomClient::Result<Reply>> result;
++            /** @brief Builds one explicit credit-last callback owner.
++             * @param[in] bytes Existing Data capture reservation.
++             * @param[in] transport Independent Worker RPC slot.
++             * @param[in] state Original Coordinator owner.
++             * @param[in] id Exact room lifetime.
++             * @param[in] job Original nonreused job token.
++             * @param[in] fn Owning continuation, destroyed before
++             * credits.
++             */
++            Capture(
++                std::shared_ptr<detail::CapacityCredits::Loan> bytes,
++                std::shared_ptr<detail::CapacityCredits::Loan>
++                    transport,
++                std::shared_ptr<State> state,
++                RoomIdentity id,
++                Token job,
++                Completion fn
++            )
++                : dataLoan(std::move(bytes))
++                , rpcSlot(std::move(transport))
++                , owner(std::move(state))
++                , room(id)
++                , token(job)
++                , handler(std::move(fn))
++            {
++            }
++        };
++        static_assert(
++            2 * sizeof(Capture) + sizeof(Action) +
++                    2 * sizeof(RpcDelivery) <=
++                4096,
++            "Data fixed capture reservation must be increased"
++        );
++        auto capture = std::make_shared<Capture>(
++            loan,
++            rpcSlot,
++            shared_from_this(),
++            id,
++            token,
+             std::move(completion)
+         );
+-        ++transports;
+-        auto self = shared_from_this();
+-        const auto token = currentJob;
+-        auto received = [self, id, handler, token](
+-                            RoomClient::Result<Reply> result
+-                        ) mutable
++        if (nextRpcDelivery == UINT64_MAX)
+         {
+-            boost::asio::post(
+-                self->strand,
+-                [self,
+-                 id,
+-                 handler,
+-                 token,
+-                 result = std::move(result)]() mutable
++            JobScope scope(*this, token);
++            try
++            {
++                capture->handler(RoomClient::Result<Reply>(
++                    std::unexpected(arena::rpc::INTERNAL)
++                ));
++            }
++            catch (...)
++            {
++                done(id);
++            }
++            return;
++        }
++        auto delivery = std::make_shared<RpcDelivery>();
++        delivery->consume = [capture]() noexcept
++        {
++            auto self = capture->owner;
++            JobScope scope(*self, capture->token);
++            --self->transports;
++            try
++            {
++                capture->handler(std::move(*capture->result));
++            }
++            catch (...)
++            {
++                try
+                 {
+-                    JobScope scope(*self, token);
+-                    --self->transports;
+-                    try
+-                    {
+-                        (*handler)(std::move(result));
+-                    }
+-                    catch (...)
+-                    {
+-                        self->done(id);
+-                    }
+-                    self->requestPass();
++                    self->done(capture->room);
+                 }
+-            );
++                catch (...)
++                {
++                }
++            }
++            self->requestPass();
++        };
++        const auto serial = ++nextRpcDelivery;
++        rpcDeliveries.emplace(serial, delivery);
++        ++transports;
++        auto received =
++            [capture, delivery](RoomClient::Result<Reply> result
++            ) mutable noexcept
++        {
++            unsigned expected = 0;
++            if (!delivery->state.compare_exchange_strong(
++                    expected,
++                    1,
++                    std::memory_order_acq_rel
++                ))
++                return;
++            try
++            {
++                capture->result.emplace(std::move(result));
++            }
++            catch (...)
++            {
++                static_assert(std::is_nothrow_constructible_v<
++                              RoomClient::Result<Reply>,
++                              std::unexpected<Status>>);
++                capture->result.emplace(
++                    std::unexpected(arena::rpc::INTERNAL)
++                );
++            }
++            delivery->state.store(2, std::memory_order_release);
++            // Failed posting leaves a complete registered result for
++            // the poll.
++            capture->owner->requestPass();
+         };
+         RoomClient::Admission admitted = std::unexpected(
+             arena::rpc::INTERNAL
+         );
+         try
+         {
+-            admitted = start(received);
++            admitted = profiledData && !rpcSlot
++                           ? RoomClient::Admission(std::unexpected(
++                                 arena::rpc::OVERLOADED
++                             ))
++                           : start(received);
+         }
+         catch (...)
+         {
+-            // Match an admission rejection so private completion
+-            // accounting drains.
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
+         if (!admitted)
+         {
+-            --transports;
+-            try
+-            {
+-                (*handler)(RoomClient::Result<Reply>(
+-                    std::unexpected(admitted.error())
+-                ));
+-            }
+-            catch (...)
+-            {
+-                done(id);
+-            }
++            // Synthetic and real results use the same
++            // claim-before-write gate.
++            received(RoomClient::Result<Reply>(
++                std::unexpected(admitted.error())
++            ));
++            consumeRpcDelivery(serial);
++        }
++    }
++    /** @brief Runs a published result on owner exactly once.
++     * @param[in] serial Nonreused private RPC completion identity.
++     */
++    void consumeRpcDelivery(std::uint64_t serial) noexcept
++    {
++        const auto found = rpcDeliveries.find(serial);
++        if (found == rpcDeliveries.end() ||
++            found->second->state.load(std::memory_order_acquire) != 2)
++            return;
++        const auto delivery = found->second;
++        rpcDeliveries.erase(found);
++        try
++        {
++            delivery->consume();
++        }
++        catch (...)
++        {
++        }
++        // The local delivery keeps its bundle alive through the
++        // callback.
++    }
++    /** @brief Skips unrelated pending RPCs while delivering ready
++     * results. */
++    void drainRpcDeliveries() noexcept
++    {
++        for (auto it = rpcDeliveries.begin();
++             it != rpcDeliveries.end();)
++        {
++            const auto current = it++;
++            if (current->second->state.load(std::memory_order_acquire
++                ) == 2)
++                consumeRpcDelivery(current->first);
+         }
+     }
+     /** @brief Publishes only queued Actions, before completion can
+@@ -857,6 +1138,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     }
+     void enqueue(std::shared_ptr<Action> action)
+     {
++        if (const auto loan = dataLoans.find(currentJob);
++            loan != dataLoans.end())
++            action->dataLoan = loan->second;
+         auto completion = std::move(action->complete);
+         action->complete = [self = shared_from_this(),
+                             token = currentJob,
+@@ -887,6 +1171,87 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         actions.push_back(std::move(action));
+         refreshQueuedActions();
+     }
++    /** @brief Charges immutable source capacities before its first
++     * Data copy.
++     * @param[in] route Exact committed source record, borrowed for
++     * this call.
++     */
++    static std::optional<std::size_t>
++    dataCharge(const RoomRouteRecord& route) noexcept
++    {
++        using Plan = detail::CapacityPlan;
++        // Future raw request/response and bounded
++        // Apply/replay/receipt captures.
++        auto total = Plan::add(
++            sizeof(RoomRouteRecord) + 4096,
++            4 * arena::internal_rpc::Client::maxFrame
++        );
++        const auto add = [&](std::size_t amount)
++        { total = total ? Plan::add(*total, amount) : std::nullopt; };
++        const auto text = [&](const std::string& value)
++        {
++            const auto capacity = Plan::add(value.capacity(), 1);
++            if (!capacity)
++                total.reset();
++            else
++                add(*capacity);
++        };
++        std::size_t replies = 0;
++        for (const auto& input : route.inbox)
++        {
++            if (input.operation.kind == RoomIngressKind::Tick)
++                break;
++            ++replies;
++        }
++        // publicReply already rejects above 16KiB. Reserve capacity
++        // growth and result-vector slots before any response is
++        // built.
++        const auto responses = Plan::multiply(replies, 2 * 16 * 1024);
++        const auto replyCount = Plan::add(replies, 1);
++        const auto
++            replySlots = replyCount
++                             ? Plan::multiply(
++                                   *replyCount,
++                                   2 * sizeof(
++                                           decltype(RoomApply::replies
++                                           )::value_type
++                                       )
++                               )
++                             : std::nullopt;
++        if (!responses || !replySlots)
++            return {};
++        add(*responses);
++        add(*replySlots);
++        text(route.owner);
++        text(route.image.checkpoint);
++        const auto inbox = Plan::multiply(
++            route.inbox.capacity(),
++            sizeof(RoomOrderedInput)
++        );
++        if (!inbox)
++            return {};
++        add(*inbox);
++        for (const auto& input : route.inbox)
++        {
++            text(input.operation.id);
++            text(input.operation.payload);
++        }
++        for (const auto& [key, receipt] : route.receipts)
++        {
++            add(sizeof(decltype(route.receipts)::value_type) +
++                4 * sizeof(void*));
++            text(key);
++            text(receipt.fingerprint);
++            text(receipt.response);
++        }
++        if (route.handoff)
++        {
++            text(route.handoff->source);
++            text(route.handoff->target);
++            text(route.handoff->frozenFingerprint);
++        }
++        return total;
++    }
+     static std::size_t
+     applyBudget(const RoomRouteRecord& before, const RoomApply& apply)
+     {
+@@ -903,7 +1268,13 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         // introspection of an arbitrary builder's external captures.
+         add(before.owner.capacity());
+         add(before.image.checkpoint.capacity());
+-        add(before.inbox.capacity() * sizeof(RoomOrderedInput));
++        const auto inboxBytes = detail::CapacityPlan::multiply(
++            before.inbox.capacity(),
++            sizeof(RoomOrderedInput)
++        );
++        if (!inboxBytes)
++            throw std::bad_alloc();
++        add(*inboxBytes);
+         for (const auto& input : before.inbox)
+         {
+             add(input.operation.id.capacity());
+@@ -1944,9 +2315,18 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                          ) &&
+                          (image->managed ||
+                           apply.image.tick > before.image.tick);
+-        const auto reservedBytes = localApply
+-                                       ? applyBudget(before, apply)
+-                                       : 0;
++        const auto captureBytes = applyBudget(before, apply);
++        if (const auto loan = dataLoans.find(currentJob);
++            loan != dataLoans.end() &&
++            captureBytes > loan->second->amount)
++        {
++            // Decode expansion is separate. No oversized retained
++            // Action escapes this pre-copy application reservation.
++            dataCredits->reject();
++            done(id);
++            return;
++        }
++        const auto reservedBytes = localApply ? captureBytes : 0;
+         // Retained receipts may over-reserve a valid encoded Apply.
+         // Preserve the bounded full path instead of rejecting the
+         // room on every retry; its journal framing limit still
+@@ -2329,6 +2709,8 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                         change(*route, RoomPruneReceipts{item.room});
+                     break;
+                 case WorkKind::Data:
++                    if (!canStartDataRpc(route->owner))
++                        break;
+                     if (eligible(
+                             item.room,
+                             Lane::Data,
+@@ -2336,8 +2718,31 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                             route->ownerEpoch
+                         ))
+                     {
+-                        routeAfter = item.room;
+-                        run(*route, snapshot->revision);
++                        const auto charge = dataCharge(*route);
++                        auto loan = charge
++                                        ? dataCredits->acquire(*charge
++                                          )
++                                        : nullptr;
++                        if (!charge)
++                            dataCredits->reject();
++                        if (!loan)
++                        {
++                            done(item.room);
++                            break;
++                        }
++                        try
++                        {
++                            dataLoans.emplace(
++                                currentJob,
++                                std::move(loan)
++                            );
++                            routeAfter = item.room;
++                            run(*route, snapshot->revision);
++                        }
++                        catch (...)
++                        {
++                            done(item.room);
++                        }
+                     }
+                     break;
+                 }
+@@ -2516,7 +2921,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     }
+     void arm()
+     {
+-        if (timerPending || (stopping.load() && !submissionCount))
++        if (timerPending ||
++            (stopping.load() && !submissionCount &&
++             !dataCredits->used() && rpcDeliveries.empty()))
+             return;
+         timer.expires_after(config.poll);
+         timer.async_wait(
+@@ -2641,7 +3048,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+         } passExit{passing};
+         try
+         {
++            drainRpcDeliveries();
+             drainSubmissions();
++            pruneWorkerRpcBudgets();
+             if (stopping.load())
+             {
+                 for (auto* actions : {&dataActions, &controlActions})
+@@ -2699,6 +3108,23 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     Config config;
+     boost::asio::strand<boost::asio::any_io_executor> strand;
+     boost::asio::steady_timer timer;
++    /// Scalar accounting may outlive owner callbacks without
++    /// retaining State.
++    const std::shared_ptr<detail::CapacityCredits> dataCredits;
++    /// Owner-only exact-token anchors; RPC/Action copies retain final
++    /// callbacks.
++    std::map<Token, std::shared_ptr<detail::CapacityCredits::Loan>>
++        dataLoans;
++    /// Owner-only registry; producers publish no container mutations.
++    std::map<std::uint64_t, std::shared_ptr<RpcDelivery>>
++        rpcDeliveries;
++    /// Private completion serial, never a client or protocol request
++    /// identity.
++    std::uint64_t nextRpcDelivery{0};
++    /// Separate per-instance RPC slot ledgers, retained only through
++    /// RPC callbacks.
++    std::map<std::string, std::shared_ptr<detail::CapacityCredits>>
++        workerRpcCredits;
+     RoomClient client, controlClient, hintClient;
+     std::map<std::string, Health> health;
+     std::map<RoomIdentity, Installed> installed;
+@@ -2842,6 +3268,12 @@ RoomCoordinator::Stats RoomCoordinator::stats() const
+     auto state = m_state;
+     std::lock_guard lock(state->mutex);
+     auto stats = state->counts;
++    stats.dataBytes = state->dataCredits->used();
++    stats.dataBytesPeak = std::max(
++        stats.dataBytes,
++        state->dataCredits->peak()
++    );
++    stats.dataByteRejected = state->dataCredits->rejected();
+     stats.rpcInflight = state->client.inflight() +
+                         state->controlClient.inflight() +
+                         state->hintClient.inflight();
+diff --git a/services/room/worker/src/RoomWorker.cpp b/services/room/worker/src/RoomWorker.cpp
+index 0710b96..1137bfa 100644
+--- a/services/room/worker/src/RoomWorker.cpp
++++ b/services/room/worker/src/RoomWorker.cpp
+@@ -163,6 +163,28 @@ std::size_t descriptorCount()
+     }
+     return count;
+ }
++/** @brief Rejects direct capacity settings before State and OS
++ * resources.
++ * @param[in] config Caller settings, with the same ceilings as Worker
++ * app.
++ */
++RoomWorker::Config checkedCapacity(RoomWorker::Config config)
++{
++    if (!config.maxInflight || config.maxInflight > 256 ||
++        config.computeThreads < 2 || config.computeThreads > 32 ||
++        !config.maxRoomJobs || config.maxRoomJobs > 256 ||
++        !config.maxPendingBytes ||
++        config.maxPendingBytes > 16 * 1024 * 1024 ||
++        !config.maxRoomPendingBytes ||
++        config.maxRoomPendingBytes > 16 * 1024 * 1024 ||
++        !config.maxPendingOperations ||
++        config.maxPendingOperations > 65536 ||
++        !config.maxRoomPendingOperations ||
++        config.maxRoomPendingOperations > 65536 ||
++        !config.messageBudget || config.messageBudget > 257)
++        throw std::invalid_argument("invalid Room worker capacity");
++    return config;
++}
+ } // namespace
+ 
+ struct RoomWorker::State : std::enable_shared_from_this<State>
+@@ -223,10 +245,15 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
+             config.maxRooms > 16384 || !config.maxStages ||
+             config.maxStages > 16384 || config.maxCacheBytes < 1024 ||
+             config.maxCacheBytes > 16 * 1024 * 1024 ||
+-            !config.maxRoomJobs || !config.maxPendingBytes ||
++            !config.maxRoomJobs || config.maxRoomJobs > 256 ||
++            !config.maxPendingBytes ||
++            config.maxPendingBytes > 16 * 1024 * 1024 ||
+             !config.maxRoomPendingBytes ||
++            config.maxRoomPendingBytes > 16 * 1024 * 1024 ||
+             !config.maxPendingOperations ||
++            config.maxPendingOperations > 65536 ||
+             !config.maxRoomPendingOperations ||
++            config.maxRoomPendingOperations > 65536 ||
+             !config.messageBudget || config.messageBudget > 257 ||
+             config.computeThreads < 2 || config.computeThreads > 32)
+             throw std::invalid_argument(
+@@ -1778,7 +1805,9 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
+ RoomWorker::RoomWorker(
+     boost::asio::any_io_executor executor, Config config
+ )
+-    : m_state(std::make_shared<State>(executor, std::move(config)))
++    : m_state(std::make_shared<State>(
++          executor, checkedCapacity(std::move(config))
++      ))
+ {
+     m_state->listen(std::move(executor));
+ }
+diff --git a/tests/lobby/CMakeLists.txt b/tests/lobby/CMakeLists.txt
+index b2f25d3..b4e52b8 100644
+--- a/tests/lobby/CMakeLists.txt
++++ b/tests/lobby/CMakeLists.txt
+@@ -255,4 +255,13 @@ target_link_options(arena_lobby_archive_view_tests PRIVATE -Wl,--wrap=pread -Wl,
+ gtest_discover_tests(arena_lobby_archive_view_tests)
+ add_dependencies(arena_lobby_archive_view_tests arena_replay_export)
+ target_compile_definitions(arena_lobby_archive_view_tests PRIVATE
+-    ARENA_REPLAY_EXPORT_PATH="$<TARGET_FILE:arena_replay_export>")
+\ No newline at end of file
++    ARENA_REPLAY_EXPORT_PATH="$<TARGET_FILE:arena_replay_export>")
++add_executable(arena_capacity_plan_tests RoomCapacityPlanTest.cpp)
++target_link_libraries(arena_capacity_plan_tests PRIVATE
++    arena_lobby_room_client GTest::gtest_main)
++target_compile_options(arena_capacity_plan_tests PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++target_link_options(arena_capacity_plan_tests PRIVATE
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++add_test(NAME RoomCapacityPlanCpp COMMAND arena_capacity_plan_tests)
++set_tests_properties(RoomCapacityPlanCpp PROPERTIES TIMEOUT 20 LABELS "unit;lobby;capacity")
+diff --git a/services/lobby/src/RoomCapacityPlan.h b/services/lobby/src/RoomCapacityPlan.h
+new file mode 100644
+index 0000000..e39bda3
+--- /dev/null
++++ b/services/lobby/src/RoomCapacityPlan.h
+@@ -0,0 +1,324 @@
++/** @file
++ * @brief Computes finite count limits from explicit actual Worker
++ * profiles.
++ */
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <optional>
++#include <span>
++#include <stdexcept>
++#include <utility>
++
++#include "lobby/RoomClient.h"
++
++namespace service::lobby::detail
++{
++/** @brief Keeps all capacity arithmetic checked and independent of
++ * clocks. */
++struct CapacityPlan
++{
++    /// Absolute derived count ceiling, matching bounded RPC clients.
++    static constexpr std::size_t maxInflight = 4096;
++    /// Absolute commands per Coordinator submission, before byte
++    /// guards.
++    static constexpr std::size_t maxBatch = 4096;
++    /// Existing maximum configured physical node count.
++    static constexpr std::size_t maxWorkers = 128;
++    /// Absolute application Data reservation ceiling, never whole
++    /// RSS.
++    static constexpr std::size_t maxDataBytes = std::size_t{1024} *
++                                                1024 * 1024;
++    /// Existing Worker app encoded-request byte ceiling.
++    static constexpr std::size_t maxWorkerBytes = 16 * 1024 * 1024;
++
++    /// Actual summed Worker handler capacity, before lane
++    /// multipliers.
++    std::size_t inflight{0};
++    /// Derived physical and waiting Action limits; submitted jobs are
++    /// subsets.
++    std::size_t data{0}, control{0}, admin{0};
++    /// Per-client physical transport limit, not a CPU throughput
++    /// claim.
++    std::size_t transports{0};
++    /// Command-limited maximum size of one of the two submitted
++    /// batches.
++    std::size_t batch{0};
++    /// Application retained-capture credit, not a portable RSS limit.
++    std::size_t dataBytes{0};
++
++    /** @brief Checks addition without exposing a wrapped partial
++     * result.
++     * @param[in] left First bounded term.
++     * @param[in] right Second bounded term.
++     */
++    static std::optional<std::size_t>
++    add(std::size_t left, std::size_t right) noexcept
++    {
++        if (right > std::numeric_limits<std::size_t>::max() - left)
++            return {};
++        return left + right;
++    }
++    /** @brief Checks multiplication before use in a count or charge.
++     * @param[in] left First bounded factor.
++     * @param[in] right Second bounded factor.
++     */
++    static std::optional<std::size_t>
++    multiply(std::size_t left, std::size_t right) noexcept
++    {
++        if (left &&
++            right > std::numeric_limits<std::size_t>::max() / left)
++            return {};
++        return left * right;
++    }
++    /** @brief Validates existing Worker app ceilings, without new
++     * cross-limits.
++     * @param[in] value Actual same-deployment Worker settings.
++     */
++    static bool valid(const RoomClient::WorkerProfile& value) noexcept
++    {
++        return !value.nodeId.empty() && value.nodeId.size() <= 64 &&
++               value.nodeId.front() >= 'a' &&
++               value.nodeId.front() <= 'z' &&
++               std::all_of(
++                   value.nodeId.begin(),
++                   value.nodeId.end(),
++                   [](unsigned char c)
++                   {
++                       return (c >= 'a' && c <= 'z') ||
++                              (c >= '0' && c <= '9') || c == '_' ||
++                              c == '-';
++                   }
++               ) &&
++               value.maxInflight && value.maxInflight <= 256 &&
++               value.computeThreads >= 2 &&
++               value.computeThreads <= 32 && value.maxPendingBytes &&
++               value.maxPendingBytes <= maxWorkerBytes &&
++               value.maxPendingOperations &&
++               value.maxPendingOperations <= 65536 &&
++               value.maxRoomJobs && value.maxRoomJobs <= 256 &&
++               value.maxRoomPendingBytes &&
++               value.maxRoomPendingBytes <= maxWorkerBytes &&
++               value.maxRoomPendingOperations &&
++               value.maxRoomPendingOperations <= 65536 &&
++               value.messageBudget && value.messageBudget <= 257;
++    }
++    /** @brief Requires the exact configured node set without
++     * reordering it.
++     * @param[in] workers Unique explicit profiles.
++     * @param[in] nodes Existing configured physical endpoints.
++     */
++    static bool matches(
++        std::span<const RoomClient::WorkerProfile> workers,
++        std::span<const RoomClient::Node> nodes
++    ) noexcept
++    {
++        if (workers.size() != nodes.size())
++            return false;
++        for (std::size_t i = 0; i < nodes.size(); ++i)
++        {
++            for (std::size_t before = 0; before < i; ++before)
++                if (nodes[before].id == nodes[i].id)
++                    return false;
++            if (std::count_if(
++                    workers.begin(),
++                    workers.end(),
++                    [&](const auto& value)
++                    { return value.nodeId == nodes[i].id; }
++                ) != 1)
++                return false;
++        }
++        return true;
++    }
++    /** @brief Derives counts without changing Worker admission
++     * predicates.
++     * @param[in] workers Nonempty, unique exact actual Worker
++     * profiles.
++     * @param[in] commands Actual Authority command limit, including
++     * C=1.
++     * @param[in] bytes Explicit bounded Data capture-credit budget.
++     */
++    static std::optional<CapacityPlan> derive(
++        std::span<const RoomClient::WorkerProfile> workers,
++        std::size_t commands,
++        std::size_t bytes
++    ) noexcept
++    {
++        if (workers.empty() || workers.size() > maxWorkers ||
++            !commands || commands > 65536 || !bytes ||
++            bytes > maxDataBytes)
++            return {};
++        CapacityPlan plan;
++        for (std::size_t i = 0; i < workers.size(); ++i)
++        {
++            if (!valid(workers[i]))
++                return {};
++            for (std::size_t before = 0; before < i; ++before)
++                if (workers[before].nodeId == workers[i].nodeId)
++                    return {};
++            const auto sum = add(
++                plan.inflight,
++                workers[i].maxInflight
++            );
++            if (!sum || *sum > maxInflight)
++                return {};
++            plan.inflight = *sum;
++        }
++        const auto twice = multiply(plan.inflight, 2);
++        if (!twice)
++            return {};
++        plan.data = *twice;
++        plan.control = plan.admin = plan.transports = plan.inflight;
++        // Preserve the existing degenerate C=1 single-command
++        // progress path.
++        plan.batch = std::min(
++            {plan.inflight,
++             std::max<std::size_t>(1, commands / 2),
++             maxBatch}
++        );
++        plan.dataBytes = bytes;
++        return plan;
++    }
++};
++/** @brief Retains one scalar reservation until its last physical
++ * capture dies. Atomic release permits the last RPC callback capture
++ * to die off-owner. Independent instances count Data bytes or
++ * Worker-RPC slots, never both. This ledger owns no Coordinator or
++ * callback and cannot form an owner cycle.
++ */
++class CapacityCredits
++    : public std::enable_shared_from_this<CapacityCredits>
++{
++public:
++    struct Loan
++    {
++        /// Shared scalar ledger, never a Coordinator container.
++        const std::shared_ptr<CapacityCredits> ledger;
++        /// Immutable caller-defined reservation units.
++        const std::size_t amount;
++        /** @brief Retains immutable units until all owning captures
++         * die.
++         * @param[in] owner Shared scalar ledger, without Coordinator
++         * ownership.
++         * @param[in] amount Pre-reserved immutable units.
++         */
++        Loan(
++            std::shared_ptr<CapacityCredits> owner, std::size_t amount
++        ) noexcept
++            : ledger(std::move(owner))
++            , amount(amount)
++        {
++        }
++        ~Loan() noexcept
++        {
++            ledger->m_used.fetch_sub(
++                amount,
++                std::memory_order_relaxed
++            );
++        }
++        Loan(const Loan&) = delete;
++        Loan& operator=(const Loan&) = delete;
++    };
++    /** @brief Owns a validated application scalar-credit ceiling.
++     * @param[in] limit Positive ceiling no greater than one GiB.
++     */
++    explicit CapacityCredits(std::size_t limit)
++        : m_limit(limit)
++    {
++        if (!limit || limit > CapacityPlan::maxDataBytes)
++            throw std::invalid_argument("invalid Data capture budget"
++            );
++    }
++    /** @brief Reserves before source copying; allocation failure
++     * rolls back.
++     * @param[in] bytes Full retained-capture and future-wire
++     * reservation.
++     */
++    std::shared_ptr<Loan> acquire(std::size_t bytes) noexcept
++    {
++        auto before = m_used.load(std::memory_order_relaxed);
++        for (;;)
++        {
++            if (!bytes || before > m_limit ||
++                bytes > m_limit - before)
++            {
++                reject();
++                return {};
++            }
++            if (m_used.compare_exchange_weak(
++                    before,
++                    before + bytes,
++                    std::memory_order_relaxed
++                ))
++                break;
++        }
++        auto peak = m_peak.load(std::memory_order_relaxed);
++        while (peak < before + bytes && !m_peak.compare_exchange_weak(
++                                            peak,
++                                            before + bytes,
++                                            std::memory_order_relaxed
++                                        ))
++        {
++        }
++        try
++        {
++            return std::make_shared<Loan>(shared_from_this(), bytes);
++        }
++        catch (...)
++        {
++            m_used.fetch_sub(bytes, std::memory_order_relaxed);
++            reject();
++            return {};
++        }
++    }
++    /** @brief Counts an explicit charge overflow/refusal, saturating.
++     */
++    void reject() noexcept
++    {
++        auto before = m_rejected.load(std::memory_order_relaxed);
++        while (before != std::numeric_limits<std::uint64_t>::max() &&
++               !m_rejected.compare_exchange_weak(
++                   before,
++                   before + 1,
++                   std::memory_order_relaxed
++               ))
++        {
++        }
++    }
++    /** @brief Returns the immutable application credit ceiling. */
++    std::size_t limit() const noexcept
++    {
++        return m_limit;
++    }
++    /** @brief Reads currently retained reservation units. */
++    std::size_t used() const noexcept
++    {
++        return m_used.load(std::memory_order_relaxed);
++    }
++    /** @brief Reads the maximum reserved units, including rollback
++     * attempts. */
++    std::size_t peak() const noexcept
++    {
++        return m_peak.load(std::memory_order_relaxed);
++    }
++    /** @brief Reads saturated reservation refusals. */
++    std::uint64_t rejected() const noexcept
++    {
++        return m_rejected.load(std::memory_order_relaxed);
++    }
++
++private:
++    /// Caller-defined scalar bound; byte units never imply a raw RSS
++    /// limit.
++    const std::size_t m_limit;
++    /// Actual reservations, including callback-only captures.
++    std::atomic<std::size_t> m_used{0}, m_peak{0};
++    /// Fixed-cardinality explicit refusal count.
++    std::atomic<std::uint64_t> m_rejected{0};
++};
++} // namespace service::lobby::detail

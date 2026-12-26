@@ -1,0 +1,52 @@
+from pathlib import Path
+import subprocess,json,hashlib,os,secrets,datetime,socket
+C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness');M=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-capacity-plan');D=C/'.cache/day35-first-real-public-profile';sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+active=json.loads((D/'active-materialization.json').read_text());prior=Path(active['run']);spec=json.loads(Path(active['spec']).read_text())
+assert sha(prior/'evidence.json')=='07ebb9010aaea0e5ab294635ce3a2e81d6b422a18b2c151ff1ea7b6a6dbfda97'
+audit=prior/'runtime-audit-source.json';assert sha(audit)=='3bc6607a17fca6ad49bb08d4fcd8a3b809d8e50f81c1e2664ca867f8ae688c14'
+last=json.loads((Path(active['root'])/'binding-3.json').read_text());assert last['closed'] and not last['cleanup_errors'] and not last['attestation_failed']
+def birth(pid):
+ try:return int(Path('/proc',str(pid),'stat').read_text().split(') ',1)[1].split()[19])
+ except FileNotFoundError:return None
+for row in list(last['processes'])+list(last['roles'].values()):assert birth(row['pid'])!=int(row['birth'])
+ref=json.loads((C/'.cache/day35-public-release-preflight/latest-unchanged-puts.json').read_text());rp=Path(ref['evidence']);assert sha(rp)==ref['sha256'];release=json.loads(rp.read_text())
+assert release['state']=='ordinary_passed_not_acceptance' and release['test_total']==195 and not release['test_failed']
+head='5a1708fc2e0fabf5c17978d9936fde1c440a97df'
+assert release['mirror_head']==head
+for repo in (C,M):
+ assert subprocess.check_output(['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip()==head
+ assert not subprocess.check_output(['git','-C',str(repo),'status','--porcelain'],text=True)
+for file,h in release['source_pins'].items():assert sha(M/file)==h and sha(C/file)==h,file
+for file,h in release['MD_closure'].items():assert sha(file)==h,file
+ordinary=C/'.cache/day35-journal-unchanged-puts/normal-v2-20261119-162517/evidence.json';review=C/'.cache/day35-journal-unchanged-puts/independent-source-review-v2.json'
+assert sha(ordinary)=='1c27c29f7634bf03173cb5b5a4e3363309c68133ddfa21349cdc86eed1459c1e' and sha(review)=='e5ea146cc62616cff17dd20bbac49f04001a1a8083989462be28b8500c96a77d'
+ordinary_data=json.loads(ordinary.read_text());assert ordinary_data['cases']==341 and not ordinary_data['failed'] and ordinary_data['state']=='ordinary_passed_not_acceptance'
+for file,h in ordinary_data['changed_source_pins'].items():assert sha(M/file)==h
+pure=C/'.cache/day35-fixture-attestation-diagnostics/pure-20261118-184039/evidence.json';assert sha(pure)=='9a8e98b10c440545b72a95c6e4b542b9e9bf961eda2b23d86bf90a4c8343ac7a';pure_data=json.loads(pure.read_text());assert pure_data['rc']==0 and pure_data['cases']==125
+assert set(subprocess.check_output(['git','-C',str(M),'diff','--name-only','f82e47be7bcc0ed3582a2da8a2530d2a6f5351c7',head],text=True).splitlines())==set(ordinary_data['changed_source_pins'])
+for file,h in pure_data['source_pins'].items():assert sha(M/file)==h
+profile=D/'source-plan-v3-storage5.json';capacity_review=C/'.cache/day35-public-storage-bootstrap-independent-review-perf.json'
+assert sha(profile)=='812f179f24224f0b42280017d3d17f91923f9dd31f37e2dec9afee23b512a1b2' and sha(capacity_review)=='be4e40d5eca4180502d28867d0f4e313fa5ca2339f04e5a4b346521ee1389471'
+f=spec['fixture'];p=spec['producer'];B=Path(f['build']);assert str(B)==release['build_directory'] and f['storage_workers']==5
+for file,h in release['ELFs'].items():assert sha(B/file)==h,file
+assert len(release['ELFs'])==5
+assert f['capacity_environment']['ARENA_LOBBY_RPC_IDLE_TIMEOUT_MS']=='100' and len(f['capacity_environment'])==43 and f['max_run_seconds']==300
+held=[]
+try:
+ for port in sorted(set(f['ports'].values())|{spec['operations_port']}):
+  sock=socket.socket();sock.bind(('127.0.0.1',port));held.append(sock)
+finally:
+ for sock in held:sock.close()
+old_capacity=dict(f['capacity_environment']);old_ports=dict(f['ports']);old_operations=spec['operations_port']
+id=secrets.token_hex(4);stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S');R=D/('actual-'+stamp+'-'+id);R.mkdir(mode=0o700)
+root=Path('/home/wzt/ArenaServer/.cache/d35-public-'+id);assert not root.exists();nonce=secrets.token_hex(16)
+f['artifact_pins']={'auth':release['ELFs']['services/auth/ArenaAuth'],'gateway':release['ELFs']['services/gateway/app/ArenaServer'],'lobby':release['ELFs']['services/lobby/ArenaLobby'],'room':release['ELFs']['services/room/worker/ArenaRoom'],'descriptor':sha(B/'shared/generated/rpc.desc')};p['artifact_pin']=release['ELFs']['tests/lobby/arena_public_hot_producer']
+f.update(root=str(root),source_commit=head);pins={name:sha(M/name) for name in f['source_pins']};f['source_pins']=pins;p.update(root=str(root),source_pins=pins,nonce=nonce)
+source_pin=hashlib.sha256(json.dumps({'commit':head,'source_pins':pins,'artifacts':f['artifact_pins'],'capacity':f['capacity_environment'],'fixture_typed_capacity':{'storage_workers':f['storage_workers']}},sort_keys=True,separators=(',',':')).encode()).hexdigest()
+p['source_pin']=source_pin;f['observation_environment'].update(ARENA_NORMAL_ACK_REPORT_DIR=str(root/'reports'),ARENA_NORMAL_ACK_RUN_NONCE=nonce,ARENA_NORMAL_ACK_SOURCE_PIN=source_pin)
+assert f['capacity_environment']==old_capacity and f['ports']==old_ports and spec['operations_port']==old_operations and f['max_run_seconds']==300
+sp=R/'spec.json';sp.write_text(json.dumps(spec,indent=2,sort_keys=True)+'\n');os.chmod(sp,0o600)
+runner=D/'run-actual-lobby-threads.py'
+e={'status':'materialized_not_started','scope':'tenth normal no-fault run; identical release and fixture capacity; added external Lobby thread observations','profile_sha256':sha(profile),'spec_sha256':sha(sp),'spec':str(sp),'root':str(root),'source_commit':head,'source_pin':source_pin,'source_pin_count':len(pins),'release_evidence':str(rp),'release_evidence_sha256':sha(rp),'ordinary341_evidence_sha256':sha(ordinary),'independent_WAL_review_sha256':sha(review),'native_rebind':'freshRelease195 current5a source/5ELFs/fullMD bound','driver_pure_evidence':{'path':str(pure),'sha256':sha(pure)},'driver_stage_bounds':{'login':4,'Playing':32,'MatchJoin':2},'fixture_typed_capacity':{'storage_workers':5},'independent_capacity_review':{'path':str(capacity_review),'sha256':sha(capacity_review)},'prior_failed_setup_evidence_preserved':{'path':str(prior/'evidence.json'),'sha256':sha(prior/'evidence.json'),'source_audit_sha256':sha(audit)},'runner_sha256':sha(runner),'nonce':nonce}
+(R/'evidence.json').write_text(json.dumps(e,indent=2)+'\n');(D/'active-materialization.json').write_text(json.dumps({'run':str(R),'spec':str(sp),'root':str(root)},indent=2)+'\n')
+print(json.dumps({'run':str(R),'root':str(root),'source':head,'spec_sha256':sha(sp),'status':e['status']}),flush=True)

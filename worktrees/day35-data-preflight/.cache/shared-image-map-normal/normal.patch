@@ -1,0 +1,33 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/submission-window-normal/normal.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight/.cache/shared-image-map-normal/normal.py
+@@ -10,8 +10,8 @@
+ PYTHON='/home/wzt/ArenaServer/.cache/storage-venv/bin/python';GTEST=Path('/home/wzt/ArenaServer/build/_deps/googletest-src')
+ BUILD=ROOT/'.cache/capacity-normal/normal-20261107-081030-292921-115519/build'
+ SOURCE=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-data-preflight')
+-PRIOR=SOURCE/'.cache/method-peek-weak-normal/normal-20261107-131644-703483-144978/evidence.json'
+-PRIOR_QA=SOURCE/'.cache/method-peek-weak-normal/normal-20261107-131644-703483-144978/root-qa279-audit.json'
++PRIOR=SOURCE/'.cache/submission-window-normal/normal-20261107-155607-793386-157853/evidence.json'
++PRIOR_QA=SOURCE/'.cache/submission-window-normal/normal-20261107-155607-793386-157853/root-qa282-audit.json'
+ QA=Path(SPEC['qa_manifest']) if SPEC['qa_manifest'] else None
+ PROD=Path(SPEC['production_review']) if SPEC['production_review'] else None
+ CHANGED=SPEC['changed_paths'] or []
+@@ -49,8 +49,8 @@
+     assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=SOURCE,text=True).strip()==BASE
+     inv=inventories();prior=json.loads(PRIOR.read_text())
+     assert set(CPP)==set(ALL_CPP),'All seven suites must run now; no retained-case substitution'
+-    assert sum(len(v) for v in prior['actual_cases'].values())==279
+-    assert all(set(prior['actual_cases'][k]).issubset(inv[k]) for k in ALL_CPP),'Original279 case names must be retained'
++    assert sum(len(v) for v in prior['actual_cases'].values())==282
++    assert all(set(prior['actual_cases'][k]).issubset(inv[k]) for k in ALL_CPP),'Original282 case names must be retained'
+     assert all(sha(SOURCE/p)==h for p,h in SPEC['candidate_source_pins'].items()),'Final source freeze differs'
+     a=tracked(ROOT);b=tracked(SOURCE);assert a.keys()==b.keys();different=[p for p in a if a[p]!=b[p]];assert sorted(different)==sorted(CHANGED)
+     frozen={**prior['source_after'],**{p:b[p] for p in CHANGED}};assert all(sha(SOURCE/p)==h for p,h in frozen.items())
+@@ -75,7 +75,7 @@
+     stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S-%f')+'-'+str(os.getpid());out=CACHE/('normal-'+stamp)
+     commands=[{'name':'incremental_build','kind':'metadata','timeout_s':600,'argv':['/usr/local/bin/cmake','--build',str(BUILD),'--target',*[x[1] for x in CPP.values()],'ArenaLobby','--parallel','2','--verbose']}]
+     for k,(_,target,folder,timeout) in CPP.items():commands.append({'name':'cpp_'+k,'kind':'cpp','suite':k,'timeout_s':timeout,'xml':str(out/(k+'.xml')),'argv':[str(BUILD/folder/target),'--gtest_output=xml:'+str(out/(k+'.xml'))]})
+-    v={'status':'PREPARED_AWAITING_ROOT_MIRROR_AND_NATIVE_GRANT','base':BASE,'root':str(ROOT),'source_root':str(SOURCE),'out':str(out),'build':str(BUILD),'runner_sha256':sha(__file__),'source_freeze':frozen,'pins':pins,'inventories':inv,'retained':retained,'commands':commands,'artifacts_before':artifacts,'backups':{p:artifacts[p] for p in sorted(backups)},'newly_pinned_preexisting_artifacts':newly_pinned_preexisting_artifacts,'current_count':current_count,'retained_count':retained_count,'matrix_count':matrix_count,'source_binding_sha256':sha(BINDING),'expected_compile_units':objects,'actual_dependency_proof':affected,'mirror_expected_tracked':b,'mirror_before_tracked':a,'changed_paths':CHANGED,'worktree_diff_sha256':hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=SOURCE)).hexdigest(),'worktree_status':subprocess.check_output(['git','status','--short'],cwd=SOURCE,text=True).strip(),'scope':'Root mirrors only final bound frozen paths before execute; runner NEVER mirrors. Same Debug/inheritedUBSan CMake; no configure/newSan. Actual.d intersection selects compile units. Current/byte-identical qualified retained suites listed separately. Full Co executable includes RoomJobIndex.*. All seven suites execute anew with original279 names preserved; zero retained cases. ArenaLobby Debug compileonly; no Release or performance products touched.'}
++    v={'status':'PREPARED_AWAITING_ROOT_MIRROR_AND_NATIVE_GRANT','base':BASE,'root':str(ROOT),'source_root':str(SOURCE),'out':str(out),'build':str(BUILD),'runner_sha256':sha(__file__),'source_freeze':frozen,'pins':pins,'inventories':inv,'retained':retained,'commands':commands,'artifacts_before':artifacts,'backups':{p:artifacts[p] for p in sorted(backups)},'newly_pinned_preexisting_artifacts':newly_pinned_preexisting_artifacts,'current_count':current_count,'retained_count':retained_count,'matrix_count':matrix_count,'source_binding_sha256':sha(BINDING),'expected_compile_units':objects,'actual_dependency_proof':affected,'mirror_expected_tracked':b,'mirror_before_tracked':a,'changed_paths':CHANGED,'worktree_diff_sha256':hashlib.sha256(subprocess.check_output(['git','diff','--binary'],cwd=SOURCE)).hexdigest(),'worktree_status':subprocess.check_output(['git','status','--short'],cwd=SOURCE,text=True).strip(),'scope':'Root mirrors only final bound frozen paths before execute; runner NEVER mirrors. Same Debug/inheritedUBSan CMake; no configure/newSan. Actual.d intersection selects compile units. Current/byte-identical qualified retained suites listed separately. Full Co executable includes RoomJobIndex.*. All seven suites execute anew with original282 names preserved; zero retained cases. ArenaLobby Debug compileonly; no Release or performance products touched.'}
+     path=CACHE/('plan-'+stamp+'.json');save(path,v);print(json.dumps({'plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'backup_files':len(backups),'actual_dependency_TUs':len(affected),'planned_current':current_count,'retained':retained_count,'matrix_unique':matrix_count,'requires_Root_mirror':CHANGED},indent=2))
+ 
+ def execute(path):

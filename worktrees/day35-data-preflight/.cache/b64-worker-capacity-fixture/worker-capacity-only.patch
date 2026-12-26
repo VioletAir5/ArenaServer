@@ -1,0 +1,17 @@
+--- RoomCoordinatorTest.before-worker-capacity.cpp
++++ tests/lobby/RoomCoordinatorTest.cpp
+@@ -4347,7 +4347,13 @@
+     RoomCoordinator, TwoFullB64SubmissionsShareOneAuthorityTransaction
+ )
+ {
+-    Stack s(129);
++    // Provision this 128-request coalescing case for either owner
++    // placement, including concurrent Control and health requests.
++    Stack s(129, authorityCodecMaxBytes, 256);
++    RecordProperty(
++        "fixture_worker_max_inflight",
++        std::to_string(s.workerMaxInflight)
++    );
+     s.stopCoordinator();
+     s.coordinatorInflight = 128;
+     s.coordinatorBatch = 64;

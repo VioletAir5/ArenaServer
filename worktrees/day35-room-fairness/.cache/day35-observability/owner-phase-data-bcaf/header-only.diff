@@ -1,0 +1,95 @@
+--- READONLY11d8/PhaseTiming.hpp
++++ CACHE/PhaseTiming.hpp
+@@ -96,6 +96,25 @@
+     static_cast<unsigned>(Counter::Count)>
+     counters{};
+ inline std::atomic<std::uint64_t> overflowFlags{0};
++/** Data-only boundary probes; enum statuses 0..12 plus OTHER. */
++enum class DataStage : unsigned
++{
++    Admission, Completion, ActionTrue, ActionFalse, Count
++};
++inline constexpr unsigned dataStatusSlots = 14;
++inline constexpr const char* dataStageNames[] = {
++    "synchronous_admission", "accepted_rpc_owner_completion",
++    "action_complete_true", "action_complete_false"};
++inline constexpr const char* dataStatusNames[] = {
++    "OK", "INVALID_ARGUMENT", "NOT_FOUND", "UNAVAILABLE", "OVERLOADED",
++    "DEADLINE_EXCEEDED", "CANCELLED", "CONFLICT", "INTERNAL",
++    "OUTCOME_UNKNOWN", "UNAUTHENTICATED", "INCOMPATIBLE_VERSION",
++    "CALL_CYCLE", "OTHER"};
++inline std::array<std::array<std::atomic<std::uint64_t>, dataStatusSlots>,
++    static_cast<unsigned>(DataStage::Count)> dataStatuses{};
++inline std::atomic<std::uint64_t> dataDoneFalse{0};
++inline std::uint64_t closedRejected = 0;
++
+ inline void
+ add(std::atomic<std::uint64_t>& target, std::uint64_t value) noexcept
+ {
+@@ -105,6 +124,12 @@
+     );
+     if (value > std::numeric_limits<std::uint64_t>::max() - old)
+         overflowFlags.store(1, std::memory_order_relaxed);
++}
++inline void dataStatus(DataStage stage, int status) noexcept
++{
++    const auto slot = status >= 0 && status <= 12
++                          ? static_cast<unsigned>(status) : 13;
++    add(dataStatuses[static_cast<unsigned>(stage)][slot], 1);
+ }
+ inline void maximum(
+     std::atomic<std::uint64_t>& target, std::uint64_t value
+@@ -219,6 +244,9 @@
+     std::array<std::uint64_t, static_cast<unsigned>(Counter::Count)>
+         reasons{};
+     std::uint64_t overflow = 0;
++    std::array<std::array<std::uint64_t, dataStatusSlots>,
++        static_cast<unsigned>(DataStage::Count)> dataStatuses{};
++    std::uint64_t dataDoneFalse = 0, coordinatorRejected = 0;
+ };
+ inline std::array<Snapshot, 3> snapshots{};
+ inline std::uint64_t originalCapture = 0, originalExpectedCapture = 0,
+@@ -236,7 +264,7 @@
+ }
+ /** Called outside the single-owner io.run_for and after driver join,
+  * never a counter reset. */
+-inline void snapshot(unsigned slot) noexcept
++inline void snapshot(unsigned slot, std::uint64_t rejected) noexcept
+ {
+     if (slot >= snapshots.size())
+         return;
+@@ -263,6 +291,12 @@
+     for (unsigned i = 0; i < s.reasons.size(); ++i)
+         s.reasons[i] = counters[i].load(std::memory_order_relaxed);
+     s.overflow = overflowFlags.load(std::memory_order_relaxed);
++    for (unsigned stage = 0; stage < s.dataStatuses.size(); ++stage)
++        for (unsigned status = 0; status < dataStatusSlots; ++status)
++            s.dataStatuses[stage][status] = dataStatuses[stage][status].load(
++                std::memory_order_relaxed);
++    s.dataDoneFalse = dataDoneFalse.load(std::memory_order_relaxed);
++    s.coordinatorRejected = rejected;
+ }
+ /** Cold I/O only after all original physical close barriers
+  * succeeded. */
+@@ -314,6 +348,21 @@
+                     f << ',';
+                 f << '\"' << counterNames[i] << "\":" << s.reasons[i];
+             }
++            f << "},\"data_done_false\":" << s.dataDoneFalse
++              << ",\"coordinator_rejected\":" << s.coordinatorRejected
++              << ",\"data_boundaries\":{";
++            for (unsigned stage = 0; stage < s.dataStatuses.size(); ++stage)
++            {
++                if (stage) f << ',';
++                f << '\"' << dataStageNames[stage] << "\":{";
++                for (unsigned status = 0; status < dataStatusSlots; ++status)
++                {
++                    if (status) f << ',';
++                    f << '\"' << dataStatusNames[status] << "\":"
++                      << s.dataStatuses[stage][status];
++                }
++                f << '}';
++            }
+             f << "}}";
+         }
+         f << "]}\n";

@@ -1,0 +1,69 @@
+--- before
++++ after
+@@ -27,6 +27,14 @@
+ #include "../../services/lobby/src/RoomJobIndex.h"
+ #include "room/RoomWire.h"
+ #include "room/RoomWorker.h"
++
++extern "C"
++{
++    extern std::atomic<std::uint64_t> day35_receipt_probe_room;
++    extern std::atomic<std::uint64_t> day35_receipt_probe_incarnation;
++    extern std::atomic<std::uint64_t> day35_receipt_probe_visits;
++    extern std::atomic<std::uint64_t> day35_receipt_probe_reuses;
++}
+ 
+ namespace
+ {
+@@ -2844,6 +2852,18 @@
+                              ->directory->find(id)
+                              ->receipts.at(key);
+     ASSERT_TRUE(receipt.applied);
++    day35_receipt_probe_room.store(
++        id.room,
++        std::memory_order_relaxed
++    );
++    day35_receipt_probe_incarnation.store(
++        id.incarnation,
++        std::memory_order_relaxed
++    );
++    s.coordinator->wake();
++    s.until([] { return false; }, 5ms);
++    day35_receipt_probe_visits.store(0, std::memory_order_relaxed);
++    day35_receipt_probe_reuses.store(0, std::memory_order_relaxed);
+     const auto revision = s.authority->snapshot()->revision;
+     for (unsigned i = 0; i != 3; ++i)
+         s.transact([](auto&, auto complete)
+@@ -2856,6 +2876,32 @@
+                    !stats.walInflight;
+         }
+     ));
++    s.coordinator->wake();
++    s.until([] { return false; }, 10ms);
++    const auto probeVisits = day35_receipt_probe_visits.load(
++        std::memory_order_relaxed
++    );
++    const auto probeReuses = day35_receipt_probe_reuses.load(
++        std::memory_order_relaxed
++    );
++    RecordProperty(
++        "day35_receipt_probe_room",
++        std::to_string(id.room)
++    );
++    RecordProperty(
++        "day35_receipt_probe_incarnation",
++        std::to_string(id.incarnation)
++    );
++    RecordProperty(
++        "day35_receipt_probe_visits",
++        std::to_string(probeVisits)
++    );
++    RecordProperty(
++        "day35_receipt_probe_reuses",
++        std::to_string(probeReuses)
++    );
++    EXPECT_GT(probeReuses, 0u);
++    EXPECT_EQ(probeVisits, 0u);
+     const auto current = s.authority->snapshot()
+                              ->directory->weakRecord(id);
+     EXPECT_FALSE(old.owner_before(current));

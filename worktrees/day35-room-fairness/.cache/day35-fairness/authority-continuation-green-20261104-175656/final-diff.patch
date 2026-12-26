@@ -1,0 +1,1928 @@
+diff --git a/services/lobby/include/lobby/LobbyAuthority.h b/services/lobby/include/lobby/LobbyAuthority.h
+index 1dfe433..0f847e2 100644
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -88,10 +88,7 @@ public:
+     private:
+         struct Auxiliary;
+         friend struct State;
+-        explicit WorkingState(
+-            std::shared_ptr<Auxiliary>,
+-            std::shared_ptr<const Snapshot>
+-        );
++        explicit WorkingState(std::shared_ptr<Auxiliary>, std::shared_ptr<const Snapshot>);
+         /// Owns the frozen clocks, metadata and disposable effect
+         /// collector.
+         std::shared_ptr<Auxiliary> m_aux;
+@@ -154,6 +151,14 @@ public:
+         std::size_t pending{0}, roomPending{0};
+         std::uint64_t committed{0}, rejected{0}, cancelled{0},
+             callbackFailures{0};
++        /// Automatic steady-clock due in this process generation.
++        /// Admitted counts ingress WAL ACK; applied counts canonical
++        /// RoomApply WAL ACK. Unapplied due remains debt on shutdown.
++        std::uint64_t autoDue{0}, autoAdmitted{0}, autoApplied{0},
++            pendingAutoDebt{0}, maxAutoAckLagNanos{0};
++        /// Last automatic canonical ACK sample, in steady
++        /// nanoseconds.
++        std::uint64_t lastAutoAckDueNanos{0}, lastAutoAckNanos{0};
+         AtomicJournal::Stats journal;
+     };
+ 
+@@ -177,8 +182,10 @@ public:
+         Completion,
+         bool atTick = false
+     );
+-    /** @brief Coalesces one explicit logical cutoff, including in
+-     * manual tick mode. */
++    /** @brief Coalesces one logical round over the currently eligible
++     * rooms, including in manual mode. Finite WAL batches continue
++     * that round; an already pending tick satisfies its room target.
++     * An unadmitted pulse is not a durable restart obligation. */
+     void requestTick() noexcept;
+     /** @brief Closes admission and drains physical I/O without
+      * blocking its caller. */
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index f398176..e8e72f4 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -67,8 +67,7 @@ bool elapsed(
+     return std::chrono::duration_cast<
+                std::chrono::duration<std::uint64_t, std::milli>>(
+                std::chrono::duration<std::uint64_t, Clock::period>{
+-                   ticks
+-               }
++                   ticks}
+            )
+                .count() >=
+            static_cast<std::uint64_t>(duration.count());
+@@ -225,8 +224,8 @@ bool validMetadata(
+                 if (service::room::Member{
+                         member.playerId,
+                         member.sessionId,
+-                        member.roomEpoch
+-                    } != managed.allocation.members[i] ||
++                        member.roomEpoch} !=
++                        managed.allocation.members[i] ||
+                     member.initialMmr !=
+                         managed.allocation.initialMmr[i])
+                     return false;
+@@ -239,8 +238,7 @@ bool validMetadata(
+     {
+         const RoomIdentity id{
+             pending.room_id(),
+-            pending.incarnation()
+-        };
++            pending.incarnation()};
+         const auto live = saved.roomImages.find(id);
+         const bool stagedManual = !pending.match_id() &&
+                                   live != saved.roomImages.end() &&
+@@ -404,8 +402,8 @@ bool validMetadata(
+                   arena::lobby_meta::SettlementDelivery::
+                       OUTCOME_UNKNOWN ||
+               delivery.phase() ==
+-                  arena::lobby_meta::SettlementDelivery::
+-                      ACKNOWLEDGED) &&
++                  arena::lobby_meta::SettlementDelivery::ACKNOWLEDGED
++             ) &&
+              !delivery.attempts()) ||
+             delivery.request().empty() ||
+             delivery.request().size() > authorityCodecMaxBytes ||
+@@ -442,16 +440,14 @@ bool validMetadata(
+                 member.final_y() <
+                     -config.rooms.actor.positionLimit ||
+                 member.final_y() > config.rooms.actor.positionLimit ||
+-                (index &&
+-                 record.participants(index - 1).player_id() >=
+-                     member.player_id()))
++                (index && record.participants(index - 1).player_id(
++                          ) >= member.player_id()))
+                 return false;
+         }
+         const auto match = std::find_if(
+             saved.core.rooms.matches.begin(),
+             saved.core.rooms.matches.end(),
+-            [&](const auto& value)
+-            {
++            [&](const auto& value) {
+                 return value.allocation.matchId ==
+                        delivery.match_id();
+             }
+@@ -577,8 +573,7 @@ constexpr std::array<std::uint64_t RoomMetrics::*, 11> roomCounters{
+     &RoomMetrics::persistenceSubmitted,
+     &RoomMetrics::persistenceRejected,
+     &RoomMetrics::persistenceFailed,
+-    &RoomMetrics::persistenceCommitted
+-};
++    &RoomMetrics::persistenceCommitted};
+ void stripGauges(RoomMetrics& metrics)
+ {
+     metrics.actors = metrics
+@@ -604,8 +599,7 @@ emptyLegacy(const RoomServiceConfig& config, Clock::time_point now)
+         true,
+         true,
+         false,
+-        false
+-    };
++        false};
+     RoomCheckpoint
+         saved{policy, {}, {}, {}, now, true, true, true, 0};
+     saved.counterVersion = 1;
+@@ -728,8 +722,7 @@ void addRetiredCounters(
+     values.persistenceFailed = c.settlementsFailed;
+     for (const auto member : roomCounters)
+         if (values.*member > UINT64_MAX - target.*member)
+-            throw std::invalid_argument(
+-                "retired room ledger overflow"
++            throw std::invalid_argument("retired room ledger overflow"
+             );
+     for (const auto member : roomCounters)
+         target.*member += values.*member;
+@@ -801,8 +794,8 @@ std::string_view phaseName(service::room::RuntimePhase phase) noexcept
+     }
+     return "Unknown";
+ }
+-std::string_view
+-reasonName(service::room::RuntimeReason reason) noexcept
++std::string_view reasonName(service::room::RuntimeReason reason
++) noexcept
+ {
+     using Reason = service::room::RuntimeReason;
+     switch (reason)
+@@ -991,6 +984,20 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         Clock::time_point deadline;
+         std::shared_ptr<std::atomic<bool>> cancelled;
+         bool atTick;
++        std::uint64_t roomSequence{0};
++    };
++    struct ScheduledAdmission
++    {
++        RoomIdentity room;
++        std::uint64_t ordinal, logical;
++        Clock::time_point due;
++    };
++    struct ScheduleCell
++    {
++        std::optional<Clock::time_point> firstDue;
++        std::uint64_t observedDue{0}, admitted{0}, manualTarget{0};
++        std::uint64_t blockedRevision{0};
++        std::optional<ScheduledAdmission> pending;
+     };
+     struct Batch
+     {
+@@ -1000,7 +1007,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         std::vector<CommitReply> replies;
+         std::vector<SessionBinding> revoked;
+         std::vector<RoomPublicationEvent> roomEvents;
+-        bool bootstrap{false};
++        std::vector<ScheduledAdmission> scheduled;
++        std::optional<RoomIdentity> cutoffAfter;
++        std::uint64_t maintenanceThrough{0};
++        bool roomTurn{false}, bootstrap{false};
+     };
+     State(boost::asio::any_io_executor executor, Config configured)
+         : owner(boost::asio::make_strand(executor))
+@@ -1030,10 +1040,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             auxiliary->meta.set_ticket_next(value + 1);
+             return value;
+         };
+-        auto eligibility = [registry = std::move(registry)](
+-                               auto player,
+-                               auto session
+-                           )
++        auto eligibility = [registry = std::move(registry
++                            )](auto player, auto session)
+         {
+             const auto current = registry->snapshot(player);
+             if (!current || current->sessionId != session ||
+@@ -1070,8 +1078,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 saved.core.registry,
+                 registryConfig
+             ))
+-            throw std::invalid_argument(
+-                "invalid registry checkpoint"
++            throw std::invalid_argument("invalid registry checkpoint"
+             );
+         // Queue restoration still checks its complete FSM and
+         // accounting rules.
+@@ -1106,8 +1113,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     std::chrono::system_clock::duration::max()
+                 )
+                     .count())
+-            throw std::invalid_argument(
+-                "invalid authority wall clock"
++            throw std::invalid_argument("invalid authority wall clock"
+             );
+         if (source)
+             aux->meta = source->meta;
+@@ -1172,8 +1178,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             );
+         return candidate;
+     }
+-    void closeSlots(
+-        const std::vector<std::shared_ptr<CaptureSlot>>& slots
++    void
++    closeSlots(const std::vector<std::shared_ptr<CaptureSlot>>& slots
+     ) noexcept
+     {
+         for (const auto& slot : slots)
+@@ -1251,19 +1257,252 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             fail();
+         }
+     }
++    static constexpr auto tickPeriod = std::chrono::milliseconds(50);
++    static void addCounter(std::uint64_t& value, std::uint64_t amount)
++    {
++        if (amount > UINT64_MAX - value)
++            throw std::overflow_error(
++                "authority schedule counter exhausted"
++            );
++        value += amount;
++    }
++    static Clock::time_point
++    nextDueAfter(Clock::time_point origin, Clock::time_point now)
++    {
++        if (now < origin)
++            throw std::overflow_error(
++                "authority steady clock regressed"
++            );
++        const auto periods = (now - origin) / tickPeriod;
++        const auto available = (Clock::time_point::max() - origin) /
++                               tickPeriod;
++        if (periods >= available)
++            throw std::overflow_error(
++                "authority schedule time exhausted"
++            );
++        return origin + tickPeriod * (periods + 1);
++    }
++    static std::uint64_t
++    dueOrdinalAt(Clock::time_point first, Clock::time_point now)
++    {
++        if (now < first)
++            return 0;
++        return static_cast<std::uint64_t>(
++                   (now - first) / tickPeriod
++               ) +
++               1;
++    }
++    static Clock::time_point
++    dueAt(Clock::time_point first, std::uint64_t ordinal)
++    {
++        const auto available = (Clock::time_point::max() - first) /
++                               tickPeriod;
++        if (!ordinal ||
++            ordinal - 1 > static_cast<std::uint64_t>(available))
++            throw std::overflow_error(
++                "authority schedule ordinal exhausted"
++            );
++        return first + tickPeriod * (ordinal - 1);
++    }
++    static bool pendingTick(const RoomRouteRecord& route)
++    {
++        return std::any_of(
++            route.inbox.begin(),
++            route.inbox.end(),
++            [](const auto& input)
++            { return input.operation.kind == RoomIngressKind::Tick; }
++        );
++    }
++    static bool manualPending(const Snapshot& source, RoomIdentity id)
++    {
++        return std::any_of(
++            source.meta.pending_rooms().begin(),
++            source.meta.pending_rooms().end(),
++            [id](const auto& pending)
++            {
++                return !pending.match_id() &&
++                       pending.room_id() == id.room &&
++                       pending.incarnation() == id.incarnation;
++            }
++        );
++    }
++    void
++    refreshSchedules(const Snapshot& source, Clock::time_point now)
++    {
++        for (auto it = schedules.begin(); it != schedules.end();)
++            if (!source.roomImages.contains(it->first) ||
++                manualPending(source, it->first))
++                it = schedules.erase(it);
++            else
++                ++it;
++        std::uint64_t newlyDue = 0;
++        for (const auto& [id, image] : source.roomImages)
++        {
++            (void)image;
++            if (manualPending(source, id))
++                continue;
++            auto [position, inserted] = schedules.try_emplace(id);
++            auto& cell = position->second;
++            if (inserted && scheduleOrigin)
++                cell.firstDue = nextDueAfter(*scheduleOrigin, now);
++            const auto* route = source.directory->find(id);
++            if (cell.firstDue && route &&
++                route->lifecycle == RoomRouteLifecycle::Active)
++            {
++                const auto target = dueOrdinalAt(*cell.firstDue, now);
++                if (target < cell.observedDue)
++                    throw std::overflow_error(
++                        "authority steady clock regressed"
++                    );
++                addCounter(newlyDue, target - cell.observedDue);
++                cell.observedDue = target;
++            }
++        }
++        std::lock_guard lock(mutex);
++        addCounter(counts.autoDue, newlyDue);
++        counts.pendingAutoDebt = counts.autoDue - counts.autoApplied;
++    }
++    void signalRound(bool manual)
++    {
++        addCounter(maintenanceRequested, 1);
++        schedulingBlockedRevision = 0;
++        {
++            std::lock_guard lock(mutex);
++            roomDueThrough = lastRoomSequence;
++        }
++        const auto source = published.load(std::memory_order_acquire);
++        if (!source)
++            return;
++        refreshSchedules(*source, Clock::now());
++        for (auto& [id, cell] : schedules)
++        {
++            cell.blockedRevision = 0;
++            if (!manual)
++                continue;
++            const auto* route = source->directory->find(id);
++            if (!route)
++                continue;
++            // An already durable pending tick satisfies this pulse.
++            if (pendingTick(*route))
++                continue;
++            if (route->admittedTick == UINT64_MAX)
++                throw std::overflow_error(
++                    "authority logical cutoff exhausted"
++                );
++            cell.manualTarget = std::max(
++                cell.manualTarget,
++                route->admittedTick + 1
++            );
++        }
++    }
++    bool scheduledRoomWork(const Snapshot& source) const
++    {
++        if (schedulingBlockedRevision == source.revision)
++            return false;
++        if (maintenanceRequested != maintenanceCommitted)
++            return true;
++        for (const auto& [id, cell] : schedules)
++        {
++            const auto* route = source.directory->find(id);
++            if (route && cell.blockedRevision != source.revision &&
++                (cell.manualTarget > route->admittedTick ||
++                 cell.observedDue > cell.admitted) &&
++                !pendingTick(*route))
++                return true;
++        }
++        return false;
++    }
++    bool completeScheduling(
++        const Batch& batch, Clock::time_point acknowledged
++    ) noexcept
++    {
++        for (const auto& admitted : batch.scheduled)
++        {
++            const auto found = schedules.find(admitted.room);
++            if (found == schedules.end() || found->second.pending ||
++                found->second.admitted == UINT64_MAX ||
++                admitted.ordinal != found->second.admitted + 1)
++                return false;
++            found->second.admitted = admitted.ordinal;
++            found->second.pending = admitted;
++        }
++        std::uint64_t applied = 0, maximumLag = 0, lastDue = 0;
++        for (auto& [id, cell] : schedules)
++        {
++            const auto* route = batch.snapshot->directory->find(id);
++            if (!route)
++                continue;
++            if (cell.manualTarget <= route->admittedTick)
++                cell.manualTarget = 0;
++            if (!cell.pending ||
++                route->image.logicalTick < cell.pending->logical)
++                continue;
++            if (acknowledged < cell.pending->due)
++                return false;
++            const auto lag = std::chrono::duration_cast<
++                                 std::chrono::nanoseconds>(
++                                 acknowledged - cell.pending->due
++            )
++                                 .count();
++            maximumLag = std::max(
++                maximumLag,
++                static_cast<std::uint64_t>(lag)
++            );
++            lastDue = static_cast<std::uint64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    cell.pending->due.time_since_epoch()
++                )
++                    .count()
++            );
++            ++applied;
++            cell.pending.reset();
++        }
++        if (batch.cutoffAfter)
++            cutoffAfter = batch.cutoffAfter;
++        maintenanceCommitted = std::max(
++            maintenanceCommitted,
++            batch.maintenanceThrough
++        );
++        std::lock_guard lock(mutex);
++        if (batch.scheduled.size() >
++                UINT64_MAX - counts.autoAdmitted ||
++            applied > UINT64_MAX - counts.autoApplied)
++            return false;
++        counts.autoAdmitted += batch.scheduled.size();
++        counts.autoApplied += applied;
++        counts.pendingAutoDebt = counts.autoDue - counts.autoApplied;
++        counts.maxAutoAckLagNanos = std::max(
++            counts.maxAutoAckLagNanos,
++            maximumLag
++        );
++        if (applied)
++        {
++            counts.lastAutoAckDueNanos = lastDue;
++            counts.lastAutoAckNanos = static_cast<std::uint64_t>(
++                std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    acknowledged.time_since_epoch()
++                )
++                    .count()
++            );
++        }
++        return true;
++    }
+     void armTick()
+     {
+         if (!config.autoTicks || stopping.load())
+             return;
+-        tickTimer.expires_after(std::chrono::milliseconds(50));
++        const auto now = Clock::now();
++        if (!scheduleOrigin)
++            scheduleOrigin = now;
++        tickTimer.expires_at(nextDueAfter(*scheduleOrigin, now));
+         tickTimer.async_wait(
+             [self = shared_from_this()](auto error)
+             {
+                 if (error || self->stopping.load())
+                     return;
+-                self->tickDue = true;
+                 try
+                 {
++                    self->signalRound(false);
+                     self->armTick();
+                     self->pump();
+                 }
+@@ -1309,8 +1548,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 std::none_of(
+                     current.core.rooms.matches.begin(),
+                     current.core.rooms.matches.end(),
+-                    [&](const auto& match)
+-                    {
++                    [&](const auto& match) {
+                         return match.allocation.matchId ==
+                                delivery.match_id();
+                     }
+@@ -1377,8 +1615,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 std::none_of(
+                     candidate.legacyRooms.matches.begin(),
+                     candidate.legacyRooms.matches.end(),
+-                    [&](const auto& match)
+-                    {
++                    [&](const auto& match) {
+                         return match.allocation.matchId ==
+                                delivery.match_id();
+                     }
+@@ -1390,7 +1627,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 settlements->DeleteSubrange(index, 1);
+         }
+     }
+-    void appendRoomCutoffs(WorkingState& candidate)
++    void appendRoomCutoffs(
++        WorkingState& candidate,
++        std::vector<ScheduledAdmission>& scheduled,
++        std::vector<RoomIdentity>& blocked,
++        std::optional<RoomIdentity>& after
++    )
+     {
+         if (!candidate.base || candidate.base->roomImages.empty() ||
+             candidate.roomChanges.size() >=
+@@ -1417,8 +1659,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 {value.playerId, value.sessionId, value.roomEpoch},
+                 value.epoch,
+                 value.connectionId,
+-                value.presence == Presence::Online
+-            };
++                value.presence == Presence::Online};
+         };
+         const auto& views = candidate.base->roomImages;
+         auto first = cutoffAfter ? views.upper_bound(*cutoffAfter)
+@@ -1431,6 +1672,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             const auto id = position->first;
+             if (++position == views.end())
+                 position = views.begin();
++            auto selected = schedules.find(id);
++            if (selected == schedules.end())
++                continue;
++            auto& cell = selected->second;
++            const auto* admittedRoute = candidate.base->directory
++                                            ->find(id);
++            if (!admittedRoute ||
++                cell.blockedRevision == candidate.base->revision ||
++                (cell.manualTarget <= admittedRoute->admittedTick &&
++                 cell.observedDue <= cell.admitted))
++                continue;
++            // Qualification belongs to this disposable candidate.
++            blocked.push_back(id);
+             const bool manualPending = std::any_of(
+                 candidate.meta.pending_rooms().begin(),
+                 candidate.meta.pending_rooms().end(),
+@@ -1549,17 +1803,22 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 config.directoryLimits.maxOperationBytes)
+                 continue;
+             const auto logical = route->admittedTick + 1;
+-            candidate.roomChanges.push_back(
+-                RoomAccept{
+-                    id,
+-                    route->ownerEpoch,
+-                    {"tick/" + std::to_string(logical),
+-                     RoomIngressKind::Tick,
++            candidate.roomChanges.push_back(RoomAccept{
++                id,
++                route->ownerEpoch,
++                {"tick/" + std::to_string(logical),
++                 RoomIngressKind::Tick,
++                 logical,
++                 *encoded}});
++            if (cell.observedDue > cell.admitted)
++                scheduled.push_back(
++                    {id,
++                     cell.admitted + 1,
+                      logical,
+-                     *encoded}
+-                }
+-            );
+-            cutoffAfter = id;
++                     dueAt(*cell.firstDue, cell.admitted + 1)}
++                );
++            blocked.pop_back();
++            after = id;
+             if (candidate.roomChanges.size() ==
+                 config.directoryLimits.maxCommands)
+                 break;
+@@ -1612,19 +1871,15 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 pending->incarnation()
+             );
+             pending->set_match_id(room->matchId);
+-            pending->set_created_unix_ms(
+-                std::max<std::uint64_t>(
+-                    1,
+-                    static_cast<std::uint64_t>(candidate.wallNow) *
+-                        1000
+-                )
+-            );
++            pending->set_created_unix_ms(std::max<std::uint64_t>(
++                1,
++                static_cast<std::uint64_t>(candidate.wallNow) * 1000
++            ));
+             pending->set_deadline_nanos(now + 10'000'000'000LL);
+             // The existing active assignment is its durable pin. Only
+             // the remote create result or bounded abort may call
+             // queue.release().
+         }
+-        appendRoomCutoffs(candidate);
+     }
+     std::shared_ptr<Snapshot> freeze(
+         WorkingState& candidate,
+@@ -1683,18 +1938,16 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                             "release"
+                         );
+                 }
+-                else if (
+-                    std::any_of(
+-                        result->core.registry.entries.begin(),
+-                        result->core.registry.entries.end(),
+-                        [&](const auto& entry)
+-                        {
+-                            return entry.snapshot.roomId &&
+-                                   entry.snapshot.roomId->value() ==
+-                                       id.room;
+-                        }
+-                    )
+-                )
++                else if (std::any_of(
++                             result->core.registry.entries.begin(),
++                             result->core.registry.entries.end(),
++                             [&](const auto& entry)
++                             {
++                                 return entry.snapshot.roomId &&
++                                        entry.snapshot.roomId->value(
++                                        ) == id.room;
++                             }
++                         ))
+                     throw std::invalid_argument(
+                         "manual room retired with bound players"
+                     );
+@@ -1820,9 +2073,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         "legacy room removed before worker adoption"
+                     );
+         }
+-        candidate.m_aux->directoryCandidate.emplace(
+-            std::move(*planned)
+-        );
++        candidate.m_aux->directoryCandidate.emplace(std::move(*planned
++        ));
+         result->meta = candidate.meta;
+         if (!validMetadata(
+                 *result,
+@@ -1910,8 +2162,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 const auto found = std::find_if(
+                     result->meta.settlements().begin(),
+                     result->meta.settlements().end(),
+-                    [&](const auto& value)
+-                    {
++                    [&](const auto& value) {
+                         return value.match_id() ==
+                                delivery.match_id();
+                     }
+@@ -1926,8 +2177,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         std::any_of(
+                             result->core.rooms.matches.begin(),
+                             result->core.rooms.matches.end(),
+-                            [&](const auto& match)
+-                            {
++                            [&](const auto& match) {
+                                 return match.allocation.matchId ==
+                                        delivery.match_id();
+                             }
+@@ -2034,8 +2284,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         self->fail();
+                         return;
+                     }
+-                    batch->snapshot->directory = std::move(
+-                        *directory
++                    batch->snapshot->directory = std::move(*directory
+                     );
+                     self->published.store(
+                         batch->snapshot,
+@@ -2047,10 +2296,22 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         if (batch->bootstrap)
+                         {
+                             self->counts.initialized = true;
+-                            self->counts.ready = !self->stopping
+-                                                      .load();
++                            self->counts.ready = !self->stopping.load(
++                            );
+                         }
+                     }
++                    if (!self->completeScheduling(
++                            *batch,
++                            Clock::now()
++                        ))
++                    {
++                        self->failJobs(
++                            batch->jobs,
++                            Error::OutcomeUnknown
++                        );
++                        self->fail();
++                        return;
++                    }
+                     logRoomPublications(batch->roomEvents);
+                     for (const auto binding : batch->revoked)
+                         if (self->config.onRevoked)
+@@ -2076,6 +2337,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                                            ? Error::OutcomeUnknown
+                                            : mapError(result.error());
+                     self->failJobs(batch->jobs, error);
++                    if (batch->roomTurn)
++                        self->schedulingBlockedRevision =
++                            batch->snapshot->revision - 1;
+                     if (batch->bootstrap ||
+                         error == Error::OutcomeUnknown ||
+                         error == Error::Unavailable ||
+@@ -2087,6 +2351,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         );
+         if (!accepted)
+         {
++            if (batch->roomTurn)
++                schedulingBlockedRevision = batch->snapshot
++                                                ->revision -
++                                            1;
+             writing = false;
+             {
+                 std::lock_guard lock(mutex);
+@@ -2105,6 +2373,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     }
+     catch (...)
+     {
++        if (batch->roomTurn)
++            schedulingBlockedRevision = batch->snapshot->revision - 1;
+         writing = false;
+         {
+             std::lock_guard lock(mutex);
+@@ -2118,6 +2388,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     }
+     void transact(std::vector<std::shared_ptr<Job>> jobs, bool tick)
+     {
++        const auto maintenanceThrough = tick ? maintenanceRequested
++                                             : 0;
++        const bool maintenance = tick && maintenanceThrough >
++                                             maintenanceCommitted;
+         std::vector<std::shared_ptr<CaptureSlot>> slots;
+         try
+         {
+@@ -2131,9 +2405,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             WorkingState::Auxiliary frozen;
+             frozen.now = config.now();
+             frozen.wall = config.wallNow();
+-            if (tick && jobs.empty() &&
++            if (maintenance && jobs.empty() &&
+                 !tickWork(*source, frozen.now, frozen.wall))
+             {
++                maintenanceCommitted = maintenanceThrough;
+                 resume();
+                 return;
+             }
+@@ -2156,8 +2431,35 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     }
+                 );
+             }
++            std::vector<ScheduledAdmission> scheduled;
++            std::vector<RoomIdentity> blocked;
++            std::optional<RoomIdentity> after;
+             if (tick)
+-                advance(*candidate);
++            {
++                scheduled.reserve(config.directoryLimits.maxCommands);
++                blocked.reserve(schedules.size());
++                if (maintenance)
++                    advance(*candidate);
++                appendRoomCutoffs(
++                    *candidate,
++                    scheduled,
++                    blocked,
++                    after
++                );
++                if (!maintenance && jobs.empty() &&
++                    candidate->roomChanges.empty())
++                {
++                    // No mutation or WAL: these proofs describe the
++                    // exact still-published predecessor only.
++                    for (const auto id : blocked)
++                        if (auto found = schedules.find(id);
++                            found != schedules.end())
++                            found->second
++                                .blockedRevision = source->revision;
++                    resume();
++                    return;
++                }
++            }
+             reconcileTransports(*candidate);
+             for (const auto& slot : slots)
+                 if (!slot->reply || slot->invalid ||
+@@ -2176,6 +2478,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             auto mutations = encode(*next, candidate.get());
+             auto batch = std::make_shared<Batch>();
+             batch->snapshot = next;
++            batch->scheduled = std::move(scheduled);
++            batch->cutoffAfter = after;
++            batch->maintenanceThrough = maintenanceThrough;
++            batch->roomTurn = tick;
+             batch->roomEvents = roomPublicationEvents(*source, *next);
+             batch->directoryCandidate = std::move(
+                 candidate->m_aux->directoryCandidate
+@@ -2220,23 +2526,33 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     target.swap(prepared);
+                 }
+                 failJobs(cancelled, Error::Cancelled);
+-                if (tick)
+-                    tickDue = true;
+                 resume();
+                 return;
+             }
+             admit(std::move(batch), std::move(mutations));
+         }
++        catch (const std::overflow_error&)
++        {
++            closeSlots(slots);
++            failJobs(jobs, Error::InvalidState);
++            fail();
++        }
+         catch (const std::bad_alloc&)
+         {
+             closeSlots(slots);
+             failJobs(jobs, Error::Capacity);
++            if (tick)
++                if (auto current = published.load())
++                    schedulingBlockedRevision = current->revision;
+             resume();
+         }
+         catch (...)
+         {
+             closeSlots(slots);
+             failJobs(jobs, Error::InvalidState);
++            if (tick && jobs.empty())
++                if (auto current = published.load())
++                    schedulingBlockedRevision = current->revision;
+             resume();
+         }
+     }
+@@ -2250,15 +2566,27 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             close();
+             return;
+         }
++        const auto source = published.load(std::memory_order_acquire);
++        if (!source)
++            return;
++        refreshSchedules(*source, Clock::now());
+         if (tickRequested.exchange(false))
+-            tickDue = true;
++            signalRound(true);
++        const bool roomWork = scheduledRoomWork(*source);
+         std::vector<std::shared_ptr<Job>> jobs;
+         bool tick = false;
+         {
+             std::lock_guard lock(mutex);
+             if (!counts.ready)
+                 return;
+-            if (tickDue && (controlJobs.empty() || !lastWasTick))
++            const bool eligibleJobs = !roomJobs.empty() &&
++                                      roomJobs.front()
++                                              ->roomSequence <=
++                                          roomDueThrough &&
++                                      schedulingBlockedRevision !=
++                                          source->revision;
++            if ((roomWork || eligibleJobs) &&
++                (controlJobs.empty() || !lastWasTick))
+             {
+                 const auto batchLimit = std::max<std::size_t>(
+                     1,
+@@ -2267,17 +2595,18 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         config.directoryLimits.maxCommands / 2
+                     )
+                 );
+-                const auto count = std::min(
+-                    roomJobs.size(),
+-                    batchLimit
+-                );
++                std::size_t count = 0;
++                while (count < roomJobs.size() &&
++                       count < batchLimit &&
++                       roomJobs[count]->roomSequence <= roomDueThrough
++                )
++                    ++count;
+                 jobs.reserve(count);
+                 const auto end = roomJobs.begin() +
+                                  static_cast<std::ptrdiff_t>(count);
+                 jobs.assign(roomJobs.begin(), end);
+                 roomJobs.erase(roomJobs.begin(), end);
+                 tick = true;
+-                tickDue = false;
+             }
+             else if (!controlJobs.empty())
+             {
+@@ -2342,8 +2671,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             return right && left > UINT64_MAX / right ? UINT64_MAX
+                                                       : left * right;
+         };
+-        const auto add = [](std::uint64_t left, std::uint64_t right)
+-        {
++        const auto add = [](std::uint64_t left, std::uint64_t right) {
+             return right > UINT64_MAX - left ? UINT64_MAX
+                                              : left + right;
+         };
+@@ -2391,8 +2719,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 );
+             const Identity identity{
+                 archive.roomId,
+-                archive.incarnation
+-            };
++                archive.incarnation};
+             histories.insert(identity);
+             const auto actor = actors.find(identity);
+             if (actor != actors.end() &&
+@@ -2467,9 +2794,8 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 admit(std::move(batch), std::move(mutations));
+                 return;
+             }
+-            const auto core = durable->values.find(
+-                std::string(coreKey)
+-            );
++            const auto core = durable->values.find(std::string(coreKey
++            ));
+             const auto metadata = durable->values.find(
+                 std::string(metadataKey)
+             );
+@@ -2601,6 +2927,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     /// Owner-local round robin prevents one bounded cutoff batch
+     /// starving later rooms.
+     std::optional<RoomIdentity> cutoffAfter;
++    // Rebuilt after recovery: unadmitted old-generation due is not
++    // durable.
++    std::optional<Clock::time_point> scheduleOrigin;
++    std::map<RoomIdentity, ScheduleCell> schedules;
++    std::uint64_t maintenanceRequested{0}, maintenanceCommitted{0},
++        schedulingBlockedRevision{0};
+     std::shared_ptr<const RoomDirectory> initialDirectory;
+     /// External admission and accounting; never held over client
+     /// callbacks.
+@@ -2609,9 +2941,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     std::shared_ptr<AtomicJournal> store;
+     std::atomic<std::shared_ptr<const Snapshot>> published;
+     std::deque<std::shared_ptr<Job>> controlJobs, roomJobs;
++    std::uint64_t lastRoomSequence{0}, roomDueThrough{0};
+     std::atomic<bool> stopping{false}, tickRequested{false};
+-    bool writing{false}, wakeQueued{false}, tickDue{false},
+-        lastWasTick{false};
++    bool writing{false}, wakeQueued{false}, lastWasTick{false};
+     boost::asio::steady_timer tickTimer, closeTimer;
+ };
+ 
+@@ -2669,8 +3001,7 @@ try
+         std::move(completion),
+         deadline,
+         cancelled,
+-        atTick
+-    });
++        atTick});
+     Cancellation cancel = [cancelled]
+     { cancelled->store(true, std::memory_order_release); };
+     auto state = m_state;
+@@ -2687,8 +3018,16 @@ try
+             ++state->counts.rejected;
+             return std::unexpected(Error::Capacity);
+         }
++        if (atTick)
++        {
++            if (state->lastRoomSequence == UINT64_MAX)
++                return std::unexpected(Error::Capacity);
++            job->roomSequence = state->lastRoomSequence + 1;
++        }
+         (atTick ? state->roomJobs : state->controlJobs)
+             .push_back(job);
++        if (atTick)
++            state->lastRoomSequence = job->roomSequence;
+         ++state->counts.pending;
+         if (atTick)
+             ++state->counts.roomPending;
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index f42d340..e020421 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -204,8 +204,7 @@ protected:
+     {
+         Pending pending{
+             std::make_shared<std::optional<Result>>(),
+-            {}
+-        };
++            {}};
+         auto admitted = authority->submit(
+             std::move(mutation),
+             Authority::Clock::now() + 3s,
+@@ -221,8 +220,7 @@ protected:
+     Result await(Pending& pending)
+     {
+         if (!until([&] { return pending.result->has_value(); }))
+-            throw std::runtime_error(
+-                "transaction completion missing"
++            throw std::runtime_error("transaction completion missing"
+             );
+         return std::move(**pending.result);
+     }
+@@ -272,8 +270,7 @@ protected:
+                 const auto binding = SessionBinding{
+                     token.claims.playerId,
+                     handle,
+-                    token.claims.epoch
+-                };
++                    token.claims.epoch};
+                 auto installed = candidate.online->installVerified(
+                     token,
+                     handle,
+@@ -287,15 +284,13 @@ protected:
+                     );
+                 if (room && !candidate.online
+                                  ->joinRoom(binding, RoomId{room}))
+-                    throw std::runtime_error(
+-                        "manual room join failed"
++                    throw std::runtime_error("manual room join failed"
+                     );
+                 auto* transport = candidate.meta.add_transports();
+                 transport->set_gateway_instance("test-gateway");
+                 transport->set_connection_id(handle + 100);
+                 transport->set_handle(handle);
+-                transport->set_player_id(
+-                    token.claims.playerId.value()
++                transport->set_player_id(token.claims.playerId.value()
+                 );
+                 transport->set_epoch(token.claims.epoch);
+                 transport->set_token_expires_at_unix(
+@@ -324,8 +319,7 @@ protected:
+         );
+         const auto reply = result.reply->login_response();
+         if (!tokens->verify(reply.session_token()))
+-            throw std::runtime_error(
+-                "real token verification failed"
++            throw std::runtime_error("real token verification failed"
+             );
+         return reply;
+     }
+@@ -336,8 +330,7 @@ protected:
+             config.rooms.maxPendingPerRoom,
+             config.rooms.battleDurationTicks,
+             config.rooms.readyTimeoutTicks,
+-            config.rooms.resultRetention.count() * 1'000'000
+-        };
++            config.rooms.resultRetention.count() * 1'000'000};
+     }
+     RoomWorkerImage workerImage(
+         const service::room::RuntimeImage& image, std::uint64_t cursor
+@@ -351,8 +344,7 @@ protected:
+             image.actor.checksum,
+             cursor,
+             *opaque,
+-            image.logicalCutoff
+-        };
++            image.logicalCutoff};
+     }
+     RoomIdentity
+     createPending(const arena::lobby_meta::PendingRoom& reservation)
+@@ -364,8 +356,7 @@ protected:
+             const auto found = std::find_if(
+                 snapshot->core.registry.rooms.begin(),
+                 snapshot->core.registry.rooms.end(),
+-                [&](const auto& room)
+-                {
++                [&](const auto& room) {
+                     return room.roomId.value() ==
+                            reservation.room_id();
+                 }
+@@ -379,8 +370,7 @@ protected:
+                 reservation.match_id(),
+                 {{{a.playerId, a.sessionId, a.roomEpoch},
+                   {b.playerId, b.sessionId, b.roomEpoch}}},
+-                {a.initialMmr, b.initialMmr}
+-            };
++                {a.initialMmr, b.initialMmr}};
+         }
+         auto image = service::room::RoomRuntime::create(
+             RoomId{reservation.room_id()},
+@@ -395,8 +385,7 @@ protected:
+             );
+         const RoomIdentity id{
+             reservation.room_id(),
+-            reservation.incarnation()
+-        };
++            reservation.incarnation()};
+         const auto value = workerImage(*image, 0);
+         call(
+             [id, value, reservation](auto& work, auto capture)
+@@ -445,8 +434,7 @@ protected:
+                 capture(pong());
+             }
+         );
+-        return createPending(
+-            reserved.committed->meta.pending_rooms(0)
++        return createPending(reserved.committed->meta.pending_rooms(0)
+         );
+     }
+     RoomIdentity match()
+@@ -480,8 +468,7 @@ protected:
+         milliseconds += 50;
+         authority->requestTick();
+         if (!until(
+-                [&]
+-                {
++                [&] {
+                     return authority->snapshot()
+                                ->meta.pending_rooms_size() == 1;
+                 }
+@@ -516,8 +503,7 @@ protected:
+                      entry.snapshot.roomEpoch},
+                     entry.snapshot.epoch,
+                     entry.snapshot.connectionId,
+-                    entry.snapshot.presence == Presence::Online
+-                };
++                    entry.snapshot.presence == Presence::Online};
+         return command;
+     }
+     Authority::CommitReply workerStep(
+@@ -542,8 +528,7 @@ protected:
+                 {v.playerId, v.sessionId, v.roomEpoch},
+                 v.epoch,
+                 v.connectionId,
+-                v.presence == Presence::Online
+-            };
++                v.presence == Presence::Online};
+             cutoff.currentAuthorizations.push_back(auth);
+             if (v.roomId && v.roomId->value() == id.room)
+                 cutoff.roster.push_back(auth);
+@@ -558,39 +543,32 @@ protected:
+                 throw std::runtime_error(
+                     "worker command encoding failed"
+                 );
+-            accept.push_back(
+-                RoomAccept{
+-                    id,
+-                    route->ownerEpoch,
+-                    {"op/" +
+-                         std::to_string(image->logicalCutoff + 1) +
+-                         "/" + std::to_string(i),
+-                     commands[i].kind ==
+-                             service::room::RuntimeCommandKind::Ready
+-                         ? RoomIngressKind::Ready
+-                     : commands[i].kind ==
+-                             service::room::RuntimeCommandKind::
+-                                 SettlementAck
+-                         ? RoomIngressKind::Settlement
+-                         : RoomIngressKind::Input,
+-                     0,
+-                     std::move(*bytes)}
+-                }
+-            );
++            accept.push_back(RoomAccept{
++                id,
++                route->ownerEpoch,
++                {"op/" + std::to_string(image->logicalCutoff + 1) +
++                     "/" + std::to_string(i),
++                 commands[i].kind ==
++                         service::room::RuntimeCommandKind::Ready
++                     ? RoomIngressKind::Ready
++                 : commands[i].kind ==
++                         service::room::RuntimeCommandKind::
++                             SettlementAck
++                     ? RoomIngressKind::Settlement
++                     : RoomIngressKind::Input,
++                 0,
++                 std::move(*bytes)}});
+         }
+         auto context = service::room::wire::encodeCutoff(cutoff);
+         if (!context)
+             throw std::runtime_error("worker cutoff encoding failed");
+-        accept.push_back(
+-            RoomAccept{
+-                id,
+-                route->ownerEpoch,
+-                {"tick/" + std::to_string(image->logicalCutoff + 1),
+-                 RoomIngressKind::Tick,
+-                 image->logicalCutoff + 1,
+-                 std::move(*context)}
+-            }
+-        );
++        accept.push_back(RoomAccept{
++            id,
++            route->ownerEpoch,
++            {"tick/" + std::to_string(image->logicalCutoff + 1),
++             RoomIngressKind::Tick,
++             image->logicalCutoff + 1,
++             std::move(*context)}});
+         call(
+             [accept](auto& work, auto capture)
+             {
+@@ -639,8 +617,7 @@ protected:
+             replay = RoomReplayExtent{
+                 proposal->replay->tick,
+                 proposal->replay->tick,
+-                std::move(*bytes)
+-            };
++                std::move(*bytes)};
+         }
+         const auto release = proposal->releaseMembership;
+         const auto matchId = proposal->image.managed
+@@ -659,16 +636,13 @@ protected:
+              blockSettlement,
+              matchId](auto& work, auto capture)
+             {
+-                work.roomChanges.push_back(
+-                    RoomApply{
+-                        id,
+-                        owner,
+-                        epoch,
+-                        value,
+-                        replies,
+-                        replay
+-                    }
+-                );
++                work.roomChanges.push_back(RoomApply{
++                    id,
++                    owner,
++                    epoch,
++                    value,
++                    replies,
++                    replay});
+                 if (release && !work.online->finishMatch(
+                                    RoomId{id.room},
+                                    matchId
+@@ -683,15 +657,12 @@ protected:
+                         if (entry.snapshot.roomId &&
+                             entry.snapshot.roomId->value() == id.room)
+                             work.online->leaveRoom(entry.binding);
+-                    work.roomChanges.push_back(
+-                        RoomRetire{
+-                            id,
+-                            owner,
+-                            epoch,
+-                            value.cursor,
+-                            roomImageFingerprint(id, value)
+-                        }
+-                    );
++                    work.roomChanges.push_back(RoomRetire{
++                        id,
++                        owner,
++                        epoch,
++                        value.cursor,
++                        roomImageFingerprint(id, value)});
+                 }
+                 if (blockSettlement)
+                     work.meta.mutable_settlements(0)->set_phase(
+@@ -701,6 +672,94 @@ protected:
+             }
+         );
+     }
++    Pending applyAcceptedCutoff(RoomIdentity id)
++    {
++        const auto base = authority->snapshot();
++        const auto* route = base->directory->find(id);
++        const auto image = base->roomImages.at(id);
++        auto tick = std::find_if(
++            route->inbox.begin(),
++            route->inbox.end(),
++            [](const auto& input)
++            { return input.operation.kind == RoomIngressKind::Tick; }
++        );
++        if (tick == route->inbox.end())
++            throw std::runtime_error("durable cutoff missing");
++        auto cutoff = service::room::wire::decodeCutoff(
++            tick->operation.payload
++        );
++        if (!cutoff)
++            throw std::runtime_error("durable cutoff invalid");
++        for (auto input = route->inbox.begin(); input != tick;
++             ++input)
++        {
++            auto command = service::room::wire::decodeCommand(
++                input->operation.payload
++            );
++            if (!command)
++                throw std::runtime_error("durable command invalid");
++            cutoff->commands.push_back(std::move(*command));
++        }
++        auto proposal = service::room::RoomRuntime::step(
++            *image,
++            *cutoff
++        );
++        if (!proposal)
++            throw std::runtime_error(
++                "accepted cutoff could not execute"
++            );
++        const auto value = workerImage(
++            proposal->image,
++            tick->sequence
++        );
++        std::vector<RoomAppliedReply> replies;
++        for (const auto& input : route->inbox)
++        {
++            if (input.sequence > tick->sequence)
++                break;
++            replies.push_back(
++                {input.sequence,
++                 input.operation.kind == RoomIngressKind::Tick
++                     ? std::string{}
++                     : pong(value.checksum).SerializeAsString()}
++            );
++        }
++        std::optional<RoomReplayExtent> replay;
++        if (proposal->replay)
++        {
++            auto encoded = service::room::wire::encodeReplayLog(
++                {image->policy.actor,
++                 image->actor,
++                 {*proposal->replay}}
++            );
++            if (!encoded)
++                throw std::runtime_error(
++                    "accepted replay encoding failed"
++                );
++            replay = RoomReplayExtent{
++                proposal->replay->tick,
++                proposal->replay->tick,
++                std::move(*encoded)};
++        }
++        return submit(
++            [id,
++             owner = route->owner,
++             epoch = route->ownerEpoch,
++             value,
++             replies,
++             replay](auto& work, auto capture)
++            {
++                work.roomChanges.push_back(RoomApply{
++                    id,
++                    owner,
++                    epoch,
++                    value,
++                    replies,
++                    replay});
++                capture(pong(value.checksum));
++            }
++        );
++    }
+     void ready(RoomIdentity id)
+     {
+         auto a = workerCommand(
+@@ -952,8 +1011,7 @@ TEST_F(
+                                    .entries.front();
+             arena::protocol::Envelope reply;
+             reply.set_msg_id(arena::protocol::MSG_ERROR);
+-            reply.mutable_error()->set_message(
+-                std::string(16384, 'x')
++            reply.mutable_error()->set_message(std::string(16384, 'x')
+             );
+             auto* receipt = candidate.meta.add_receipts();
+             receipt->set_key("oversized-record");
+@@ -1193,13 +1251,10 @@ TEST_F(
+             intent->set_retention_deadline_nanos(
+                 work.now.time_since_epoch().count() + 30'000'000'000LL
+             );
+-            work.roomChanges.push_back(
+-                RoomAccept{
+-                    id,
+-                    1,
+-                    {"ack", RoomIngressKind::Settlement, 0, payload}
+-                }
+-            );
++            work.roomChanges.push_back(RoomAccept{
++                id,
++                1,
++                {"ack", RoomIngressKind::Settlement, 0, payload}});
+             capture(pong());
+         }
+     );
+@@ -1235,8 +1290,7 @@ TEST_F(
+     );
+     const std::vector<RoomAppliedReply> replies{
+         {route->inbox[0].sequence, {}},
+-        {route->inbox[1].sequence, {}}
+-    };
++        {route->inbox[1].sequence, {}}};
+     call(
+         [id,
+          value,
+@@ -1289,15 +1343,12 @@ TEST_F(
+     call(
+         [id, route](auto& work, auto capture)
+         {
+-            work.roomChanges.push_back(
+-                RoomRetire{
+-                    id,
+-                    route.owner,
+-                    route.ownerEpoch,
+-                    route.image.cursor,
+-                    roomImageFingerprint(id, route.image)
+-                }
+-            );
++            work.roomChanges.push_back(RoomRetire{
++                id,
++                route.owner,
++                route.ownerEpoch,
++                route.image.cursor,
++                roomImageFingerprint(id, route.image)});
+             capture(pong());
+         }
+     );
+@@ -1403,6 +1454,441 @@ TEST_F(
+     EXPECT_TRUE(authority->snapshot()->core.rooms.actors.empty());
+ }
+ 
++TEST_F(
++    LobbyAuthorityTest,
++    InvalidContinuationJobCannotConsumeAnUnadmittedRoomTarget
++)
++{
++    config.directoryLimits.maxCommands = 2;
++    open();
++    const std::array ids{manual(55), manual(56), manual(57)};
++    auto first = submit(
++        [](auto&, auto capture) { capture(pong()); },
++        true
++    );
++    auto invalid = submit(
++        [](auto&, auto capture)
++        {
++            capture(pong());
++            capture(pong());
++        },
++        true
++    );
++    authority->requestTick();
++    ASSERT_TRUE(await(first));
++    auto rejected = await(invalid);
++    ASSERT_FALSE(rejected);
++    EXPECT_EQ(rejected.error(), Authority::Error::InvalidState);
++    ASSERT_TRUE(until(
++        [&]
++        {
++            return std::all_of(
++                ids.begin(),
++                ids.end(),
++                [&](auto id)
++                {
++                    return authority->snapshot()
++                               ->directory->find(id)
++                               ->admittedTick == 1;
++                }
++            );
++        }
++    ));
++    for (const auto id : ids)
++    {
++        const auto* route = authority->snapshot()->directory->find(id
++        );
++        ASSERT_EQ(route->inbox.size(), 1u);
++        EXPECT_EQ(route->inbox.front().operation.tick, 1u);
++    }
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    FrozenManualTargetResumesAfterAbortAndDoesNotLeakToANewIncarnation
++)
++{
++    open();
++    const auto id = manual();
++    call(
++        [id](auto& work, auto capture)
++        {
++            work.roomChanges.push_back(
++                RoomPrepare{id, 1, 1, "worker-b", 5'000'000'000LL}
++            );
++            work.roomChanges.push_back(RoomFreeze{id, 1, false});
++            capture(pong());
++        }
++    );
++    authority->requestTick();
++    call([](auto&, auto capture) { capture(pong()); });
++    EXPECT_EQ(
++        authority->snapshot()->directory->find(id)->admittedTick,
++        0u
++    );
++    EXPECT_TRUE(
++        authority->snapshot()->directory->find(id)->inbox.empty()
++    );
++    call(
++        [id](auto& work, auto capture)
++        {
++            work.roomChanges.push_back(RoomAbort{id, 1});
++            capture(pong());
++        }
++    );
++    ASSERT_TRUE(until(
++        [&]
++        {
++            return authority->snapshot()
++                       ->directory->find(id)
++                       ->admittedTick == 1;
++        }
++    ));
++    EXPECT_EQ(
++        authority->snapshot()->directory->find(id)->ownerEpoch,
++        3u
++    );
++    auto applied = applyAcceptedCutoff(id);
++    ASSERT_TRUE(await(applied));
++    const auto old = *authority->snapshot()->directory->find(id);
++    call(
++        [id, old](auto& work, auto capture)
++        {
++            work.roomChanges.push_back(RoomRetire{
++                id,
++                old.owner,
++                old.ownerEpoch,
++                old.image.cursor,
++                roomImageFingerprint(id, old.image)});
++            capture(pong());
++        }
++    );
++    ASSERT_EQ(
++        authority->snapshot()->directory->find(id)->lifecycle,
++        RoomRouteLifecycle::Retired
++    );
++    const auto replacement = manual(id.room);
++    ASSERT_NE(replacement.incarnation, id.incarnation);
++    EXPECT_EQ(
++        authority->snapshot()
++            ->directory->find(replacement)
++            ->admittedTick,
++        0u
++    );
++    EXPECT_TRUE(authority->snapshot()
++                    ->directory->find(replacement)
++                    ->inbox.empty());
++    authority->requestTick();
++    ASSERT_TRUE(until(
++        [&]
++        {
++            return authority->snapshot()
++                       ->directory->find(replacement)
++                       ->admittedTick == 1;
++        }
++    ));
++    EXPECT_EQ(
++        authority->snapshot()->directory->find(id)->admittedTick,
++        1u
++    );
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    StopDrainsTheAdmittedRoundWriteWithoutStartingItsContinuation
++)
++{
++    config.directoryLimits.maxCommands = 2;
++    open();
++    const std::array ids{manual(55), manual(56), manual(57)};
++    const auto before = authority->snapshot();
++    {
++        std::lock_guard lock(syncMutex);
++        releaseSync = false;
++        syncHeld = false;
++        holdNextSync = true;
++    }
++    authority->requestTick();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    authority->stop();
++    EXPECT_FALSE(authority->stats().stopped);
++    EXPECT_EQ(authority->snapshot(), before);
++    unblockSync();
++    ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
++    std::uint64_t admitted = 0;
++    for (const auto id : ids)
++        admitted += authority->snapshot()
++                        ->directory->find(id)
++                        ->admittedTick;
++    EXPECT_EQ(admitted, 2u);
++    EXPECT_EQ(authority->snapshot()->revision, before->revision + 1);
++    EXPECT_TRUE(authority->stats().journal.closed);
++    EXPECT_EQ(authority->stats().pending, 0u);
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    RealSteadyDueDebtSurvivesHeldWalAndUsesTheOriginalCanonicalAckLag
++)
++{
++    open();
++    const auto id = manual();
++    close();
++    config.autoTicks = true;
++    milliseconds = 777;
++    open();
++    {
++        std::lock_guard lock(syncMutex);
++        releaseSync = false;
++        syncHeld = false;
++        holdNextSync = true;
++    }
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    const auto heldAt = Authority::Clock::now();
++    const auto releaseAfter = heldAt + 175ms;
++    ASSERT_TRUE(until(
++        [&]
++        {
++            return Authority::Clock::now() >= releaseAfter &&
++                   authority->stats().autoDue >= 3;
++        }
++    ));
++    const auto held = authority->stats();
++    EXPECT_EQ(held.autoAdmitted, 0u);
++    EXPECT_EQ(held.autoApplied, 0u);
++    EXPECT_EQ(held.pendingAutoDebt, held.autoDue);
++    EXPECT_EQ(
++        authority->snapshot()->directory->find(id)->admittedTick,
++        0u
++    );
++    EXPECT_EQ(
++        authority->snapshot()->roomImages.at(id)->logicalCutoff,
++        0u
++    );
++    RecordProperty(
++        "original_due_hold_start_ns",
++        std::to_string(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                heldAt.time_since_epoch()
++            )
++                .count()
++        )
++    );
++    RecordProperty(
++        "release_not_before_ns",
++        std::to_string(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                releaseAfter.time_since_epoch()
++            )
++                .count()
++        )
++    );
++    RecordProperty(
++        "captured_due_before_release",
++        std::to_string(held.autoDue)
++    );
++    unblockSync();
++    ASSERT_TRUE(
++        until([&] { return authority->stats().autoAdmitted >= 1; })
++    );
++    for (std::uint64_t ordinal = 1; ordinal <= held.autoDue;
++         ++ordinal)
++    {
++        ASSERT_TRUE(until(
++            [&]
++            {
++                return authority->snapshot()
++                           ->directory->find(id)
++                           ->admittedTick >= ordinal;
++            }
++        ));
++        const auto* route = authority->snapshot()->directory->find(id
++        );
++        ASSERT_EQ(route->admittedTick, ordinal);
++        ASSERT_EQ(route->inbox.size(), 1u);
++        EXPECT_EQ(route->inbox.front().operation.tick, ordinal);
++        const auto beforeApply = authority->stats().autoApplied;
++        auto applied = applyAcceptedCutoff(id);
++        ASSERT_TRUE(await(applied));
++        EXPECT_EQ(authority->stats().autoApplied, beforeApply + 1);
++        EXPECT_EQ(
++            authority->snapshot()->roomImages.at(id)->logicalCutoff,
++            ordinal
++        );
++    }
++    const auto completed = authority->stats();
++    EXPECT_GE(completed.autoApplied, held.autoDue);
++    EXPECT_EQ(
++        completed.pendingAutoDebt,
++        completed.autoDue - completed.autoApplied
++    );
++    EXPECT_GE(completed.maxAutoAckLagNanos, 175'000'000u);
++    RecordProperty(
++        "last_canonical_ack_observed_ns",
++        std::to_string(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                Authority::Clock::now().time_since_epoch()
++            )
++                .count()
++        )
++    );
++    RecordProperty(
++        "max_original_due_to_canonical_ack_ns",
++        std::to_string(completed.maxAutoAckLagNanos)
++    );
++    EXPECT_GE(
++        completed.lastAutoAckNanos,
++        completed.lastAutoAckDueNanos
++    );
++    EXPECT_LE(
++        completed.lastAutoAckNanos - completed.lastAutoAckDueNanos,
++        completed.maxAutoAckLagNanos
++    );
++    RecordProperty(
++        "last_original_due_ns",
++        std::to_string(completed.lastAutoAckDueNanos)
++    );
++    RecordProperty(
++        "last_actual_canonical_ack_ns",
++        std::to_string(completed.lastAutoAckNanos)
++    );
++    const auto last = authority->snapshot()
++                          ->roomImages.at(id)
++                          ->logicalCutoff;
++    close();
++    config.autoTicks = false;
++    open();
++    EXPECT_EQ(authority->stats().autoDue, 0u);
++    EXPECT_EQ(authority->stats().autoApplied, 0u);
++    EXPECT_EQ(
++        authority->snapshot()->roomImages.at(id)->logicalCutoff,
++        last
++    );
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    OneManualRoundCoversAllRoomsAcrossBoundedWritesAndYieldsToControl
++)
++{
++    config.rooms.maxRooms = 257;
++    open();
++    std::vector<RoomIdentity> ids;
++    for (std::uint64_t first = 1; first <= 257; first += 128)
++    {
++        const auto last = std::min<std::uint64_t>(257, first + 127);
++        std::vector<arena::lobby_meta::PendingRoom> reservations;
++        call(
++            [first, last, &reservations](auto& work, auto capture)
++            {
++                for (auto room = first; room <= last; ++room)
++                {
++                    auto* pending = work.meta.add_pending_rooms();
++                    pending->set_room_id(room);
++                    pending->set_incarnation(
++                        work.meta.incarnation_high_water() + 1
++                    );
++                    work.meta.set_incarnation_high_water(
++                        pending->incarnation()
++                    );
++                    pending->set_created_unix_ms(
++                        static_cast<std::uint64_t>(work.wallNow) *
++                        1000
++                    );
++                    pending->set_deadline_nanos(10'000'000'000LL);
++                    reservations.push_back(*pending);
++                }
++                capture(pong());
++            }
++        );
++        std::vector<RoomCreate> creates;
++        for (const auto& reservation : reservations)
++        {
++            const RoomIdentity id{
++                reservation.room_id(),
++                reservation.incarnation()};
++            auto image = service::room::RoomRuntime::create(
++                RoomId{id.room},
++                id.incarnation,
++                workerPolicy()
++            );
++            ASSERT_TRUE(image);
++            creates.push_back(
++                RoomCreate{id, "worker-a", workerImage(*image, 0)}
++            );
++            ids.push_back(id);
++        }
++        call(
++            [creates](auto& work, auto capture)
++            {
++                for (const auto& create : creates)
++                    work.roomChanges.push_back(create);
++                work.meta.clear_pending_rooms();
++                capture(pong());
++            }
++        );
++    }
++    const auto admitted = [&](const auto& snapshot)
++    {
++        return std::count_if(
++            ids.begin(),
++            ids.end(),
++            [&](auto id) {
++                return snapshot->directory->find(id)->admittedTick ==
++                       1;
++            }
++        );
++    };
++    const auto before = authority->snapshot();
++    milliseconds = 777;
++    {
++        std::lock_guard lock(syncMutex);
++        releaseSync = false;
++        syncHeld = false;
++        holdNextSync = true;
++    }
++    authority->requestTick();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(authority->snapshot(), before);
++    auto control = submit([](auto&, auto capture)
++                          { capture(pong(123)); });
++    unblockSync();
++    auto controlled = await(control);
++    ASSERT_TRUE(controlled);
++    EXPECT_GT(admitted(controlled->committed), 0);
++    EXPECT_LT(admitted(controlled->committed), 257);
++    ASSERT_TRUE(
++        until([&] { return admitted(authority->snapshot()) == 257; })
++    );
++    const auto complete = authority->snapshot();
++    EXPECT_GE(complete->revision - before->revision, 4u);
++    for (const auto id : ids)
++    {
++        const auto* route = complete->directory->find(id);
++        ASSERT_EQ(route->inbox.size(), 1u);
++        EXPECT_EQ(route->inbox.front().operation.tick, 1u);
++        auto cutoff = service::room::wire::decodeCutoff(
++            route->inbox.front().operation.payload
++        );
++        ASSERT_TRUE(cutoff);
++        EXPECT_EQ(cutoff->nowNanos, 777'000'000);
++        EXPECT_EQ(complete->roomImages.at(id)->logicalCutoff, 0u);
++    }
++    // A still-pending durable cutoff already satisfies another pulse.
++    authority->requestTick();
++    call([](auto&, auto capture) { capture(pong()); });
++    close();
++    open();
++    for (const auto id : ids)
++    {
++        const auto* route = authority->snapshot()->directory->find(id
++        );
++        EXPECT_EQ(route->admittedTick, 1u);
++        ASSERT_EQ(route->inbox.size(), 1u);
++        EXPECT_EQ(route->inbox.front().operation.tick, 1u);
++    }
++}
++
+ TEST_F(
+     LobbyAuthorityTest,
+     PureValueCutoffsAreBoundedFairAndDoNotDuplicatePendingTicks
+@@ -1421,17 +1907,27 @@ TEST_F(
+         ));
+     };
+     tick();
+-    std::size_t admitted = 0;
+-    for (const auto id : ids)
+-        admitted += !authority->snapshot()
+-                         ->directory->find(id)
+-                         ->inbox.empty();
+-    EXPECT_EQ(admitted, 2u);
++    // One logical round continues through multiple bounded WAL
++    // writes.
++    ASSERT_TRUE(until(
++        [&]
++        {
++            return std::all_of(
++                ids.begin(),
++                ids.end(),
++                [&](auto id)
++                {
++                    return authority->snapshot()
++                               ->directory->find(id)
++                               ->admittedTick == 1;
++                }
++            );
++        }
++    ));
+     tick();
+     for (const auto id : ids)
+     {
+-        const auto* route = authority->snapshot()->directory->find(
+-            id
++        const auto* route = authority->snapshot()->directory->find(id
+         );
+         ASSERT_EQ(route->inbox.size(), 1u);
+         EXPECT_EQ(
+@@ -1475,13 +1971,10 @@ TEST_F(
+     call(
+         [id, current, bytes = *encoded](auto& work, auto capture)
+         {
+-            work.roomChanges.push_back(
+-                RoomAccept{
+-                    id,
+-                    1,
+-                    {"query", RoomIngressKind::Input, 0, bytes}
+-                }
+-            );
++            work.roomChanges.push_back(RoomAccept{
++                id,
++                1,
++                {"query", RoomIngressKind::Input, 0, bytes}});
+             if (!work.online->leaveRoom(current))
+                 throw std::runtime_error("leave failed");
+             capture(pong());
+@@ -1550,8 +2043,7 @@ TEST_F(
+     oldConfig.wallNow = [this]
+     {
+         return std::chrono::system_clock::time_point{
+-            std::chrono::seconds(wall.load())
+-        };
++            std::chrono::seconds(wall.load())};
+     };
+     RoomService legacy(*online, oldConfig);
+     legacy.start({});
+@@ -1893,9 +2385,8 @@ TEST_F(
+         [&] { return *complete && authority->stats().pending == 0; }
+     ));
+     EXPECT_EQ(authority->stats().callbackFailures, 1u);
+-    EXPECT_TRUE(
+-        call([](auto&, auto capture) { capture(pong()); }).reply
+-    );
++    EXPECT_TRUE(call([](auto&, auto capture) { capture(pong()); }
++    ).reply);
+ }
+ 
+ TEST_F(
+@@ -1910,8 +2401,7 @@ TEST_F(
+     ASSERT_TRUE(until([&] { return authority->stats().stopped; }));
+     EXPECT_FALSE(authority->snapshot());
+     EXPECT_EQ(authority->stats().pending, 0u);
+-    EXPECT_FALSE(
+-        std::filesystem::exists(directory / "authority.wal")
++    EXPECT_FALSE(std::filesystem::exists(directory / "authority.wal")
+     );
+ }
+ } // namespace

@@ -1,0 +1,52 @@
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -6226,7 +6226,10 @@
+         ASSERT_TRUE(lobbySyncEntered.load());
+         EXPECT_EQ(s.coordinator->stats().rejected, rejectedBefore);
+     }
+-    RecordProperty("submissions_before_first_wal_ack", submitted);
++    ::testing::Test::RecordProperty(
++        "submissions_before_first_wal_ack",
++        submitted
++    );
+     EXPECT_EQ(s.coordinator->stats().dataBytes, retainedBytes);
+     for (std::size_t index = 0; index < roomCount; ++index)
+     {
+@@ -6305,10 +6308,14 @@
+             }
+         ));
+         for (std::size_t index = 1; index < roomCount; ++index)
++        {
+             EXPECT_FALSE(applied(index));
++        }
+         EXPECT_GT(s.coordinator->stats().dataBytes, 0u);
+         if (scenario == ProfiledWindowScenario::Stop)
++        {
+             EXPECT_FALSE(s.coordinator->stats().stopped);
++        }
+         // Draining the first slot refills the wrapped ring with
+         // room9; room2..8 still require this second actual WAL
+         // acknowledgement.
+@@ -6336,9 +6343,13 @@
+                 (scenario == ProfiledWindowScenario::Stop ? 1 : 0)
+         );
+         if (scenario == ProfiledWindowScenario::Stop)
++        {
+             EXPECT_FALSE(applied(8));
++        }
+         else
++        {
+             for (std::size_t index = 0; index < roomCount; ++index)
++            {
+                 EXPECT_EQ(
+                     s.authority->snapshot()
+                         ->directory->find(rooms[index])
+@@ -6347,6 +6358,8 @@
+                             ->image.logicalTick +
+                         1
+                 );
++            }
++        }
+     }
+     EXPECT_EQ(s.coordinator->stats().walInflight, 0u);
+     EXPECT_EQ(s.coordinator->stats().inflight, 0u);

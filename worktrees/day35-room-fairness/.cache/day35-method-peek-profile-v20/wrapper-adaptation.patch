@@ -1,0 +1,37 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j64-profile-v19/run-perf-clock-mono.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-peek-profile-v20/run-perf-clock-mono.py
+@@ -5,14 +5,14 @@
+ from pathlib import Path
+ import argparse,datetime,hashlib,json,os,selectors,signal,subprocess,sys,time,traceback
+ D=Path(__file__).resolve().parent
+-C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j64-capacity-formal-v19')
++C=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-method-peek-formal-v20')
+ sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+ a=argparse.ArgumentParser();a.add_argument('--commit',required=True);a.add_argument('--build-dir',required=True,type=Path);args=a.parse_args()
+ plan=json.loads((C/'plan.json').read_text());build=args.build_dir.resolve();built=json.loads((build/'evidence.json').read_text());observer=json.loads((D/'observerplan.json').read_text())
+ assert args.commit==plan['source_commit']==built['source_commit']
+ assert built['status']=='BUILT_NOT_RUN' and built['plan_sha']==sha(C/'plan.json')
+ assert built['all_repo_objects_from_fresh_build'] and built['source_stable'] and not built['forced'] and not built['business_run']
+-assert built['fresh_TU_count']==built['complete_linked_TUs']==53 and built['current_recompiled_TU_count']==1 and built['retained_compatible_TU_count']==52 and len(built['objects'])==53
++assert built['fresh_TU_count']==built['complete_linked_TUs']==53 and built['actual_current_compile_executions']==5 and built['current_production_TU_count']==4 and built['current_new_helper_TU_count']==1 and built['current_linked_TU_count']==4 and built['unlinked_new_service_TU_count']==1 and built['retained_compatible_TU_count']==49 and len(built['objects'])==53
+ assert args.commit==observer['expected_commit'] and str(build)==observer['expected_build_dir']
+ assert sha(C/'plan.json')==observer['capacity_plan_sha'] and sha(build/'evidence.json')==observer['build_evidence_sha'] and built['ELF_sha']==observer['ELF_sha']
+ assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=plan['root'],text=True).strip()==args.commit and not subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=plan['root'],text=True).strip()
+@@ -28,7 +28,7 @@
+ assert sha(C/'managed-hot-entry.cpp')==observer['helper_sha']
+ for p,h in plan['pins'].items():assert sha(p)==h,p
+ O=D/('perf-clock-mono-launch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));O.mkdir()
+-E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False,'actual_build_evidence_sha':observer['build_evidence_sha'],'actual_ELF_sha':observer['ELF_sha'],'capacity_plan_sha':observer['capacity_plan_sha'],'closure_current_TUs':1,'closure_retained_TUs':52,'closure_origin_TUs':53}
++E={'status':'PREFLIGHT','source_commit':args.commit,'build':str(build),'formal_slo':False,'diagnostic_only':True,'instrumentation_overhead_unmeasured':True,'native_signals_from_wrapper':[],'owned_children':[],'observer_gaps':[],'profile_partial':False,'decode_performed':False,'requested_perf_clockid':'mono','perf_clock_domain_verified':False,'actual_build_evidence_sha':observer['build_evidence_sha'],'actual_ELF_sha':observer['ELF_sha'],'capacity_plan_sha':observer['capacity_plan_sha'],'closure_current_TUs':4,'closure_retained_TUs':49,'closure_origin_TUs':53,'actual_compile_executions':5,'extra_Service_unlinked_TUs':1,'legacy_origin_semantics':'53 counts complete traceable origin closure, not53newcompiles'}
+ perf=clock=supervisor=None;native=None;perf_id=clock_id=None;perf_log=clock_log=None
+ 
+ def save():(O/'evidence.json').write_text(json.dumps(E,indent=2)+'\n')
+@@ -51,7 +51,7 @@
+  assert int(message['starttoken'])==n['starttoken'],'RUNNING birth token differs from current owned native'
+  assert n['ppid']==supervisor.pid,'Native is not this owned supervisor direct child'
+  assert message['exe']==n['exe']==str(Path(built['ELF']).resolve())
+- assert Path(message['out']).resolve().parent==C and Path(message['out']).name.startswith('supervised-formal-v19-')
++ assert Path(message['out']).resolve().parent==C and Path(message['out']).name.startswith('supervised-formal-v20-')
+  # The only attach PID comes from THIS Popen supervisor's newly-created native.
+  native={**n,'role':'native_owned_by_this_supervisor'};E['owned_children'].append(native)
+  E['native_RUNNING_message']=message;E['native_identity_verified_mono_ns']=time.monotonic_ns()

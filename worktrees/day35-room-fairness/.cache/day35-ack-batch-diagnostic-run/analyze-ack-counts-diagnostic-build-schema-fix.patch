@@ -1,0 +1,32 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic-run/analyze-ack-counts.before-diagnostic-build-schema-fix.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ack-batch-diagnostic-run/analyze-ack-counts.py
+@@ -5,7 +5,7 @@
+ C=Path(__file__).resolve().parent
+ MAX_U64=2**64-1;MAX_INSTANCES=32;MAX_ISSUES=64;MAX_LINE=65536
+ SCHEMA_KEYS={'schema','kind','scope','instance','begin_ns','end_ns','flags','rows'}
+-CLASSES={'AH':['closedIngress','pureBuilders','generic_including_bootstrap','maintenanceOnly'],'Co':['Data','ControlAdmin'],'Worker':['create','stage','activate','freeze','retire','execute','bootstrap','Other']}
++CLASSES={'AH':['closedIngress','pureBuilders','generic_including_bootstrap','zeroJobsTickOrMaintenance'],'Co':['Data','ControlAdmin'],'Worker':['create','stage','activate','freeze','retire','execute','bootstrap','Other']}
+ BIN_RANGES=[(0,0),(1,1),(2,2)]+[(2**n+1,2**(n+1)) for n in range(1,16)]+[(65537,MAX_U64)]
+ assert len(BIN_RANGES)==19
+ 
+@@ -46,10 +46,10 @@
+     assert binding['perf']['path'] and binding['perf']['sha256'],'Perf hash remainsNULL'
+     assert sha(binding['perf']['path'])==binding['perf']['sha256'];files[binding['perf']['path']]=binding['perf']['sha256']
+ built=json.loads(Path(binding['build_evidence']).read_text());e=json.loads(Path(binding['supervisor_evidence']).read_text());clock=json.loads(Path(binding['clock_evidence']).read_text())
+-assert built['status']=='BUILT_NOT_RUN' and built['source_commit']==e['source_commit']==binding['source_commit']
++assert built['status']=='BUILT_DIAGNOSTIC_NOT_RUN' and built['source_commit']==e['source_commit']==binding['source_commit']
+ assert e.get('native_exit') is not None and not e.get('raw_files_may_still_grow') and e.get('all_processes_gone') and e.get('all_threads_gone') and e.get('group_gone'),'Native not sealed/closed'
+ assert clock.get('all_owned_gone') and clock.get('status')!='SUPERVISOR_RUNNING','Observers not sealed/closed'
+-assert built['ELF']==binding['ELF'] and built['ELF_sha']==binding['ELF_sha256'] and sha(binding['ELF'])==binding['ELF_sha256']
++assert built['ELF']==binding['ELF'] and built['ELF_sha256']==binding['ELF_sha256'] and sha(binding['ELF'])==binding['ELF_sha256']
+ assert e.get('actual_build_evidence_sha')==binding['build_evidence_sha256'] and e.get('actual_ELF_sha')==binding['ELF_sha256']
+ for key in ['native_stdout','native_stderr']:
+     p=Path(binding[key]);record=e['raw_files'][p.name];assert record['sha256']==binding[key+'_sha256'] and record['bytes']==binding[key+'_bytes']
+@@ -145,6 +145,7 @@
+ barriers=records.get('OWNERS_BARRIER',[]);physical=records.get('PHYSICAL_BARRIER',[])
+ check('two_original_owner_barriers_closed',len(barriers)==2 and all(x.get('proven')==x.get('authority_wal_closed')==x.get('archive_closed')==1 and x.get('controller_pending')==x.get('store_pending')==0 for x in barriers))
+ check('original_physical_barrier_independent_of_worker_footer',len(physical)==1 and physical[0].get('proven')==1 and all(physical[0].get(k)==1 for k in ['authority_wal_closed','worker_a_wal_closed','worker_b_wal_closed']) and all(physical[0].get(k)==0 for k in ['worker_a_jobs','worker_b_jobs','worker_a_ops','worker_b_ops','worker_a_bytes','worker_b_bytes','worker_a_rpc','worker_b_rpc','worker_a_peers','worker_b_peers']))
++check('recorded_input_hashes_and_observer_plan_stable',e.get('hashes_stable_before_after') is True and clock.get('observer_plan_stable') is True)
+ check('natural_closed_original_gates_not_redefined',e.get('forced') is False and not e.get('signals_sent') and not e.get('ungraceful_close') and e.get('native_physical_close_proven') and e.get('formal_slo') is False and e.get('diagnostic_not_SLO') is True and not clock.get('observer_gaps') and clock.get('sidecar_rc')==0)
+ full_tail_errors={'BRIDGE_ERROR cohort incomplete at original30s tail guard','BRIDGE_ERROR cohort completed beyond original tail guard'}
+ full_window=(capture.get('end_reached')==1 and bool(hotcap)) or bool(set(errors)&full_tail_errors)

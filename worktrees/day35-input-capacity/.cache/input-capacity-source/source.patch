@@ -1,0 +1,368 @@
+diff --git a/services/lobby/app/main.cpp b/services/lobby/app/main.cpp
+index ea6c158..1788920 100644
+--- a/services/lobby/app/main.cpp
++++ b/services/lobby/app/main.cpp
+@@ -84,7 +84,9 @@ void writeFormationTiming(
+            << ",\"room_queries_on_publication\":"
+            << stats.roomQueriesOnPublication
+            << ",\"match_statuses_on_publication\":"
+-           << stats.matchStatusesOnPublication;
++           << stats.matchStatusesOnPublication
++           << ",\"room_inputs_on_publication\":"
++           << stats.roomInputsOnPublication;
+     const auto field =
+         [&](std::string_view name,
+             const arena::persistence::DurationStats& timing)
+@@ -1153,6 +1155,14 @@ try
+         io.restart();
+     io.run();
+     const auto stats = service->stats();
++    std::cout << "{\"service\":\"lobby\",\"event\":\"lobby_room_"
++                 "input_admission\","
++                 "\"service_overloaded\":"
++              << stats.roomInputServiceOverloaded
++              << ",\"rpc_active_overloaded\":"
++              << server.activeOverloads()
++              << ",\"inputs_on_publication\":"
++              << stats.roomInputsOnPublication << "}" << std::endl;
+     if (normalOperations)
+     {
+         if (!inbound.stopped() || !stats.stopped)
+diff --git a/services/lobby/include/lobby/LobbyService.h b/services/lobby/include/lobby/LobbyService.h
+index 9ff3373..23c0ab2 100644
+--- a/services/lobby/include/lobby/LobbyService.h
++++ b/services/lobby/include/lobby/LobbyService.h
+@@ -111,11 +111,16 @@ public:
+         std::uint64_t committedRevision{0};
+         /// Applied Ready receipts selected by a directory wake.
+         std::uint64_t readyReceiptsOnPublication{0};
++        /// Applied Input receipts selected by a directory wake.
++        std::uint64_t roomInputsOnPublication{0};
+         /// Successful current-image queries selected by a directory
+         /// publication wake.
+         std::uint64_t roomQueriesOnPublication{0};
+         /// Waiting MatchStatus replies selected by durable release.
+         std::uint64_t matchStatusesOnPublication{0};
++        /// Shape-valid RoomInput calls refused by Service maxJobs;
++        /// excludes Server, ID, posting and Authority refusals.
++        std::uint64_t roomInputServiceOverloaded{0};
+         /// Coordinator Data capture-credit usage and pre-copy
+         /// refusals.
+         std::size_t roomDataBytes{0}, roomDataBytesPeak{0};
+diff --git a/services/lobby/src/LobbyService.cpp b/services/lobby/src/LobbyService.cpp
+index e409c1c..b221c3b 100644
+--- a/services/lobby/src/LobbyService.cpp
++++ b/services/lobby/src/LobbyService.cpp
+@@ -1558,8 +1558,26 @@ struct LobbyService::State : std::enable_shared_from_this<State>
+             std::lock_guard lock(mutex);
+             if (stopping.load())
+                 return std::unexpected(rpc::UNAVAILABLE);
+-            if (jobs.size() >= config.maxJobs ||
+-                nextJob == UINT64_MAX)
++            if (jobs.size() >= config.maxJobs)
++            {
++                if (job->kind == Job::Kind::Execute &&
++                    job->execute.message().has_room_input_request())
++                {
++                    // Writers already hold mutex; relaxed observation
++                    // adds no synchronization to successful input.
++                    const auto
++                        count = roomInputServiceOverloaded.load(
++                            std::memory_order_relaxed
++                        );
++                    if (count != UINT64_MAX)
++                        roomInputServiceOverloaded.store(
++                            count + 1,
++                            std::memory_order_relaxed
++                        );
++                }
++                return std::unexpected(rpc::OVERLOADED);
++            }
++            if (nextJob == UINT64_MAX)
+                 return std::unexpected(rpc::OVERLOADED);
+             job->id = ++nextJob;
+             jobs.emplace(job->id, job);
+@@ -2101,8 +2119,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
+     void readRoom(
+         const std::shared_ptr<Job>&, bool fromPublication = false
+     );
+-    /** @brief Indexes an existing Ready or Query job without owning
+-     * its lifetime; periodic polling remains the fallback.
++    /** @brief Indexes an existing Input, Ready or Query job without
++     * owning its lifetime; periodic polling remains the fallback.
+      */
+     void watchRoomPublication(const std::shared_ptr<Job>& job
+     ) noexcept
+@@ -2286,8 +2304,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
+     std::atomic<bool> hasRoomPublicationWaiters{false},
+         roomWakePosted{false};
+     std::atomic<std::uint64_t> readyReceiptsOnPublication{0};
++    std::atomic<std::uint64_t> roomInputsOnPublication{0};
+     std::atomic<std::uint64_t> roomQueriesOnPublication{0},
+         matchStatusesOnPublication{0};
++    /// Only maxJobs refusals mutate this counter, under mutex.
++    std::atomic<std::uint64_t> roomInputServiceOverloaded{0};
+     std::uint64_t nextJob{0};
+     std::atomic<std::size_t> active{0}, background{0};
+     std::atomic<bool> stopping{false}, stopped{false}, fatal{false};
+@@ -2899,8 +2920,12 @@ void LobbyService::State::completeIngressBusiness(
+         {
+             if (normalAck)
+                 job->readyWaitStarted = Clock::now();
+-            watchRoomPublication(job);
+         }
++        // Both commands wait for their actual applied receipt.
++        // Register before the immediate poll so an already-published
++        // ACK is covered without a new timer or publication
++        // subscriber.
++        watchRoomPublication(job);
+         coordinator.wake();
+         pollRoom(job);
+         return;
+@@ -3989,7 +4014,12 @@ void LobbyService::State::pollRoom(
+     }
+     job->roomWait = Job::RoomWait::None;
+     if (fromPublication)
+-        ++readyReceiptsOnPublication;
++    {
++        if (job->execute.message().has_room_ready_request())
++            ++readyReceiptsOnPublication;
++        else if (job->execute.message().has_room_input_request())
++            ++roomInputsOnPublication;
++    }
+     executeReply(
+         job,
+         LobbyAuthority::CommitReply{std::move(reply), snapshot}
+@@ -4951,10 +4981,16 @@ LobbyService::Stats LobbyService::stats() const noexcept
+     result.stopped = state->stopped.load();
+     result.readyReceiptsOnPublication =
+         state->readyReceiptsOnPublication.load();
++    result.roomInputsOnPublication = state->roomInputsOnPublication
++                                         .load();
+     result.roomQueriesOnPublication = state->roomQueriesOnPublication
+                                           .load();
+     result.matchStatusesOnPublication =
+         state->matchStatusesOnPublication.load();
++    result.roomInputServiceOverloaded =
++        state->roomInputServiceOverloaded.load(
++            std::memory_order_relaxed
++        );
+     result.authInflight = state->auth.inflight();
+     result.storageInflight = state->storage.inflight();
+     const auto rooms = state->coordinator.stats();
+diff --git a/tests/lobby/LobbyServiceTest.cpp b/tests/lobby/LobbyServiceTest.cpp
+index 9b7c331..93819ac 100644
+--- a/tests/lobby/LobbyServiceTest.cpp
++++ b/tests/lobby/LobbyServiceTest.cpp
+@@ -3424,6 +3424,97 @@ TEST(
+     }
+ }
+ 
++TEST(
++    LobbyServiceTest,
++    RoomInputRepliesWakeOnDurablePublicationBeforeServicePoll
++)
++{
++    std::optional<Execute> completed;
++    Harness h(false);
++    h.config.pollInterval = 500ms;
++    h.config.authority.rooms.battleDurationTicks = 1000;
++    h.start();
++    const auto match = h.match();
++    h.ready(match);
++    ASSERT_TRUE(h.until(
++        [&]
++        {
++            const auto response = h.roomStatus(1, match.alice);
++            return response &&
++                   response->message().has_room_status_response() &&
++                   response->message()
++                           .room_status_response()
++                           .state()
++                           .phase() == wire::ROOM_PHASE_PLAYING;
++        }
++    ));
++    const auto before = h.service->stats();
++    auto input = h.request(1, &match.alice);
++    const auto requestId = input.message().request_id();
++    auto* command = input.mutable_message()
++                        ->mutable_room_input_request();
++    command->set_actor_incarnation(match.incarnation);
++    command->set_membership_epoch(match.aliceEpoch);
++    command->set_seq(1);
++    command->set_dx(1);
++    command->set_dy(-1);
++    ASSERT_TRUE(h.service->execute(
++        std::move(input),
++        Harness::context(1s),
++        [&](auto response) { completed.emplace(std::move(response)); }
++    ));
++    // Counter provenance identifies publication even when an existing
++    // fallback poll is near; no extra timer is introduced.
++    ASSERT_TRUE(h.until([&] { return completed.has_value(); }, 250ms)
++    );
++    ASSERT_TRUE(*completed);
++    ASSERT_TRUE((*completed)->message().has_room_input_response());
++    EXPECT_EQ((*completed)->message().request_id(), requestId);
++    const auto&
++        response = (*completed)->message().room_input_response();
++    EXPECT_EQ(response.result(), wire::ROOM_INPUT_APPLIED);
++    EXPECT_EQ(response.state().room_id(), match.room);
++    EXPECT_EQ(response.state().incarnation(), match.incarnation);
++    const auto player = std::find_if(
++        response.state().players().begin(),
++        response.state().players().end(),
++        [&](const auto& value) {
++            return value.player_id() ==
++                   match.alice.session().player_id();
++        }
++    );
++    ASSERT_NE(player, response.state().players().end());
++    EXPECT_EQ(
++        player->session_id(),
++        match.alice.session().session_id()
++    );
++    EXPECT_EQ(player->member_epoch(), match.aliceEpoch);
++    EXPECT_EQ(player->last_seq(), 1u);
++    EXPECT_GT(
++        (*completed)->committed_revision(),
++        before.committedRevision
++    );
++    const auto after = h.service->stats();
++    EXPECT_EQ(
++        after.roomInputsOnPublication,
++        before.roomInputsOnPublication + 1
++    );
++    EXPECT_EQ(
++        after.readyReceiptsOnPublication,
++        before.readyReceiptsOnPublication
++    );
++    EXPECT_EQ(
++        after.readyWaitCompleted.count,
++        before.readyWaitCompleted.count
++    );
++    EXPECT_EQ(
++        after.readyWaitAbandoned.count,
++        before.readyWaitAbandoned.count
++    );
++    EXPECT_EQ(after.roomInputServiceOverloaded, 0u);
++}
++
++
+ TEST(
+     LobbyServiceTest,
+     CommittedSnapshotsConvergeAfterJoinLeaveAndRejoin
+@@ -4449,6 +4540,113 @@ TEST(
+     EXPECT_FALSE(h.service->stats().failed);
+ }
+ 
++TEST(
++    LobbyServiceTest,
++    RoomInputServiceOverloadCountsOnlyTheJobLimit
++)
++{
++    using Heartbeat = LobbyService::Result<
++        arena::lobby::HeartbeatReply>;
++    std::optional<Heartbeat> heartbeatResult;
++    bool refusedCallback = false;
++    Harness h(false);
++    h.config.maxJobs = 1;
++    h.config.authority.autoTicks = false;
++    h.start();
++    const auto alice = h.login("alice", 1, "input-capacity-alice-01");
++    ASSERT_EQ(h.service->stats().roomInputServiceOverloaded, 0u);
++    {
++        std::lock_guard lock(lobbySyncMutex);
++        lobbySyncMarker.clear();
++        lobbySyncHeld = false;
++        releaseLobbySync = false;
++        holdLobbySync = true;
++    }
++    arena::lobby::HeartbeatRequest heartbeat;
++    heartbeat.set_gateway_instance(gatewayId);
++    heartbeat.add_connection_ids(1);
++    ASSERT_TRUE(h.service->heartbeat(
++        std::move(heartbeat),
++        Harness::context(),
++        [&](auto result)
++        { heartbeatResult.emplace(std::move(result)); }
++    ));
++    ASSERT_TRUE(h.until([] { return lobbySyncHeld.load(); }));
++    const auto before = h.service->stats();
++    ASSERT_EQ(before.authority.pending, 1u);
++
++    auto ready = h.request(1, &alice);
++    ready.mutable_message()->mutable_room_ready_request()->set_ready(
++        true
++    );
++    const auto other = h.service->execute(
++        std::move(ready),
++        Harness::context(),
++        [&](auto) { refusedCallback = true; }
++    );
++    ASSERT_FALSE(other);
++    EXPECT_EQ(other.error(), rpc::OVERLOADED);
++    EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 0u);
++
++    // Admission precedes room authorization: only the validated
++    // RoomInput shape reaches this full Service job-limit boundary.
++    auto input = h.request(1, &alice);
++    auto* command = input.mutable_message()
++                        ->mutable_room_input_request();
++    command->set_actor_incarnation(1);
++    command->set_membership_epoch(1);
++    command->set_seq(1);
++    command->set_dx(1);
++    const auto full = h.service->execute(
++        input,
++        Harness::context(),
++        [&](auto) { refusedCallback = true; }
++    );
++    ASSERT_FALSE(full);
++    EXPECT_EQ(full.error(), rpc::OVERLOADED);
++    EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 1u);
++
++    auto invalid = input;
++    invalid.set_session_epoch(0);
++    const auto malformed = h.service->execute(
++        std::move(invalid),
++        Harness::context(),
++        [&](auto) { refusedCallback = true; }
++    );
++    ASSERT_FALSE(malformed);
++    EXPECT_EQ(malformed.error(), rpc::INVALID_ARGUMENT);
++    auto expired = Harness::context();
++    expired.deadline = Clock::now() - 1ms;
++    const auto late = h.service->execute(
++        std::move(input),
++        std::move(expired),
++        [&](auto) { refusedCallback = true; }
++    );
++    ASSERT_FALSE(late);
++    EXPECT_EQ(late.error(), rpc::DEADLINE_EXCEEDED);
++    EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 1u);
++    EXPECT_EQ(
++        h.service->stats().authority.pending,
++        before.authority.pending
++    );
++    EXPECT_EQ(
++        h.service->stats().committedRevision,
++        before.committedRevision
++    );
++    EXPECT_FALSE(heartbeatResult.has_value());
++    EXPECT_FALSE(refusedCallback);
++    unblockLobbySync();
++    ASSERT_TRUE(h.until([&] { return heartbeatResult.has_value(); }));
++    ASSERT_TRUE(*heartbeatResult);
++    EXPECT_GT(
++        (*heartbeatResult)->committed_revision(),
++        before.committedRevision
++    );
++    EXPECT_EQ(h.service->stats().roomInputServiceOverloaded, 1u);
++    EXPECT_FALSE(refusedCallback);
++}
++
++
+ TEST(
+     LobbyServiceTest,
+     InvalidInputRejectsBeforeWorkAndStoppedServiceReleasesPhysicalDescriptors

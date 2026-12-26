@@ -1,0 +1,4 @@
+from pathlib import Path
+r=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+for rel,a,b in [('services/room/src/RoomRuntime.cpp',410,450),('services/room/src/RoomRuntime.cpp',715,770),('services/room/worker/src/RoomWorker.cpp',1760,1788),('services/lobby/src/RoomCoordinator.cpp',1525,1660),('services/lobby/src/RoomCoordinator.cpp',700,800),('shared/src/persistence/AtomicJournal.cpp',1130,1215),('shared/src/persistence/AtomicJournal.cpp',118,138),('services/lobby/src/LobbyAuthority.cpp',1600,1670)]:
+ p=r/rel;print('\nFILE',rel);print('\n'.join(f'{i+1}:{s}' for i,s in enumerate(p.read_text().splitlines()) if a<=i+1<=b))

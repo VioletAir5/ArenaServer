@@ -1,0 +1,83 @@
+--- tests/architecture/BoundaryContractTest.py (actual)
++++ tests/architecture/BoundaryContractTest.py (candidate)
+@@ -20,7 +20,13 @@
+     parser.add_argument('--linter', type=Path)
+     parser.add_argument('--contract', type=Path)
+     parser.add_argument('--policy', type=Path)
++    parser.add_argument('--shard-index', type=int, default=0,
++                        help='zero-based full-source mutation shard index')
++    parser.add_argument('--shard-count', type=int, default=1,
++                        help='full-source mutation shard count; default runs every case')
+     args = parser.parse_args()
++    if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
++        parser.error('shard count must be positive and index must be within that count')
+     root = args.repository_root.resolve()
+     linter = args.linter or root/'tools/architecture/boundary_lint.py'
+     contract = args.contract or root/'services/storage/contract.json'
+@@ -30,6 +36,7 @@
+     sys.modules[spec.name] = module
+     spec.loader.exec_module(module)
+     cases = []
++    full_case_order = []
+     started = time.monotonic()
+ 
+     def check(value, message):
+@@ -164,6 +171,11 @@
+                       code_cache=module._cpp_code.cache_info()._asdict()))
+ 
+     def mutation(name, mutate, code):
++        check(name not in full_case_order, f'duplicate full-source mutation name: {name}')
++        ordinal = len(full_case_order)
++        full_case_order.append(name)
++        if ordinal % args.shard_count != args.shard_index:
++            return
+         with tempfile.TemporaryDirectory(prefix='arena-boundary-') as directory:
+             tree = Path(directory)
+             for source in ('services', 'shared', 'domain'):
+@@ -609,16 +621,26 @@
+         lambda tree: native_room_change(tree, 'std::move(handlers)',
+             '([&] { return std::move(handlers); })()'), 'contract_registration_dynamic')
+ 
+-    report = dict(passed=True, scope='normal source boundary and executable contract acceptance',
++    assigned = [name for ordinal, name in enumerate(full_case_order)
++                if ordinal % args.shard_count == args.shard_index]
++    executed = [case['name'] for case in cases if case.get('scope') == 'full source analyze']
++    check(executed == assigned, 'executed full-source mutations differ from shard ownership')
++    report = dict(passed=True, scope='normal source boundary and executable contract acceptance'
++                  + (' shard' if args.shard_count != 1 else ''),
++        shard=dict(index=args.shard_index, count=args.shard_count,
++                   full_order=full_case_order, assigned=assigned, executed=executed),
+         cases=cases, elapsed_seconds=time.monotonic()-started,
+         source_inventory=baseline['inventory'], baseline_cycles=baseline['cycles'],
+         coverage=dict(full_source_mutations=sum(c.get('scope') == 'full source analyze' for c in cases),
++                      full_source_mutations_total=len(full_case_order),
+                       native_registration_units=sum(c.get('scope') == 'native registration source unit' for c in cases),
+                       full_source_baselines=1, lexical_cache_identity=1),
+         baseline_contracts=baseline['contracts'], limitations=baseline['limitations'])
+     args.report.parent.mkdir(parents=True, exist_ok=True)
+     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+-    print(f'ArchitectureBoundaryContract: {len(cases)} cases passed')
++    print(f'ArchitectureBoundaryContract: {len(cases)} cases passed '
++          f'(shard {args.shard_index + 1}/{args.shard_count}, '
++          f'{len(executed)}/{len(full_case_order)} full-source mutations)')
+ 
+ 
+ if __name__ == '__main__':
+--- tests/architecture/CMakeLists.txt (actual)
++++ tests/architecture/CMakeLists.txt (candidate)
+@@ -9,6 +9,13 @@
+ add_test(NAME ArchitectureBoundaryContract
+     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/BoundaryContractTest.py"
+         --repository-root "${PROJECT_SOURCE_DIR}"
+-        --report "${CMAKE_CURRENT_BINARY_DIR}/boundary-contract-report.json")
+-set_tests_properties(ArchitectureBoundaryLint ArchitectureBoundaryContract PROPERTIES
++        --report "${CMAKE_CURRENT_BINARY_DIR}/boundary-contract-report.json"
++        --shard-index 0 --shard-count 2)
++add_test(NAME ArchitectureBoundaryContractShard2
++    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/BoundaryContractTest.py"
++        --repository-root "${PROJECT_SOURCE_DIR}"
++        --report "${CMAKE_CURRENT_BINARY_DIR}/boundary-contract-shard2-report.json"
++        --shard-index 1 --shard-count 2)
++set_tests_properties(ArchitectureBoundaryLint ArchitectureBoundaryContract
++    ArchitectureBoundaryContractShard2 PROPERTIES
+     TIMEOUT 60 LABELS "architecture;contract")

@@ -1,0 +1,9 @@
+from pathlib import Path
+import json,hashlib,ast,difflib
+root=Path('/home/wzt/ArenaServer/.cache/worktrees/day35-archive-runtime');cache=root/'.cache/archive-service';relative='tests/lobby/LobbyProcessIntegrationTest.py';source=root/relative;old=source.read_text();anchor="""        command=[str(self.args.replay_export),'--state-dir',str(self.cluster.root/'lobby-state'),
+                 '--output-dir',str(directory)]""";assert old.count(anchor)==1
+new=old.replace(anchor,"""        state=self.cluster.root/'lobby-state'
+        command=[str(self.args.replay_export),'--state-dir',str(state),
+                 '--archive-dir',str(state/'archives'),'--output-dir',str(directory)]""",1);ast.parse(new)
+p=cache/'process-fixture-green'/relative;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(new)
+proof={'status':'CACHE ONLY; needs Root scope approval before actual apply/run','file':relative,'base':'a7ad80c86d31139e38e8412269bec49b0d3d00cb','source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'candidate_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'change':'existing exporter receives explicit same journal/archives directory used by production Lobby default Store; no directory creation/no implicit guessing','preserved':['live journal lock rejects export','offline complete ordered-input export +original replay checksums','repeated export refuses overwrite','six journey actions and timeout180/serial/ClockWrapper'],'failed_run':str(cache/'lobby-process-20261105-235621/evidence.json'),'native_not_run':True};(cache/'process-fixture-manifest.json').write_text(json.dumps(proof,indent=2)+'\n');(cache/'process-fixture.patch').write_text(''.join(difflib.unified_diff(old.splitlines(True),new.splitlines(True),fromfile='a/'+relative,tofile='b/'+relative)));print(json.dumps(proof,indent=2))

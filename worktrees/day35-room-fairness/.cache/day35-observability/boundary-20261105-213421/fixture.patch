@@ -1,0 +1,11 @@
+--- a/tests/architecture/BoundaryContractTest.py
++++ b/tests/architecture/BoundaryContractTest.py
+@@ -194,7 +194,7 @@
+         'contract_registration_dynamic')
+     room_shape_mutation('native_cpu_parser_cannot_ignore_its_failure',
+         lambda tree: room_function_change(tree, 'compute',
+-            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\)\s*\);',
++            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\s*\)\s*\);',
+             '(void)wire::parseMessage(job->request.payload(), request);'),
+         'contract_registration_dynamic')
+     mutation('native_cpu_reply_must_match_the_execute_contract',

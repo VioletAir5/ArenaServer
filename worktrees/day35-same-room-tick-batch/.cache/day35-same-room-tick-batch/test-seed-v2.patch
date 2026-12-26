@@ -1,0 +1,36 @@
+--- frozen-v1/LobbyAuthorityTest.cpp
++++ LobbyAuthorityTest.cpp
+@@ -3283,8 +3283,15 @@
+ )
+ {
+     config.directoryLimits.maxCommands = 1;
+-    const auto id = start(false);
++    const auto id = start(true);
+     const auto apply = prepareAcceptedCutoff(id);
++    const auto before = authority->snapshot();
++    ASSERT_TRUE(before->roomImages.at(id)->managed);
++    ASSERT_EQ(before->directory->find(id)->admittedTick, 1u);
++    ASSERT_EQ(
++        apply.image.logicalTick,
++        before->directory->find(id)->image.logicalTick + 1
++    );
+     const auto nextWal = std::make_shared<int>(0);
+     auto barrier = blockedRound({RoomPruneReceipts{id}}, nextWal);
+     auto pending = queuedApply(apply, true);
+@@ -3321,8 +3328,15 @@
+     CancelledPreparedApplyDoesNotConsumeTheDueSuccessor
+ )
+ {
+-    const auto id = start(false);
++    const auto id = start(true);
+     const auto apply = prepareAcceptedCutoff(id);
++    const auto before = authority->snapshot();
++    ASSERT_TRUE(before->roomImages.at(id)->managed);
++    ASSERT_EQ(before->directory->find(id)->admittedTick, 1u);
++    ASSERT_EQ(
++        apply.image.logicalTick,
++        before->directory->find(id)->image.logicalTick + 1
++    );
+     const std::shared_ptr<int> nextWal;
+     auto barrier = blockedRound({RoomPruneReceipts{id}}, nextWal);
+     Pending cancelled{std::make_shared<std::optional<Result>>(), {}};

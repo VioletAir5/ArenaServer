@@ -1,0 +1,29 @@
+--- RoomCoordinatorTest.before-j4-create-completion-fixture-fix.cpp
++++ RoomCoordinatorTest.cpp
+@@ -5289,9 +5289,12 @@
+     qualifyMethodFixtureClock(s);
+     const auto empty = s.reserve(9);
+     ASSERT_TRUE(s.until(
+-        [&] {
++        [&]
++        {
+             return s.authority->snapshot()->directory->find(empty) !=
+-                   nullptr;
++                       nullptr &&
++                   s.coordinator->stats().created ==
++                       createdBefore + 1;
+         }
+     ));
+     EXPECT_EQ(s.coordinator->stats().created, createdBefore + 1);
+@@ -5326,7 +5329,10 @@
+     ASSERT_EQ(proxy.held->method, "room.retire");
+     arena::rpc::Response retired;
+     ASSERT_TRUE(retired.ParseFromString(proxy.held->response));
+-    ASSERT_EQ(retired.status(), arena::rpc::OK);
++    // Create returns an image without installing a Worker cache
++    // record. Cleanup of this never-activated empty room must report
++    // NOT_FOUND.
++    ASSERT_EQ(retired.status(), arena::rpc::NOT_FOUND);
+     const auto heldRevision = s.authority->snapshot()->revision;
+     LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+     proxy.releaseAllMatching();

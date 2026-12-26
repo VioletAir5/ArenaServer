@@ -1,0 +1,94 @@
+from argparse import Namespace
+from pathlib import Path
+import hashlib
+import json
+import subprocess
+import sys
+import time
+
+out=Path(__file__).resolve().parent
+source=out.parents[1]
+main=source.parents[2]
+sys.path.insert(0,str(source/'tests/lobby'))
+from LobbyProcessIntegrationTest import Acceptance
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+def read(p):
+    return json.loads(Path(p).read_text())
+def git(*args):
+    return subprocess.check_output(['git',*args],cwd=source,text=True).strip()
+def values(line):
+    return {k:int(n) for k,n in (field.split('=',1) for field in line.split()[1:])}
+formal=read(out/'sanitized-input-capacity-measurement.json')
+assert formal['all_process_groups_closed']
+pointer=read(out/'latest-release.json')
+assert sha(pointer['evidence'])==pointer['sha256']
+release=read(pointer['evidence'])
+head=git('rev-parse','HEAD')
+assert release['status']=='passed' and release['source_commit']==formal['source_commit']==head
+assert not git('status','--porcelain')
+b=Path(release['view'])
+assert all(sha(b/f)==h for f,h in release['ELFs'].items())
+pg=main/'.cache/postgresql14/root/usr'
+args=Namespace(repository_root=source,descriptor=b/'shared/generated/rpc.desc',
+    auth=b/'services/auth/ArenaAuth',lobby=b/'services/lobby/ArenaLobby',
+    gateway=b/'services/gateway/app/ArenaServer',room=b/'services/room/worker/ArenaRoom',
+    pg_bin=pg/'lib/postgresql/14/bin',pg_share=pg/'share/postgresql/14',pg_lib=pg/'lib/x86_64-linux-gnu',
+    report=out/'ordinary-public-journey-verified.json')
+start=time.monotonic()
+stack=Acceptance(args,battle_ticks=120)
+roles=('auth','storage','room-a','room-b','lobby','gateway')
+try:
+    stack.setup()
+    journey=stack.unchanged_journey()
+    public_replies=1
+    for seq in range(2,7):
+        state=stack.alice.status()
+        result=stack.alice.control(state['snapshot'],42,seq,1,-1)
+        assert result[1]==1
+        public_replies+=1
+    assert stack.alice.status()['snapshot']['players'][42]['seq']==6
+    settlement=stack.actual_settlement()
+    stack.sample('ordinary-match-settled')
+    for role in ('gateway','lobby','room-b','room-a'):
+        stack.children[role].stop()
+    gateway_rows=stack.children['gateway'].log_paths[-1].read_text().splitlines()
+    lobby_rows=stack.children['lobby'].log_paths[-1].read_text().splitlines()
+    gateway=[values(line) for line in gateway_rows if line.startswith('gateway_room_input_admission ')]
+    gateway_connection=[values(line) for line in gateway_rows if line.startswith('connection_admission ')]
+    lobby=[json.loads(line) for line in lobby_rows if
+           line.startswith('{"service":"lobby","event":"lobby_room_input_admission"')]
+    assert len(gateway)==len(gateway_connection)==len(lobby)==1
+    assert set(gateway[0])=={'pending_limit','rpc_admission_overloaded','rpc_completion_overloaded','rpc_physical_connection_overloaded'}
+    assert not any(gateway[0].values())
+    assert lobby[0]['inputs_on_publication']<=public_replies
+    assert lobby[0]['inputs_on_publication']>0
+    assert lobby[0]['service_overloaded']==lobby[0]['rpc_active_overloaded']==0
+finally:
+    stack.close()
+assert not stack.report.get('service_cleanup_errors') and not stack.report.get('cleanup_errors')
+assert stack.report['cluster_cleaned'] and stack.report['forced_kills']==0
+assert stack.report['parent_fd_baseline']==stack.report['parent_fd_final']
+assert {x['role'] for x in stack.report['shutdowns']}==set(roles)
+for stopped in stack.report['shutdowns']:
+    if stopped['role'] in ('auth','storage'):
+        assert stopped['counters']['state']=='stopped'
+    else:
+        assert stopped['exit_code']==0 and not stopped['crash_injected']
+rss={}
+for sample in stack.report['physical_process_samples']:
+    for role,row in sample['roles'].items():
+        rss[role]=max(rss.get(role,0),row['rss_bytes'])
+d={'scope':'Supplemental ordinary two-bot TCP/WebSocket business path; no load SLO verdict',
+   'source_commit':head,'release_evidence_sha256':pointer['sha256'],'elapsed_seconds':time.monotonic()-start,
+   'actual_inputs_applied':public_replies,'inputs_replied_by_durable_publication':lobby[0]['inputs_on_publication'],
+   'settled_in_postgresql':settlement['real_postgres_ack'],'final_tick':settlement['final_tick'],
+   'room_membership_released':settlement['room_membership_released'],
+   'all_owned_services_exit_zero':True,'postgres_cleaned':True,'forced_kills':0,
+   'gateway_input_admission':gateway[0],'gateway_connections':gateway_connection[0],
+   'sampled_peak_rss_bytes':rss}
+p=out/'ordinary-public-journey-result.json'
+assert not p.exists()
+p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+chr(10))
+print(json.dumps({'path':str(p),'sha256':sha(p),**d},ensure_ascii=False))

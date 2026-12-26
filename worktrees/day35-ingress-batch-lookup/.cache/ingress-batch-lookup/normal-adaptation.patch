@@ -1,0 +1,98 @@
+--- queue-local/normal.py
++++ ingress-batch-lookup/normal.py
+@@ -1,10 +1,10 @@
+ #!/usr/bin/env python3
+ """Prepare a pinned plan; native work requires an explicit --execute --plan PATH."""
+ import pathlib,subprocess,json,hashlib,shlex,os,time,datetime,signal,traceback,re,argparse,xml.etree.ElementTree as ET
+-ROOT=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-queue-local-maintenance')
++ROOT=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-ingress-batch-lookup')
+ CAN=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness')
+-CACHE=ROOT/'.cache/queue-local-maintenance'
+-HEAD='99b2a2a53dc4593d3808b5a648e3fc64be5ac2a3'
++CACHE=ROOT/'.cache/ingress-batch-lookup'
++HEAD='4b0901fe5a22f4502147c13145852443c8a3cd3e'
+ REF=pathlib.Path('/home/wzt/ArenaServer/.cache/worktrees/day35-registry-restore-index-reuse/.cache/registry-restore-validation/continuation-20261106-182959/evidence.json')
+ PROD={'authority':['LobbyAuthority.cpp','RoomIngress.cpp'],'service':['LobbyService.cpp'],'coordinator':['RoomCoordinator.cpp'],'archiver':['ReplayArchiver.cpp']}
+ SUITES=[('AH','arena_lobby_authority_tests','LobbyAuthorityTest.cpp'),('Service','arena_lobby_service_tests','LobbyServiceTest.cpp'),('Co','arena_lobby_room_coordinator_tests','RoomCoordinatorTest.cpp')]
+@@ -38,7 +38,9 @@
+ def prepare():
+  assert read(['git','rev-parse','HEAD'])==HEAD
+  freeze=json.loads((CACHE/'qa-source-freeze.json').read_text())
+- assert sha(ROOT/'services/lobby/src/LobbyAuthority.cpp')==freeze['authority_sha256']
++ for rel,h in freeze['production_sha256'].items():assert sha(ROOT/rel)==h
++ baseline_manifest=CACHE/'baseline-source-manifest.json';bm=json.loads(baseline_manifest.read_text());assert bm['base']==HEAD
++ assert sha(ROOT/'services/lobby/include/lobby/LobbyAuthority.h')==bm['files']['public_AH_header']['base_sha256']
+  assert sha(ROOT/'tests/lobby/LobbyAuthorityTest.cpp')==freeze['test_sha256']
+  ref=json.loads(REF.read_text());cc=json.loads((CAN/'build/compile_commands.json').read_text())
+  plan={'state':'SOURCE_ONLY_PLAN_NOT_RUN','base':HEAD,'root':str(ROOT),'canonical':str(CAN),'runner':str(pathlib.Path(__file__).resolve()),'runner_sha256':sha(__file__),'reference':str(REF),'reference_sha256':sha(REF),'sources':sources(),'compiles':[],'archives':[],'links':[],'inherited':{},'inventories':{},'timeouts':{'global_seconds':900,'compile_seconds':240,'link_seconds':90,'suite_seconds':180},'scope':'Three ordinary component gtest executables only; no real service, PostgreSQL, process restart fault, benchmark, new sanitizer or product wrapper.'}
+@@ -64,15 +66,17 @@
+  union=[n for v in plan['inventories'].values() for n in v];assert len(union)==len(set(union))==freeze['authority_count']+69
+  plan['union_unique']=len(union)
+  assert freeze['new_cases'] and len(set(freeze['new_cases']))==len(freeze['new_cases']) and set(freeze['new_cases'])<=set(plan['inventories']['AH'])
+- assert len(freeze['new_cases'])==freeze['authority_count']-79
++ assert len(freeze['new_cases'])==freeze['authority_count']-84
++ assert set(freeze['witness_properties'])==set(freeze['new_cases'])
+  plan['freeze']=freeze;plan['freeze_sha256']=sha(CACHE/'qa-source-freeze.json')
+- baseline=CACHE/'baseline-LobbyAuthority.cpp';assert sha(baseline)=='0716172beccaf03f12e9dd0bacd0449f251dc5c09ace06dda20245c3c3830427'
+- plan['baseline_source']=str(baseline);plan['baseline_source_sha256']=sha(baseline)
+- bc=json.loads(json.dumps(next(x for x in plan['compiles'] if x['source']=='services/lobby/src/LobbyAuthority.cpp')))
+- bc['source']='.cache/queue-local-maintenance/baseline-LobbyAuthority.cpp';bc['object']='{OUT}/baseline-LobbyAuthority.cpp.o';bc['argv']=[v.replace(str(ROOT/'services/lobby/src/LobbyAuthority.cpp'),str(baseline)).replace('{OUT}/LobbyAuthority.cpp.o','{OUT}/baseline-LobbyAuthority.cpp.o') for v in bc['argv']];plan['compiles'].append(bc)
+- plan['archives'].append({'path':'{OUT}/libauthority-baseline.a','members':['baseline-LobbyAuthority.cpp.o','RoomIngress.cpp.o']})
++ baseline=CACHE/'baseline-4b';plan['baseline_pins']={v['cached']:v['sha256'] for k,v in bm['files'].items() if k!='public_AH_header'};plan['baseline_pins'][str(baseline_manifest)]=sha(baseline_manifest)
++ for p,h in plan['baseline_pins'].items():assert sha(p)==h
++ for name in ['LobbyAuthority.cpp','RoomIngress.cpp']:
++  source=baseline/name;bc=json.loads(json.dumps(next(x for x in plan['compiles'] if x['source']=='services/lobby/src/'+name)))
++  bc['source']='.cache/ingress-batch-lookup/baseline-4b/'+name;bc['object']='{OUT}/baseline-'+name+'.o';bc['argv']=[v.replace(str(ROOT/'services/lobby/src'/name),str(source)).replace('{OUT}/'+name+'.o',bc['object']) for v in bc['argv']];bc['argv'][1:1]=['-I'+str(baseline)];plan['compiles'].append(bc)
++ plan['archives'].append({'path':'{OUT}/libauthority-baseline.a','members':['baseline-LobbyAuthority.cpp.o','baseline-RoomIngress.cpp.o']})
+  bl=json.loads(json.dumps(next(x for x in plan['links'] if x['label']=='AH')));bl['label']='AHBaseline';bl['binary']='{OUT}/AHBaseline';bl['argv']=[{'{OUT}/libauthority.a':'{OUT}/libauthority-baseline.a','{OUT}/AH':'{OUT}/AHBaseline'}.get(v,v.replace('-Wl,-Map={OUT}/AH.map','-Wl,-Map={OUT}/AHBaseline.map')) for v in bl['argv']];plan['links'].insert(0,bl)
+- plan['closure']={'inherited_archives':sum(p.endswith('.a') for p in plan['inherited']),'inherited_archive_members':sum(len(v['members']) for v in plan['inherited'].values()),'candidate_fresh_archives':4,'candidate_fresh_archive_members':5,'candidate_fresh_translation_units':8,'additional_old_source_differential_TU':1,'additional_old_source_differential_archive_members':2,'actual_build_translation_units':len(plan['compiles']),'fresh_header_callers':['LobbyAuthority.cpp','RoomIngress.cpp','LobbyService.cpp','RoomCoordinator.cpp','ReplayArchiver.cpp','LobbyAuthorityTest.cpp','LobbyServiceTest.cpp','RoomCoordinatorTest.cpp'],'actual_dependency_proof':'Each freshly generated .d must name the isolated LobbyAuthority.h; all such users in this link closure are fresh. No inherited archive contains these replaced members; LobbyService and AH archive construction use only the listed actual fresh members.'}
++ plan['closure']={'inherited_archives':sum(p.endswith('.a') for p in plan['inherited']),'inherited_archive_members':sum(len(v['members']) for v in plan['inherited'].values()),'candidate_fresh_archives':4,'candidate_fresh_archive_members':5,'candidate_fresh_translation_units':8,'additional_old_source_differential_TU':2,'additional_old_source_differential_archive_members':2,'actual_build_translation_units':len(plan['compiles']),'fresh_header_callers':['LobbyAuthority.cpp','RoomIngress.cpp','LobbyService.cpp','RoomCoordinator.cpp','ReplayArchiver.cpp','LobbyAuthorityTest.cpp','LobbyServiceTest.cpp','RoomCoordinatorTest.cpp'],'actual_dependency_proof':'Each freshly generated .d must name the isolated LobbyAuthority.h; all such users in this link closure are fresh. No inherited archive contains these replaced members; LobbyService and AH archive construction use only the listed actual fresh members.'}
+  path=CACHE/('plan-'+stamp()+'.json');path.write_text(json.dumps(plan,indent=2)+'\n');print(json.dumps({'plan':str(path),'sha256':sha(path),'closure':plan['closure'],'inventories':{k:len(v) for k,v in plan['inventories'].items()}}));return path
+ 
+ def proc(pid):
+@@ -88,7 +92,8 @@
+ def resources():return {'identity':proc(os.getpid()),'fds':len(list(pathlib.Path('/proc/self/fd').iterdir())),'threads':len(list(pathlib.Path('/proc/self/task').iterdir()))}
+ def execute(path):
+  plan=json.loads(path.read_text());assert plan['runner_sha256']==sha(__file__);assert read(['git','rev-parse','HEAD'])==plan['base'];assert sources()==plan['sources']
+- assert sha(plan['baseline_source'])==plan['baseline_source_sha256'];assert sha(CACHE/'qa-source-freeze.json')==plan['freeze_sha256']
++ for p,h in plan['baseline_pins'].items():assert sha(p)==h
++ assert sha(CACHE/'qa-source-freeze.json')==plan['freeze_sha256']
+  for p,v in plan['inherited'].items():assert sha(p)==v['sha256'],p
+  out=CACHE/('normal-'+stamp());out.mkdir();e={'state':'STARTING','plan':str(path),'plan_sha256':sha(path),'runner_sha256':sha(__file__),'outdir':str(out),'commands':[],'sources_before':sources(),'parent_before':resources()};end=time.monotonic()+plan['timeouts']['global_seconds']
+  def save():(out/'evidence.json').write_text(json.dumps(e,indent=2)+'\n')
+@@ -122,9 +127,11 @@
+   if not allow_failure:assert rc==0,(label,rc)
+   return rc
+  try:
+-  e['header_users_from_actual_d']={};e['dependency_hashes']={};e['objects']={}
++  e['private_header_users_from_actual_d']={};e['header_users_from_actual_d']={};e['dependency_hashes']={};e['objects']={}
+   for c in plan['compiles']:
+-   run('compile-'+pathlib.Path(c['source']).stem,c['argv'],c['cwd'],plan['timeouts']['compile_seconds']);obj=pathlib.Path(render(c['object']));e['objects'][str(obj)]=sha(obj);deps=pathlib.Path(str(obj)+'.d').read_text().replace('\\\n',' ');names=shlex.split(deps.split(':',1)[1]);header=str(ROOT/'services/lobby/include/lobby/LobbyAuthority.h');assert header in names,(c['source'],'new header not used');e['header_users_from_actual_d'][c['source']]=header;e['dependency_hashes'].update({p:sha(p) for p in names})
++   run('compile-'+('baseline-' if '.cache/ingress-batch-lookup/baseline-4b/' in c['source'] else '')+pathlib.Path(c['source']).stem,c['argv'],c['cwd'],plan['timeouts']['compile_seconds']);obj=pathlib.Path(render(c['object']));e['objects'][str(obj)]=sha(obj);deps=pathlib.Path(str(obj)+'.d').read_text().replace('\\\n',' ');names=shlex.split(deps.split(':',1)[1]);header=str(ROOT/'services/lobby/include/lobby/LobbyAuthority.h');assert header in names,(c['source'],'new header not used');e['header_users_from_actual_d'][c['source']]=header;e['dependency_hashes'].update({p:sha(p) for p in names})
++   if pathlib.Path(c['source']).name in ['LobbyAuthority.cpp','RoomIngress.cpp','LobbyService.cpp']:
++    old_private='.cache/ingress-batch-lookup/baseline-4b/' in c['source'];expected=str(CACHE/'baseline-4b/RoomIngress.h') if old_private else str(ROOT/'services/lobby/src/RoomIngress.h');other=str(ROOT/'services/lobby/src/RoomIngress.h') if old_private else str(CACHE/'baseline-4b/RoomIngress.h');assert expected in names and other not in names,(c['source'],'private header mix',expected,other);e['private_header_users_from_actual_d'][c['source']]=expected
+   e['archives']={}
+   for a in plan['archives']:
+    target=render(a['path']);objects=[str(out/name) for name in a['members']];run('archive-'+pathlib.Path(target).stem,['ar','qc',target,*objects],out,15);run('index-'+pathlib.Path(target).stem,['ranlib',target],out,15);actual=members(target);assert [x['member'] for x in actual]==a['members'];e['archives'][target]={'sha256':sha(target),'members':actual}
+@@ -148,10 +155,10 @@
+     if name in plan['freeze']['new_cases']:
+      values={}
+      for prop in case.findall('./properties/property'):
+-      if prop.attrib['name'] in ['canonical_core_hex','canonical_meta_hex','canonical_journal_values_hex','due_cutoff_payload_hex']:
++      if prop.attrib['name'] in plan['freeze']['witness_properties'][name]:
+        key=prop.attrib['name'];assert key not in values;value=prop.attrib['value'];assert re.fullmatch('[0-9a-fA-F]*',value) and len(value)%2==0;values[key]=bytes.fromhex(value)
+      assert {'canonical_core_hex','canonical_meta_hex','canonical_journal_values_hex'}<=set(values)
+-     if name.endswith('RecoveredLegacyCountersAndUnorderedRegistryNormalizeAtWal'):assert 'due_cutoff_payload_hex' in values
++     assert set(values)==set(plan['freeze']['witness_properties'][name])
+      result[name]=values
+    assert set(result)==set(plan['freeze']['new_cases']);return result
+   old=witnesses(out/'AHBaseline.xml');new=witnesses(out/'AH.xml');e['actual_byte_comparison']={}
+@@ -163,7 +170,7 @@
+   e['baseline_new_case_count']=len(plan['freeze']['new_cases']);e['state']='ORDINARY_AND_OLD_SOURCE_DIFFERENTIAL_PASS'
+  except BaseException:e['state']='FAILED_PRESERVED';e['traceback']=traceback.format_exc()
+  finally:
+-  e['baseline_and_freeze_stable']=sha(plan['baseline_source'])==plan['baseline_source_sha256'] and sha(CACHE/'qa-source-freeze.json')==plan['freeze_sha256'];e['sources_after']=sources();e['sources_stable']=e['sources_before']==e['sources_after'];e['head_after']=read(['git','rev-parse','HEAD']);e['dependencies_stable']=all(sha(p)==h for p,h in e.get('dependency_hashes',{}).items());e['inherited_stable']=all(sha(p)==v['sha256'] for p,v in plan['inherited'].items());e['objects_stable']=all(sha(p)==h for p,h in e.get('objects',{}).items());e['archives_stable']=all(sha(p)==v['sha256'] for p,v in e.get('archives',{}).items());e['binaries_stable']=all(sha(p)==h for p,h in e.get('binaries',{}).items());e['parent_after']=resources();e['parent_fds_stable']=e['parent_before']['fds']==e['parent_after']['fds'];e['parent_threads_stable']=e['parent_before']['threads']==e['parent_after']['threads'];e['all_children_gone']=all(x.get('pid_gone') and not x.get('remaining_group') for x in e['commands']);save();print(json.dumps({'state':e['state'],'evidence':str(out/'evidence.json'),'all_children_gone':e['all_children_gone']}),flush=True)
++  e['baseline_and_freeze_stable']=all(sha(p)==h for p,h in plan['baseline_pins'].items()) and sha(CACHE/'qa-source-freeze.json')==plan['freeze_sha256'];e['sources_after']=sources();e['sources_stable']=e['sources_before']==e['sources_after'];e['head_after']=read(['git','rev-parse','HEAD']);e['dependencies_stable']=all(sha(p)==h for p,h in e.get('dependency_hashes',{}).items());e['inherited_stable']=all(sha(p)==v['sha256'] for p,v in plan['inherited'].items());e['objects_stable']=all(sha(p)==h for p,h in e.get('objects',{}).items());e['archives_stable']=all(sha(p)==v['sha256'] for p,v in e.get('archives',{}).items());e['binaries_stable']=all(sha(p)==h for p,h in e.get('binaries',{}).items());e['parent_after']=resources();e['parent_fds_stable']=e['parent_before']['fds']==e['parent_after']['fds'];e['parent_threads_stable']=e['parent_before']['threads']==e['parent_after']['threads'];e['all_children_gone']=all(x.get('pid_gone') and not x.get('remaining_group') for x in e['commands']);save();print(json.dumps({'state':e['state'],'evidence':str(out/'evidence.json'),'all_children_gone':e['all_children_gone']}),flush=True)
+  assert e['state']=='ORDINARY_AND_OLD_SOURCE_DIFFERENTIAL_PASS'
+  assert all(e[k] for k in ['baseline_and_freeze_stable','sources_stable','dependencies_stable','inherited_stable','objects_stable','archives_stable','binaries_stable','parent_fds_stable','parent_threads_stable','all_children_gone']);assert e['head_after']==plan['base']
+ if __name__=='__main__':

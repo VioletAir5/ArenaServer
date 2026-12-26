@@ -1,0 +1,118 @@
+--- services/lobby/src/RoomCoordinator.cpp@11d8
++++ CACHE/RoomCoordinator.phase.cpp
+@@ -1,9 +1,13 @@
++#include "PhaseTiming.hpp"
++extern "C" std::uint64_t
++day35_coordinator_phase_variant_marker() noexcept
++{
++    return 0xd350c00000000002ULL;
++}
+ /** @file
+  * @brief Joins exact Room worker proposals to the single Lobby
+  * transaction owner.
+  */
+-#include "lobby/RoomCoordinator.h"
+-
+ #include <algorithm>
+ #include <atomic>
+ #include <deque>
+@@ -23,6 +27,7 @@
+ #include "RoomJobIndex.h"
+ #include "lobby/LegacyRoomImport.h"
+ #include "lobby/Protocol.h"
++#include "lobby/RoomCoordinator.h"
+ #include "room/RoomWire.h"
+ 
+ namespace service::lobby
+@@ -585,6 +590,8 @@
+      * Authority WAL. */
+     void flush()
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorFlush};
+         if (writing || actions.empty())
+             return;
+         auto batch = std::make_shared<
+@@ -1722,6 +1729,18 @@
+         std::uint64_t epoch = 0
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorEligible};
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::EligibleRunningSum,
++            running.size()
++        );
++        ::arena::day35_phase::maximum(
++            ::arena::day35_phase::counters[static_cast<unsigned>(
++                ::arena::day35_phase::Counter::EligibleRunningMax
++            )],
++            running.size()
++        );
+         if (lane == Lane::Control && owner.empty())
+         {
+             const auto snapshot = authority.snapshot();
+@@ -1736,16 +1755,36 @@
+         }
+         JobKey key{id, std::move(owner), epoch, lane};
+         if (running.contains(key))
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleDuplicate
++            );
+             return false;
++        }
+         if (running.size(lane) >= (lane == Lane::Data
+                                        ? 2 * config.maxInflight
+                                        : config.maxInflight))
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleCapacity
++            );
+             return false;
++        }
+         const auto found = retry.find(key);
+         if (found != retry.end() && Mono::now() < found->second)
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleRetry
++            );
+             return false;
++        }
+         if (nextToken == UINT64_MAX)
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleToken
++            );
+             return false;
++        }
+         const auto token = nextToken + 1;
+         if (!running.insert(token, std::move(key)))
+             return false;
+@@ -1753,12 +1792,17 @@
+         // consumed.
+         retry.erase(*running.find(token));
+         currentJob = nextToken = token;
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::EligibleAccepted
++        );
+         return true;
+     }
+     void schedule(
+         const std::shared_ptr<const Authority::Snapshot>& snapshot
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorSchedule};
+         if (!snapshot || !snapshot->directory)
+             return;
+         std::erase_if(
+@@ -2135,6 +2179,8 @@
+     }
+     void pass() noexcept
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorPass};
+         try
+         {
+             if (stopping.load())

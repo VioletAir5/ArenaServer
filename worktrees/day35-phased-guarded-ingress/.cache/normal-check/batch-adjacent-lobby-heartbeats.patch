@@ -1,0 +1,177 @@
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -1093,23 +1093,23 @@
+     std::vector<std::uint64_t> revoked;
+     std::shared_ptr<const std::atomic<int>> externalCancellation;
+ 
++    using Key = std::pair<std::string_view, std::uint64_t>;
++    using Transports = detail::MetadataFirstIndex<arena::lobby_meta::Transport, Key>;
++
++    static Transports transportIndex(const arena::lobby_meta::Metadata& meta)
++    {
++        return Transports(
++            meta.transports(),
++            [](const auto& value) -> Key
++            { return {value.gateway_instance(), value.connection_id()}; }
++        );
++    }
++
+     /** @brief Uses the same lease interpreter for closed and full
+-     * preparation. */
+-    void
+-    apply(arena::lobby_meta::Metadata& meta, Clock::time_point now)
++     * preparation. Lease renewal preserves the borrowed index keys. */
++    void apply(arena::lobby_meta::Metadata& meta, Clock::time_point now, const Transports& transports)
+     {
+         revoked.clear();
+-        using Key = std::pair<std::string_view, std::uint64_t>;
+-        const detail::
+-            MetadataFirstIndex<arena::lobby_meta::Transport, Key>
+-                transports(
+-                    meta.transports(),
+-                    [](const auto& value) -> Key {
+-                        return {
+-                            value.gateway_instance(),
+-                            value.connection_id()};
+-                    }
+-                );
+         for (const auto id : intent.connections)
+         {
+             const auto found = transports.find(
+@@ -3707,13 +3707,13 @@
+                 );
+             const bool heartbeatOnly =
+                 !tick && !shareCutoffs && dueIngressRooms.empty() &&
+-                jobs.size() == 1 && jobs.front()->heartbeat &&
+-                source->m_domain &&
++                !jobs.empty() && source->m_domain &&
+                 source->m_domain->core->heartbeatStable &&
+-                !jobs.front()->heartbeat->externalCancellation->load(
+-                    std::memory_order_acquire
+-                ) &&
+-                frozen.now < jobs.front()->deadline &&
++                std::all_of(jobs.begin(), jobs.end(), [&](const auto& job) {
++                    return job->heartbeat &&
++                           !job->heartbeat->externalCancellation->load(std::memory_order_acquire) &&
++                           frozen.now < job->deadline;
++                }) &&
+                 canUseRoomOnly(
+                     *source,
+                     frozen.now,
+@@ -3810,10 +3810,11 @@
+                     ingressDomain->core = source->m_domain->core;
+                     ingressDomain->meta = source->meta;
+                     if (heartbeatOnly)
+-                        jobs.front()->heartbeat->apply(
+-                            ingressDomain->meta,
+-                            frozen.now
+-                        );
++                    {
++                        const auto transports = HeartbeatData::transportIndex(ingressDomain->meta);
++                        for (const auto& job : jobs)
++                            job->heartbeat->apply(ingressDomain->meta, frozen.now, transports);
++                    }
+                     if (ingressBatch)
+                     {
+                         ingressOutcomes.reserve(jobs.size());
+@@ -4319,7 +4320,7 @@
+                 batch->timingCutoffs = timingCutoffs;
+             }
+             batch->timingHeartbeat = batch->timingActive &&
+-                                     jobs.size() == 1 &&
++                                     !jobs.empty() &&
+                                      bool(jobs.front()->heartbeat);
+             batch->timingHeartbeatLeaseOnly = heartbeatOnly;
+             batch->snapshot = next;
+@@ -4498,18 +4499,18 @@
+             }
+             else if (!controlJobs.empty())
+             {
+-                if (controlJobs.front()->batchesMatchControl())
++                const bool heartbeatBatch = bool(controlJobs.front()->heartbeat);
++                if (heartbeatBatch || controlJobs.front()->batchesMatchControl())
+                 {
+-                    // Revalidate each request against the same draft.
+-                    // Other controls remain FIFO barriers.
+-                    constexpr std::size_t matchBatchLimit = 4;
+-                    jobs.reserve(
+-                        std::min(matchBatchLimit, controlJobs.size())
+-                    );
+-                    while (jobs.size() < matchBatchLimit &&
+-                           !controlJobs.empty() &&
+-                           controlJobs.front()->batchesMatchControl())
++                    // Only contiguous controls of the same family share a draft.
++                    // Intervening controls remain FIFO barriers.
++                    constexpr std::size_t controlBatchLimit = 4;
++                    jobs.reserve(std::min(controlBatchLimit, controlJobs.size()));
++                    while (jobs.size() < controlBatchLimit && !controlJobs.empty())
+                     {
++                        const auto& next = *controlJobs.front();
++                        if (heartbeatBatch ? !next.heartbeat : !next.batchesMatchControl())
++                            break;
+                         jobs.push_back(std::move(controlJobs.front())
+                         );
+                         controlJobs.pop_front();
+@@ -5454,7 +5455,7 @@
+             capture(std::unexpected(arena::protocol::ERR_TIMEOUT));
+             return;
+         }
+-        heartbeat->apply(work.meta, work.now);
++        heartbeat->apply(work.meta, work.now, HeartbeatData::transportIndex(work.meta));
+         arena::protocol::Envelope reply;
+         reply.set_msg_id(arena::protocol::MSG_PONG);
+         capture(std::move(reply));
+--- a/tests/lobby/LobbyServiceTest.cpp
++++ b/tests/lobby/LobbyServiceTest.cpp
+@@ -5497,6 +5497,51 @@
+     EXPECT_EQ(*fullCore, *fastCore);
+ }
+ 
++TEST(LobbyServiceTest, AdjacentHeartbeatsShareOneDurableRevisionAndKeepSeparateReplies)
++{
++    auto now = Clock::time_point{};
++    using Heartbeat = LobbyService::Result<arena::lobby::HeartbeatReply>;
++    std::array<std::optional<Heartbeat>, 2> replies{};
++    Harness h(false);
++    h.config.authority.now = [&] { return now; };
++    h.config.authority.autoTicks = false;
++    h.config.authority.observeTimings = true;
++    h.config.transportLease = 1000ms;
++    h.start();
++    h.login("alice", 1, "batched-heartbeat-alice-01");
++    h.login("bob", 2, "batched-heartbeat-bob-0001");
++    h.heartbeat({});
++
++    const auto before = h.service->stats();
++    now += 200ms;
++    for (std::size_t i = 0; i < replies.size(); ++i)
++    {
++        arena::lobby::HeartbeatRequest request;
++        request.set_gateway_instance(gatewayId);
++        request.add_connection_ids(i + 1);
++        request.add_connection_ids(i + 98);
++        ASSERT_TRUE(h.service->heartbeat(
++            std::move(request), Harness::context(),
++            [&, i](auto result) { replies[i].emplace(std::move(result)); }
++        ));
++    }
++    ASSERT_TRUE(h.until([&] { return replies[0].has_value() && replies[1].has_value(); }));
++    for (std::size_t i = 0; i < replies.size(); ++i)
++    {
++        ASSERT_TRUE(*replies[i]);
++        const auto& reply = **replies[i];
++        EXPECT_EQ(reply.committed_revision(), before.committedRevision + 1);
++        ASSERT_EQ(reply.revoked_connection_ids_size(), 1);
++        EXPECT_EQ(reply.revoked_connection_ids(0), i + 98);
++    }
++    EXPECT_EQ(h.service->stats().authority.timing.heartbeatLeaseBatches,
++              before.authority.timing.heartbeatLeaseBatches + 1);
++    const auto metadata = durableMetadata(h);
++    ASSERT_EQ(metadata.transports_size(), 2);
++    for (const auto& transport : metadata.transports())
++        EXPECT_EQ(transport.lease_deadline_nanos(), 1'200'000'000);
++}
++
+ TEST(
+     LobbyServiceTest,
+     ClosedUnknownHeartbeatKeepsQueuedClockAndStillCommitsOneRevision

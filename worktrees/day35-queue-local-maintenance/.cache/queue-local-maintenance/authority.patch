@@ -1,0 +1,350 @@
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index 5bd4f15..c44a77c 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -1335,11 +1335,12 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+         directoryCandidate.emplace(std::move(*planned));
+         return result;
+     }
+-    /** @brief Shares the exact queue restoration configuration and
+-     * eligibility. */
+-    std::unique_ptr<service::match::MatchQueue> makeQueue(
+-        const service::match::QueueCheckpoint* checkpoint,
+-        std::shared_ptr<OnlineRegistry> registry,
++    /** @brief Preserves ticket allocation configuration for every
++     * queue candidate.
++     * @param[in] auxiliary Owns the candidate's ticket watermark
++     * metadata.
++     */
++    service::match::QueueConfig queueConfiguration(
+         const std::shared_ptr<WorkingState::Auxiliary>& auxiliary
+     )
+     {
+@@ -1354,6 +1355,17 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             auxiliary->meta.set_ticket_next(value + 1);
+             return value;
+         };
++        return queueConfig;
++    }
++    /** @brief Shares the exact queue restoration configuration and
++     * eligibility. */
++    std::unique_ptr<service::match::MatchQueue> makeQueue(
++        const service::match::QueueCheckpoint* checkpoint,
++        std::shared_ptr<OnlineRegistry> registry,
++        const std::shared_ptr<WorkingState::Auxiliary>& auxiliary
++    )
++    {
++        auto queueConfig = queueConfiguration(auxiliary);
+         auto eligibility = [registry = std::move(registry
+                             )](auto player, auto session)
+         {
+@@ -1379,6 +1391,105 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             throw std::invalid_argument("invalid queue checkpoint");
+         return std::move(*queue);
+     }
++    /** @brief Advances an eligible queue while retaining validated
++     * registry values.
++     *
++     * No queued tickets or expired domain values may reach this
++     * helper. The real queue implementation still updates time,
++     * retention, search and metrics. Any unexpected eligibility
++     * lookup or assignment forces full preparation.
++     * @param[in] source Validated immutable committed values.
++     * @param[in,out] domain Owns the disposable metadata and
++     * resulting Core leaf.
++     * @param[in] now Once-frozen monotonic maintenance time.
++     * @param[in] wall Once-frozen token expiry time.
++     */
++    void prepareQueueMaintenance(
++        const Snapshot& source,
++        Snapshot::DomainBacking& domain,
++        Clock::time_point now,
++        std::int64_t wall
++    )
++    {
++        auto auxiliary = std::make_shared<WorkingState::Auxiliary>();
++        auxiliary->now = now;
++        auxiliary->wall = wall;
++        auxiliary->meta = std::move(domain.meta);
++        bool eligibilityUsed = false;
++        auto eligibility = [&eligibilityUsed](auto, auto)
++        {
++            eligibilityUsed = true;
++            return service::match::Availability::Paused;
++        };
++        auto queue = service::match::MatchQueue::restore(
++            source.core.queue,
++            queueConfiguration(auxiliary),
++            eligibility
++        );
++        if (!queue || source.core.queue.metrics.queued ||
++            !(*queue)->advance(now).empty() || eligibilityUsed)
++            throw std::invalid_argument(
++                "queue maintenance requires full state"
++            );
++        auto core = std::make_shared<Snapshot::CoreBacking>();
++        core->core.registry = source.core.registry;
++        // Recovery permits unordered checkpoints; preserve
++        // checkpoint() ordering.
++        std::sort(
++            core->core.registry.entries.begin(),
++            core->core.registry.entries.end(),
++            [](const auto& left, const auto& right)
++            {
++                return left.snapshot.playerId.value() <
++                       right.snapshot.playerId.value();
++            }
++        );
++        std::sort(
++            core->core.registry.rooms.begin(),
++            core->core.registry.rooms.end(),
++            [](const auto& left, const auto& right)
++            { return left.roomId.value() < right.roomId.value(); }
++        );
++        for (auto& room : core->core.registry.rooms)
++            std::sort(
++                room.players.begin(),
++                room.players.end(),
++                [](auto left, auto right)
++                { return left.value() < right.value(); }
++            );
++        core->core.queue = (*queue)->checkpoint();
++        core->core.rooms = source.core.rooms;
++        // Match the full freeze even for older recovered passive
++        // ledgers.
++        core->core.rooms
++            .incarnationHighWater = auxiliary->meta
++                                        .incarnation_high_water();
++        normalizeLegacy(core->core.rooms);
++        if (!splitLegacyRooms(core->core.rooms))
++            throw std::invalid_argument(
++                "invalid maintained legacy checkpoint"
++            );
++        core->core.distributedRooms = source.core.distributedRooms;
++        // Keep the complete final queue FSM/accounting validation.
++        auto validated = service::match::MatchQueue::restore(
++            core->core.queue,
++            queueConfiguration(auxiliary),
++            eligibility
++        );
++        if (!validated || eligibilityUsed)
++            throw std::invalid_argument(
++                "invalid maintained queue checkpoint"
++            );
++        auto encoded = encodeCoreCheckpoint(core->core);
++        if (!encoded)
++            throw std::invalid_argument(
++                "maintained core encoding failed"
++            );
++        core->encodedCore = std::move(*encoded);
++        domain.meta = std::move(auxiliary->meta);
++        // No mutable Core owner escapes preparation.
++        domain.core = std::move(core);
++    }
+     /** @brief Proves frozen recovery values without constructing a
+      * second registry. */
+     void validateFrozen(
+@@ -2874,60 +2985,95 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                                               );
+                                           }
+                                       );
+-            bool ingressOnly = ingressBatch && canUseRoomOnly(
+-                                                   *source,
+-                                                   frozen.now,
+-                                                   frozen.wall
+-                                               );
++            const bool tryQueueLocalMaintenance = tick &&
++                                                  maintenance &&
++                                                  (jobs.empty() ||
++                                                   ingressBatch) &&
++                                                  canUseRoomOnly(
++                                                      *source,
++                                                      frozen.now,
++                                                      frozen.wall,
++                                                      true
++                                                  );
++            bool queueLocalMaintenance = tryQueueLocalMaintenance;
++            bool ingressOnly = ingressBatch &&
++                               (queueLocalMaintenance ||
++                                canUseRoomOnly(
++                                    *source,
++                                    frozen.now,
++                                    frozen.wall
++                                ));
+             std::shared_ptr<Snapshot::DomainBacking> ingressDomain;
+             std::vector<detail::RoomIngressOutcome> ingressOutcomes;
+             std::vector<RoomDirectoryCommand> roomChanges;
+-            if (ingressOnly)
++            if (ingressOnly || queueLocalMaintenance)
+             {
+-                ingressDomain = std::make_shared<
+-                    Snapshot::DomainBacking>();
+-                ingressDomain->core = source->m_domain->core;
+-                ingressDomain->meta = source->meta;
+-                ingressOutcomes.reserve(jobs.size());
+-                for (const auto& job : jobs)
++                try
+                 {
+-                    const bool
+-                        cancelled = job->externalCancellation &&
+-                                    job->externalCancellation->load(
+-                                        std::memory_order_acquire
+-                                    );
+-                    auto outcome = detail::planRoomIngress(
+-                        *job->ingress,
+-                        *source,
+-                        ingressDomain->meta,
+-                        roomChanges,
+-                        frozen.now,
+-                        frozen.wall,
+-                        config.directoryLimits,
+-                        job->deadline,
+-                        cancelled
+-                    );
+-                    if (outcome.needsFull)
++                    ingressDomain = std::make_shared<
++                        Snapshot::DomainBacking>();
++                    ingressDomain->core = source->m_domain->core;
++                    ingressDomain->meta = source->meta;
++                    ingressOutcomes.reserve(jobs.size());
++                    for (const auto& job : jobs)
+                     {
+-                        // No external callback ran. Replay only these
+-                        // closed intents through the original full
+-                        // interpreter.
+-                        ingressOnly = false;
+-                        break;
++                        const bool cancelled =
++                            job->externalCancellation &&
++                            job->externalCancellation->load(
++                                std::memory_order_acquire
++                            );
++                        auto outcome = detail::planRoomIngress(
++                            *job->ingress,
++                            *source,
++                            ingressDomain->meta,
++                            roomChanges,
++                            frozen.now,
++                            frozen.wall,
++                            config.directoryLimits,
++                            job->deadline,
++                            cancelled
++                        );
++                        if (outcome.needsFull)
++                        {
++                            // No external callback ran. Replay only
++                            // these closed intents through the
++                            // original full interpreter.
++                            ingressOnly = false;
++                            queueLocalMaintenance = false;
++                            break;
++                        }
++                        // A proven post-authorization business
++                        // rejection is still a durable result of this
++                        // metadata candidate.
++                        ingressOutcomes.push_back(std::move(outcome));
+                     }
+-                    // A proven post-authorization business rejection
+-                    // is still a durable result of this metadata
+-                    // candidate.
+-                    ingressOutcomes.push_back(std::move(outcome));
++                    if (queueLocalMaintenance)
++                        prepareQueueMaintenance(
++                            *source,
++                            *ingressDomain,
++                            frozen.now,
++                            frozen.wall
++                        );
+                 }
+-                if (!ingressOnly)
++                catch (...)
++                {
++                    if (!tryQueueLocalMaintenance)
++                        throw;
++                    // Only private closed drafts exist: replay from
++                    // the same frozen clocks before any reply slot or
++                    // callback escapes.
++                    ingressOnly = false;
++                    queueLocalMaintenance = false;
++                }
++                if (!ingressOnly && !queueLocalMaintenance)
+                 {
+                     ingressOutcomes.clear();
+                     roomChanges.clear();
+                     ingressDomain.reset();
+                 }
+             }
+-            const bool roomOnly = roomBuildersOnly || ingressOnly;
++            const bool roomOnly = roomBuildersOnly || ingressOnly ||
++                                  queueLocalMaintenance;
+             std::unique_ptr<WorkingState> candidate;
+             if (!roomOnly)
+                 candidate = working(source, &frozen);
+@@ -3038,20 +3184,24 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             {
+                 scheduled.reserve(config.directoryLimits.maxCommands);
+                 blocked.reserve(schedules.size());
+-                if (maintenance)
++                if (maintenance && !queueLocalMaintenance)
+                     advance(*candidate);
+             }
+             std::optional<RegistryCheckpoint> capturedRegistry;
+             if (!roomOnly)
+                 capturedRegistry = candidate->online->checkpoint();
+-            const auto& registry = roomOnly ? source->core.registry
+-                                            : *capturedRegistry;
++            const auto& registry = queueLocalMaintenance
++                                       ? ingressDomain->core->core
++                                             .registry
++                                       : (roomOnly
++                                              ? source->core.registry
++                                              : *capturedRegistry);
+             if (tick)
+             {
+                 appendRoomCutoffs(
+                     source,
+                     registry,
+-                    ingressOnly
++                    (ingressOnly || queueLocalMaintenance)
+                         ? ingressDomain->meta
+                         : (roomOnly ? source->meta : candidate->meta),
+                     frozen.now,
+@@ -3096,8 +3246,19 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     roomDirectoryCandidate,
+                     ingressDomain
+                 );
+-                mutations = roomDirectoryCandidate->mutations();
+-                if (ingressOnly)
++                if (queueLocalMaintenance)
++                {
++                    mutations.reserve(
++                        roomDirectoryCandidate->mutations().size() + 2
++                    );
++                    mutations.push_back(
++                        {std::string(coreKey),
++                         ingressDomain->core->encodedCore}
++                    );
++                }
++                else
++                    mutations = roomDirectoryCandidate->mutations();
++                if (ingressOnly || queueLocalMaintenance)
+                 {
+                     if (!ingressDomain->meta.SerializeToString(
+                             &ingressDomain->encodedMeta
+@@ -3113,6 +3274,16 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     );
+                     ingressDomain.reset();
+                 }
++                if (queueLocalMaintenance)
++                {
++                    const auto& roomWrites = roomDirectoryCandidate
++                                                 ->mutations();
++                    mutations.insert(
++                        mutations.end(),
++                        roomWrites.begin(),
++                        roomWrites.end()
++                    );
++                }
+                 if (mutations.empty())
+                     mutations.push_back(
+                         {std::string(coreKey),

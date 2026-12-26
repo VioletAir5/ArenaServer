@@ -1,0 +1,45 @@
+--- native-stage3-manual2s.cpp
++++ native-release66-manual2s.cpp
+@@ -28,6 +28,7 @@
+ std::int64_t ownerNanos(){return std::chrono::duration_cast<std::chrono::nanoseconds>(Authority::Clock::now().time_since_epoch()).count();}
+ std::size_t fdCount(){std::size_t n=0;for(const auto& p:std::filesystem::directory_iterator("/proc/self/fd")){(void)p;++n;}return n;}
+ std::size_t statusValue(const char* name){std::ifstream in("/proc/self/status");std::string line;while(std::getline(in,line))if(line.starts_with(name)){auto i=line.find_first_of("0123456789");return i==std::string::npos?0:std::stoull(line.substr(i));}return 0;}
++std::size_t taskCount(){std::size_t n=0;for(const auto& p:std::filesystem::directory_iterator("/proc/self/task")){(void)p;++n;}return n;}
+ struct Metrics{std::uint64_t logical=0,physical=0,missing=0;std::uint64_t min=UINT64_MAX,max=0;std::size_t advanced=0;};
+ struct Harness{
+  boost::asio::io_context io;
+@@ -143,6 +144,21 @@
+  if(authority)authority->stop();if(a)a->stop();if(b)b->stop();
+  if(!wait([&]{return (!authority||authority->stats().stopped)&&(!a||a->stats().stopped)&&(!b||b->stats().stopped);}))return false;
+  if(archive){archive->stop();if(!wait([&]{return archive->stats().closed;}))return false;}
++ const auto au=authority?authority->stats():Authority::Stats{};
++ const auto co=coordinator?coordinator->stats():RoomCoordinator::Stats{};
++ const auto wa=a?a->stats():service::room::RoomWorker::Stats{};
++ const auto wb=b?b->stats():service::room::RoomWorker::Stats{};
++ const auto arCheck=archiver?archiver->stats():ReplayArchiver::Stats{};
++ const auto stCheck=archive?archive->stats():ReplayArchiveStore::Stats{};
++ const auto workerDrained=[](const auto& w){return w.stopped&&w.journalClosed&&!w.journalPending&&!w.activeJobs&&!w.computing&&!w.pendingOperations&&!w.pendingBytes&&!w.rpcPeers&&!w.rpcActive&&!w.completionFailed;};
++ const bool physical=!au.pending&&!au.roomPending&&!au.writeInFlight&&au.journal.closed&&
++   co.stopped&&!co.inflight&&!co.rpcInflight&&!co.walInflight&&!co.cacheHintInflight&&
++   workerDrained(wa)&&workerDrained(wb)&&arCheck.stopped&&!arCheck.pending&&!arCheck.pendingBytes&&
++   stCheck.closed&&!stCheck.pending&&!stCheck.pendingBytes&&!stCheck.reservedBytes&&!stCheck.reservedFiles;
++ std::cout<<"PHYSICAL_BARRIER proven="<<physical<<" authority_pending="<<au.pending<<" authority_wal_closed="<<au.journal.closed
++ <<" worker_a_jobs="<<wa.activeJobs<<" worker_a_computing="<<wa.computing<<" worker_a_ops="<<wa.pendingOperations<<" worker_a_bytes="<<wa.pendingBytes<<" worker_a_rpc="<<wa.rpcActive<<" worker_a_peers="<<wa.rpcPeers<<" worker_a_wal_closed="<<wa.journalClosed
++ <<" worker_b_jobs="<<wb.activeJobs<<" worker_b_computing="<<wb.computing<<" worker_b_ops="<<wb.pendingOperations<<" worker_b_bytes="<<wb.pendingBytes<<" worker_b_rpc="<<wb.rpcActive<<" worker_b_peers="<<wb.rpcPeers<<" worker_b_wal_closed="<<wb.journalClosed<<std::endl;
++ if(!physical)return false;
+  sample("physical_closed");
+  const auto ar=archiver?archiver->stats():ReplayArchiver::Stats{};const auto st=archive?archive->stats():ReplayArchiveStore::Stats{};
+  std::cout<<"ARCHIVE_CLOSED controller_pending="<<ar.pending<<" controller_bytes="<<ar.pendingBytes<<" controller_stopped="<<ar.stopped<<" published_groups="<<ar.publishedGroups<<" store_pending="<<st.pending<<" store_bytes="<<st.pendingBytes<<" files="<<st.files<<" file_bytes="<<st.fileBytes<<" closed="<<st.closed<<std::endl;
+@@ -151,9 +167,9 @@
+  ~Harness(){if(!physicallyClosed)close();}
+ };
+ int main(int argc,char** argv){
+- if(argc!=2)return 64;std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
++ if(argc!=2)return 64;std::filesystem::path output=argv[1];std::filesystem::create_directories(output);const auto before=fdCount(),threadsBefore=taskCount();Metrics result;bool ran=false,closed=false;std::size_t peakFD=0,peakRSS=0;std::string error;
+  std::cout<<"PROCESS pid="<<getpid()<<" fd_before="<<before<<" owner_now_ns="<<ownerNanos()<<" mono_now_ns="<<monoNanos()<<std::endl;
+  {Harness h(output);try{h.open();h.bootstrap();h.warmup();result=h.measure();ran=true;}catch(const std::exception& ex){error=ex.what();std::cout<<"DIAGNOSTIC_ERROR "<<error<<std::endl;}closed=h.close();peakFD=h.peakFD;peakRSS=h.peakRSS;if(!closed){std::cout<<"CLOSE_FAILURE graceful=0 closed=0 reason=physical_barrier_guard p99_ms=unavailable"<<std::endl;std::_Exit(3);}}
+- const auto after=fdCount();std::cout<<"RESULT ran="<<ran<<" missing="<<result.missing<<" durable_logical="<<result.logical<<" durable_physical="<<result.physical<<" expected_due=40000 closed="<<closed<<" fd_before="<<before<<" fd_after="<<after<<" fd_peak="<<peakFD<<" rss_peak_kb="<<peakRSS<<" hwm_kb="<<statusValue("VmHWM:")<<" pid="<<getpid()<<" p99_ms=unavailable"<<std::endl;
+- return !ran||!closed||before!=after?3:result.missing?2:0;
++ const auto after=fdCount(),threadsAfter=taskCount();std::cout<<"RESULT ran="<<ran<<" missing="<<result.missing<<" durable_logical="<<result.logical<<" durable_physical="<<result.physical<<" expected_due=40000 closed="<<closed<<" fd_before="<<before<<" fd_after="<<after<<" threads_before="<<threadsBefore<<" threads_after="<<threadsAfter<<" fd_peak="<<peakFD<<" rss_peak_kb="<<peakRSS<<" hwm_kb="<<statusValue("VmHWM:")<<" pid="<<getpid()<<" p99_ms=unavailable"<<std::endl;
++ return !ran||!closed||before!=after||threadsBefore!=threadsAfter?3:result.missing?2:0;
+ }

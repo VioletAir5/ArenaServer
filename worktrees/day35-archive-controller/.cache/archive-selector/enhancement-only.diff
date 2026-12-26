@@ -1,0 +1,42 @@
+--- header-before
++++ header-after
+@@ -164,8 +164,8 @@
+         std::vector<ReplayArchiveStore::Group> groups;
+         /// Exact prior heads at the corresponding group indices.
+         std::vector<std::optional<RoomArchiveHead>> priorHeads;
+-        /// Last visited identity, including rooms with no old
+-        /// records.
++        /// Last completed room visit; a room deferred by pack space
++        /// starts next.
+         std::optional<RoomIdentity> after;
+         /// Exact pack framing and digest size; zero for an empty
+         /// pack.
+--- test-before
++++ test-after
+@@ -962,7 +962,8 @@
+     for (const auto id : ids)
+     {
+         commit({RoomCreate{id, "source", image(0, 0)}});
+-        for (unsigned tick = 1; tick <= 5; ++tick)
++        const auto ticks = id == ids[0] ? 3U : 5U;
++        for (unsigned tick = 1; tick <= ticks; ++tick)
+         {
+             auto ingress = accept(tick);
+             ingress.room = id;
+@@ -999,10 +1000,16 @@
+     EXPECT_EQ(first->groups[0].lastTick, 2);
+     EXPECT_EQ(first->after, ids[0]);
+     EXPECT_EQ(first->blockedRooms, 0);
++    EXPECT_EQ(first->visitedRooms, 2);
+     auto receipt = persist(first->groups[0]);
+     commit(
+         {RoomArchivePublish{ids[0], first->priorHeads[0], receipt, 0}}
+     );
++    auto ingress = accept(4);
++    ingress.room = ids[0];
++    auto applied = apply(4, 4);
++    applied.room = ids[0];
++    commit({ingress, applied});
+     auto second = migration->selectArchives(
+         *committed,
+         budget,

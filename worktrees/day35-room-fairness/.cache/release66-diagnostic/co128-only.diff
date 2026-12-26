@@ -1,0 +1,11 @@
+--- Co16
++++ Co128
+@@ -64,7 +64,7 @@
+  c.archiveStore=archive;
+  authority=std::make_unique<Authority>(io.get_executor(),std::move(c));
+  if(!until([&]{return authority->stats().ready;}))throw std::runtime_error("authority startup failed");
+- RoomCoordinator::Config co;co.client.token=std::string(48,'R');co.client.nodes={{"room-a",{boost::asio::ip::address_v4::loopback(),a->port()}},{"room-b",{boost::asio::ip::address_v4::loopback(),b->port()}}};co.maxInflight=16;co.now=Authority::Clock::now;co.wallNow=wallNow;
++ RoomCoordinator::Config co;co.client.token=std::string(48,'R');co.client.nodes={{"room-a",{boost::asio::ip::address_v4::loopback(),a->port()}},{"room-b",{boost::asio::ip::address_v4::loopback(),b->port()}}};co.maxInflight=128;co.now=Authority::Clock::now;co.wallNow=wallNow;
+  coordinator=std::make_unique<RoomCoordinator>(io.get_executor(),*authority,std::move(co));
+  if(!until([&]{return coordinator->stats().ready&&coordinator->stats().healthyWorkers==2;}))throw std::runtime_error("actual worker probes failed");
+  ReplayArchiver::Config policy;policy.now=Authority::Clock::now;

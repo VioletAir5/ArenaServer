@@ -1,0 +1,469 @@
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index dbd8241..bf8ffdf 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -2917,16 +2917,23 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         "invalid new room reservation"
+                     );
+             }
++            // Borrow only this fully validated candidate's immutable
++            // keys. Repeated linear lookup made retained login
++            // receipts quadratic.
++            const detail::MetadataFirstIndex<
++                arena::lobby_meta::Receipt,
++                std::string_view>
++                receipts(
++                    domain->meta.receipts(),
++                    [](const auto& value) -> std::string_view
++                    { return value.key(); }
++                );
+             for (const auto& receipt : old.receipts())
+             {
+-                const auto found = std::find_if(
+-                    domain->meta.receipts().begin(),
+-                    domain->meta.receipts().end(),
+-                    [&](const auto& value)
+-                    { return value.key() == receipt.key(); }
+-                );
+-                if (found != domain->meta.receipts().end() &&
+-                    found->expires_nanos() != receipt.expires_nanos())
++                const auto found = receipts.find(receipt.key());
++                if (found != receipts.end() &&
++                    found->second->expires_nanos() !=
++                        receipt.expires_nanos())
+                     throw std::invalid_argument(
+                         "receipt retention cannot be renewed"
+                     );
+diff --git a/services/lobby/src/LobbyService.cpp b/services/lobby/src/LobbyService.cpp
+index 4f82f60..eec899a 100644
+--- a/services/lobby/src/LobbyService.cpp
++++ b/services/lobby/src/LobbyService.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include "HotOfferAudit.h"
+ #include "HotReceiptSweep.h"
++#include "MetadataFirstIndex.h"
+ #include "NormalAckObserver.h"
+ #include "RoomCapacityPlan.h"
+ #include "RoomIngress.h"
+@@ -2975,17 +2976,33 @@ void LobbyService::State::mutate(const std::shared_ptr<Job>& job)
+             if (job->kind == Job::Kind::Heartbeat)
+             {
+                 job->revoked.clear();
++                using TransportKey = std::
++                    pair<std::string_view, std::uint64_t>;
++                // This closed batch changes only lease scalars;
++                // borrowed gateway keys and original protobuf
++                // positions stay valid.
++                const detail::
++                    MetadataFirstIndex<meta::Transport, TransportKey>
++                        transports(
++                            work.meta.transports(),
++                            [](const auto& value) -> TransportKey {
++                                return {
++                                    value.gateway_instance(),
++                                    value.connection_id()};
++                            }
++                        );
+                 for (const auto id : job->heartbeat.connection_ids())
+                 {
+-                    const auto index = transport(
+-                        work.meta,
+-                        job->heartbeat.gateway_instance(),
+-                        id
++                    const auto found = transports.find(
++                        {job->heartbeat.gateway_instance(), id}
+                     );
+-                    if (index < 0)
++                    if (found == transports.end())
+                         job->revoked.push_back(id);
+                     else
+-                        work.meta.mutable_transports(index)
++                        work.meta
++                            .mutable_transports(
++                                static_cast<int>(found->ordinal)
++                            )
+                             ->set_lease_deadline_nanos(
+                                 expiry(work.now, lease)
+                             );
+diff --git a/services/lobby/src/MetadataFirstIndex.h b/services/lobby/src/MetadataFirstIndex.h
+index 25b01ca..0281fa4 100644
+--- a/services/lobby/src/MetadataFirstIndex.h
++++ b/services/lobby/src/MetadataFirstIndex.h
+@@ -13,13 +13,16 @@ namespace service::lobby::detail
+ {
+ /** @brief Builds one validation-local first-occurrence index.
+  * @tparam Value Immutable checkpoint row type.
++ * @tparam Key Borrowed or scalar lookup key, stable for this index
++ * lifetime.
+  */
+-template <class Value> class MetadataFirstIndex
++template <class Value, class Key = std::uint64_t>
++class MetadataFirstIndex
+ {
+     struct Row
+     {
+         /// Lookup key copied from the source row.
+-        std::uint64_t first;
++        Key first;
+         /// Original position preserves first-match semantics.
+         std::size_t ordinal;
+         /// Borrowed source row, valid only during validation.
+@@ -32,8 +35,8 @@ public:
+      * @param[in] values Immutable source rows.
+      * @param[in] key Extracts the lookup key.
+      */
+-    template <class Key>
+-    MetadataFirstIndex(const std::vector<Value>& values, Key key)
++    template <class Values, class GetKey>
++    MetadataFirstIndex(const Values& values, GetKey key)
+     {
+         m_rows.reserve(values.size());
+         for (const auto& value : values)
+@@ -51,7 +54,7 @@ public:
+     /** @brief Finds the first original row for a key.
+      * @param[in] key Exact lookup key.
+      */
+-    Iterator find(std::uint64_t key) const noexcept
++    Iterator find(const Key& key) const noexcept
+     {
+         const auto found = std::lower_bound(
+             m_rows.begin(),
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index 05d2536..9474429 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -21,6 +21,7 @@
+ #include <random>
+ #include <set>
+ #include <stdexcept>
++#include <string_view>
+ #include <thread>
+ #include <type_traits>
+ #include <utility>
+@@ -9713,3 +9714,254 @@ TEST_F(
+         service::room::RuntimePhase::Settling
+     );
+ }
++
++namespace
++{
++struct CountedMetadataKey
++{
++    std::string_view value;
++    static inline std::size_t comparisons{0};
++    friend bool
++    operator<(CountedMetadataKey left, CountedMetadataKey right)
++    {
++        ++comparisons;
++        return left.value < right.value;
++    }
++    friend bool
++    operator==(CountedMetadataKey left, CountedMetadataKey right)
++    {
++        ++comparisons;
++        return left.value == right.value;
++    }
++};
++} // namespace
++
++TEST(
++    MetadataFirstIndexTest,
++    RepeatedStringRowsKeepFirstAndLogarithmicLookup
++)
++{
++    constexpr std::size_t count = 2002;
++    arena::lobby_meta::Metadata metadata;
++    for (std::size_t index = 0; index != count; ++index)
++    {
++        auto* receipt = metadata.add_receipts();
++        receipt->set_key("receipt-" + std::to_string(count - index));
++        receipt->set_expires_nanos(
++            static_cast<std::int64_t>(index + 1)
++        );
++    }
++    auto* duplicate = metadata.add_receipts();
++    duplicate->set_key(metadata.receipts(777).key());
++    duplicate->set_expires_nanos(999999);
++    const auto unchanged = metadata.SerializeAsString();
++    using Index = service::lobby::detail::MetadataFirstIndex<
++        arena::lobby_meta::Receipt,
++        CountedMetadataKey>;
++    CountedMetadataKey::comparisons = 0;
++    const Index index(
++        metadata.receipts(),
++        [](const auto& row) { return CountedMetadataKey{row.key()}; }
++    );
++    const auto
++        preparationComparisons = CountedMetadataKey::comparisons;
++    CountedMetadataKey::comparisons = 0;
++    for (std::size_t ordinal = 0; ordinal != count; ++ordinal)
++    {
++        const auto found = index.find({metadata.receipts(ordinal).key(
++        )});
++        ASSERT_NE(found, index.end());
++        EXPECT_EQ(found->ordinal, ordinal);
++        EXPECT_EQ(found->second, &metadata.receipts(ordinal));
++        EXPECT_EQ(
++            found->second->expires_nanos(),
++            metadata.receipts(ordinal).expires_nanos()
++        );
++    }
++    EXPECT_EQ(index.find({"absent"}), index.end());
++    const auto lookupComparisons = CountedMetadataKey::comparisons;
++    // This bound scales with binary search, not all-pairs
++    // comparisons.
++    EXPECT_LT(preparationComparisons, count * 64);
++    EXPECT_LT(lookupComparisons, count * 32);
++    EXPECT_EQ(metadata.SerializeAsString(), unchanged);
++    testing::Test::RecordProperty(
++        "retained_receipt_rows",
++        std::to_string(count)
++    );
++    testing::Test::RecordProperty(
++        "lookup_comparisons",
++        std::to_string(lookupComparisons)
++    );
++}
++
++TEST(
++    MetadataFirstIndexTest,
++    RepeatedTransportPairsRetainOriginalPositions
++)
++{
++    arena::lobby_meta::Metadata metadata;
++    const std::array<std::pair<std::string, std::uint64_t>, 7> keys{
++        {{"gateway-b", 9},
++         {"gateway-a", 9},
++         {"gateway-b", 2},
++         {"gateway-a", 9},
++         {"gateway-a", 2},
++         {"gateway-aa", 9},
++         {std::string("gateway-a\0tail", 14), 9}}};
++    for (std::size_t ordinal = 0; ordinal != keys.size(); ++ordinal)
++    {
++        auto* row = metadata.add_transports();
++        row->set_gateway_instance(keys[ordinal].first);
++        row->set_connection_id(keys[ordinal].second);
++        row->set_lease_deadline_nanos(
++            static_cast<std::int64_t>(ordinal)
++        );
++    }
++    using Key = std::pair<std::string_view, std::uint64_t>;
++    const service::lobby::detail::MetadataFirstIndex<
++        arena::lobby_meta::Transport,
++        Key>
++        index(
++            metadata.transports(),
++            [](const auto& row) -> Key {
++                return {row.gateway_instance(), row.connection_id()};
++            }
++        );
++    std::map<Key, std::size_t> oracle;
++    for (std::size_t ordinal = 0; ordinal != keys.size(); ++ordinal)
++        oracle.emplace(
++            Key{keys[ordinal].first, keys[ordinal].second},
++            ordinal
++        );
++    for (const auto& [key, ordinal] : oracle)
++    {
++        const auto found = index.find(key);
++        ASSERT_NE(found, index.end());
++        EXPECT_EQ(found->ordinal, ordinal);
++        EXPECT_EQ(found->second, &metadata.transports(ordinal));
++        metadata.mutable_transports(static_cast<int>(found->ordinal))
++            ->set_lease_deadline_nanos(
++                100 + static_cast<std::int64_t>(ordinal)
++            );
++        EXPECT_EQ(
++            index.find(key)->second->lease_deadline_nanos(),
++            100 + static_cast<std::int64_t>(ordinal)
++        );
++    }
++    EXPECT_EQ(metadata.transports(3).lease_deadline_nanos(), 3);
++    EXPECT_EQ(index.find({"gateway-c", 9}), index.end());
++    EXPECT_EQ(index.find({"gateway-a", 1}), index.end());
++    for (std::size_t ordinal = 0; ordinal != keys.size(); ++ordinal)
++    {
++        EXPECT_EQ(
++            metadata.transports(ordinal).gateway_instance(),
++            keys[ordinal].first
++        );
++        EXPECT_EQ(
++            metadata.transports(ordinal).connection_id(),
++            keys[ordinal].second
++        );
++    }
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    ReceiptRetentionIndexPreservesReorderedExpiryFenceAndMissingRows
++)
++{
++    open();
++    const auto session = login(9);
++    call(
++        [&](auto& work, auto capture)
++        {
++            for (std::size_t index = 0; index != 2002; ++index)
++            {
++                auto* receipt = work.meta.add_receipts();
++                receipt->set_key(
++                    "login-receipt-" + std::to_string(2002 - index)
++                );
++                receipt->set_method(arena::protocol::MSG_LOGIN_REQUEST
++                );
++                receipt->set_request_fingerprint(std::string(32, 'f')
++                );
++                receipt->set_player_id(session.player_id());
++                receipt->set_session_id(session.session_id());
++                receipt->set_epoch(session.session_epoch());
++                receipt->set_expires_nanos(
++                    10'000'000'000LL +
++                    static_cast<std::int64_t>(index)
++                );
++                receipt->set_reply(pong(index + 1).SerializeAsString()
++                );
++            }
++            capture(pong());
++        }
++    );
++    const auto original = authority->snapshot();
++    ASSERT_EQ(original->meta.receipts_size(), 2002);
++    const auto
++        reordered = call(
++                        [](auto& work, auto capture)
++                        {
++                            auto* receipts = work.meta
++                                                 .mutable_receipts();
++                            for (int first = 0,
++                                     last = receipts->size() - 1;
++                                 first < last;
++                                 ++first, --last)
++                                receipts->SwapElements(first, last);
++                            receipts->DeleteSubrange(17, 1);
++                            capture(pong());
++                        }
++        ).committed;
++    ASSERT_EQ(reordered->meta.receipts_size(), 2001);
++    for (const auto& row : reordered->meta.receipts())
++    {
++        const auto before = std::find_if(
++            original->meta.receipts().begin(),
++            original->meta.receipts().end(),
++            [&](const auto& saved)
++            { return saved.key() == row.key(); }
++        );
++        ASSERT_NE(before, original->meta.receipts().end());
++        EXPECT_EQ(
++            row.SerializeAsString(),
++            before->SerializeAsString()
++        );
++    }
++    const auto metadata = reordered->meta.SerializeAsString();
++    auto renewed = submit(
++        [](auto& work, auto capture)
++        {
++            auto* receipt = work.meta.mutable_receipts(1500);
++            receipt->set_expires_nanos(receipt->expires_nanos() + 1);
++            capture(pong());
++        }
++    );
++    const auto denied = await(renewed);
++    ASSERT_FALSE(denied);
++    EXPECT_EQ(denied.error(), Authority::Error::InvalidState);
++    EXPECT_EQ(authority->snapshot(), reordered);
++    EXPECT_EQ(
++        authority->snapshot()->meta.SerializeAsString(),
++        metadata
++    );
++    auto duplicate = submit(
++        [](auto& work, auto capture)
++        {
++            *work.meta.add_receipts() = work.meta.receipts(100);
++            capture(pong());
++        }
++    );
++    const auto invalid = await(duplicate);
++    ASSERT_FALSE(invalid);
++    EXPECT_EQ(invalid.error(), Authority::Error::InvalidState);
++    EXPECT_EQ(authority->snapshot(), reordered);
++    close();
++    open();
++    EXPECT_EQ(
++        authority->snapshot()->meta.SerializeAsString(),
++        metadata
++    );
++}
+diff --git a/tests/lobby/LobbyServiceTest.cpp b/tests/lobby/LobbyServiceTest.cpp
+index fc9484e..748995f 100644
+--- a/tests/lobby/LobbyServiceTest.cpp
++++ b/tests/lobby/LobbyServiceTest.cpp
+@@ -3547,5 +3547,66 @@ TEST(
+     EXPECT_EQ(h.dependencies.authCalls, 1u);
+ }
+ 
++TEST(
++    LobbyServiceTest,
++    HeartbeatIndexUsesExactGatewayAndFrozenLeaseWithoutReordering
++)
++{
++    auto now = Clock::time_point{};
++    Harness h(false);
++    h.config.authority.now = [&] { return now; };
++    h.config.authority.autoTicks = false;
++    h.config.transportLease = 1000ms;
++    h.start();
++    h.login("alice", 1, "heartbeat-index-alice-01");
++    h.login("bob", 2, "heartbeat-index-bob-0001");
++    const auto original = durableMetadata(h);
++    ASSERT_EQ(original.transports_size(), 2);
++    h.start();
++    now += 200ms;
++    const auto renewed = h.heartbeat({99, 2, 88});
++    ASSERT_EQ(renewed.revoked_connection_ids_size(), 2);
++    EXPECT_EQ(renewed.revoked_connection_ids(0), 99u);
++    EXPECT_EQ(renewed.revoked_connection_ids(1), 88u);
++    const auto current = durableMetadata(h);
++    ASSERT_EQ(current.transports_size(), original.transports_size());
++    for (int index = 0; index != original.transports_size(); ++index)
++    {
++        auto expected = original.transports(index);
++        if (expected.connection_id() == 2)
++            expected.set_lease_deadline_nanos(1'200'000'000LL);
++        EXPECT_EQ(
++            current.transports(index).SerializeAsString(),
++            expected.SerializeAsString()
++        );
++    }
++    EXPECT_EQ(current.receipts().size(), original.receipts().size());
++    for (int index = 0; index != original.receipts_size(); ++index)
++        EXPECT_EQ(
++            current.receipts(index).SerializeAsString(),
++            original.receipts(index).SerializeAsString()
++        );
++    h.start();
++    arena::lobby::HeartbeatRequest foreign;
++    foreign.set_gateway_instance(std::string(32, '2'));
++    foreign.add_connection_ids(2);
++    std::optional<LobbyService::Result<arena::lobby::HeartbeatReply>>
++        response;
++    ASSERT_TRUE(h.service->heartbeat(
++        foreign,
++        Harness::context(),
++        [&](auto reply) { response.emplace(std::move(reply)); }
++    ));
++    ASSERT_TRUE(h.until([&] { return response.has_value(); }));
++    ASSERT_TRUE(*response);
++    ASSERT_EQ((**response).revoked_connection_ids_size(), 1);
++    EXPECT_EQ((**response).revoked_connection_ids(0), 2u);
++    const auto unchanged = durableMetadata(h);
++    EXPECT_EQ(
++        unchanged.SerializeAsString(),
++        current.SerializeAsString()
++    );
++}
++
+ } // namespace
+ } // namespace service::lobby

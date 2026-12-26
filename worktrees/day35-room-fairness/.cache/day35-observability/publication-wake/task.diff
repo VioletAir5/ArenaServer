@@ -1,0 +1,751 @@
+diff --git a/services/lobby/include/lobby/LobbyAuthority.h b/services/lobby/include/lobby/LobbyAuthority.h
+index 4a6643c..843a001 100644
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -274,6 +274,20 @@ public:
+     /** @brief Returns detached immutable committed data from any
+      * thread. */
+     std::shared_ptr<const Snapshot> snapshot() const noexcept;
++    /** @brief Borrows the sole optional publication wake slot.
++     * A ready snapshot causes an immediate catch-up outside the
++     * mutex; otherwise recovery notifies when ready. Successful WAL
++     * publications notify after their complete proof. The callback
++     * may run on the registering thread or owner and must only
++     * request nonblocking work. Exceptions cannot undo publication.
++     * Capacity preserves an existing subscriber; callers may keep
++     * polling and retry later. Cancellation disables only this entry
++     * and releases its stored callback. A callback already acquired
++     * by a publisher may finish later, so external state requires
++     * weak or otherwise safe ownership.
++     */
++    std::expected<Cancellation, Error>
++    subscribePublications(std::function<void()> notify);
+     /** @brief Admits one bounded transaction; synchronous rejection
+      * never calls back. Cancellation/deadline before WAL admission
+      * excludes the mutation. After admission, publication and exactly
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index 3e6954a..d5e7412 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -1009,6 +1009,49 @@ LobbyAuthority::WorkingState::metadataHandle() const
+ 
+ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+ {
++    /** @brief Owns one optional wake callback independently of its
++     * caller. */
++    struct Publication
++    {
++        /// Immutable callable may be acquired by publication before
++        /// cancel.
++        const std::function<void()> notify;
++        /// Cancellation is nonblocking and fences only this
++        /// generation.
++        std::atomic<bool> enabled{true};
++        explicit Publication(std::function<void()> callback)
++            : notify(std::move(callback))
++        {
++        }
++    };
++    /** @brief Isolates optional wake failures from already durable
++     * state. */
++    void notifyPublication(const std::shared_ptr<Publication>& entry
++    ) noexcept
++    {
++        if (!entry || !entry->enabled.load(std::memory_order_acquire))
++            return;
++        try
++        {
++            entry->notify();
++        }
++        catch (...)
++        {
++            std::lock_guard lock(mutex);
++            ++counts.callbackFailures;
++        }
++    }
++    /** @brief Acquires the bounded slot before invoking outside the
++     * mutex. */
++    void notifyPublication() noexcept
++    {
++        std::shared_ptr<Publication> entry;
++        {
++            std::lock_guard lock(mutex);
++            entry = publication;
++        }
++        notifyPublication(entry);
++    }
+     struct CaptureSlot
+     {
+         std::optional<Reply> reply;
+@@ -2645,6 +2688,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         self->fail();
+                         return;
+                     }
++                    self->notifyPublication();
+                     logRoomPublications(batch->roomEvents);
+                     for (const auto binding : batch->revoked)
+                         if (self->config.onRevoked)
+@@ -3300,6 +3344,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             counts.initialized = true;
+             counts.ready = !stopping.load();
+         }
++        notifyPublication();
+         if (stopping.load())
+             close();
+         else
+@@ -3726,6 +3771,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     /// callbacks.
+     mutable std::mutex mutex;
+     Stats counts;
++    /// One optional subscriber; cancellation and replacement use
++    /// entry identity.
++    std::shared_ptr<Publication> publication;
+     std::shared_ptr<AtomicJournal> store;
+     std::atomic<std::shared_ptr<const Snapshot>> published;
+     std::deque<std::shared_ptr<Job>> controlJobs, roomJobs;
+@@ -3779,6 +3827,54 @@ LobbyAuthority::snapshot() const noexcept
+     return m_state->published.load(std::memory_order_acquire);
+ }
+ std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
++LobbyAuthority::subscribePublications(std::function<void()> notify)
++try
++{
++    if (!notify)
++        return std::unexpected(Error::InvalidState);
++    const auto state = m_state;
++    auto entry = std::make_shared<State::Publication>(std::move(notify
++    ));
++    Cancellation cancel =
++        [weakState = std::weak_ptr<State>(state),
++         weakEntry = std::weak_ptr<State::Publication>(entry)](
++        ) noexcept
++    {
++        if (const auto current = weakEntry.lock())
++        {
++            current->enabled.store(false, std::memory_order_release);
++            if (const auto owner = weakState.lock())
++            {
++                std::lock_guard lock(owner->mutex);
++                if (owner->publication == current)
++                    owner->publication.reset();
++            }
++            // current keeps arbitrary callback destruction outside
++            // the mutex.
++        }
++    };
++    bool catchUp = false;
++    {
++        std::lock_guard lock(state->mutex);
++        if (state->stopping.load() || state->counts.failed)
++            return std::unexpected(Error::Unavailable);
++        if (state->publication && state->publication->enabled.load())
++            return std::unexpected(Error::Capacity);
++        state->publication = entry;
++        catchUp = state->counts.ready && state->published.load();
++    }
++    if (catchUp)
++        state->notifyPublication(entry);
++    return std::expected<Cancellation, Error>(
++        std::in_place,
++        std::move(cancel)
++    );
++}
++catch (const std::bad_alloc&)
++{
++    return std::unexpected(Error::Capacity);
++}
++std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+ LobbyAuthority::submit(
+     Mutation mutation,
+     Clock::time_point deadline,
+diff --git a/services/lobby/src/RoomCoordinator.cpp b/services/lobby/src/RoomCoordinator.cpp
+index c7fccba..7b81562 100644
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -2311,6 +2311,71 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+             }
+         );
+     }
++    /** @brief Posts a publication hint without synchronous owner
++     * reentry. */
++    void publicationWake() noexcept
++    {
++        std::lock_guard lock(mutex);
++        if (stopping.load() || wakePosted.exchange(true))
++            return;
++        try
++        {
++            boost::asio::post(
++                strand,
++                [self = shared_from_this()]
++                {
++                    self->wakePosted.store(false);
++                    self->pass();
++                }
++            );
++        }
++        catch (...)
++        {
++            // Publication owns no loan here; the existing poll
++            // retries work.
++            wakePosted.store(false);
++        }
++    }
++    /** @brief Retries the optional slot only from an accepted owner
++     * pass. */
++    void watchPublications()
++    {
++        {
++            std::lock_guard lock(mutex);
++            if (publicationCancellation || stopping.load())
++                return;
++        }
++        std::expected<Authority::Cancellation, Authority::Error>
++            registered;
++        try
++        {
++            registered = authority.subscribePublications(
++                [weak = weak_from_this()]
++                {
++                    if (const auto state = weak.lock())
++                        state->publicationWake();
++                }
++            );
++        }
++        catch (const std::bad_alloc&)
++        {
++            return; // Optional callable construction must not skip
++                    // this pass.
++        }
++        if (!registered)
++            return; // An occupied slot or allocation failure
++                    // preserves polling.
++        Authority::Cancellation cancel;
++        {
++            std::lock_guard lock(mutex);
++            if (stopping.load())
++                cancel = std::move(*registered);
++            else
++                publicationCancellation = std::move(*registered);
++        }
++        if (cancel)
++            cancel();
++    }
+     /** @brief Batches ready completions behind one existing owner
+      * wake. */
+     void requestPass() noexcept
+@@ -2352,6 +2417,7 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+                 refresh();
+                 return;
+             }
++            watchPublications();
+             JobScope scope(*this, 0);
+             probeNodes();
+             const auto snapshot = authority.snapshot();
+@@ -2403,6 +2469,9 @@ struct RoomCoordinator::State : std::enable_shared_from_this<State>
+     bool writing{false}, timerPending{false};
+     std::atomic<bool> stopping{false}, wakePosted{false};
+     mutable std::mutex mutex;
++    /// Protected with stop/post admission; the callable owns no
++    /// Coordinator.
++    Authority::Cancellation publicationCancellation;
+     /// Guards the published statistics' discovery provenance with
+     /// counts.
+     std::uint64_t countsVersion{0};
+@@ -2522,8 +2591,15 @@ RoomCoordinator::Stats RoomCoordinator::stats() const
+ void RoomCoordinator::stop() noexcept
+ {
+     const auto state = m_state;
+-    if (state->stopping.exchange(true))
+-        return;
++    Authority::Cancellation cancel;
++    {
++        std::lock_guard lock(state->mutex);
++        if (state->stopping.exchange(true))
++            return;
++        cancel = std::move(state->publicationCancellation);
++    }
++    if (cancel)
++        cancel();
+     try
+     {
+         state->client.stop();
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index 8ea3968..df61277 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -4157,3 +4157,210 @@ TEST_F(
+     EXPECT_EQ(capture->histogram.totalAckCount, 0);
+     EXPECT_FALSE(capture->histogram.p99UpperBoundNanos());
+ }
++
++TEST_F(
++    LobbyAuthorityTest, PublicationWakeCatchesUpAndWaitsForRealWalAck
++)
++{
++    open();
++    const auto id = manual();
++    auto count = std::make_shared<std::size_t>(0);
++    auto last = std::make_shared<std::uint64_t>(0);
++    auto invalid = std::make_shared<bool>(false);
++    const auto observer = [this, count, last, invalid]
++    {
++        const auto snapshot = authority->snapshot();
++        if (!snapshot || !authority->stats().ready)
++            *invalid = true;
++        else
++            *last = snapshot->revision;
++        ++*count;
++    };
++    auto subscribed = authority->subscribePublications(observer);
++    ASSERT_TRUE(subscribed);
++    EXPECT_EQ(*count, 1);
++    EXPECT_EQ(*last, authority->snapshot()->revision);
++    const auto before = authority->snapshot();
++    holdWal();
++    Pending pending{std::make_shared<std::optional<Result>>(), {}};
++    auto admitted = authority->submitRooms(
++        {1, 1024},
++        [id](const auto&, auto, auto) {
++            return Authority::RoomDelta{
++                {RoomPruneReceipts{id}},
++                pong()};
++        },
++        Authority::Clock::now() + 3s,
++        [result = pending.result](Result value)
++        { result->emplace(std::move(value)); }
++    );
++    ASSERT_TRUE(admitted);
++    pending.cancel = std::move(*admitted);
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_EQ(*count, 1);
++    EXPECT_EQ(authority->snapshot(), before);
++    unblockSync();
++    const auto committed = await(pending);
++    ASSERT_TRUE(committed);
++    EXPECT_EQ(*count, 2);
++    EXPECT_EQ(*last, committed->committed->revision);
++    (*subscribed)();
++    close();
++    *count = 0;
++    authority = std::make_unique<Authority>(
++        context.get_executor(),
++        config
++    );
++    ASSERT_FALSE(authority->stats().ready);
++    auto recovering = authority->subscribePublications(observer);
++    ASSERT_TRUE(recovering);
++    EXPECT_EQ(*count, 0);
++    ASSERT_TRUE(until([&] { return authority->stats().ready; }));
++    EXPECT_EQ(*count, 1);
++    EXPECT_EQ(*last, committed->committed->revision);
++    EXPECT_FALSE(*invalid);
++    (*recovering)();
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    PublicationCancelReleasesCaptureAndKeepsNewEntry
++)
++{
++    open();
++    auto retained = std::make_shared<int>(7);
++    std::weak_ptr<int> lifetime = retained;
++    auto old = authority->subscribePublications([retained] {});
++    ASSERT_TRUE(old);
++    retained.reset();
++    EXPECT_FALSE(lifetime.expired());
++    auto occupied = authority->subscribePublications([] {});
++    ASSERT_FALSE(occupied);
++    EXPECT_EQ(occupied.error(), Authority::Error::Capacity);
++    (*old)();
++    EXPECT_TRUE(lifetime.expired());
++    auto calls = std::make_shared<std::size_t>(0);
++    auto next = authority->subscribePublications([calls] { ++*calls; }
++    );
++    ASSERT_TRUE(next);
++    EXPECT_EQ(*calls, 1);
++    (*old)();
++    call([](auto&, auto capture) { capture(pong()); });
++    EXPECT_EQ(*calls, 2);
++    (*next)();
++    auto invalid = authority->subscribePublications({});
++    ASSERT_FALSE(invalid);
++    EXPECT_EQ(invalid.error(), Authority::Error::InvalidState);
++    authority->stop();
++    auto stopped = authority->subscribePublications([] {});
++    ASSERT_FALSE(stopped);
++    EXPECT_EQ(stopped.error(), Authority::Error::Unavailable);
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    PublicationExceptionCannotUndoAckOrNotifyFailedSync
++)
++{
++    open();
++    auto calls = std::make_shared<std::size_t>(0);
++    const auto failures = authority->stats().callbackFailures;
++    auto subscribed = authority->subscribePublications(
++        [calls]
++        {
++            ++*calls;
++            throw std::runtime_error(
++                "optional publication observer failed"
++            );
++        }
++    );
++    ASSERT_TRUE(subscribed);
++    EXPECT_EQ(authority->stats().callbackFailures, failures + 1);
++    const auto committed = call([](auto&, auto capture)
++                                { capture(pong()); });
++    EXPECT_EQ(authority->snapshot(), committed.committed);
++    EXPECT_TRUE(authority->stats().ready);
++    EXPECT_EQ(*calls, 2);
++    EXPECT_EQ(authority->stats().callbackFailures, failures + 2);
++    failNextSync = true;
++    auto failed = submit([](auto&, auto capture) { capture(pong()); }
++    );
++    EXPECT_FALSE(await(failed));
++    EXPECT_EQ(authority->snapshot(), committed.committed);
++    EXPECT_EQ(*calls, 2);
++    EXPECT_TRUE(authority->stats().failed);
++    (*subscribed)();
++}
++
++TEST_F(
++    LobbyAuthorityTest,
++    CancelledAcquiredPublicationMayFinishAfterReplacement
++)
++{
++    open();
++    struct Gate
++    {
++        std::mutex mutex;
++        std::condition_variable changed;
++        std::atomic<unsigned> calls{0};
++        bool entered{false}, released{false};
++    };
++    auto gate = std::make_shared<Gate>();
++    auto old = authority->subscribePublications(
++        [gate]
++        {
++            if (gate->calls.fetch_add(1) == 0)
++                return;
++            std::unique_lock lock(gate->mutex);
++            gate->entered = true;
++            gate->changed.notify_all();
++            gate->changed.wait(lock, [&] { return gate->released; });
++        }
++    );
++    ASSERT_TRUE(old);
++    auto pending = submit([](auto&, auto capture) { capture(pong()); }
++    );
++    std::thread owner(
++        [&]
++        {
++            const auto end = Authority::Clock::now() + 4s;
++            while (!pending.result->has_value() &&
++                   Authority::Clock::now() < end)
++            {
++                context.restart();
++                context.run_for(2ms);
++            }
++        }
++    );
++    bool entered = false;
++    {
++        std::unique_lock lock(gate->mutex);
++        entered = gate->changed.wait_for(
++            lock,
++            4s,
++            [&] { return gate->entered; }
++        );
++    }
++    // The publisher has acquired the old callback. Cancellation must
++    // not wait for its body, nor remove the replacement's distinct
++    // entry.
++    (*old)();
++    auto calls = std::make_shared<std::atomic<unsigned>>(0);
++    auto next = authority->subscribePublications([calls] { ++*calls; }
++    );
++    (*old)();
++    {
++        std::lock_guard lock(gate->mutex);
++        gate->released = true;
++    }
++    gate->changed.notify_all();
++    owner.join();
++    ASSERT_TRUE(entered);
++    ASSERT_TRUE(next);
++    EXPECT_EQ(calls->load(), 1);
++    EXPECT_TRUE(await(pending));
++    call([](auto&, auto capture) { capture(pong()); });
++    EXPECT_EQ(calls->load(), 2);
++    EXPECT_EQ(gate->calls.load(), 2);
++    (*next)();
++}
+diff --git a/tests/lobby/RoomCoordinatorTest.cpp b/tests/lobby/RoomCoordinatorTest.cpp
+index 64dab38..95cb1ea 100644
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -362,6 +362,11 @@ public:
+ struct Stack
+ {
+     boost::asio::io_context io;
++    /// Tests may pause only Authority recovery while the real Co
++    /// drains.
++    std::unique_ptr<boost::asio::io_context> authorityIo;
++    bool driveAuthority{true};
++    std::chrono::milliseconds coordinatorPoll{2ms};
+     std::filesystem::path directory;
+     const Authority::Clock::time_point origin = Authority::Clock::now(
+     );
+@@ -472,7 +477,7 @@ struct Stack
+         config.client.maxInflight = 64;
+         config.maxInflight = 32;
+         config.maxBatch = 32;
+-        config.poll = 2ms;
++        config.poll = coordinatorPoll;
+         config.probe = 20ms;
+         config.now = [this] { return now(); };
+         config.wallNow = [] { return std::int64_t{1700000000}; };
+@@ -491,6 +496,11 @@ struct Stack
+         {
+             io.restart();
+             io.run_for(1ms);
++            if (authorityIo && driveAuthority)
++            {
++                authorityIo->restart();
++                authorityIo->poll();
++            }
+             std::this_thread::sleep_for(1ms);
+         }
+         return predicate();
+@@ -509,6 +519,7 @@ struct Stack
+     }
+     ~Stack()
+     {
++        driveAuthority = true;
+         stopCoordinator();
+         authority->stop();
+         a->stop();
+@@ -2592,3 +2603,218 @@ TEST(RoomCoordinator, CachedEmptyWorkRunsWhenOnlyItsOwnerBecomesReady)
+     s.readyB.store(true);
+     s.stopCoordinator();
+ }
++
++TEST(RoomCoordinator, PublicationRunsTickBeforeTheFirstPollCanBeDue)
++{
++    Stack s;
++    const auto id = s.manual();
++    s.stopCoordinator();
++    s.coordinatorPoll = 100ms;
++    const auto started = Authority::Clock::now();
++    const auto earliestPoll = started + s.coordinatorPoll;
++    s.openCoordinator();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return stats.ready && stats.healthyWorkers == 2 &&
++                   !stats.inflight && !stats.rpcInflight &&
++                   !stats.walInflight;
++        }
++    ));
++    s.io.restart();
++    s.io.poll();
++    ASSERT_LT(Authority::Clock::now(), earliestPoll)
++        << "fixture qualification exceeded the original poll window";
++    const auto before = s.authority->snapshot()
++                            ->directory->find(id)
++                            ->image.logicalTick;
++    s.elapsed += 50;
++    s.authority->requestTick();
++    bool applied = false;
++    auto observed = Authority::Clock::now();
++    while (observed < earliestPoll)
++    {
++        s.io.restart();
++        s.io.poll();
++        observed = Authority::Clock::now();
++        applied = s.authority->snapshot()
++                      ->directory->find(id)
++                      ->image.logicalTick > before;
++        if (applied)
++            break;
++        std::this_thread::sleep_for(100us);
++    }
++    const auto nanos = [](auto time)
++    {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(
++                   time.time_since_epoch()
++        )
++            .count();
++    };
++    RecordProperty(
++        "coordinator_constructor_before_ns",
++        std::to_string(nanos(started))
++    );
++    RecordProperty(
++        "first_poll_earliest_due_ns",
++        std::to_string(nanos(earliestPoll))
++    );
++    RecordProperty(
++        "tick_observed_ns",
++        std::to_string(nanos(observed))
++    );
++    RecordProperty(
++        "actual_applied_before_poll",
++        applied && observed < earliestPoll
++    );
++    EXPECT_TRUE(applied);
++    EXPECT_LT(observed, earliestPoll);
++    s.stopCoordinator();
++}
++
++TEST(
++    RoomCoordinator,
++    OccupiedPublicationSlotKeepsPollingAndRetriesAfterCancel
++)
++{
++    Stack s;
++    const auto id = s.manual();
++    s.stopCoordinator();
++    auto calls = std::make_shared<unsigned>(0);
++    auto occupied = s.authority->subscribePublications([calls]
++                                                       { ++*calls; });
++    ASSERT_TRUE(occupied);
++    s.openCoordinator();
++    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().ready; })
++    );
++    const auto before = s.authority->snapshot()
++                            ->directory->find(id)
++                            ->image.logicalTick;
++    s.elapsed += 50;
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return s.authority->snapshot()
++                       ->directory->find(id)
++                       ->image.logicalTick > before;
++        }
++    ));
++    EXPECT_GT(*calls, 1);
++    (*occupied)();
++    bool rebound = false;
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            auto probe = s.authority->subscribePublications([] {});
++            if (probe)
++                (*probe)();
++            else
++                rebound = probe.error() == Authority::Error::Capacity;
++            return rebound;
++        }
++    ));
++    (*occupied)();
++    auto stillBound = s.authority->subscribePublications([] {});
++    if (stillBound)
++        (*stillBound)();
++    ASSERT_FALSE(stillBound);
++    EXPECT_EQ(stillBound.error(), Authority::Error::Capacity);
++    s.stopCoordinator();
++    auto available = s.authority->subscribePublications([] {});
++    ASSERT_TRUE(available);
++    (*available)();
++}
++
++TEST(
++    RoomCoordinator,
++    ReplacementBeforeRecoveryReadyIgnoresTheStoppedGeneration
++)
++{
++    Stack s;
++    const auto id = s.manual();
++    s.stopCoordinator();
++    const auto before = *s.authority->snapshot()->directory->find(id);
++    s.elapsed += 50;
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return !s.authority->snapshot()
++                        ->directory->find(id)
++                        ->inbox.empty();
++        }
++    ));
++    s.authority->stop();
++    ASSERT_TRUE(s.until([&] { return s.authority->stats().stopped; })
++    );
++    s.authority.reset();
++    s.authorityIo = std::make_unique<boost::asio::io_context>();
++    s.driveAuthority = false;
++    Authority::Config config;
++    config.bootId = "same-test-boot";
++    config.journal.directory = s.directory / "lobby";
++    config.autoTicks = false;
++    config.rooms.maxPendingPerRoom = 256;
++    config.rooms.maxRooms = 32;
++    config.now = [&s] { return s.now(); };
++    config.wallNow = [] { return std::int64_t{1700000000}; };
++    s.authority = std::make_unique<Authority>(
++        s.authorityIo->get_executor(),
++        std::move(config)
++    );
++    s.openCoordinator();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return s.coordinator->stats().healthyWorkers == 2 &&
++                   !s.coordinator->stats().rpcInflight;
++        }
++    ));
++    EXPECT_FALSE(s.authority->stats().ready);
++    auto boundBeforeReady = s.authority->subscribePublications([] {});
++    if (boundBeforeReady)
++        (*boundBeforeReady)();
++    ASSERT_FALSE(boundBeforeReady);
++    EXPECT_EQ(boundBeforeReady.error(), Authority::Error::Capacity);
++    auto stopped = std::move(s.coordinator);
++    stopped->stop();
++    ASSERT_TRUE(s.until([&] { return stopped->stats().stopped; }));
++    EXPECT_FALSE(s.authority->stats().ready);
++    s.openCoordinator();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return s.coordinator->stats().healthyWorkers == 2 &&
++                   !s.coordinator->stats().rpcInflight;
++        }
++    ));
++    EXPECT_FALSE(s.authority->stats().ready);
++    s.driveAuthority = true;
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto snapshot = s.authority->snapshot();
++            return snapshot &&
++                   snapshot->directory->find(id)->image.logicalTick >
++                       before.image.logicalTick;
++        }
++    ));
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(id)->owner,
++        before.owner
++    );
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(id)->ownerEpoch,
++        before.ownerEpoch
++    );
++    s.transact([](auto&, auto complete) { Stack::capture(complete); }
++    );
++    s.until([] { return false; }, 20ms);
++    EXPECT_TRUE(stopped->stats().stopped);
++    EXPECT_EQ(stopped->stats().rpcInflight, 0);
++    EXPECT_EQ(stopped->stats().inflight, 0);
++    EXPECT_EQ(stopped->stats().walInflight, 0);
++    s.stopCoordinator();
++}

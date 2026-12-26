@@ -1,0 +1,480 @@
+diff --git a/tests/lobby/RoomCoordinatorTest.cpp b/tests/lobby/RoomCoordinatorTest.cpp
+index 059fa43..37163b6 100644
+--- a/tests/lobby/RoomCoordinatorTest.cpp
++++ b/tests/lobby/RoomCoordinatorTest.cpp
+@@ -38,7 +38,7 @@ std::mutex lobbySyncMutex;
+ std::condition_variable lobbySyncChanged;
+ dev_t lobbySyncDevice{};
+ ino_t lobbySyncInode{};
+-bool releaseLobbySync{true};
++bool releaseLobbySync{true}, waitingLobbySync{false};
+ /** @brief Pauses one real Authority WAL fdatasync, never a Worker
+  * WAL. */
+ struct LobbyWalPause
+@@ -65,6 +65,26 @@ struct LobbyWalPause
+         releaseLobbySync = true;
+         lobbySyncChanged.notify_all();
+     }
++    /** @brief Arms the following WAL only after the current wait
++     * exited. No owner event loop is pumped between release and the
++     * next arm. */
++    bool releaseAndRearm()
++    {
++        std::unique_lock lock(lobbySyncMutex);
++        pauseLobbySync = false;
++        releaseLobbySync = true;
++        lobbySyncChanged.notify_all();
++        if (!lobbySyncChanged.wait_for(
++                lock,
++                std::chrono::seconds(1),
++                [] { return !waitingLobbySync; }
++            ))
++            return false;
++        releaseLobbySync = false;
++        lobbySyncEntered = false;
++        pauseLobbySync = true;
++        return true;
++    }
+     ~LobbyWalPause()
+     {
+         release();
+@@ -87,12 +107,15 @@ extern "C" int __wrap_fdatasync(int descriptor)
+                 info.st_ino == lobbySyncInode &&
+                 pauseLobbySync.exchange(false))
+             {
++                waitingLobbySync = true;
+                 lobbySyncEntered = true;
+                 lobbySyncChanged.notify_all();
+                 lobbySyncChanged.wait(
+                     lock,
+                     [] { return releaseLobbySync; }
+                 );
++                waitingLobbySync = false;
++                lobbySyncChanged.notify_all();
+             }
+         }
+     }
+@@ -327,6 +350,12 @@ class ReplyProxy
+                                 self->owner.holdMethod)
+                             {
+                                 ++self->owner.executions;
++                                if (self->owner.holdAllMatching)
++                                {
++                                    self->owner.heldMatching
++                                        .push_back(self);
++                                    return;
++                                }
+                                 if (self->owner.holdNext)
+                                 {
+                                     self->owner.holdNext = false;
+@@ -363,6 +392,10 @@ public:
+     std::set<std::shared_ptr<Peer>> peers;
+     std::shared_ptr<Peer> held;
+     bool holdNext{false}, holdNextHint{false}, holdNextProbe{false};
++    /// Opt-in collection of real completed replies for lane-capacity
++    /// tests.
++    bool holdAllMatching{false};
++    std::vector<std::shared_ptr<Peer>> heldMatching;
+     std::string holdMethod{"room.execute"};
+     std::size_t executions{0}, hints{0}, probes{0};
+     /// Requests observed before forwarding, including failed
+@@ -422,6 +455,20 @@ public:
+         if (auto peer = std::exchange(held, {}))
+             peer->send();
+     }
++    void releaseMatching()
++    {
++        if (!heldMatching.empty())
++        {
++            auto peer = std::move(heldMatching.front());
++            heldMatching.erase(heldMatching.begin());
++            peer->send();
++        }
++    }
++    void releaseAllMatching()
++    {
++        while (!heldMatching.empty())
++            releaseMatching();
++    }
+     ~ReplyProxy()
+     {
+         boost::system::error_code ignored;
+@@ -442,6 +489,7 @@ struct Stack
+     /// Tests may retain Control across the production retry interval.
+     std::chrono::milliseconds coordinatorProbe{20ms};
+     std::size_t coordinatorInflight{32};
++    std::size_t coordinatorBatch{32};
+     std::filesystem::path directory;
+     const Authority::Clock::time_point origin = Authority::Clock::now(
+     );
+@@ -551,7 +599,7 @@ struct Stack
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+         config.client.maxInflight = 64;
+         config.maxInflight = coordinatorInflight;
+-        config.maxBatch = 32;
++        config.maxBatch = coordinatorBatch;
+         config.poll = coordinatorPoll;
+         config.probe = coordinatorProbe;
+         config.now = [this] { return now(); };
+@@ -3450,3 +3498,361 @@ TEST(RoomCoordinator, QueuedPruneStillRejectsAnInterveningHandoff)
+ {
+     exerciseQueuedPruneAfterRealApplyAck(true);
+ }
++
++namespace
++{
++/** @brief Uses actual Data replies and an inode-scoped WAL pause; no
++ * completion or indexed job is manufactured by the fixture. */
++void exerciseActionLaneRetention(bool stopWithFullControl)
++{
++    Stack s;
++    const auto first = s.manual(7, 1);
++    const auto second = s.manual(8, 2);
++    const auto adminRoom = s.manual(9, 3);
++    s.input(first, 1, 1);
++    s.tick(first);
++    s.elapsed += 100;
++    const auto firstPending = s.input(first, 2, 1);
++    const auto secondPending = s.input(second, 1, 2);
++    s.stopCoordinator();
++    const auto initial = s.authority->snapshot();
++    const auto beforeFirst = *initial->directory->find(first);
++    const auto beforeSecond = *initial->directory->find(second);
++    const auto beforeAdmin = *initial->directory->find(adminRoom);
++    std::optional<std::pair<std::string, std::int64_t>> oldest;
++    for (const auto& [key, receipt] : beforeFirst.receipts)
++        if (receipt.applied &&
++            (!oldest || receipt.expiresAt < oldest->second))
++            oldest = std::pair{key, receipt.expiresAt};
++    ASSERT_TRUE(oldest.has_value());
++    const auto expired = oldest->first;
++    ASSERT_TRUE(beforeFirst.receipts.at("input/1").applied);
++    const auto expires = Authority::Clock::time_point(
++        std::chrono::nanoseconds(
++            beforeFirst.receipts.at(expired).expiresAt
++        )
++    );
++    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
++                    expires - s.origin
++                )
++                    .count() -
++                1;
++    const auto preCross = std::chrono::duration_cast<
++                              std::chrono::nanoseconds>(
++                              s.now().time_since_epoch()
++    )
++                              .count();
++    // Before crossing only the earliest room7 receipt, no room may
++    // prune.
++    for (const auto id : {first, second, adminRoom})
++        for (const auto& [key, receipt] :
++             initial->directory->find(id)->receipts)
++            if (receipt.applied)
++                ASSERT_GT(receipt.expiresAt, preCross)
++                    << "unexpected pre-cross expiry room=" << id.room
++                    << " key=" << key;
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto current = s.authority->snapshot();
++            const auto pendingTick = [&](RoomIdentity id)
++            {
++                const auto* route = current->directory->find(id);
++                return std::any_of(
++                    route->inbox.begin(),
++                    route->inbox.end(),
++                    [](const auto& input) {
++                        return input.operation.kind ==
++                               RoomIngressKind::Tick;
++                    }
++                );
++            };
++            return pendingTick(first) && pendingTick(second);
++        }
++    ));
++    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
++    struct StopBeforeProxies
++    {
++        Stack& stack;
++        ~StopBeforeProxies()
++        {
++            stack.stopCoordinator();
++        }
++    } stop{s};
++    a.holdAllMatching = b.holdAllMatching = true;
++    s.proxyA = a.port();
++    s.proxyB = b.port();
++    s.reload();
++    s.coordinatorInflight = 1;
++    s.coordinatorBatch = 1;
++    s.coordinatorProbe = 1000ms;
++    s.openCoordinator();
++    ASSERT_TRUE(s.until(
++        [&]
++        { return a.heldMatching.size() + b.heldMatching.size() == 2; }
++    ));
++    // Two real successful Execute replies are held. Aggregate
++    // inflight also includes unrelated probe/hint owner posts; it is
++    // not Data-only.
++    ASSERT_EQ(s.coordinator->stats().queuedDataActions, 0U);
++    ASSERT_EQ(s.coordinator->stats().queuedControlActions, 0U);
++    const auto rejected = s.coordinator->stats().rejected;
++    using AdminResult = std::
++        expected<RoomHandoff, arena::rpc::Status>;
++    struct CompletionState
++    {
++        unsigned calls{0};
++        std::optional<AdminResult> result;
++    };
++    auto admin = std::make_shared<CompletionState>();
++    const std::string target = *RoomClient::nodeOf(beforeAdmin.owner
++                               ) == "room-a"
++                                   ? "room-b"
++                                   : "room-a";
++    const auto startAdmin =
++        [&](const std::shared_ptr<CompletionState>& result)
++    {
++        return s.coordinator->startMigration(
++            adminRoom,
++            beforeAdmin.ownerEpoch,
++            1,
++            target,
++            s.now() + 1s,
++            [result](auto reply)
++            {
++                ++result->calls;
++                result->result.emplace(std::move(reply));
++            }
++        );
++    };
++    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
++    if (stopWithFullControl)
++    {
++        if (!a.heldMatching.empty())
++            a.releaseMatching();
++        else
++            b.releaseMatching();
++    }
++    else
++    {
++        ASSERT_TRUE(startAdmin(admin));
++    }
++    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++    ASSERT_EQ(s.coordinator->stats().walInflight, 1U);
++    ASSERT_EQ(s.coordinator->stats().queuedControlActions, 0U);
++    if (!stopWithFullControl)
++    {
++        ASSERT_EQ(s.coordinator->stats().migrations, 1U);
++        ASSERT_EQ(admin->calls, 0U);
++    }
++    ASSERT_EQ(
++        s.authority->snapshot()->directory->find(first)->image,
++        beforeFirst.image
++    );
++    ASSERT_EQ(
++        s.authority->snapshot()->directory->find(second)->image,
++        beforeSecond.image
++    );
++    s.elapsed += 2;
++    const auto crossedNow = std::chrono::duration_cast<
++                                std::chrono::nanoseconds>(
++                                s.now().time_since_epoch()
++    )
++                                .count();
++    ASSERT_LE(beforeFirst.receipts.at(expired).expiresAt, crossedNow);
++    for (const auto id : {second, adminRoom})
++        for (const auto& [key, receipt] :
++             initial->directory->find(id)->receipts)
++            if (receipt.applied)
++                ASSERT_GT(receipt.expiresAt, crossedNow)
++                    << "competing Prune room=" << id.room
++                    << " key=" << key;
++    s.coordinator->wake();
++    ASSERT_TRUE(s.until(
++        [&]
++        { return s.coordinator->stats().queuedControlActions == 1; }
++    ));
++    a.releaseAllMatching();
++    b.releaseAllMatching();
++    const auto wantedData = stopWithFullControl ? 1U : 2U;
++    const bool retained = s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return (stats.queuedDataActions == wantedData &&
++                    stats.queuedControlActions == 1 &&
++                    stats.rpcInflight == 0) ||
++                   stats.rejected > rejected;
++        }
++    );
++    const auto retainedStats = s.coordinator->stats();
++    EXPECT_EQ(
++        retainedStats.rejected,
++        rejected
++    ) << "A completed real Data loan must retain its own lane credit";
++    ASSERT_TRUE(
++        retained && retainedStats.queuedDataActions == wantedData &&
++        retainedStats.queuedControlActions == 1 &&
++        retainedStats.rpcInflight == 0
++    ) << "queuedData="
++      << retainedStats.queuedDataActions
++      << " queuedControl=" << retainedStats.queuedControlActions
++      << " rejected=" << retainedStats.rejected;
++    if (!stopWithFullControl)
++    {
++        EXPECT_EQ(
++            s.coordinator->stats().queuedDataActions +
++                s.coordinator->stats().queuedControlActions,
++            3U
++        ) << "Real Data2I and ControlI completions exceed the old "
++             "shared2I queue";
++        EXPECT_EQ(s.coordinator->stats().migrations, 1U);
++        EXPECT_EQ(admin->calls, 0U);
++        a.holdAllMatching = b.holdAllMatching = false;
++        // Admin consumed Control. With batch1 and both lanes queued,
++        // the next WAL must be Data, then Control, then the other
++        // retained Data.
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        EXPECT_EQ(s.coordinator->stats().queuedDataActions, 1U);
++        EXPECT_EQ(s.coordinator->stats().queuedControlActions, 1U);
++        ASSERT_TRUE(admin->result.has_value());
++        ASSERT_TRUE(*admin->result);
++        ASSERT_EQ(admin->calls, 1U);
++        const auto prepared = s.authority->snapshot()
++                                  ->directory->find(adminRoom);
++        ASSERT_TRUE(prepared->handoff.has_value());
++        EXPECT_EQ(prepared->handoff->id, 1U);
++        EXPECT_EQ(
++            prepared->handoff->phase,
++            RoomMigrationPhase::Preparing
++        );
++        EXPECT_EQ(prepared->owner, beforeAdmin.owner);
++        EXPECT_EQ(prepared->ownerEpoch, beforeAdmin.ownerEpoch);
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        EXPECT_EQ(s.coordinator->stats().queuedDataActions, 1U);
++        EXPECT_EQ(s.coordinator->stats().queuedControlActions, 0U)
++            << "Control must consume a batch before the second ready "
++               "Data";
++        const auto afterFirstData = s.authority->snapshot();
++        const auto appliedCount = [&](const auto& current)
++        {
++            return unsigned(current->directory->find(first)
++                                ->receipts.at(firstPending)
++                                .applied) +
++                   unsigned(current->directory->find(second)
++                                ->receipts.at(secondPending)
++                                .applied);
++        };
++        EXPECT_EQ(appliedCount(afterFirstData), 1U);
++        EXPECT_TRUE(afterFirstData->directory->find(first)
++                        ->receipts.contains(expired));
++        ASSERT_TRUE(pause.releaseAndRearm());
++        ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
++        const auto afterControl = s.authority->snapshot();
++        EXPECT_FALSE(afterControl->directory->find(first)
++                         ->receipts.contains(expired));
++        EXPECT_EQ(appliedCount(afterControl), 1U);
++        pause.release();
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                const auto current = s.authority->snapshot();
++                return admin->result.has_value() &&
++                       current->directory->find(first)
++                           ->receipts.at(firstPending)
++                           .applied &&
++                       current->directory->find(second)
++                           ->receipts.at(secondPending)
++                           .applied &&
++                       !current->directory->find(first)
++                            ->receipts.contains(expired);
++            }
++        ));
++        ASSERT_TRUE(*admin->result);
++        EXPECT_EQ(admin->calls, 1U);
++        EXPECT_EQ(
++            s.authority->snapshot()
++                ->roomImages.at(first)
++                ->actor.players.front()
++                .sequence,
++            2U
++        );
++        EXPECT_EQ(
++            s.authority->snapshot()
++                ->roomImages.at(second)
++                ->actor.players.front()
++                .sequence,
++            1U
++        );
++        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++    }
++    else
++    {
++        // Token0 Admin has its own caller admission budget, but no
++        // reserved Control action slot. A full Control queue must
++        // report OVERLOADED.
++        ASSERT_TRUE(startAdmin(admin));
++        ASSERT_TRUE(s.until([&] { return admin->result.has_value(); })
++        );
++        ASSERT_FALSE(*admin->result);
++        EXPECT_EQ(admin->result->error(), arena::rpc::OVERLOADED);
++        EXPECT_EQ(admin->calls, 1U);
++        EXPECT_EQ(s.coordinator->stats().migrations, 0U);
++        auto secondAdmin = std::make_shared<CompletionState>();
++        ASSERT_TRUE(startAdmin(secondAdmin));
++        ASSERT_TRUE(
++            s.until([&] { return secondAdmin->result.has_value(); })
++        );
++        ASSERT_FALSE(*secondAdmin->result);
++        EXPECT_EQ(
++            secondAdmin->result->error(),
++            arena::rpc::OVERLOADED
++        );
++        EXPECT_EQ(secondAdmin->calls, 1U);
++        s.coordinator->stop();
++        ASSERT_TRUE(s.until(
++            [&]
++            {
++                const auto stats = s.coordinator->stats();
++                return stats.queuedDataActions == 0 &&
++                       stats.queuedControlActions == 0;
++            }
++        ));
++        EXPECT_TRUE(s.coordinator->stats().stopping);
++        EXPECT_FALSE(s.coordinator->stats().stopped);
++        EXPECT_EQ(s.coordinator->stats().walInflight, 1U);
++        EXPECT_EQ(s.coordinator->stats().migrations, 0U);
++        pause.release();
++        ASSERT_TRUE(
++            s.until([&] { return s.coordinator->stats().stopped; })
++        );
++        const auto stopped = s.coordinator->stats();
++        EXPECT_EQ(stopped.inflight, 0U);
++        EXPECT_EQ(stopped.rpcInflight, 0U);
++        EXPECT_EQ(stopped.walInflight, 0U);
++        EXPECT_EQ(stopped.queuedDataActions, 0U);
++        EXPECT_EQ(stopped.queuedControlActions, 0U);
++        EXPECT_EQ(admin->calls, 1U);
++        EXPECT_EQ(secondAdmin->calls, 1U);
++    }
++}
++} // namespace
++
++TEST(
++    RoomCoordinator,
++    IndependentActionLanesRetainBothDataLoansBehindAdminWal
++)
++{
++    exerciseActionLaneRetention(false);
++}
++
++TEST(
++    RoomCoordinator,
++    FullControlActionsRejectAdminOnceAndStopDrainsBothLanes
++)
++{
++    exerciseActionLaneRetention(true);
++}

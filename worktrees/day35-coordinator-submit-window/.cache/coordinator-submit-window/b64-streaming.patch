@@ -1,0 +1,151 @@
+--- before
++++ after
+@@ -4359,6 +4359,31 @@
+     // existing manualPending guard excludes it from the pulse while
+     // its already-created Active directory route can migrate.
+     s.stopCoordinator();
++    s.elapsed += 50;
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto current = s.authority->snapshot();
++            for (std::size_t i = 0; i < 128; ++i)
++            {
++                const auto* route = current->directory->find(rooms[i]
++                );
++                if (!std::any_of(
++                        route->inbox.begin(),
++                        route->inbox.end(),
++                        [](const auto& input) {
++                            return input.operation.kind ==
++                                   RoomIngressKind::Tick;
++                        }
++                    ))
++                    return false;
++            }
++            return current->directory->find(rooms.back())
++                       ->inbox.empty() &&
++                   s.authority->stats().pending == 0;
++        }
++    ));
+     ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+     struct StopBeforeProxies
+     {
+@@ -4372,7 +4397,7 @@
+     s.proxyA = a.port();
+     s.proxyB = b.port();
+     s.reload();
+-    s.openCoordinator(128);
++    s.openCoordinator(256);
+     ASSERT_TRUE(s.until(
+         [&]
+         {
+@@ -4380,36 +4405,8 @@
+             return stats.ready && stats.healthyWorkers == 2;
+         }
+     ));
+-    s.elapsed += 50;
+-    s.authority->requestTick();
+-    s.coordinator->wake();
+-    ASSERT_TRUE(s.until(
+-        [&] {
+-            return a.heldMatching.size() + b.heldMatching.size() ==
+-                   128;
+-        },
+-        10s
+-    ));
+-    std::set<RoomIdentity> heldRooms;
+-    for (const auto* proxy : {&a, &b})
+-        for (const auto& peer : proxy->heldMatching)
+-        {
+-            arena::rpc::Response response;
+-            arena::room::ExecuteReply reply;
+-            ASSERT_TRUE(response.ParseFromString(peer->response));
+-            ASSERT_EQ(response.status(), arena::rpc::OK);
+-            ASSERT_TRUE(reply.ParseFromString(response.payload()));
+-            const RoomIdentity id{
+-                reply.image().room_id(),
+-                reply.image().incarnation()};
+-            ASSERT_NE(
+-                std::find(rooms.begin(), rooms.begin() + 128, id),
+-                rooms.begin() + 128
+-            );
+-            ASSERT_TRUE(heldRooms.insert(id).second)
+-                << "duplicate held room=" << id.room;
+-        }
+-    ASSERT_EQ(heldRooms.size(), 128u);
++    ASSERT_EQ(s.coordinator->stats().queuedDataActions, 0u);
++    ASSERT_EQ(s.coordinator->stats().rejected, 0u);
+     ASSERT_TRUE(s.coordinator->stats().ready);
+     ASSERT_EQ(s.coordinator->stats().healthyWorkers, 2u);
+     const auto adminRoom = rooms.back();
+@@ -4475,17 +4472,61 @@
+     ASSERT_TRUE(adminSettled && lobbySyncEntered.load())
+         << adminDiagnostic();
+     ASSERT_EQ(s.coordinator->stats().walInflight, 1u);
+-    a.releaseAllMatching();
+-    b.releaseAllMatching();
+-    ASSERT_TRUE(s.until(
+-        [&]
+-        {
++    std::set<RoomIdentity> heldRooms;
++    std::string replyError;
++    // Release each real response while pumping. The exclusive WAL
++    // retains its Action without artificially holding its RPC for the
++    // transport's entire one-second timeout.
++    const bool queued = s.until(
++        [&]
++        {
++            for (auto* proxy : {&a, &b})
++                while (!proxy->heldMatching.empty())
++                {
++                    auto peer = std::move(proxy->heldMatching.back());
++                    proxy->heldMatching.pop_back();
++                    arena::rpc::Response response;
++                    arena::room::ExecuteReply reply;
++                    if (!response.ParseFromString(peer->response) ||
++                        response.status() != arena::rpc::OK ||
++                        !reply.ParseFromString(response.payload()))
++                        replyError =
++                            "malformed/non-OK held Execute response";
++                    else
++                    {
++                        const RoomIdentity id{
++                            reply.image().room_id(),
++                            reply.image().incarnation()};
++                        if (std::find(
++                                rooms.begin(),
++                                rooms.begin() + 128,
++                                id
++                            ) == rooms.begin() + 128)
++                            replyError = "unexpected held room=" +
++                                         std::to_string(id.room);
++                        else if (!heldRooms.insert(id).second)
++                            replyError = "duplicate held room=" +
++                                         std::to_string(id.room);
++                    }
++                    peer->send();
++                    if (!replyError.empty())
++                        return true;
++                }
+             const auto stats = s.coordinator->stats();
+-            return stats.queuedDataActions == 128 &&
++            return heldRooms.size() == 128 &&
++                   stats.queuedDataActions == 128 &&
+                    stats.rpcInflight == 0;
+         },
+         10s
+-    ));
++    );
++    ASSERT_TRUE(replyError.empty())
++        << replyError << " " << adminDiagnostic();
++    ASSERT_TRUE(queued) << "unique=" << heldRooms.size() << " "
++                        << adminDiagnostic();
++    ASSERT_EQ(heldRooms.size(), 128u);
++    ASSERT_EQ(s.coordinator->stats().queuedDataActions, 128u);
++    ASSERT_EQ(s.coordinator->stats().rpcInflight, 0u);
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+     EXPECT_EQ(s.coordinator->stats().walInflight, 1u);
+     EXPECT_FALSE(adminResult->has_value());
+     for (std::size_t i = 0; i < 128; ++i)

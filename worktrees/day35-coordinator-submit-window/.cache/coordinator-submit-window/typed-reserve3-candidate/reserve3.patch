@@ -1,0 +1,34 @@
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -4270,12 +4270,12 @@
+             return std::unexpected(Error::Unavailable);
+         const auto controls = state->counts.pending -
+                               state->counts.roomPending;
+-        // Coordinator and Archiver each retain at most one typed
+-        // publication. Keep their progress credit inside the existing
+-        // control bound; a one-slot configuration retains its policy.
+-        // All admitted controls retain the same shared FIFO.
++        // Reserve progress credit for two active Coordinator submissions
++        // and one Archiver publication inside the existing control bound.
++        // A one-slot configuration retains its policy. All admitted
++        // controls retain the same shared FIFO and callback-return charge.
+         const auto reserved = std::min<std::size_t>(
+-            2,
++            3,
+             state->config.maxPending - 1
+         );
+         const auto genericLimit = state->config.maxPending - reserved;
+--- a/services/lobby/include/lobby/LobbyAuthority.h
++++ b/services/lobby/include/lobby/LobbyAuthority.h
+@@ -102,8 +102,9 @@
+             .maxTotalTicks = 2000000,
+             .maxTotalBytes = 256ULL * 1024 * 1024};
+         /// Control jobs, including undelivered completions. Within
+-        /// this total, min(2, maxPending - 1) slots are reserved from
+-        /// generic admission for typed room publication progress.
++        /// this total, min(3, maxPending - 1) slots are reserved from
++        /// generic admission for two active Coordinator submissions and
++        /// one Archiver publication.
+         std::size_t maxPending{128};
+         /// Tick jobs, including physical writes and completion
+         /// delivery.

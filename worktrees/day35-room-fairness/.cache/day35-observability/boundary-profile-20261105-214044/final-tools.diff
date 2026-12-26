@@ -1,0 +1,178 @@
+diff --git a/tests/architecture/BoundaryContractTest.py b/tests/architecture/BoundaryContractTest.py
+index 56de68a..be3ef84 100644
+--- a/tests/architecture/BoundaryContractTest.py
++++ b/tests/architecture/BoundaryContractTest.py
+@@ -92,8 +92,76 @@ def main():
+     check(changed_compute != original_compute and cache_after.hits > cache_before.hits
+           and cache_after.misses > cache_before.misses and cache_after.maxsize == 128,
+           'bounded lexical cache must miss when the actual source bytes change')
++    sample = ('int live; /* outside */\n'
++              'auto raw = R"TAG(/* raw */ // raw function())TAG";\n'
++              'const char* quoted = "// literal";')
++    cleaned, masked = module._cpp(sample), module._cpp_code(sample)
++    check(len(cleaned) == len(sample) == len(masked)
++          and 'outside' not in cleaned and '/* raw */' in cleaned
++          and 'function()' not in masked and '// literal' not in masked
++          and [i for i, c in enumerate(sample) if c == '\n'] ==
++              [i for i, c in enumerate(masked) if c == '\n'],
++          'cache routing must preserve raw-string/comment masks and offsets')
++    large = sample + ' ' * (4096 - len(sample))
++    module._cpp(large)
++    module._cpp_code(large)
++    cpp_before, code_before = module._cpp.cache_info(), module._cpp_code.cache_info()
++    for index in range(129):
++        fragment = f'int token_{index}; /* small */'
++        module._cpp(fragment)
++        module._cpp_code(fragment)
++    boundary_small = sample + ' ' * (4095 - len(sample))
++    module._cpp(boundary_small)
++    module._cpp_code(boundary_small)
++    check(module._cpp.cache_info() == cpp_before
++          and module._cpp_code.cache_info() == code_before,
++          'small lexical fragments must bypass the bounded large-source LRU')
++    check(module._cpp(large) == cleaned + ' ' * (4096 - len(sample))
++          and module._cpp_code(large) == masked + ' ' * (4096 - len(sample))
++          and module._cpp.cache_info().hits == cpp_before.hits + 1
++          and module._cpp_code.cache_info().hits == code_before.hits + 1,
++          'small fragment churn evicted the large source or changed its masks')
++    literal_source = 'const char* value = "literal A";'
++    literal_source += ' ' * (4096 - len(literal_source))
++    literal_changed = literal_source.replace('literal A', 'literal B', 1)
++    check(len(literal_changed) == len(literal_source), 'literal identity fixture changed length')
++    literal_eval = module.ast.literal_eval
++    literal_calls = 0
++
++    def observed_literal_eval(value):
++        nonlocal literal_calls
++        literal_calls += 1
++        return literal_eval(value)
++
++    module.ast.literal_eval = observed_literal_eval
++    try:
++        first_literals = module._strings(literal_source)
++        second_literals = module._strings(literal_source)
++        check(next(first_literals) == ('literal A', 1), 'wrong first literal')
++        first_calls = literal_calls
++        check(first_calls == 1 and next(second_literals) == ('literal A', 1)
++              and literal_calls == first_calls,
++              'repeated large-source literal scan must reuse immutable lexical facts')
++        check(tuple(first_literals) == tuple(second_literals) == (),
++              'literal callers must own independent iterators')
++        check(tuple(module._strings(literal_changed)) == (('literal B', 1),)
++              and literal_calls == first_calls + 1,
++              'equal-length changed literal bytes reused stale lexical facts')
++    finally:
++        module.ast.literal_eval = literal_eval
++    check(tuple(module._strings(large)) ==
++          (('/* raw */ // raw function()', 2), ('// literal', 3)),
++          'literal cache changed raw strings, comments or source line evidence')
++    literal_before = module._strings.cache_info()
++    for index in range(129):
++        tuple(module._strings(f'int short_literal_{index};'))
++    check(module._strings.cache_info() == literal_before
++          and module._strings.cache_info().maxsize == 128,
++          'small literal fragments must bypass the bounded large-source cache')
+     cases.append(dict(name='lexical_cache_keeps_exact_source_identity', passed=True,
+-                      cache_before=cache_before._asdict(), cache_after=cache_after._asdict()))
++                      cache_before=cache_before._asdict(), cache_after=cache_after._asdict(),
++                      source_cache=module._cpp.cache_info()._asdict(),
++                      code_cache=module._cpp_code.cache_info()._asdict()))
+ 
+     def mutation(name, mutate, code):
+         with tempfile.TemporaryDirectory(prefix='arena-boundary-') as directory:
+@@ -194,7 +262,7 @@ def main():
+         'contract_registration_dynamic')
+     room_shape_mutation('native_cpu_parser_cannot_ignore_its_failure',
+         lambda tree: room_function_change(tree, 'compute',
+-            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\)\s*\);',
++            r'check\(\s*bool\(wire::parseMessage\(job->request.payload\(\), request\)\s*\)\s*\);',
+             '(void)wire::parseMessage(job->request.payload(), request);'),
+         'contract_registration_dynamic')
+     mutation('native_cpu_reply_must_match_the_execute_contract',
+diff --git a/tools/architecture/boundary_lint.py b/tools/architecture/boundary_lint.py
+index 4847176..18de1fd 100644
+--- a/tools/architecture/boundary_lint.py
++++ b/tools/architecture/boundary_lint.py
+@@ -33,8 +33,10 @@ def _owner(path):
+     return bits[1] if bits and bits[0] == "services" and len(bits)>1 else (bits[0] if bits else '')
+ 
+ 
+-@lru_cache(maxsize=128)
+-def _cpp(text):
++_CPP_CACHE_THRESHOLD = 4096
++
++
++def _cpp_uncached(text):
+     """Blank comments while preserving source positions and string contents."""
+     def replace(match):
+         value = match.group()
+@@ -43,12 +45,40 @@ def _cpp(text):
+ 
+ 
+ @lru_cache(maxsize=128)
+-def _cpp_code(text):
+-    """Mask literals for code-position discovery while retaining exact offsets."""
++def _cpp_cached(text):
++    return _cpp_uncached(text)
++
++
++def _cpp(text):
++    """Keep small lexical fragments from evicting full source strings."""
++    return (_cpp_cached(text) if len(text) >= _CPP_CACHE_THRESHOLD
++            else _cpp_uncached(text))
++
++
++def _cpp_code_uncached(text):
+     return CPP_TOKEN.sub(lambda match: re.sub(r"[^\n]", " ", match.group()), _cpp(text))
+ 
+ 
+-def _strings(text):
++@lru_cache(maxsize=128)
++def _cpp_code_cached(text):
++    return _cpp_code_uncached(text)
++
++
++def _cpp_code(text):
++    """Mask literals with the same bounded, source-sized cache policy."""
++    return (_cpp_code_cached(text) if len(text) >= _CPP_CACHE_THRESHOLD
++            else _cpp_code_uncached(text))
++
++
++# Preserve the existing cache-observation seam; cached values are immutable
++# strings keyed by their full text, never files, paths or analyzer results.
++for _front, _cached in ((_cpp, _cpp_cached), (_cpp_code, _cpp_code_cached)):
++    _front.cache_info = _cached.cache_info
++    _front.cache_clear = _cached.cache_clear
++    _front.cache_parameters = _cached.cache_parameters
++
++
++def _strings_uncached(text):
+     clean=_cpp(text)
+     previous_end=None
+     accumulated=''
+@@ -78,6 +108,25 @@ def _strings(text):
+         previous_end=match.end()
+ 
+ 
++@lru_cache(maxsize=128)
++def _strings_cached(text):
++    """Retain only immutable literal values and their source line numbers."""
++    return tuple(_strings_uncached(text))
++
++
++def _strings(text):
++    """Return an independent iterator over pure, exact-text lexical facts."""
++    if len(text) >= _CPP_CACHE_THRESHOLD:
++        yield from _strings_cached(text)
++    else:
++        yield from _strings_uncached(text)
++
++
++_strings.cache_info = _strings_cached.cache_info
++_strings.cache_clear = _strings_cached.cache_clear
++_strings.cache_parameters = _strings_cached.cache_parameters
++
++
+ def _constant_string(node):
+     if isinstance(node,ast.Constant) and isinstance(node.value,str):
+         return node.value

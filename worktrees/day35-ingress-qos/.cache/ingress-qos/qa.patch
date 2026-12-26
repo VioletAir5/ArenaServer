@@ -1,0 +1,801 @@
+diff --git a/tests/lobby/LobbyAuthorityTest.cpp b/tests/lobby/LobbyAuthorityTest.cpp
+index c69dade..4836770 100644
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -7191,3 +7191,796 @@ TEST_F(
+     EXPECT_EQ(archives->stats().pending, 0u);
+     EXPECT_EQ(archives->stats().pendingBytes, 0u);
+ }
++
++#include "../../services/lobby/src/IngressQos.h"
++
++class IngressQosTest : public TypedRoomIngressTest
++{
++protected:
++    using Policy = service::lobby::detail::IngressQos;
++    struct ReleaseWal
++    {
++        ~ReleaseWal()
++        {
++            holdNextSync = false;
++            unblockSync();
++        }
++    };
++    std::array<RoomIdentity, 2> populatedRooms()
++    {
++        open();
++        const std::array ids{manual(55), manual(56)};
++        login(7, ids[0].room);
++        login(8, ids[0].room);
++        login(9, ids[1].room);
++        pulse(ids);
++        for (const auto id : ids)
++        {
++            auto pending = applyAcceptedCutoff(id);
++            if (!await(pending))
++                throw std::runtime_error(
++                    "QoS fixture real Apply failed"
++                );
++        }
++        return ids;
++    }
++    void pulse(const std::array<RoomIdentity, 2>& ids)
++    {
++        milliseconds += 50;
++        authority->requestTick();
++        if (!until(
++                [&]
++                {
++                    const auto current = authority->snapshot();
++                    return std::all_of(
++                        ids.begin(),
++                        ids.end(),
++                        [&](auto id)
++                        {
++                            const auto* route = current->directory
++                                                    ->find(id);
++                            return std::any_of(
++                                route->inbox.begin(),
++                                route->inbox.end(),
++                                [](const auto& input) {
++                                    return input.operation.kind ==
++                                           RoomIngressKind::Tick;
++                                }
++                            );
++                        }
++                    );
++                }
++            ))
++            throw std::runtime_error(
++                "QoS fixture durable cutoff missing"
++            );
++    }
++    Authority::RoomIngress input(
++        RoomIdentity id, std::uint64_t player, std::uint64_t sequence
++    )
++    {
++        auto value = ingress(id, player);
++        value.kind = Authority::RoomIngress::Kind::Input;
++        value.sequence = sequence;
++        value.dx = 1;
++        return value;
++    }
++    void capacity(
++        Authority::RoomIngress value,
++        const std::shared_ptr<unsigned>& callbacks
++    )
++    {
++        auto accepted = authority->submitIngress(
++            std::move(value),
++            Authority::Clock::now() + 3s,
++            [callbacks](IngressResult) { ++*callbacks; }
++        );
++        EXPECT_FALSE(accepted);
++        if (!accepted)
++            EXPECT_EQ(accepted.error(), Authority::Error::Capacity);
++    }
++    Pending blocker()
++    {
++        return submit(
++            [](auto& work, auto capture)
++            {
++                work.meta.set_reserved_epoch(
++                    work.meta.reserved_epoch() + 1
++                );
++                capture(pong());
++            }
++        );
++    }
++    std::vector<Policy::Loan>
++    own(Policy& policy,
++        const std::shared_ptr<const Authority::Snapshot>& source,
++        const Authority::RoomIngress& value,
++        Authority::Clock::time_point now)
++    {
++        std::vector<Policy::Loan> loans;
++        for (unsigned n = 0; n < 64; ++n)
++        {
++            auto decision = policy.admit(source, value, false, now);
++            if (!decision.loan || decision.rejected ||
++                decision.activated)
++                throw std::runtime_error(
++                    "unpressured member admission changed"
++                );
++            loans.push_back(*decision.loan);
++        }
++        return loans;
++    }
++    Authority::RoomIngress resume(RoomIdentity id)
++    {
++        const auto before = authority->snapshot();
++        const auto found = std::find_if(
++            before->core.registry.entries.begin(),
++            before->core.registry.entries.end(),
++            [](const auto& entry)
++            { return entry.snapshot.playerId == PlayerId{7}; }
++        );
++        if (found == before->core.registry.entries.end())
++            throw std::runtime_error("resume source missing");
++        const service::auth::TokenClaims previous{
++            PlayerId{7},
++            found->snapshot.epoch,
++            found->expiresAt};
++        const auto nextEpoch = before->meta.reserved_epoch() + 1;
++        auto issued = tokens->issue(PlayerId{7}, nextEpoch);
++        if (!issued || !tokens->verify(issued->encoded))
++            throw std::runtime_error(
++                "real resumed token signing failed"
++            );
++        auto committed = call(
++            [issued = *issued, previous](auto& work, auto capture)
++            {
++                work.meta.set_reserved_epoch(issued.claims.epoch);
++                const auto handle = work.meta.transport_high_water() +
++                                    1;
++                work.meta.set_transport_high_water(handle);
++                const SessionBinding next{
++                    PlayerId{7},
++                    handle,
++                    issued.claims.epoch};
++                auto installed = work.online->installVerified(
++                    issued,
++                    handle,
++                    previous,
++                    work.leaseClock(),
++                    work.kickFactory()(next)
++                );
++                if (!installed || !installed->resumed)
++                    throw std::runtime_error(
++                        "real same-member resume failed"
++                    );
++                auto* transports = work.meta.mutable_transports();
++                for (int n = transports->size(); n-- > 0;)
++                    if (transports->Get(n).player_id() == 7)
++                        transports->DeleteSubrange(n, 1);
++                auto* transport = work.meta.add_transports();
++                transport->set_gateway_instance("resumed-gateway");
++                transport->set_connection_id(handle + 1000);
++                transport->set_handle(handle);
++                transport->set_player_id(7);
++                transport->set_epoch(issued.claims.epoch);
++                transport->set_token_expires_at_unix(
++                    issued.claims.expiresAt
++                );
++                transport->set_lease_deadline_nanos(
++                    std::chrono::duration_cast<
++                        std::chrono::nanoseconds>(
++                        work.now.time_since_epoch() + 30s
++                    )
++                        .count()
++                );
++                capture(pong());
++            }
++        );
++        const auto current = std::find_if(
++            committed.committed->core.registry.entries.begin(),
++            committed.committed->core.registry.entries.end(),
++            [](const auto& entry)
++            { return entry.snapshot.playerId == PlayerId{7}; }
++        );
++        if (current ==
++                committed.committed->core.registry.entries.end() ||
++            current->snapshot.sessionId !=
++                found->snapshot.sessionId ||
++            current->snapshot.roomEpoch != found->snapshot.roomEpoch)
++            throw std::runtime_error(
++                "resume changed canonical membership"
++            );
++        return input(id, 7, 1);
++    }
++    void terminalLoans(bool walFailure)
++    {
++        config.maxRoomPending = 64;
++        const auto ids = populatedRooms();
++        const auto before = authority->snapshot();
++        holdWal();
++        ReleaseWal release;
++        auto writing = blocker();
++        ASSERT_TRUE(until([] { return syncHeld.load(); }));
++        std::vector<PendingIngress> pending;
++        for (unsigned n = 1; n <= 64; ++n)
++            pending.push_back(enqueue(input(ids[0], 7, n)));
++        auto callbacks = std::make_shared<unsigned>(0);
++        capacity(input(ids[0], 7, 65), callbacks);
++        EXPECT_EQ(authority->stats().ingressQosActivated, 1u);
++        EXPECT_EQ(authority->stats().roomPending, 64u);
++        EXPECT_EQ(authority->snapshot(), before);
++        if (walFailure)
++            failNextSync = true;
++        else
++            authority->stop();
++        context.restart();
++        context.poll();
++        EXPECT_FALSE(authority->stats().stopped);
++        EXPECT_FALSE(writing.result->has_value());
++        unblockSync();
++        const auto generic = await(writing);
++        EXPECT_EQ(bool(generic), !walFailure);
++        for (auto& item : pending)
++        {
++            const auto result = awaitIngress(item);
++            EXPECT_FALSE(result);
++        }
++        ASSERT_TRUE(until([&] { return authority->stats().stopped; })
++        );
++        EXPECT_TRUE(authority->stats().journal.closed);
++        EXPECT_EQ(authority->stats().pending, 0u);
++        EXPECT_EQ(authority->stats().roomPending, 0u);
++        EXPECT_EQ(*callbacks, 0u);
++        EXPECT_EQ(
++            lease(*authority->snapshot(), 7),
++            lease(*before, 7)
++        );
++        EXPECT_EQ(
++            authority->snapshot()
++                ->directory->find(ids[0])
++                ->nextSequence,
++            before->directory->find(ids[0])->nextSequence
++        );
++        if (walFailure)
++        {
++            EXPECT_TRUE(authority->stats().failed);
++            EXPECT_EQ(authority->snapshot(), before);
++        }
++    }
++};
++
++TEST_F(
++    IngressQosTest,
++    PressureRejectsOnlyOwningMemberAndOtherRoomsReachRealApply
++)
++{
++    config.maxRoomPending = 64;
++    const auto ids = populatedRooms();
++    const auto before = authority->snapshot();
++    holdWal();
++    ReleaseWal release;
++    auto writing = blocker();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    std::vector<PendingIngress> hot;
++    for (unsigned n = 1; n <= 64; ++n)
++        hot.push_back(enqueue(input(ids[0], 7, n)));
++    auto callbacks = std::make_shared<unsigned>(0);
++    capacity(input(ids[0], 8, 1), callbacks);
++    capacity(input(ids[1], 9, 1), callbacks);
++    EXPECT_EQ(authority->stats().ingressQosActivated, 0u);
++    capacity(input(ids[0], 7, 65), callbacks);
++    EXPECT_EQ(authority->stats().ingressQosActivated, 1u);
++    EXPECT_EQ(authority->stats().ingressQosRejected, 1u);
++    RecordProperty(
++        "global_pressure_hot_qos_activated",
++        std::to_string(authority->stats().ingressQosActivated)
++    );
++    RecordProperty(
++        "global_pressure_hot_qos_rejected",
++        std::to_string(authority->stats().ingressQosRejected)
++    );
++    EXPECT_EQ(authority->stats().roomPending, 64u);
++    EXPECT_EQ(authority->snapshot(), before);
++    EXPECT_EQ(lease(*authority->snapshot(), 7), lease(*before, 7));
++    for (auto& item : hot)
++    {
++        EXPECT_FALSE(item.result->has_value());
++        item.cancel();
++    }
++    EXPECT_EQ(authority->stats().roomPending, 64u);
++    authority->requestTick();
++    unblockSync();
++    EXPECT_TRUE(await(writing));
++    for (auto& item : hot)
++    {
++        const auto result = awaitIngress(item);
++        ASSERT_FALSE(result);
++        EXPECT_EQ(result.error(), Authority::Error::Cancelled);
++    }
++    ASSERT_TRUE(until(
++        [&]
++        {
++            return authority->stats().pending == 0 &&
++                   !authority->stats().writeInFlight;
++        }
++    ));
++    const auto drained = authority->snapshot();
++    auto first = enqueue(input(ids[0], 7, 65));
++    auto second = enqueue(input(ids[0], 7, 66));
++    capacity(input(ids[0], 7, 67), callbacks);
++    auto malformed = input(ids[0], 7, 68);
++    malformed.actorIncarnation = malformed.membershipEpoch =
++        malformed.sequence = 0;
++    malformed.dx = 99;
++    capacity(malformed, callbacks);
++    auto readyHot = ingress(ids[0], 7);
++    readyHot.transportLease = 100ms;
++    capacity(readyHot, callbacks);
++    auto sameRoom = enqueue(input(ids[0], 8, 1));
++    auto otherRoom = enqueue(input(ids[1], 9, 1));
++    auto readyOther = enqueue(ingress(ids[0], 8));
++    auto stale = input(ids[0], 7, 69);
++    ++stale.sessionEpoch;
++    stale.transportLease = 100ms;
++    auto unauthorized = enqueue(stale);
++    EXPECT_EQ(authority->stats().ingressQosActivated, 1u);
++    EXPECT_EQ(authority->snapshot(), drained);
++    EXPECT_EQ(*callbacks, 0u);
++    authority->requestTick();
++    auto a = awaitIngress(first), b = awaitIngress(second),
++         c = awaitIngress(sameRoom), d = awaitIngress(otherRoom),
++         e = awaitIngress(readyOther),
++         denied = awaitIngress(unauthorized);
++    for (const auto* result : {&a, &b, &c, &d, &e})
++    {
++        ASSERT_TRUE(*result);
++        ASSERT_TRUE((*result)->commit.reply);
++        ASSERT_TRUE((*result)->receipt);
++    }
++    ASSERT_TRUE(denied);
++    ASSERT_FALSE(denied->commit.reply);
++    EXPECT_EQ(
++        denied->commit.reply.error(),
++        arena::protocol::ERR_UNAUTHENTICATED
++    );
++    EXPECT_FALSE(denied->receipt);
++    EXPECT_EQ(
++        lease(*denied->commit.committed, 7),
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            config.now().time_since_epoch() + 30s
++        )
++            .count()
++    );
++    EXPECT_EQ(authority->stats().ingressQosActivated, 1u);
++    EXPECT_EQ(*callbacks, 0u);
++    // Real Runtime execution consumes the outstanding earlier cutoff,
++    // then a new cutoff containing the normal members' Inputs.
++    for (const auto id : ids)
++    {
++        auto pending = applyAcceptedCutoff(id);
++        ASSERT_TRUE(await(pending));
++    }
++    pulse(ids);
++    for (const auto id : ids)
++    {
++        auto pending = applyAcceptedCutoff(id);
++        ASSERT_TRUE(await(pending));
++    }
++    const auto applied = authority->snapshot();
++    for (const auto& [id, player] :
++         {std::pair{ids[0], std::uint64_t{8}},
++          std::pair{ids[1], std::uint64_t{9}}})
++    {
++        const auto& actor = applied->roomImages.at(id)->actor;
++        const auto normal = std::find_if(
++            actor.players.begin(),
++            actor.players.end(),
++            [&](const auto& value)
++            { return value.member.playerId.value() == player; }
++        );
++        ASSERT_NE(normal, actor.players.end());
++        EXPECT_EQ(normal->sequence, 1u);
++    }
++    const auto& hotActor = applied->roomImages.at(ids[0])->actor;
++    const auto unchangedHot = std::find_if(
++        hotActor.players.begin(),
++        hotActor.players.end(),
++        [](const auto& player)
++        { return player.member.playerId == PlayerId{7}; }
++    );
++    ASSERT_NE(unchangedHot, hotActor.players.end());
++    EXPECT_EQ(unchangedHot->sequence, 0u)
++        << "Admission must not resynchronize the cancelled input "
++           "prefix to 65";
++    EXPECT_TRUE(applied->directory->find(ids[0])
++                    ->receipts
++                    .at(std::to_string(c->receipt->sequence))
++                    .applied);
++    EXPECT_TRUE(applied->directory->find(ids[1])
++                    ->receipts
++                    .at(std::to_string(d->receipt->sequence))
++                    .applied);
++}
++
++TEST_F(
++    IngressQosTest,
++    CancelledCompletionRetainsItsOwnPressureLoanUntilReturn
++)
++{
++    config.maxRoomPending = 64;
++    const auto ids = populatedRooms();
++    const auto before = authority->snapshot();
++    holdWal();
++    ReleaseWal release;
++    auto writing = blocker();
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    auto observed = std::make_shared<bool>(false);
++    auto callbacks = std::make_shared<unsigned>(0);
++    PendingIngress first{
++        std::make_shared<std::optional<IngressResult>>(),
++        {}};
++    const auto probe = input(ids[0], 7, 65);
++    auto accepted = authority->submitIngress(
++        input(ids[0], 7, 1),
++        Authority::Clock::now() + 3s,
++        [this, observed, callbacks, probe, result = first.result](
++            IngressResult value
++        )
++        {
++            EXPECT_FALSE(value);
++            EXPECT_EQ(authority->stats().roomPending, 64u);
++            EXPECT_EQ(authority->stats().ingressQosActivated, 0u);
++            capacity(probe, callbacks);
++            EXPECT_EQ(authority->stats().ingressQosActivated, 1u);
++            EXPECT_EQ(authority->stats().ingressQosRejected, 1u);
++            *observed = true;
++            result->emplace(std::move(value));
++        }
++    );
++    ASSERT_TRUE(accepted);
++    first.cancel = std::move(*accepted);
++    std::vector<PendingIngress> rest;
++    for (unsigned n = 2; n <= 64; ++n)
++        rest.push_back(enqueue(input(ids[0], 7, n)));
++    first.cancel();
++    for (auto& item : rest)
++        item.cancel();
++    authority->requestTick();
++    EXPECT_EQ(authority->stats().roomPending, 64u);
++    unblockSync();
++    EXPECT_TRUE(await(writing));
++    EXPECT_FALSE(awaitIngress(first));
++    for (auto& item : rest)
++        EXPECT_FALSE(awaitIngress(item));
++    EXPECT_TRUE(*observed);
++    EXPECT_EQ(*callbacks, 0u);
++    ASSERT_TRUE(until([&] { return authority->stats().pending == 0; })
++    );
++    EXPECT_EQ(authority->stats().roomPending, 0u);
++    EXPECT_EQ(lease(*authority->snapshot(), 7), lease(*before, 7));
++}
++
++TEST_F(
++    IngressQosTest,
++    StopDrainsPressuredPhysicalLoansWithoutPublishingInputs
++)
++{
++    terminalLoans(false);
++}
++TEST_F(
++    IngressQosTest,
++    WalFailureRollsBackPressuredPhysicalLoansWithoutPublishingInputs
++)
++{
++    terminalLoans(true);
++}
++
++TEST_F(
++    IngressQosTest,
++    PolicySharesReadyAndMalformedQuotaThenRecoversAfterQuiescence
++)
++{
++    const auto ids = populatedRooms();
++    const auto source = authority->snapshot();
++    const auto now = Authority::Clock::time_point{} + 10s;
++    Policy policy;
++    const auto hot = input(ids[0], 7, 1);
++    auto loans = own(policy, source, hot, now);
++    auto normal = policy
++                      .admit(source, input(ids[0], 8, 1), true, now);
++    EXPECT_FALSE(normal.activated);
++    EXPECT_FALSE(normal.rejected);
++    EXPECT_FALSE(normal.loan);
++    auto malformed = hot;
++    malformed.actorIncarnation = malformed.membershipEpoch =
++        malformed.sequence = 0;
++    malformed.dx = 99;
++    auto trigger = policy.admit(source, malformed, true, now);
++    EXPECT_TRUE(trigger.activated);
++    EXPECT_TRUE(trigger.rejected);
++    EXPECT_FALSE(trigger.loan);
++    EXPECT_TRUE(
++        policy.admit(source, ingress(ids[0], 7), true, now + 2s)
++            .rejected
++    ) << "Quiet time cannot discard outstanding physical loans";
++    for (const auto& loan : loans)
++        policy.release(loan);
++    const auto resumedTime = now + 2s;
++    auto a = policy.admit(source, hot, false, resumedTime);
++    auto b = policy.admit(
++        source,
++        ingress(ids[0], 7),
++        false,
++        resumedTime
++    );
++    ASSERT_TRUE(a.loan);
++    ASSERT_TRUE(b.loan);
++    EXPECT_TRUE(
++        policy.admit(source, malformed, false, resumedTime).rejected
++    );
++    policy.release(*a.loan);
++    policy.release(*b.loan);
++    EXPECT_TRUE(
++        policy.admit(source, hot, false, resumedTime + 49ms).rejected
++    );
++    auto next = policy.admit(source, hot, false, resumedTime + 75ms);
++    ASSERT_TRUE(next.loan);
++    policy.release(*next.loan);
++    auto preservedFraction = policy.admit(
++        source,
++        ingress(ids[0], 7),
++        false,
++        resumedTime + 100ms
++    );
++    ASSERT_TRUE(preservedFraction.loan)
++        << "The 25ms remainder at 75ms must not postpone the next "
++           "20Hz credit";
++    policy.release(*preservedFraction.loan);
++    EXPECT_TRUE(
++        policy.admit(source, hot, false, resumedTime + 100ms).rejected
++    );
++    const auto quiet = resumedTime + 1100ms;
++    std::vector<Policy::Loan> recovered;
++    for (unsigned n = 0; n < 3; ++n)
++    {
++        auto decision = policy.admit(source, hot, false, quiet);
++        ASSERT_TRUE(decision.loan);
++        EXPECT_FALSE(decision.rejected);
++        recovered.push_back(*decision.loan);
++    }
++    for (const auto& loan : recovered)
++        policy.release(loan);
++    EXPECT_EQ(policy.retainedMembers(), 0u);
++}
++
++TEST_F(
++    IngressQosTest,
++    PolicyPreservesResumeAndSeparatesNewMembershipPhysicalLoans
++)
++{
++    const auto ids = populatedRooms();
++    const auto oldIntent = input(ids[0], 7, 1);
++    const auto now = Authority::Clock::time_point{} + 10s;
++    Policy policy;
++    auto loans = own(policy, authority->snapshot(), oldIntent, now);
++    ASSERT_TRUE(
++        policy.admit(authority->snapshot(), oldIntent, true, now)
++            .activated
++    );
++    for (const auto& loan : loans)
++        policy.release(loan);
++    auto a = policy
++                 .admit(authority->snapshot(), oldIntent, false, now);
++    auto b = policy
++                 .admit(authority->snapshot(), oldIntent, false, now);
++    ASSERT_TRUE(a.loan);
++    ASSERT_TRUE(b.loan);
++    policy.release(*a.loan);
++    policy.release(*b.loan);
++    const auto unfrozen = authority->snapshot()->directory->find(
++        ids[0]
++    );
++    call(
++        [id = ids[0],
++         epoch = unfrozen->ownerEpoch](auto& work, auto capture)
++        {
++            const auto* route = work.base->directory->find(id);
++            const auto deadline = std::chrono::duration_cast<
++                                      std::chrono::nanoseconds>(
++                                      work.now.time_since_epoch() + 5s
++            )
++                                      .count();
++            work.roomChanges.push_back(
++                RoomPrepare{id, epoch, 1, "worker-b", deadline}
++            );
++            work.roomChanges.push_back(RoomFreeze{id, 1, false});
++            work.roomChanges.push_back(RoomFrozen{
++                id,
++                1,
++                roomImageFingerprint(id, route->image)});
++            capture(pong());
++        }
++    );
++    ASSERT_EQ(
++        authority->snapshot()
++            ->directory->find(ids[0])
++            ->handoff->phase,
++        RoomMigrationPhase::Frozen
++    );
++    EXPECT_TRUE(
++        policy.admit(authority->snapshot(), oldIntent, false, now)
++            .rejected
++    );
++    EXPECT_EQ(policy.retainedMembers(), 1u)
++        << "Frozen ownership still retains the same logical member";
++    call(
++        [id = ids[0]](auto& work, auto capture)
++        {
++            work.roomChanges.push_back(RoomAbort{id, 1});
++            capture(pong());
++        }
++    );
++    EXPECT_TRUE(
++        policy.admit(authority->snapshot(), oldIntent, false, now)
++            .rejected
++    );
++    EXPECT_EQ(policy.retainedMembers(), 1u);
++    const auto disconnected = binding(7);
++    call(
++        [disconnected](auto& work, auto capture)
++        {
++            work.online->detach(disconnected);
++            auto* transports = work.meta.mutable_transports();
++            for (int n = transports->size(); n-- > 0;)
++                if (transports->Get(n).player_id() == 7)
++                    transports->DeleteSubrange(n, 1);
++            capture(pong());
++        }
++    );
++    const auto detached = policy.admit(
++        authority->snapshot(),
++        oldIntent,
++        false,
++        now
++    );
++    EXPECT_FALSE(detached.loan);
++    EXPECT_FALSE(detached.rejected);
++    EXPECT_EQ(policy.retainedMembers(), 1u)
++        << "Detached/Grace still owns the same logical membership";
++    const auto resumed = resume(ids[0]);
++    EXPECT_NE(resumed.sessionEpoch, oldIntent.sessionEpoch);
++    EXPECT_NE(
++        resumed.externalConnection,
++        oldIntent.externalConnection
++    );
++    EXPECT_EQ(resumed.membershipEpoch, oldIntent.membershipEpoch);
++    EXPECT_TRUE(policy
++                    .admit(authority->snapshot(), resumed, false, now)
++                    .rejected);
++    const auto stale = policy.admit(
++        authority->snapshot(),
++        oldIntent,
++        false,
++        now
++    );
++    EXPECT_FALSE(stale.rejected);
++    EXPECT_FALSE(stale.activated);
++    EXPECT_FALSE(stale.loan);
++    EXPECT_EQ(policy.retainedMembers(), 1u);
++    auto oldPhysical = policy.admit(
++        authority->snapshot(),
++        resumed,
++        false,
++        now + 50ms
++    );
++    ASSERT_TRUE(oldPhysical.loan);
++    const auto current = binding(7);
++    call(
++        [current, id = ids[0]](auto& work, auto capture)
++        {
++            if (!work.online->leaveRoom(current) ||
++                !work.online->joinRoom(current, RoomId{id.room}))
++                throw std::runtime_error(
++                    "real membership generation replacement failed"
++                );
++            capture(pong());
++        }
++    );
++    const auto replacement = input(ids[0], 7, 1);
++    ASSERT_NE(replacement.membershipEpoch, resumed.membershipEpoch);
++    auto fresh = own(
++        policy,
++        authority->snapshot(),
++        replacement,
++        now + 50ms
++    );
++    EXPECT_EQ(policy.retainedMembers(), 2u);
++    policy.release(*oldPhysical.loan);
++    EXPECT_EQ(policy.retainedMembers(), 1u);
++    auto triggered = policy.admit(
++        authority->snapshot(),
++        replacement,
++        true,
++        now + 50ms
++    );
++    EXPECT_TRUE(triggered.activated
++    ) << "Old loan must not decrement the new generation's 64 loans";
++    EXPECT_TRUE(triggered.rejected);
++    for (const auto& loan : fresh)
++        policy.release(loan);
++    const auto first = binding(7), second = binding(8);
++    call(
++        [first, second, id = ids[0]](auto& work, auto capture)
++        {
++            if (!work.online->leaveRoom(first) ||
++                !work.online->leaveRoom(second))
++                throw std::runtime_error(
++                    "retired room membership release failed"
++                );
++            const auto* route = work.base->directory->find(id);
++            work.roomChanges.push_back(RoomRetire{
++                id,
++                route->owner,
++                route->ownerEpoch,
++                route->image.cursor,
++                roomImageFingerprint(id, route->image)});
++            capture(pong());
++        }
++    );
++    auto other = policy.admit(
++        authority->snapshot(),
++        input(ids[1], 9, 1),
++        false,
++        now + 50ms
++    );
++    ASSERT_TRUE(other.loan);
++    EXPECT_EQ(policy.retainedMembers(), 1u);
++    policy.release(*other.loan);
++    EXPECT_EQ(policy.retainedMembers(), 0u);
++}
++
++TEST_F(
++    IngressQosTest,
++    PolicyRefundsOnlyAdmissionRollbackAndNeverCachesAuthorization
++)
++{
++    const auto ids = populatedRooms();
++    const auto source = authority->snapshot();
++    const auto value = input(ids[0], 7, 1);
++    const auto now = Authority::Clock::time_point{} + 10s;
++    Policy policy;
++    auto reverse = value;
++    reverse.sequence = 2;
++    auto reversed = policy.admit(source, reverse, false, now);
++    auto first = policy.admit(source, value, false, now);
++    auto conflict = value;
++    conflict.dx = -1;
++    auto conflicting = policy.admit(source, conflict, false, now);
++    ASSERT_TRUE(reversed.loan);
++    ASSERT_TRUE(first.loan);
++    ASSERT_TRUE(conflicting.loan);
++    policy.release(*reversed.loan);
++    policy.release(*first.loan);
++    policy.release(*conflicting.loan);
++    auto loans = own(policy, source, value, now);
++    ASSERT_TRUE(policy.admit(source, value, true, now).activated);
++    for (const auto& loan : loans)
++        policy.release(loan);
++    auto a = policy.admit(source, value, false, now),
++         b = policy.admit(source, value, false, now);
++    ASSERT_TRUE(a.loan);
++    ASSERT_TRUE(b.loan);
++    policy.release(*a.loan, true);
++    auto retry = policy.admit(source, ingress(ids[0], 7), false, now);
++    ASSERT_TRUE(retry.loan);
++    policy.release(*retry.loan);
++    policy.release(*b.loan);
++    EXPECT_TRUE(policy.admit(source, value, false, now).rejected);
++    auto invalid = value;
++    ++invalid.sessionEpoch;
++    const auto unknown = policy.admit(source, invalid, false, now);
++    EXPECT_FALSE(unknown.loan);
++    EXPECT_FALSE(unknown.rejected);
++    EXPECT_FALSE(unknown.activated);
++    EXPECT_EQ(policy.retainedMembers(), 1u);
++}

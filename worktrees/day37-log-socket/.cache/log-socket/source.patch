@@ -1,0 +1,571 @@
+diff --git a/shared/CMakeLists.txt b/shared/CMakeLists.txt
+index 64b2abd..5342e87 100644
+--- a/shared/CMakeLists.txt
++++ b/shared/CMakeLists.txt
+@@ -83,7 +83,8 @@ target_compile_definitions(arena_shared PUBLIC BOOST_ERROR_CODE_HEADER_ONLY)
+ 
+ # Typed diagnostics remain opt-in until service boundary integration.
+ find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+-add_library(arena_logging src/logging/StructuredLog.cpp)
++add_library(arena_logging src/logging/StructuredLog.cpp
++    src/logging/SocketLogSink.cpp)
+ target_include_directories(arena_logging PUBLIC
+     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ target_link_libraries(arena_logging PUBLIC OpenSSL::Crypto Threads::Threads)
+diff --git a/tests/shared/logging/CMakeLists.txt b/tests/shared/logging/CMakeLists.txt
+index 418334b..8083101 100644
+--- a/tests/shared/logging/CMakeLists.txt
++++ b/tests/shared/logging/CMakeLists.txt
+@@ -16,3 +16,12 @@ add_test(NAME StructuredLogSchema COMMAND "${Python3_EXECUTABLE}"
+     --report "${CMAKE_CURRENT_BINARY_DIR}/structured-log-report.json")
+ set_tests_properties(StructuredLogSchema PROPERTIES TIMEOUT 20
+     FIXTURES_REQUIRED structured_log_xml LABELS "unit;logging;contract")
++
++add_executable(arena_log_socket_tests SocketLogSinkTest.cpp)
++target_link_libraries(arena_log_socket_tests PRIVATE arena_logging GTest::gtest_main)
++target_compile_options(arena_log_socket_tests PRIVATE -Wall -Wextra -Wpedantic
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined>)
++target_link_options(arena_log_socket_tests PRIVATE
++    $<$<BOOL:${ARENA_ENABLE_UBSAN}>:-fsanitize=undefined> -no-pie)
++add_test(NAME SocketLogSinkCpp COMMAND arena_log_socket_tests)
++set_tests_properties(SocketLogSinkCpp PROPERTIES TIMEOUT 20 LABELS "unit;logging;socket")
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/shared/include/logging/SocketLogSink.h b/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/shared/include/logging/SocketLogSink.h
+new file mode 100644
+index 0000000..ac1fe16
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/shared/include/logging/SocketLogSink.h
+@@ -0,0 +1,57 @@
++/** @file
++ * @brief Owns one nonblocking Unix stream for bounded log writes.
++ */
++#pragma once
++
++#include <memory>
++
++#include "logging/StructuredLog.h"
++
++namespace arena::logging
++{
++/** @brief Adopts a connected Unix socket without changing shared
++ * status flags. No thread or queue is created. Use all writer copies
++ * with one logger's serialized drainer; different loggers must not
++ * interleave this stream. Keep each callback object alive through its
++ * invocation. Each copy retains the descriptor after the
++ * SocketLogSink handle is destroyed.
++ */
++class SocketLogSink final
++{
++public:
++    /** @brief Takes exclusive descriptor ownership on every return
++     * path. Requires connected AF_UNIX/SOCK_STREAM and O_NONBLOCK.
++     * Invalid adoption throws std::system_error and closes an owned
++     * nonnegative descriptor. Only descriptor-local FD_CLOEXEC may be
++     * set; no F_SETFL or dup occurs.
++     * @param[in] ownedFd Descriptor relinquished by the caller, even
++     * on error.
++     */
++    explicit SocketLogSink(int ownedFd);
++    ~SocketLogSink() noexcept;
++    SocketLogSink(const SocketLogSink&) = delete;
++    SocketLogSink& operator=(const SocketLogSink&) = delete;
++    SocketLogSink(SocketLogSink&&) noexcept;
++    SocketLogSink& operator=(SocketLogSink&&) noexcept;
++
++    /** @brief Copies a strong FD owner into the existing logger
++     * callback. Each nonempty healthy call makes one
++     * send(MSG_DONTWAIT|MSG_NOSIGNAL). Partial progress is exact;
++     * EAGAIN/EWOULDBLOCK/EINTR consume zero bytes. Empty input
++     * returns WouldBlock without a syscall. Callback construction may
++     * allocate; no allocation occurs while sending.
++     */
++    StructuredLog::Write writer() const;
++    /** @brief Returns the first permanent send errno, or zero while
++     * healthy. Safe concurrently with the serialized drainer.
++     * Moved-from handles return EBADF. A permanent failure is sticky
++     * and is never retried.
++     */
++    int error() const noexcept;
++
++private:
++    struct State;
++    /// Shared ownership, never a duplicated open file description.
++    std::shared_ptr<State> m_state;
++};
++} // namespace arena::logging
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/shared/src/logging/SocketLogSink.cpp b/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/shared/src/logging/SocketLogSink.cpp
+new file mode 100644
+index 0000000..1ecc147
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/shared/src/logging/SocketLogSink.cpp
+@@ -0,0 +1,149 @@
++/** @file
++ * @brief Adopts one validated socket and never blocks or retries a
++ * write.
++ */
++#include "logging/SocketLogSink.h"
++
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cerrno>
++#include <system_error>
++#include <utility>
++
++namespace arena::logging
++{
++namespace
++{
++/** @brief Closes adoption failures, including allocation failure. */
++struct Adoption
++{
++    /// Descriptor ownership transfers to State only after
++    /// construction.
++    int fd;
++    ~Adoption() noexcept
++    {
++        if (fd >= 0)
++            ::close(fd);
++    }
++    [[noreturn]] void fail(int code) const
++    {
++        throw std::system_error(
++            code,
++            std::generic_category(),
++            "log socket adoption"
++        );
++    }
++};
++} // namespace
++
++struct SocketLogSink::State
++{
++    explicit State(int ownedFd) noexcept
++        : fd(ownedFd)
++    {
++    }
++    ~State() noexcept
++    {
++        // Linux releases the descriptor even on EINTR; retry could
++        // close reuse.
++        ::close(fd);
++    }
++    WriteResult write(std::string_view bytes) noexcept
++    {
++        if (failure.load(std::memory_order_relaxed))
++            return {0, WriteState::Failed};
++        if (bytes.empty())
++            return {0, WriteState::WouldBlock};
++        const auto sent = ::send(
++            fd,
++            bytes.data(),
++            bytes.size(),
++            MSG_DONTWAIT | MSG_NOSIGNAL
++        );
++        if (sent > 0)
++            return {
++                static_cast<std::size_t>(sent),
++                WriteState::Progress};
++        const auto code = sent < 0 ? errno : EIO;
++        if (code == EAGAIN || code == EWOULDBLOCK || code == EINTR)
++            return {0, WriteState::WouldBlock};
++        int expected = 0;
++        failure.compare_exchange_strong(
++            expected,
++            code,
++            std::memory_order_relaxed
++        );
++        return {0, WriteState::Failed};
++    }
++    /// Exclusively adopted descriptor, closed after the last callback
++    /// copy.
++    const int fd;
++    /// Observer-safe permanent error; no arbitrary diagnostic text.
++    std::atomic<int> failure{0};
++};
++
++SocketLogSink::SocketLogSink(int ownedFd)
++{
++    Adoption adopted{ownedFd};
++    if (ownedFd < 0)
++        adopted.fail(EBADF);
++    int domain = 0, type = 0;
++    socklen_t size = sizeof(domain);
++    if (::getsockopt(ownedFd, SOL_SOCKET, SO_DOMAIN, &domain, &size) <
++        0)
++        adopted.fail(errno);
++    if (domain != AF_UNIX)
++        adopted.fail(EAFNOSUPPORT);
++    size = sizeof(type);
++    if (::getsockopt(ownedFd, SOL_SOCKET, SO_TYPE, &type, &size) < 0)
++        adopted.fail(errno);
++    if (type != SOCK_STREAM)
++        adopted.fail(EPROTOTYPE);
++    const auto status = ::fcntl(ownedFd, F_GETFL);
++    if (status < 0)
++        adopted.fail(errno);
++    if (!(status & O_NONBLOCK))
++        adopted.fail(EINVAL);
++    sockaddr_storage peer{};
++    size = sizeof(peer);
++    if (::getpeername(
++            ownedFd,
++            reinterpret_cast<sockaddr*>(&peer),
++            &size
++        ) < 0)
++        adopted.fail(errno);
++    if (peer.ss_family != AF_UNIX)
++        adopted.fail(EAFNOSUPPORT);
++    const auto descriptorFlags = ::fcntl(ownedFd, F_GETFD);
++    if (descriptorFlags < 0)
++        adopted.fail(errno);
++    if (!(descriptorFlags & FD_CLOEXEC) &&
++        ::fcntl(ownedFd, F_SETFD, descriptorFlags | FD_CLOEXEC) < 0)
++        adopted.fail(errno);
++    m_state = std::make_shared<State>(ownedFd);
++    adopted.fd = -1;
++}
++SocketLogSink::~SocketLogSink() noexcept = default;
++SocketLogSink::SocketLogSink(SocketLogSink&&) noexcept = default;
++SocketLogSink&
++SocketLogSink::operator=(SocketLogSink&&) noexcept = default;
++StructuredLog::Write SocketLogSink::writer() const
++{
++    if (!m_state)
++        throw std::system_error(
++            EBADF,
++            std::generic_category(),
++            "log socket writer"
++        );
++    return [state = m_state](std::string_view bytes) noexcept
++    { return state->write(bytes); };
++}
++int SocketLogSink::error() const noexcept
++{
++    return m_state ? m_state->failure.load(std::memory_order_relaxed)
++                   : EBADF;
++}
++} // namespace arena::logging
+diff --git a/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/tests/shared/logging/SocketLogSinkTest.cpp b/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/tests/shared/logging/SocketLogSinkTest.cpp
+new file mode 100644
+index 0000000..abeeee0
+--- /dev/null
++++ b/home/wzt/ArenaServer/.cache/worktrees/day37-log-socket/tests/shared/logging/SocketLogSinkTest.cpp
+@@ -0,0 +1,316 @@
++#include "logging/SocketLogSink.h"
++
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <array>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <system_error>
++#include <utility>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++using namespace arena::logging;
++
++/** @brief Owns both real test endpoints until explicitly adopted. */
++struct Pair
++{
++    explicit Pair(
++        int flags = SOCK_NONBLOCK | SOCK_CLOEXEC,
++        int type = SOCK_STREAM
++    )
++    {
++        if (::socketpair(AF_UNIX, type | flags, 0, fds.data()) < 0)
++            throw std::system_error(
++                errno,
++                std::generic_category(),
++                "test socketpair"
++            );
++    }
++    ~Pair()
++    {
++        for (const auto fd : fds)
++            if (fd >= 0)
++                ::close(fd);
++    }
++    int release(std::size_t index) noexcept
++    {
++        return std::exchange(fds[index], -1);
++    }
++    std::array<int, 2> fds{-1, -1};
++};
++
++void expectClosed(int fd)
++{
++    errno = 0;
++    EXPECT_EQ(::fcntl(fd, F_GETFD), -1);
++    EXPECT_EQ(errno, EBADF);
++}
++} // namespace
++
++TEST(
++    SocketLogSinkTest,
++    RealPartialBackpressurePreservesEveryByteOnResume
++)
++{
++    Pair pair;
++    const int buffer = 4096;
++    ASSERT_EQ(
++        ::setsockopt(
++            pair.fds[0],
++            SOL_SOCKET,
++            SO_SNDBUF,
++            &buffer,
++            sizeof(buffer)
++        ),
++        0
++    );
++    int actualBuffer = 0;
++    socklen_t length = sizeof(actualBuffer);
++    ASSERT_EQ(
++        ::getsockopt(
++            pair.fds[0],
++            SOL_SOCKET,
++            SO_SNDBUF,
++            &actualBuffer,
++            &length
++        ),
++        0
++    );
++    std::string payload(64 * 1024, '\0');
++    ASSERT_LT(static_cast<std::size_t>(actualBuffer), payload.size());
++    for (std::size_t i = 0; i < payload.size(); ++i)
++        payload[i] = static_cast<char>(i % 251);
++    const auto status = ::fcntl(pair.fds[0], F_GETFL);
++    const auto descriptor = pair.release(0);
++    SocketLogSink sink(descriptor);
++    const auto write = sink.writer();
++    EXPECT_EQ(::fcntl(descriptor, F_GETFL), status);
++    EXPECT_NE(::fcntl(descriptor, F_GETFD) & FD_CLOEXEC, 0);
++    const auto first = write(payload);
++    ASSERT_EQ(first.state, WriteState::Progress);
++    ASSERT_GT(first.consumed, 0u);
++    ASSERT_LT(first.consumed, payload.size());
++    std::size_t sent = first.consumed;
++    bool pressured = false;
++    for (unsigned attempt = 0; attempt < 128 && sent < payload.size();
++         ++attempt)
++    {
++        const auto result = write(
++            std::string_view(payload).substr(sent)
++        );
++        if (result.state == WriteState::WouldBlock)
++        {
++            EXPECT_EQ(result.consumed, 0u);
++            pressured = true;
++            break;
++        }
++        ASSERT_EQ(result.state, WriteState::Progress);
++        ASSERT_GT(result.consumed, 0u);
++        sent += result.consumed;
++    }
++    ASSERT_TRUE(pressured);
++    ASSERT_LT(sent, payload.size());
++    EXPECT_EQ(sink.error(), 0);
++
++    std::string received;
++    received.reserve(payload.size());
++    std::size_t wouldBlock = 1;
++    for (std::size_t step = 0; received.size() < payload.size() &&
++                               step < payload.size() * 4;
++         ++step)
++    {
++        if (sent < payload.size())
++        {
++            const auto result = write(
++                std::string_view(payload).substr(sent)
++            );
++            ASSERT_LE(result.consumed, payload.size() - sent);
++            if (result.state == WriteState::Progress)
++            {
++                ASSERT_GT(result.consumed, 0u);
++                sent += result.consumed;
++            }
++            else
++            {
++                ASSERT_EQ(result.state, WriteState::WouldBlock);
++                EXPECT_EQ(result.consumed, 0u);
++                ++wouldBlock;
++            }
++        }
++        char byte = 0;
++        const auto read = ::recv(pair.fds[1], &byte, 1, MSG_DONTWAIT);
++        if (read == 1)
++            received.push_back(byte);
++        else
++        {
++            ASSERT_EQ(read, -1);
++            ASSERT_TRUE(
++                errno == EAGAIN || errno == EWOULDBLOCK ||
++                errno == EINTR
++            );
++        }
++    }
++    EXPECT_EQ(sent, payload.size());
++    EXPECT_EQ(received, payload);
++    EXPECT_EQ(sink.error(), 0);
++    EXPECT_EQ(::fcntl(descriptor, F_GETFL), status);
++    RecordProperty("resumed_bytes", std::to_string(received.size()));
++    RecordProperty("would_block_calls", std::to_string(wouldBlock));
++}
++
++TEST(
++    SocketLogSinkTest,
++    ClosedPeerIsStickyFailureWithoutChangingSigpipePolicy
++)
++{
++    struct sigaction before
++    {
++    }, after{};
++    ASSERT_EQ(::sigaction(SIGPIPE, nullptr, &before), 0);
++    ASSERT_EXIT(
++        {
++            ::signal(SIGPIPE, SIG_DFL);
++            int fds[2];
++            if (::socketpair(
++                    AF_UNIX,
++                    SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
++                    0,
++                    fds
++                ) != 0)
++                ::_exit(1);
++            {
++                SocketLogSink sink(fds[0]);
++                auto write = sink.writer();
++                ::close(fds[1]);
++                const auto result = write("terminal-result\n");
++                if (result.state != WriteState::Failed ||
++                    result.consumed != 0 || sink.error() != EPIPE)
++                    ::_exit(2);
++                const auto again = write("no-retry\n");
++                if (again.state != WriteState::Failed ||
++                    again.consumed != 0 || sink.error() != EPIPE)
++                    ::_exit(3);
++            }
++            ::_exit(0);
++        },
++        ::testing::ExitedWithCode(0),
++        ""
++    );
++    ASSERT_EQ(::sigaction(SIGPIPE, nullptr, &after), 0);
++    EXPECT_EQ(before.sa_handler, after.sa_handler);
++}
++
++TEST(
++    SocketLogSinkTest,
++    WriterCopiesAndLoggerRetainFdAfterSinkHandleDestruction
++)
++{
++    Pair pair;
++    const auto descriptor = pair.release(0);
++    StructuredLog::Write first, last;
++    {
++        SocketLogSink sink(descriptor);
++        first = sink.writer();
++        last = first;
++    }
++    ASSERT_GE(::fcntl(descriptor, F_GETFD), 0);
++    first = {};
++    ASSERT_GE(::fcntl(descriptor, F_GETFD), 0);
++    auto logger = std::make_unique<StructuredLog>(
++        StructuredLog::Config{Service::Gateway, 2, 1},
++        last
++    );
++    last = {};
++    ASSERT_GE(::fcntl(descriptor, F_GETFD), 0);
++    TypedEvent event;
++    event.trace = makeTraceId(1, 2, 3).value();
++    event.requestId = 3;
++    event.status = 9;
++    const auto expected = encode(Service::Gateway, event);
++    ASSERT_TRUE(expected);
++    ASSERT_EQ(logger->emit(event), EmitResult::Queued);
++    const auto drained = logger->drain(1);
++    EXPECT_FALSE(drained.failed);
++    EXPECT_EQ(drained.records, 1u);
++    std::array<char, maxRecordBytes> received{};
++    const auto count = ::recv(
++        pair.fds[1],
++        received.data(),
++        received.size(),
++        MSG_DONTWAIT
++    );
++    ASSERT_EQ(count, static_cast<ssize_t>(expected->size));
++    EXPECT_EQ(
++        std::string_view(
++            received.data(),
++            static_cast<std::size_t>(count)
++        ),
++        expected->view()
++    );
++    logger->close();
++    EXPECT_EQ(logger->stats().pending, 0u);
++    logger.reset();
++    expectClosed(descriptor);
++}
++
++TEST(
++    SocketLogSinkTest,
++    InvalidTypeAndBlockingAdoptionCloseOnlyTransferredDescriptors
++)
++{
++    EXPECT_THROW(SocketLogSink{-1}, std::system_error);
++    const auto reject = [](int fd, int expected)
++    {
++        try
++        {
++            SocketLogSink invalid(fd);
++            ADD_FAILURE() << "invalid descriptor was adopted";
++        }
++        catch (const std::system_error& error)
++        {
++            EXPECT_EQ(error.code().value(), expected);
++        }
++        expectClosed(fd);
++    };
++    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(
++        std::tmpfile(),
++        &std::fclose
++    );
++    ASSERT_TRUE(file);
++    const auto original = ::fileno(file.get());
++    const auto originalStatus = ::fcntl(original, F_GETFL);
++    const auto regular = ::fcntl(original, F_DUPFD_CLOEXEC, 3);
++    ASSERT_GE(regular, 0);
++    reject(regular, ENOTSOCK);
++    EXPECT_EQ(::fcntl(original, F_GETFL), originalStatus);
++
++    const auto inet = ::socket(
++        AF_INET,
++        SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
++        0
++    );
++    ASSERT_GE(inet, 0);
++    reject(inet, EAFNOSUPPORT);
++    Pair datagram(SOCK_NONBLOCK | SOCK_CLOEXEC, SOCK_DGRAM);
++    reject(datagram.release(0), EPROTOTYPE);
++    Pair blocking(0);
++    const auto blockingStatus = ::fcntl(blocking.fds[0], F_GETFL);
++    const auto duplicate = ::fcntl(
++        blocking.fds[0],
++        F_DUPFD_CLOEXEC,
++        3
++    );
++    ASSERT_GE(duplicate, 0);
++    reject(duplicate, EINVAL);
++    EXPECT_EQ(::fcntl(blocking.fds[0], F_GETFL), blockingStatus);
++    EXPECT_EQ(::fcntl(blocking.fds[0], F_GETFL) & O_NONBLOCK, 0);
++}

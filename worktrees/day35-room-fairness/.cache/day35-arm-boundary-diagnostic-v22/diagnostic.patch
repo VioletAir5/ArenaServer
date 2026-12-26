@@ -1,0 +1,243 @@
+--- managed-hot-entry.original.cpp
++++ managed-hot-entry.cpp
+@@ -133,6 +133,49 @@
+     Mono::time_point warmStart{}, start{}, end{};
+     std::uint64_t callbacks = 0, lateSelected = 0;
+     bool invalid = false, armed = false;
++    // [DEBUG-D35-ARM] BEGIN BRIDGE_BOUNDARY
++    std::optional<Collector::ArmBoundary> armBoundary;
++    void captureArmBoundary() noexcept
++    {
++        if (!armBoundary && cohort)
++            armBoundary.emplace(cohort->armBoundarySnapshot(start, end));
++    }
++    void dumpArmBoundary() const
++    {
++        const auto nanos = [](Mono::time_point value)
++        { return std::chrono::duration_cast<std::chrono::nanoseconds>(value.time_since_epoch()).count(); };
++        if (!armBoundary)
++        {
++            std::cout << "[DEBUG-D35-ARM] ARM_BOUNDARY captured=0 cohort_bound="
++                      << bool(cohort) << std::endl;
++            return;
++        }
++        const auto& value = *armBoundary;
++        std::cout << "[DEBUG-D35-ARM] ARM_BOUNDARY captured=1 site="
++                  << static_cast<unsigned>(value.site)
++                  << " arm_called=" << (value.site != Collector::ArmSite::NotCalled)
++                  << " warm_entry=" << value.warmEntry
++                  << " warm_captured=" << value.warmCaptured
++                  << " configured_rooms=" << Rooms
++                  << " entry_mono_ns=" << nanos(value.entry)
++                  << " exit_mono_ns=" << nanos(value.exit)
++                  << " capture_mono_ns=" << nanos(value.captured)
++                  << " warm_start_ns=" << nanos(value.warmStart)
++                  << " T0_ns=" << nanos(value.start)
++                  << " T1_ns=" << nanos(value.end)
++                  << " errors_entry=" << value.errorsEntry
++                  << " errors_captured=" << value.errorsCaptured
++                  << " basic_failures=" << value.basicFailures
++                  << " row_role=" << value.rowRole
++                  << " row_index=" << value.rowIndex
++                  << " room=" << value.room.room
++                  << " incarnation=" << value.room.incarnation
++                  << " row_warm=" << value.rowWarm
++                  << " first_due_ns=" << nanos(value.firstDue)
++                  << " last_ordinal=" << value.lastOrdinal
++                  << " low=" << value.low << std::endl;
++    }
++    // [DEBUG-D35-ARM] END BRIDGE_BOUNDARY
+     void bind(
+         Authority* authority,
+         const std::array<RoomIdentity, Rooms>& ids,
+@@ -1484,6 +1527,9 @@
+             observer.start,
+             observer.end
+         );
++        // [DEBUG-D35-ARM] BEGIN AFTER_ARM
++        observer.captureArmBoundary();
++        // [DEBUG-D35-ARM] END AFTER_ARM
+         if (!observer.armed)
+             throw std::runtime_error(
+                 "real automatic warmup could not arm before fixed T0"
+@@ -1676,6 +1722,9 @@
+         }
+         catch (const std::exception& ex)
+         {
++            // [DEBUG-D35-ARM] BEGIN CATCH_FALLBACK
++            observer.captureArmBoundary();
++            // [DEBUG-D35-ARM] END CATCH_FALLBACK
+             std::cout << "BRIDGE_ERROR " << ex.what() << std::endl;
+         }
+         closed = h.close();
+@@ -1689,6 +1738,9 @@
+             std::_Exit(3);
+         }
+     }
++    // [DEBUG-D35-ARM] BEGIN CLOSED_ONCE_DUMP
++    observer.dumpArmBoundary();
++    // [DEBUG-D35-ARM] END CLOSED_ONCE_DUMP
+     const auto after = fdCount(), threadsAfter = taskCount();
+     const auto upper = observer.cohort
+                            ? observer.cohort->p99UpperBoundNanos(
+--- DueCohortCollector.original.h
++++ DueCohortCollector.candidate.h
+@@ -140,6 +140,48 @@
+         return q + (*delta % periodNanos != 0);
+     }
+ 
++    // [DEBUG-D35-ARM] BEGIN BOUNDARY_TYPES
++    enum class ArmSite : std::uint8_t
++    {
++        NotCalled, Entry, Basic, RowRange, LastOrdinal, FinalDeadline, Armed
++    };
++    struct ArmBoundary
++    {
++        ArmSite site{ArmSite::NotCalled};
++        Time entry{}, exit{}, captured{}, warmStart{}, start{}, end{};
++        std::size_t warmEntry{0}, warmCaptured{0}, rowIndex{RoomCount};
++        std::uint64_t errorsEntry{0}, errorsCaptured{0}, basicFailures{0};
++        Identity room{};
++        Time firstDue{};
++        std::uint64_t lastOrdinal{0}, low{0};
++        // 0 absent, 1 first unwarmed, 2 failing range, 3 failing ordinal,
++        // 4 representative only; zero firstDue on an unwarmed row is not a due.
++        unsigned rowRole{0};
++        bool rowWarm{false};
++    };
++    static_assert(sizeof(ArmBoundary) <= 256);
++    ArmBoundary armBoundarySnapshot(Time start, Time end) const noexcept
++    {
++        auto result = armBoundary_;
++        result.captured = Clock::now();
++        result.warmStart = warmupStart_;
++        result.start = start;
++        result.end = end;
++        result.warmCaptured = warmRooms_;
++        result.errorsCaptured = errors_;
++        if (!result.rowRole &&
++            (result.site == ArmSite::NotCalled || result.site == ArmSite::Basic))
++        {
++            auto i = std::find_if(rows_.begin(), rows_.end(),
++                                  [](const auto& row) { return !row.warm; });
++            if (i != rows_.end())
++                fillArmRow(result, *i, static_cast<std::size_t>(i - rows_.begin()), 1);
++            else
++                fillArmRow(result, rows_.front(), 0, 4);
++        }
++        return result;
++    }
++    // [DEBUG-D35-ARM] END BOUNDARY_TYPES
+     /** @brief Arms once, before real T0 and before the original 10s
+      * limit. T1-T0 must equal OrdinalsPerRoom*50ms. No business clock
+      * changes. Preparation must finish before T0; a late warmup
+@@ -148,6 +190,13 @@
+     bool arm(Time start, Time end) noexcept
+     {
+         const auto now = Clock::now();
++        // [DEBUG-D35-ARM] BEGIN ARM_ENTRY
++        armBoundary_ = {};
++        armBoundary_.site = ArmSite::Entry;
++        armBoundary_.entry = now;
++        armBoundary_.warmEntry = warmRooms_;
++        armBoundary_.errorsEntry = errors_;
++        // [DEBUG-D35-ARM] END ARM_ENTRY
+         const auto elapsed = distance(start, warmupStart_);
+         const auto length = distance(end, start);
+         if (armed_ || errors_ || warmRooms_ != RoomCount ||
+@@ -157,6 +206,21 @@
+             !emptyHistogram())
+         {
+             fail(Arm);
++            // [DEBUG-D35-ARM] BEGIN BASIC_FAILURE
++            armBoundary_.site = ArmSite::Basic;
++            armBoundary_.basicFailures =
++                (armed_ ? 1ULL : 0) |
++                (armBoundary_.errorsEntry ? 2ULL : 0) |
++                (warmRooms_ != RoomCount ? 4ULL : 0) |
++                (now < warmupStart_ ? 8ULL : 0) |
++                (now >= start ? 16ULL : 0) |
++                (!elapsed ? 32ULL : 0) |
++                (elapsed && *elapsed > 10'000'000'000ULL ? 64ULL : 0) |
++                (!length ? 128ULL : 0) |
++                (length && *length != OrdinalsPerRoom * periodNanos ? 256ULL : 0) |
++                (!emptyHistogram() ? 512ULL : 0);
++            armBoundary_.exit = Clock::now();
++            // [DEBUG-D35-ARM] END BASIC_FAILURE
+             return false;
+         }
+         for (std::size_t i = 0; i < RoomCount; ++i)
+@@ -169,6 +233,11 @@
+                 *upper < *lower || *upper - *lower != OrdinalsPerRoom)
+             {
+                 fail(CapacityOrArithmetic);
++                // [DEBUG-D35-ARM] BEGIN RANGE_FAILURE
++                armBoundary_.site = ArmSite::RowRange;
++                fillArmRow(armBoundary_, row, i, 2);
++                armBoundary_.exit = Clock::now();
++                // [DEBUG-D35-ARM] END RANGE_FAILURE
+                 return false;
+             }
+             row.low = *lower + 1;
+@@ -177,17 +246,31 @@
+             if (row.lastOrdinal >= row.low)
+             {
+                 fail(Arm);
++                // [DEBUG-D35-ARM] BEGIN ORDINAL_FAILURE
++                armBoundary_.site = ArmSite::LastOrdinal;
++                fillArmRow(armBoundary_, row, i, 3);
++                armBoundary_.exit = Clock::now();
++                // [DEBUG-D35-ARM] END ORDINAL_FAILURE
+                 return false;
+             }
+         }
+         if (Clock::now() >= start)
+         {
+             fail(Arm);
++            // [DEBUG-D35-ARM] BEGIN DEADLINE_FAILURE
++            armBoundary_.site = ArmSite::FinalDeadline;
++            fillArmRow(armBoundary_, rows_.back(), RoomCount - 1, 4);
++            armBoundary_.exit = Clock::now();
++            // [DEBUG-D35-ARM] END DEADLINE_FAILURE
+             return false;
+         }
+         start_ = start;
+         end_ = end;
+         armed_ = true;
++        // [DEBUG-D35-ARM] BEGIN ARM_SUCCESS
++        armBoundary_.site = ArmSite::Armed;
++        armBoundary_.exit = Clock::now();
++        // [DEBUG-D35-ARM] END ARM_SUCCESS
+         return true;
+     }
+ 
+@@ -337,6 +420,19 @@
+         std::size_t offset{0};
+         bool warm{false};
+     };
++    // [DEBUG-D35-ARM] BEGIN ROW_CAPTURE
++    static void fillArmRow(ArmBoundary& target, const Row& row,
++                           std::size_t index, unsigned role) noexcept
++    {
++        target.rowIndex = index;
++        target.room = row.identity;
++        target.firstDue = row.firstDue;
++        target.lastOrdinal = row.lastOrdinal;
++        target.low = row.low;
++        target.rowRole = role;
++        target.rowWarm = row.warm;
++    }
++    // [DEBUG-D35-ARM] END ROW_CAPTURE
+     static std::optional<std::uint64_t>
+     distance(Time later, Time earlier) noexcept
+     {
+@@ -393,6 +489,9 @@
+     std::size_t warmRooms_{0}, seen_{0};
+     std::uint64_t errors_{0};
+     bool armed_{false};
++    // [DEBUG-D35-ARM] BEGIN BOUNDARY_STORAGE
++    ArmBoundary armBoundary_{};
++    // [DEBUG-D35-ARM] END BOUNDARY_STORAGE
+ };
+ using NormalDueCohort = DueCohortCollector<1000, 1200>;
+ } // namespace arena::benchmark

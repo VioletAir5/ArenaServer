@@ -1,0 +1,37 @@
+--- RoomCoordinatorTest.before-b64-bootstrap-clock-qualification.cpp
++++ RoomCoordinatorTest.cpp
+@@ -4363,9 +4363,16 @@
+             Stack::capture(complete);
+         }
+     );
+-    ASSERT_TRUE(s.until(
+-        [&]
+-        {
++    // Authority checks real deadlines; keep bootstrap's injected
++    // clock current instead of leaving later Actions in the past.
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            s.elapsed = std::chrono::duration_cast<
++                            std::chrono::milliseconds>(
++                            Authority::Clock::now() - s.origin
++            )
++                            .count();
+             const auto current = s.authority->snapshot();
+             return std::all_of(
+                 rooms.begin(),
+@@ -4446,7 +4453,14 @@
+                std::to_string(nanos(domainNow + 1s - realNow));
+     }();
+     for (std::size_t i = 0; i < 128; ++i)
++    {
++        s.elapsed = std::chrono::duration_cast<
++                        std::chrono::milliseconds>(
++                        Authority::Clock::now() - s.origin
++        )
++                        .count();
+         s.join(rooms[i], rooms[i].room);
++    }
+     // Keep the actual pending reservation for room129. Authority's
+     // existing manualPending guard excludes it from the pulse while
+     // its already-created Active directory route can migrate.

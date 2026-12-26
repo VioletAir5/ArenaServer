@@ -1,0 +1,351 @@
+--- tests/lobby/RoomCoordinatorTest.cpp.base-d0f3
++++ tests/lobby/RoomCoordinatorTest.cpp
+@@ -192,6 +192,8 @@
+                                 return;
+                             }
+                             self->method = parsed.method();
++                            if (self->method == "room.execute")
++                                ++self->owner.executeAttempts;
+                             if (self->method == "room.activate")
+                             {
+                                 arena::room::ActivateRequest
+@@ -398,6 +400,9 @@
+     std::vector<std::shared_ptr<Peer>> heldMatching;
+     std::string holdMethod{"room.execute"};
+     std::size_t executions{0}, hints{0}, probes{0};
++    /// Actual Execute requests before forwarding, including failed
++    /// replies.
++    std::size_t executeAttempts{0};
+     /// Requests observed before forwarding, including failed
+     /// attempts.
+     std::vector<arena::room::ActivateRequest> activations;
+@@ -490,6 +495,8 @@
+     std::chrono::milliseconds coordinatorProbe{20ms};
+     std::size_t coordinatorInflight{32};
+     std::size_t coordinatorBatch{32};
++    std::size_t workerMaxInflight{32};
++    std::vector<RoomClient::WorkerProfile> coordinatorProfiles;
+     std::filesystem::path directory;
+     const Authority::Clock::time_point origin = Authority::Clock::now(
+     );
+@@ -503,9 +510,11 @@
+     std::optional<std::uint16_t> proxyA, proxyB;
+     explicit Stack(
+         std::size_t maxRooms = 32,
+-        std::size_t maxRecordBytes = authorityCodecMaxBytes
++        std::size_t maxRecordBytes = authorityCodecMaxBytes,
++        std::size_t workerJobs = 32
+     )
+     {
++        workerMaxInflight = workerJobs;
+         std::string pattern = "/tmp/arena-room-coordinator-XXXXXX";
+         std::vector<char> text(pattern.begin(), pattern.end());
+         text.push_back(0);
+@@ -550,6 +559,7 @@
+     {
+         service::room::RoomWorker::Config config;
+         config.nodeId = node;
++        config.maxInflight = workerMaxInflight;
+         config.token = std::string(48, 'R');
+         config.directory = directory / node;
+         config.configuredReady = [this, node]
+@@ -598,6 +608,7 @@
+             {"room-b",
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+         config.client.maxInflight = transportInflight;
++        config.client.workerProfiles = coordinatorProfiles;
+         config.maxInflight = coordinatorInflight;
+         config.maxBatch = coordinatorBatch;
+         config.poll = coordinatorPoll;
+@@ -5145,3 +5156,291 @@
+         before->directory->find(admitted)->image.logicalTick + 1
+     );
+ }
++
++namespace
++{
++void configureExactWorkerProfiles(Stack& stack)
++{
++    stack.coordinatorProfiles.clear();
++    for (const auto* node : {"room-a", "room-b"})
++    {
++        RoomClient::WorkerProfile profile;
++        profile.nodeId = node;
++        profile.maxInflight = stack.workerMaxInflight;
++        stack.coordinatorProfiles.push_back(profile);
++    }
++    stack.reload(true);
++}
++void qualifyMethodFixtureClock(Stack& stack)
++{
++    stack.elapsed = std::max<std::int64_t>(
++        stack.elapsed.load(),
++        std::chrono::duration_cast<std::chrono::milliseconds>(
++            Authority::Clock::now() - stack.origin
++        )
++                .count() +
++            200
++    );
++}
++bool hasDurableTick(const Stack& stack, RoomIdentity id)
++{
++    const auto* route = stack.authority->snapshot()->directory->find(
++        id
++    );
++    return route && std::any_of(
++                        route->inbox.begin(),
++                        route->inbox.end(),
++                        [](const auto& item) {
++                            return item.operation.kind ==
++                                   RoomIngressKind::Tick;
++                        }
++                    );
++}
++struct ReleaseMethodRepliesAndStop
++{
++    Stack& stack;
++    ReplyProxy& proxy;
++    ~ReleaseMethodRepliesAndStop()
++    {
++        proxy.holdAllMatching = proxy.holdNext = proxy.holdNextHint =
++            false;
++        proxy.release();
++        proxy.releaseAllMatching();
++        stack.stopCoordinator();
++    }
++};
++} // namespace
++
++TEST(
++    RoomCoordinator,
++    ProfiledJ4ColdControlAndExecuteShareOnePhysicalWorkerBudget
++)
++{
++    Stack s(4, authorityCodecMaxBytes, 4);
++    s.stopCoordinator();
++    configureExactWorkerProfiles(s);
++    s.openCoordinator();
++    const auto first = s.manual(7, 1), second = s.manual(8, 2);
++    ASSERT_EQ(
++        *RoomClient::nodeOf(
++            s.authority->snapshot()->directory->find(first)->owner
++        ),
++        "room-a"
++    );
++    ASSERT_EQ(
++        *RoomClient::nodeOf(
++            s.authority->snapshot()->directory->find(second)->owner
++        ),
++        "room-a"
++    );
++    s.stopCoordinator();
++    const auto firstInput = s.input(first, 1, 1),
++               secondInput = s.input(second, 1, 2);
++    qualifyMethodFixtureClock(s);
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until(
++        [&] {
++            return hasDurableTick(s, first) &&
++                   hasDurableTick(s, second);
++        }
++    ));
++    const auto before = s.authority->snapshot();
++    ReplyProxy proxy(s.io, s.a->port());
++    ReleaseMethodRepliesAndStop cleanup{s, proxy};
++    s.proxyA = proxy.port();
++    s.reload(true);
++    proxy.holdMethod = "room.activate";
++    proxy.holdAllMatching = true;
++    s.openCoordinator();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return !proxy.heldMatching.empty() &&
++                   s.coordinator->stats().healthyWorkers == 1;
++        }
++    ));
++    const auto rejected = s.coordinator->stats().rejected;
++    const auto probes = proxy.probes;
++    ASSERT_TRUE(s.until([&] { return proxy.probes > probes; }));
++    // Worker J4 permits two Control jobs. Co conservatively admits
++    // only one.
++    EXPECT_EQ(proxy.activations.size(), 1u);
++    ASSERT_EQ(proxy.heldMatching.size(), 1u);
++    EXPECT_EQ(proxy.executeAttempts, 0u);
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(first)->image,
++        before->directory->find(first)->image
++    );
++    EXPECT_EQ(
++        s.authority->snapshot()
++            ->directory->find(second)
++            ->nextSequence,
++        before->directory->find(second)->nextSequence
++    );
++    proxy.holdMethod = "room.execute";
++    proxy.releaseAllMatching();
++    ASSERT_TRUE(s.until([&] { return proxy.heldMatching.size() == 2; }
++    ));
++    ASSERT_EQ(proxy.executeAttempts, 2u);
++    EXPECT_EQ(proxy.activations.size(), 2u);
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++    const auto createdBefore = s.coordinator->stats().created;
++    qualifyMethodFixtureClock(s);
++    const auto empty = s.reserve(9);
++    ASSERT_TRUE(s.until(
++        [&] {
++            return s.authority->snapshot()->directory->find(empty) !=
++                   nullptr;
++        }
++    ));
++    EXPECT_EQ(s.coordinator->stats().created, createdBefore + 1);
++    // Two retained Execute RPCs leave the third joint slot for actual
++    // Create.
++    EXPECT_EQ(proxy.heldMatching.size(), 2u);
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(first)->image,
++        before->directory->find(first)->image
++    );
++    const auto emptyRoute = *s.authority->snapshot()->directory->find(
++        empty
++    );
++    proxy.holdNextHint = true;
++    s.transact(
++        [&](auto& work, auto complete)
++        {
++            work.roomChanges.push_back(RoomRetire{
++                empty,
++                emptyRoute.owner,
++                emptyRoute.ownerEpoch,
++                emptyRoute.image.cursor,
++                roomImageFingerprint(empty, emptyRoute.image)});
++            auto* pending = work.meta.mutable_pending_rooms();
++            for (int index = pending->size(); index-- > 0;)
++                if (pending->Get(index).room_id() == empty.room)
++                    pending->DeleteSubrange(index, 1);
++            Stack::capture(complete);
++        }
++    );
++    ASSERT_TRUE(s.until([&] { return bool(proxy.held); }));
++    ASSERT_EQ(proxy.held->method, "room.retire");
++    arena::rpc::Response retired;
++    ASSERT_TRUE(retired.ParseFromString(proxy.held->response));
++    ASSERT_EQ(retired.status(), arena::rpc::OK);
++    const auto heldRevision = s.authority->snapshot()->revision;
++    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
++    proxy.releaseAllMatching();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return lobbySyncEntered.load() && stats.walInflight > 0 &&
++                   stats.queuedDataActions == 0 &&
++                   stats.queuedControlActions == 0 &&
++                   stats.rpcInflight == 1 && stats.inflight == 3;
++        }
++    ));
++    EXPECT_EQ(s.authority->snapshot()->revision, heldRevision);
++    EXPECT_FALSE(s.authority->snapshot()
++                     ->directory->find(first)
++                     ->receipts.at(firstInput)
++                     .applied);
++    s.coordinator->stop();
++    EXPECT_FALSE(s.coordinator->stats().stopped);
++    pause.release();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            const auto stats = s.coordinator->stats();
++            return stats.dataBytes == 0 && stats.walInflight == 0 &&
++                   stats.inflight == 1 &&
++                   stats.cacheHintInflight == 1;
++        }
++    ));
++    EXPECT_TRUE(s.authority->snapshot()
++                    ->directory->find(first)
++                    ->receipts.at(firstInput)
++                    .applied);
++    EXPECT_TRUE(s.authority->snapshot()
++                    ->directory->find(second)
++                    ->receipts.at(secondInput)
++                    .applied);
++    EXPECT_FALSE(s.coordinator->stats().stopped);
++    EXPECT_EQ(s.coordinator->stats().cacheHintInflight, 1u);
++    proxy.release();
++    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().stopped; }
++    ));
++    EXPECT_EQ(s.coordinator->stats().rpcInflight, 0u);
++    EXPECT_EQ(s.coordinator->stats().cacheHintInflight, 0u);
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++}
++
++TEST(
++    RoomCoordinator,
++    ProfiledJ1ColdActivationDefersExecuteWithoutBurningTheCutoff
++)
++{
++    Stack s(2, authorityCodecMaxBytes, 1);
++    s.stopCoordinator();
++    configureExactWorkerProfiles(s);
++    s.openCoordinator();
++    const auto id = s.manual(7, 1);
++    s.stopCoordinator();
++    const auto input = s.input(id, 1, 1);
++    qualifyMethodFixtureClock(s);
++    s.authority->requestTick();
++    ASSERT_TRUE(s.until([&] { return hasDurableTick(s, id); }));
++    const auto before = *s.authority->snapshot()->directory->find(id);
++    ReplyProxy proxy(s.io, s.a->port());
++    ReleaseMethodRepliesAndStop cleanup{s, proxy};
++    s.proxyA = proxy.port();
++    s.reload(true);
++    proxy.holdMethod = "room.activate";
++    proxy.holdAllMatching = true;
++    s.openCoordinator();
++    ASSERT_TRUE(s.until([&] { return proxy.heldMatching.size() == 1; }
++    ));
++    const auto rejected = s.coordinator->stats().rejected;
++    const auto domain = s.now();
++    EXPECT_EQ(proxy.executeAttempts, 0u);
++    EXPECT_EQ(
++        s.authority->snapshot()->directory->find(id)->nextSequence,
++        before.nextSequence
++    );
++    proxy.holdMethod = "room.execute";
++    proxy.releaseAllMatching();
++    ASSERT_TRUE(s.until([&] { return proxy.heldMatching.size() == 1; }
++    ));
++    ASSERT_EQ(proxy.heldMatching.front()->method, "room.execute");
++    EXPECT_EQ(s.now(), domain);
++    EXPECT_EQ(proxy.activationCount(id), 1u);
++    EXPECT_EQ(proxy.executeAttempts, 1u);
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++    EXPECT_FALSE(s.authority->snapshot()
++                     ->directory->find(id)
++                     ->receipts.at(input)
++                     .applied);
++    proxy.releaseAllMatching();
++    ASSERT_TRUE(s.until(
++        [&]
++        {
++            return s.authority->snapshot()
++                ->directory->find(id)
++                ->receipts.at(input)
++                .applied;
++        }
++    ));
++    const auto* after = s.authority->snapshot()->directory->find(id);
++    EXPECT_EQ(after->nextSequence, before.nextSequence);
++    EXPECT_EQ(after->image.logicalTick, before.image.logicalTick + 1);
++    EXPECT_EQ(
++        s.authority->snapshot()
++            ->roomImages.at(id)
++            ->actor.players.front()
++            .sequence,
++        1u
++    );
++    EXPECT_EQ(proxy.executeAttempts, 1u);
++    EXPECT_EQ(s.coordinator->stats().rejected, rejected);
++    s.stopCoordinator();
++}

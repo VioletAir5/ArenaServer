@@ -1,0 +1,4 @@
+D35_JOURNAL 3 4096 8192 1 7 8 9 /tmp/room-cache-a
+D35_JOURNAL 4 4097 8193 0 0 0 0 /tmp/path with spaces
+D35_JOURNAL 5 missing_numbers
+D35_TRACE_FOOTER schema=1 rows=2 overflow=0 errors=0 unready=0 unclosed=0 barrier=1 physical_closed=1

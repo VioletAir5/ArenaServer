@@ -1,0 +1,110 @@
+--- a/services/lobby/src/RoomCoordinator.cpp
++++ b/services/lobby/src/RoomCoordinator.cpp
+@@ -459,8 +459,8 @@
+         /// Authority writes these flags before publishing the result
+         /// state.
+         std::vector<bool> accepted;
+-        /// Reservations cover room lifetimes across both submitted
+-        /// slots.
++        /// Reservations cover room lifetimes across every submitted
++        /// slot.
+         std::set<RoomIdentity> rooms;
+         /// False only when every producer explicitly permits parallel
+         /// submission.
+@@ -514,6 +514,13 @@
+         , config(capacityConfig(
+               std::move(value), owner.roomBudgetLimits().commands
+           ))
++        , submissionLimit(
++              config.client.workerProfiles.empty()
++                  ? 2
++                  : detail::CapacityPlan::submissionWindow(
++                        config.maxInflight
++                    )
++          )
+         , strand(boost::asio::make_strand(executor))
+         , timer(strand)
+         , dataCredits(std::make_shared<detail::CapacityCredits>(
+@@ -1415,7 +1422,7 @@
+     {
+         for (std::size_t index = 0; index < submissionCount; ++index)
+             if (submissions
+-                    [(submissionHead + index) % submissions.size()]
++                    [(submissionHead + index) % submissionLimit]
+                         ->rooms.contains(room))
+                 return true;
+         return false;
+@@ -1445,8 +1452,7 @@
+             // All callback bodies have returned. The next owner pass
+             // may now reuse these room reservations.
+             submissions[submissionHead].reset();
+-            submissionHead = (submissionHead + 1) %
+-                             submissions.size();
++            submissionHead = (submissionHead + 1) % submissionLimit;
+             --submissionCount;
+         }
+     }
+@@ -1454,7 +1460,7 @@
+      * any FIFO item. */
+     void flush()
+     {
+-        if (submissionCount == submissions.size() ||
++        if (submissionCount == submissionLimit ||
+             (dataActions.empty() && controlActions.empty()))
+             return;
+         auto* selected = nextActionLane == Lane::Data
+@@ -1593,14 +1599,14 @@
+                 capture(std::move(reply));
+             };
+         // Timer and all captures/reservations are allocated before
+-        // FIFO removal. Its polling fallback remains live until both
++        // FIFO removal. Its polling fallback remains live until all
+         // submitted slots drain.
+         arm();
+         if (stopping.load())
+             return;
+         submissions
+             [(submissionHead + submissionCount) %
+-             submissions.size()] = batch;
++             submissionLimit] = batch;
+         ++submissionCount;
+         for (std::size_t index = 0; index < batch->actions.size();
+              ++index)
+@@ -3292,10 +3298,11 @@
+                 JobScope scope(*this, 0);
+                 cleanup(*snapshot);
+             }
+-            // At most two business batches may be submitted in one
+-            // pass.
+-            flush();
+-            flush();
++            // The fixed policy bounds each pass without adding job,
++            // RPC, command or byte credits.
++            for (std::size_t index = 0; index < submissionLimit;
++                 ++index)
++                flush();
+             arm();
+             refresh();
+         }
+@@ -3313,6 +3320,9 @@
+     }
+     Authority& authority;
+     Config config;
++    /// Explicit Worker profiles opt into a bounded derived window;
++    /// legacy callers retain two submissions.
++    const std::size_t submissionLimit;
+     boost::asio::strand<boost::asio::any_io_executor> strand;
+     boost::asio::steady_timer timer;
+     /// Scalar accounting may outlive owner callbacks without
+@@ -3362,7 +3372,10 @@
+     std::optional<std::uint64_t> hintControlRevision;
+     std::size_t transports{0}, hintTransports{0};
+     /// Fixed ordered window; no new job, queue or command credits.
+-    std::array<std::shared_ptr<Submission>, 2> submissions;
++    std::array<
++        std::shared_ptr<Submission>,
++        detail::CapacityPlan::maxSubmissions>
++        submissions;
+     /// Owner-only ring indices retain ready results behind earlier
+     /// submissions.
+     std::size_t submissionHead{0}, submissionCount{0};

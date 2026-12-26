@@ -1,0 +1,175 @@
+--- before-cache/LobbyService.cpp
++++ after-cache/LobbyService.cpp
+@@ -707,13 +707,6 @@
+         , coordinator(strand, authority, coordinatorConfig(config))
+         , timer(strand)
+     {
+-        if (archive)
+-            archiver = std::make_unique<ReplayArchiver>(
+-                strand,
+-                authority,
+-                archive,
+-                archivePolicy(config)
+-            );
+     }
+     ~State()
+     {
+@@ -728,11 +721,43 @@
+         {
+             boost::asio::post(
+                 strand,
+-                [self = shared_from_this()] { self->poll(); }
++                [self = shared_from_this()]
++                {
++                    try
++                    {
++                        // No borrowed Authority exists until this
++                        // posted owner has a strong Service State
++                        // lifetime.
++                        if (self->archive && !self->stopping.load())
++                        {
++                            self->archiver = std::make_unique<
++                                ReplayArchiver>(
++                                self->strand,
++                                self->authority,
++                                self->archive,
++                                archivePolicy(self->config)
++                            );
++                            self->archiveObserver.store(
++                                self->archiver.get(),
++                                std::memory_order_release
++                            );
++                        }
++                    }
++                    catch (...)
++                    {
++                        self->fatal = true;
++                        self->stopping = true;
++                        self->stopOwners();
++                    }
++                    self->poll();
++                }
+             );
+         }
+         catch (...)
+         {
++            // The initial post accepted nothing; Archiver has not
++            // been constructed and cannot retain a borrowed
++            // Authority.
+             keepAlive.reset();
+             throw;
+         }
+@@ -1184,6 +1209,9 @@
+     /// Borrows the value member Authority until its physical pipeline
+     /// stops.
+     std::unique_ptr<ReplayArchiver> archiver;
++    /// Published once after construction. Stats acquires this pointer
++    /// while retaining State; the owner never resets Archiver early.
++    std::atomic<const ReplayArchiver*> archiveObserver{nullptr};
+     boost::asio::steady_timer timer;
+     std::shared_ptr<State> keepAlive;
+     std::mutex mutex;
+@@ -3347,46 +3375,48 @@
+ }
+ LobbyService::Stats LobbyService::stats() const noexcept
+ {
+-    const auto authVersion = runtimeVersion(
+-        m_state->config.auth.runtime
++    const auto state = m_state;
++    const auto observedArchiver = state->archiveObserver.load(
++        std::memory_order_acquire
++    );
++    const auto authVersion = runtimeVersion(state->config.auth.runtime
+     );
+     const auto storageVersion = runtimeVersion(
+-        m_state->config.storage.runtime
++        state->config.storage.runtime
+     );
+     const auto roomVersion = runtimeVersion(
+-        m_state->config.rooms.runtime
++        state->config.rooms.runtime
+     );
+     Stats result;
+-    result.authority = m_state->authority.stats();
++    result.authority = state->authority.stats();
+     result.initialized = result.authority.initialized;
+-    result.archiveEnabled = bool(m_state->archive);
+-    if (m_state->archiver)
+-        result.archiver = m_state->archiver->stats();
++    result.archiveEnabled = bool(state->archive);
++    if (observedArchiver)
++        result.archiver = observedArchiver->stats();
+     else
+-        result.archiver.stopped = true;
+-    if (m_state->archive)
+-        result.archive = m_state->archive->stats();
++        result.archiver.stopped = !result.archiveEnabled ||
++                                  state->stopped.load();
++    if (state->archive)
++        result.archive = state->archive->stats();
+     else
+     {
+         result.archive.accepting = false;
+         result.archive.writerStopped = result.archive.closed = true;
+     }
+-    result.failed = result.authority.failed ||
+-                    m_state->fatal.load() || result.archiver.failed ||
+-                    result.archive.poisoned;
+-    result.stopping = m_state->stopping.load();
+-    result.stopped = m_state->stopped.load();
+-    result.authInflight = m_state->auth.inflight();
+-    result.storageInflight = m_state->storage.inflight();
+-    const auto rooms = m_state->coordinator.stats();
++    result.failed = result.authority.failed || state->fatal.load() ||
++                    result.archiver.failed || result.archive.poisoned;
++    result.stopping = state->stopping.load();
++    result.stopped = state->stopped.load();
++    result.authInflight = state->auth.inflight();
++    result.storageInflight = state->storage.inflight();
++    const auto rooms = state->coordinator.stats();
+     result.roomInflight = rooms.rpcInflight;
+     result.coordinatorPending = rooms.inflight + rooms.walInflight +
+                                 rooms.migrations;
+-    result.active = m_state->active.load() +
+-                    m_state->background.load() +
++    result.active = state->active.load() + state->background.load() +
+                     result.coordinatorPending +
+                     result.archiver.pending + result.archive.pending;
+-    const auto snapshot = m_state->authority.snapshot();
++    const auto snapshot = state->authority.snapshot();
+     if (snapshot)
+     {
+         result.committedRevision = snapshot->revision;
+@@ -3425,12 +3455,13 @@
+             if (image->managed && image->managed->persistenceBlocked)
+                 ++result.settlementsBlocked;
+         }
+-        result.ready = !result.failed && !result.stopping &&
++        result.ready = (!result.archiveEnabled || observedArchiver) &&
++                       !result.failed && !result.stopping &&
+                        result.authority.ready &&
+-                       m_state->authReadyVersion.load(
++                       state->authReadyVersion.load(
+                            std::memory_order_acquire
+                        ) == authVersion &&
+-                       m_state->storageReadyVersion.load(
++                       state->storageReadyVersion.load(
+                            std::memory_order_acquire
+                        ) == storageVersion &&
+                        rooms.ready && snapshot->meta.ticket_next() &&
+@@ -3442,12 +3473,12 @@
+     // belonging to different views.
+     result.ready = result.ready &&
+                    authVersion ==
+-                       runtimeVersion(m_state->config.auth.runtime) &&
++                       runtimeVersion(state->config.auth.runtime) &&
+                    storageVersion ==
+-                       runtimeVersion(m_state->config.storage.runtime
++                       runtimeVersion(state->config.storage.runtime
+                        ) &&
+                    roomVersion ==
+-                       runtimeVersion(m_state->config.rooms.runtime);
++                       runtimeVersion(state->config.rooms.runtime);
+     return result;
+ }
+ } // namespace service::lobby

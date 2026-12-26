@@ -1,0 +1,3 @@
+import subprocess
+subprocess.run(['cmake','-S','.','-B','build','-DARENA_ENABLE_RPC_TESTS=ON','-DARENA_ENABLE_REDIS_TESTS=ON','-DARENA_REDIS_SERVER=/usr/bin/redis-server','-DARENA_RUNTIME_TEST_PYTHON=/home/wzt/ArenaServer/.cache/storage-venv/bin/python'],cwd='/home/wzt/ArenaServer',check=True)
+subprocess.run(['ctest','--test-dir','build','-R','^(RepositoryTransactionBoundary|SettlementOutboxAcceptance|RedisCacheAcceptance|InternalRpcBoundary)$','--output-on-failure'],cwd='/home/wzt/ArenaServer',check=True)

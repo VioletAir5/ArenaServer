@@ -1,0 +1,31 @@
+--- OLD_READONLY/PhaseTiming.hpp
++++ CACHE11d8/PhaseTiming.hpp
+@@ -214,7 +214,7 @@
+ struct Snapshot
+ {
+     bool filled = false;
+-    std::uint64_t mono = 0;
++    std::uint64_t mono = 0, ownerThreadCpuNs = 0;
+     std::array<Plain, static_cast<unsigned>(Phase::Count)> phases{};
+     std::array<std::uint64_t, static_cast<unsigned>(Counter::Count)>
+         reasons{};
+@@ -242,6 +242,11 @@
+         return;
+     auto& s = snapshots[slot];
+     s.filled = clockNanos(CLOCK_MONOTONIC, s.mono);
++    const bool ownerCpuValid = clockNanos(
++        CLOCK_THREAD_CPUTIME_ID,
++        s.ownerThreadCpuNs
++    );
++    s.filled = s.filled && ownerCpuValid;
+     for (unsigned i = 0; i < s.phases.size(); ++i)
+     {
+         auto& a = metrics[i];
+@@ -286,6 +291,7 @@
+                            : "physical_closed")
+               << "\",\"filled\":" << (s.filled ? "true" : "false")
+               << ",\"mono_ns\":" << s.mono
++              << ",\"owner_thread_cpu_ns\":" << s.ownerThreadCpuNs
+               << ",\"overflow\":" << s.overflow << ",\"phases\":[";
+             for (unsigned i = 0; i < s.phases.size(); ++i)
+             {

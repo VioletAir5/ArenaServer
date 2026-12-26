@@ -1,0 +1,228 @@
+--- ae4/RoomWorker.cpp
++++ cache/RoomWorker.instrumented.cpp
+@@ -8,6 +8,8 @@
+ #include <array>
+ #include <atomic>
+ #include <charconv>
++// [DAY35_WORKER_DROP_DIAGNOSTIC] Final physical-close dump only.
++#include <cstdio>
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -189,6 +191,74 @@
+ 
+ struct RoomWorker::State : std::enable_shared_from_this<State>
+ {
++    // [DAY35_WORKER_DROP_DIAGNOSTIC]
++    // Fixed, private whole-lifetime partition.
++    enum class AdmissionReason : std::size_t
++    {
++        MessageBudget,
++        GlobalJobs,
++        ControlJobs,
++        DataJobs,
++        PerRoomJobs,
++        PerRoomBytes,
++        PerRoomOps,
++        GlobalBytes,
++        GlobalOps,
++        Unknown,
++        Count
++    };
++    struct AdmissionDiagnostics
++    {
++        std::array<char, 65> node{};
++        std::array<
++            std::uint64_t,
++            static_cast<std::size_t>(AdmissionReason::Count)>
++            reasons{};
++        std::uint64_t counterDropped{0};
++        bool physicalClosed{false};
++
++        ~AdmissionDiagnostics() noexcept
++        {
++            // This first-declared member is destroyed last, after the
++            // original pool/server/journal owning members. Missing
++            // strict closure suppresses output and is a coverage gap.
++            if (!physicalClosed)
++                return;
++            std::uint64_t sum = 0;
++            for (const auto value : reasons)
++                sum += value;
++            const auto value = [&](AdmissionReason reason)
++            {
++                return static_cast<unsigned long long>(
++                    reasons[static_cast<std::size_t>(reason)]
++                );
++            };
++            std::fprintf(
++                stderr,
++                "DAY35_WORKER_DROP_REASONS wholeWorkerLifetime=1 "
++                "node=%s closed=1 counterDropped=%llu "
++                "sumReasons=%llu "
++                "messageBudget=%llu globalJobs=%llu controlJobs=%llu "
++                "dataJobs=%llu perRoomJobs=%llu perRoomBytes=%llu "
++                "perRoomOps=%llu globalBytes=%llu globalOps=%llu "
++                "unknown=%llu\n",
++                node.data(),
++                static_cast<unsigned long long>(counterDropped),
++                static_cast<unsigned long long>(sum),
++                value(AdmissionReason::MessageBudget),
++                value(AdmissionReason::GlobalJobs),
++                value(AdmissionReason::ControlJobs),
++                value(AdmissionReason::DataJobs),
++                value(AdmissionReason::PerRoomJobs),
++                value(AdmissionReason::PerRoomBytes),
++                value(AdmissionReason::PerRoomOps),
++                value(AdmissionReason::GlobalBytes),
++                value(AdmissionReason::GlobalOps),
++                value(AdmissionReason::Unknown)
++            );
++        }
++    };
++    // [END DAY35_WORKER_DROP_DIAGNOSTIC]
+     struct Numbers
+     {
+         std::size_t routes{0}, active{0}, stages{0}, bytes{0};
+@@ -259,6 +329,14 @@
+             throw std::invalid_argument(
+                 "invalid Room worker configuration"
+             );
++        // [DAY35_WORKER_DROP_DIAGNOSTIC]
++        // nodeName is already bounded to 64.
++        std::copy(
++            config.nodeId.begin(),
++            config.nodeId.end(),
++            admissionDiagnostics.node.begin()
++        );
++        // [END DAY35_WORKER_DROP_DIAGNOSTIC]
+         workerId = instance(config.nodeId);
+         // A namespace directory prevents even a misconfigured parent
+         // from opening its Lobby authority.wal. Different node caches
+@@ -279,6 +357,30 @@
+             throw std::runtime_error("invalid Room private cache");
+         }
+     }
++    // [DAY35_WORKER_DROP_DIAGNOSTIC] No shutdown action or IO here.
++    ~State() noexcept
++    {
++        try
++        {
++            if (!journal || !server)
++                return;
++            const auto disk = journal->stats();
++            const auto rpc = server->stats();
++            std::lock_guard lock(mutex);
++            admissionDiagnostics.counterDropped = dropped;
++            admissionDiagnostics.physicalClosed =
++                stopping.load() && poolStopped.load() &&
++                activeJobs == 0 && computing == 0 &&
++                pendingBytes == 0 && pendingOperations == 0 &&
++                credits.empty() && disk.closed && rpc.stopped &&
++                rpc.active == 0 && rpc.peers == 0;
++        }
++        catch (...)
++        {
++            admissionDiagnostics.physicalClosed = false;
++        }
++    }
++    // [END DAY35_WORKER_DROP_DIAGNOSTIC]
+     void recover()
+     {
+         const auto snapshot = journal->snapshot();
+@@ -1473,6 +1575,9 @@
+             std::move(completion),
+             cancelled});
+         Status rejected = arena::rpc::OK;
++        // [DAY35_WORKER_DROP_DIAGNOSTIC]
++        auto admissionReason = AdmissionReason::Unknown;
++        // [END DAY35_WORKER_DROP_DIAGNOSTIC]
+         if (job->request.method() == "room.execute")
+         {
+             pb::ExecuteRequest request;
+@@ -1493,7 +1598,12 @@
+                 job->bytes = job->request.ByteSizeLong();
+                 if (!job->operations ||
+                     job->operations > config.messageBudget)
++                {
+                     rejected = arena::rpc::OVERLOADED;
++                    // [DAY35_WORKER_DROP_DIAGNOSTIC]
++                    admissionReason = AdmissionReason::MessageBudget;
++                    // [END DAY35_WORKER_DROP_DIAGNOSTIC]
++                }
+             }
+         }
+         {
+@@ -1535,7 +1645,46 @@
+                           config.maxPendingBytes - pendingBytes ||
+                       job->operations > config.maxPendingOperations -
+                                             pendingOperations)))
++                {
+                     rejected = arena::rpc::OVERLOADED;
++                    // [DAY35_WORKER_DROP_DIAGNOSTIC] Read the same
++                    // mutex snapshot in original guard order.
++                    if (activeJobs >= config.maxInflight)
++                        admissionReason = AdmissionReason::GlobalJobs;
++                    else if (!job->operations &&
++                             activeJobs - dataJobs >= controlLimit)
++                        admissionReason =
++                            AdmissionReason::ControlJobs;
++                    else if (job->operations && dataJobs >= dataLimit)
++                        admissionReason = AdmissionReason::DataJobs;
++                    else if (job->operations &&
++                             before.jobs >= perRoom)
++                        admissionReason =
++                            AdmissionReason::PerRoomJobs;
++                    else if (job->operations &&
++                             job->bytes >
++                                 config.maxRoomPendingBytes -
++                                     before.bytes)
++                        admissionReason =
++                            AdmissionReason::PerRoomBytes;
++                    else if (job->operations &&
++                             job->operations >
++                                 config.maxRoomPendingOperations -
++                                     before.operations)
++                        admissionReason = AdmissionReason::PerRoomOps;
++                    else if (job->operations &&
++                             job->bytes >
++                                 config.maxPendingBytes -
++                                     pendingBytes)
++                        admissionReason =
++                            AdmissionReason::GlobalBytes;
++                    else if (job->operations &&
++                             job->operations >
++                                 config.maxPendingOperations -
++                                     pendingOperations)
++                        admissionReason = AdmissionReason::GlobalOps;
++                    // [END DAY35_WORKER_DROP_DIAGNOSTIC]
++                }
+                 else
+                 {
+                     if (job->operations)
+@@ -1552,7 +1701,14 @@
+                 }
+             }
+             if (rejected == arena::rpc::OVERLOADED)
++            {
+                 ++dropped;
++                // [DAY35_WORKER_DROP_DIAGNOSTIC] Healthy final
++                // OVERLOADED only: UNAVAILABLE overrides never count.
++                ++admissionDiagnostics.reasons[
++                    static_cast<std::size_t>(admissionReason)];
++                // [END DAY35_WORKER_DROP_DIAGNOSTIC]
++            }
+         }
+         if (rejected != arena::rpc::OK)
+         {
+@@ -1772,6 +1928,10 @@
+                     rpc.stopped && poolStopped.load();
+         return s;
+     }
++    // [DAY35_WORKER_DROP_DIAGNOSTIC]
++    // First constructed, last destroyed.
++    AdmissionDiagnostics admissionDiagnostics;
++    // [END DAY35_WORKER_DROP_DIAGNOSTIC]
+     const Config config;
+     std::string workerId;
+     boost::asio::strand<boost::asio::any_io_executor> strand;

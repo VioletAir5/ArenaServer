@@ -1,0 +1,361 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/services/lobby/src/RoomCoordinator.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-j256-drop-diagnostic/RoomCoordinator.instrumented.cpp
+@@ -7,6 +7,9 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++// ARENA_CO_DIAG_BEGIN STDIO_INCLUDE
++#include <cstdio>
++// ARENA_CO_DIAG_END STDIO_INCLUDE
+ #include <deque>
+ #include <limits>
+ #include <map>
+@@ -420,6 +423,104 @@
+         /// snapshot owner.
+         std::vector<ReceiptMemo> receipts;
+     };
++// ARENA_CO_DIAG_BEGIN FIXED_STATE_COUNTERS
++    /** @brief Diagnostic-only fixed whole-instance counters; no payload owners. */
++    struct Diagnostic
++    {
++        static constexpr std::size_t statusCount = 14, errorCount = 7;
++        using RpcCounts = std::array<std::atomic<std::uint64_t>, 3 * statusCount>;
++        using AhCounts = std::array<std::atomic<std::uint64_t>, 2 * errorCount>;
++        RpcCounts claimedIncludingSynthetic{}, synchronousRpcRefused{}, ownerDelivered{};
++        AhCounts authorityAdmission{}, authorityCompletion{};
++        std::array<std::atomic<std::uint64_t>, 6> drainedActions{};
++        std::array<std::atomic<std::uint64_t>, 2> done{};
++        std::array<std::atomic<std::uint64_t>, 16> stage{};
++        std::array<std::atomic<std::uint64_t>, 24> batchHistogram{};
++        std::array<std::atomic<std::uint64_t>, 8> batchTotals{};
++        std::array<std::atomic<std::uint64_t>, 4> batchMaxima{};
++        static void bump(std::atomic<std::uint64_t>& value, std::uint64_t amount = 1) noexcept
++        {
++            value.fetch_add(amount, std::memory_order_relaxed);
++        }
++        static void maximum(std::atomic<std::uint64_t>& value, std::uint64_t amount) noexcept
++        {
++            auto before = value.load(std::memory_order_relaxed);
++            while (before < amount && !value.compare_exchange_weak(
++                       before, amount, std::memory_order_relaxed))
++            {
++            }
++        }
++        static std::size_t statusIndex(Status value) noexcept
++        {
++            const auto number = static_cast<int>(value);
++            return number >= 0 && number <= 12 ? static_cast<std::size_t>(number) : 13;
++        }
++        template<class Result>
++        static std::size_t errorIndex(const Result& value) noexcept
++        {
++            if (value)
++                return 0;
++            const auto number = static_cast<int>(value.error());
++            return number >= 0 && number <= 4 ? static_cast<std::size_t>(number) + 1 : 6;
++        }
++        template<class Result>
++        void authority(AhCounts& table, bool typed, const Result& result) noexcept
++        {
++            bump(table[(typed ? 0 : 1) * errorCount + errorIndex(result)]);
++        }
++        void batch(bool typed, std::size_t actions, std::size_t commands, std::size_t bytes) noexcept
++        {
++            const auto kind = typed ? 0u : 1u;
++            std::size_t bucket = 0, ceiling = 1;
++            while (bucket < 11 && actions > ceiling)
++            {
++                ++bucket;
++                ceiling *= 2;
++            }
++            bump(batchHistogram[kind * 12 + bucket]);
++            bump(batchTotals[kind * 4]);
++            bump(batchTotals[kind * 4 + 1], actions);
++            bump(batchTotals[kind * 4 + 2], commands);
++            bump(batchTotals[kind * 4 + 3], bytes);
++            maximum(batchMaxima[kind * 2], actions);
++            maximum(batchMaxima[kind * 2 + 1], bytes);
++        }
++        template<std::size_t Count>
++        static void print(const char* label, const std::array<std::atomic<std::uint64_t>, Count>& values) noexcept
++        {
++            std::fprintf(stderr, "CO_DROP_DIAG_%s values=", label);
++            for (std::size_t index = 0; index < Count; ++index)
++                std::fprintf(stderr, "%s%llu", index ? "," : "",
++                             static_cast<unsigned long long>(values[index].load(std::memory_order_relaxed)));
++            std::fputc('\n', stderr);
++        }
++        void dump() const noexcept
++        {
++            print("CLAIMED_INCLUDING_SYNTHETIC", claimedIncludingSynthetic);
++            print("SYNCHRONOUS_RPC_REFUSED", synchronousRpcRefused);
++            print("OWNER_DELIVERED", ownerDelivered);
++            print("AH_ADMISSION", authorityAdmission);
++            print("AH_COMPLETION", authorityCompletion);
++            print("DRAINED_ACTIONS", drainedActions);
++            print("DONE_SUCCESS_FAILED", done);
++            print("STAGES", stage);
++            print("BATCH_ACTIONS_HISTOGRAM", batchHistogram);
++            print("BATCH_TOTALS", batchTotals);
++            print("BATCH_MAXIMA", batchMaxima);
++        }
++    };
++    static_assert(sizeof(Diagnostic) <= 4096, "Diagnostic fixed counter bound");
++    Diagnostic diagnostic;
++    const Mono::time_point diagnosticBirth = Mono::now();
++    template<class Reply>
++    void diagnosticRpcRecord(Diagnostic::RpcCounts& table, const RoomClient::Result<Reply>& result) noexcept
++    {
++        constexpr auto kind = std::is_same_v<Reply, pb::ExecuteReply> ? 0u :
++                              (std::is_same_v<Reply, pb::HealthReply> ? 2u : 1u);
++        Diagnostic::bump(table[kind * Diagnostic::statusCount +
++                              Diagnostic::statusIndex(result ? arena::rpc::OK : result.error())]);
++    }
++// ARENA_CO_DIAG_END FIXED_STATE_COUNTERS
+     /** @brief Pre-registers one bounded RPC result for owner
+      * delivery. */
+     struct RpcDelivery
+@@ -548,6 +649,19 @@
+     }
+     ~State()
+     {
++// ARENA_CO_DIAG_BEGIN FINAL_DUMP
++        const bool diagnosticClosed = counts.stopped && !submissionCount && !transports &&
++                                      running.empty() && rpcDeliveries.empty() &&
++                                      !dataCredits->used() && !rpcTails->used();
++        std::fprintf(stderr,
++                     "CO_DROP_DIAG_BEGIN birth_mono_ns=%lld end_mono_ns=%lld I=%zu B=%zu stopped=%u closed_observed=%u rejected=%llu counter_storage=%zu physical_scope=whole_instance_not_phase\n",
++                     static_cast<long long>(nanos(diagnosticBirth)),
++                     static_cast<long long>(nanos(Mono::now())), config.maxInflight, config.maxBatch,
++                     static_cast<unsigned>(counts.stopped), static_cast<unsigned>(diagnosticClosed),
++                     static_cast<unsigned long long>(counts.rejected), sizeof(Diagnostic));
++        diagnostic.dump();
++        std::fputs("CO_DROP_DIAG_END\n", stderr);
++// ARENA_CO_DIAG_END FINAL_DUMP
+         if (!config.client.token.empty())
+             OPENSSL_cleanse(
+                 config.client.token.data(),
+@@ -863,6 +977,10 @@
+         if (!key)
+             return;
+         dataLoans.erase(currentJob);
++// ARENA_CO_DIAG_BEGIN DONE_SUCCESS
++        if (success)
++            Diagnostic::bump(diagnostic.done[0]);
++// ARENA_CO_DIAG_END DONE_SUCCESS
+         if (!success)
+         {
+             try
+@@ -879,6 +997,11 @@
+             }
+             std::lock_guard lock(mutex);
+             ++counts.rejected;
++// ARENA_CO_DIAG_BEGIN DONE_FAILED
++            Diagnostic::bump(diagnostic.done[1]);
++            if (stopping.load())
++                Diagnostic::bump(diagnostic.stage[11]);
++// ARENA_CO_DIAG_END DONE_FAILED
+         }
+     }
+     using RpcClass = detail::WorkerRpcClass;
+@@ -1124,6 +1247,9 @@
+         );
+         if (nextRpcDelivery == UINT64_MAX)
+         {
++// ARENA_CO_DIAG_BEGIN RPC_SERIAL_EXHAUSTED
++            Diagnostic::bump(diagnostic.stage[0]);
++// ARENA_CO_DIAG_END RPC_SERIAL_EXHAUSTED
+             JobScope scope(*this, token);
+             try
+             {
+@@ -1143,6 +1269,9 @@
+             auto self = capture->owner;
+             JobScope scope(*self, capture->token);
+             --self->transports;
++// ARENA_CO_DIAG_BEGIN OWNER_RPC_RESULT
++            self->template diagnosticRpcRecord<Reply>(self->diagnostic.ownerDelivered, *capture->result);
++// ARENA_CO_DIAG_END OWNER_RPC_RESULT
+             try
+             {
+                 capture->handler(std::move(*capture->result));
+@@ -1152,6 +1281,9 @@
+                 try
+                 {
+                     self->done(capture->room);
++// ARENA_CO_DIAG_BEGIN OWNER_HANDLER_EXCEPTION
++                    Diagnostic::bump(self->diagnostic.stage[2]);
++// ARENA_CO_DIAG_END OWNER_HANDLER_EXCEPTION
+                 }
+                 catch (...)
+                 {
+@@ -1173,6 +1305,10 @@
+                     std::memory_order_acq_rel
+                 ))
+                 return;
++// ARENA_CO_DIAG_BEGIN CLAIMED_RPC_RESULT
++            capture->owner->template diagnosticRpcRecord<Reply>(
++                capture->owner->diagnostic.claimedIncludingSynthetic, result);
++// ARENA_CO_DIAG_END CLAIMED_RPC_RESULT
+             try
+             {
+                 capture->result.emplace(std::move(result));
+@@ -1201,10 +1337,17 @@
+         catch (...)
+         {
+             admitted = std::unexpected(arena::rpc::INTERNAL);
++// ARENA_CO_DIAG_BEGIN RPC_START_EXCEPTION
++            Diagnostic::bump(diagnostic.stage[1]);
++// ARENA_CO_DIAG_END RPC_START_EXCEPTION
+         }
+         if (!admitted)
+         {
+             // Synthetic and real results use the same
++// ARENA_CO_DIAG_BEGIN SYNC_RPC_REFUSAL
++            diagnosticRpcRecord<Reply>(diagnostic.synchronousRpcRefused,
++                RoomClient::Result<Reply>(std::unexpected(admitted.error())));
++// ARENA_CO_DIAG_END SYNC_RPC_REFUSAL
+             // claim-before-write gate.
+             received(RoomClient::Result<Reply>(
+                 std::unexpected(admitted.error())
+@@ -1272,6 +1415,9 @@
+         if (stopping.load())
+         {
+             action->complete(false, arena::rpc::UNAVAILABLE);
++// ARENA_CO_DIAG_BEGIN ENQUEUE_STOP
++            Diagnostic::bump(diagnostic.stage[3]);
++// ARENA_CO_DIAG_END ENQUEUE_STOP
+             return;
+         }
+         // The restored token owns its original lane, including an old
+@@ -1283,6 +1429,9 @@
+                                 : config.maxInflight;
+         if (actions.size() >= limit)
+         {
++// ARENA_CO_DIAG_BEGIN ENQUEUE_FULL
++            Diagnostic::bump(diagnostic.stage[data ? 4 : 5]);
++// ARENA_CO_DIAG_END ENQUEUE_FULL
+             action->complete(false, arena::rpc::OVERLOADED);
+             return;
+         }
+@@ -1437,6 +1586,12 @@
+             if (batch->resultState.load(std::memory_order_acquire) !=
+                 2)
+                 return;
++// ARENA_CO_DIAG_BEGIN DRAINED_ACTION_OUTCOMES
++            const auto diagnosticKind = batch->actions.front()->build ? 0u : 1u;
++            for (std::size_t index = 0; index < batch->actions.size(); ++index)
++                Diagnostic::bump(diagnostic.drainedActions[
++                    diagnosticKind * 3 + (!batch->committed ? 2 : (batch->accepted[index] ? 0 : 1))]);
++// ARENA_CO_DIAG_END DRAINED_ACTION_OUTCOMES
+             for (std::size_t index = 0; index < batch->actions.size();
+                  ++index)
+                 try
+@@ -1534,6 +1689,9 @@
+             nextActionLane = following;
+             refreshQueuedActions();
+             item->complete(false, arena::rpc::OVERLOADED);
++// ARENA_CO_DIAG_BEGIN FLUSH_NOFIT
++            Diagnostic::bump(diagnostic.stage[6]);
++// ARENA_CO_DIAG_END FLUSH_NOFIT
+             return;
+         }
+         batch->exclusive = !parallel;
+@@ -1541,6 +1699,10 @@
+         Authority::Completion completion =
+             [self = shared_from_this(), batch](auto result)
+         {
++// ARENA_CO_DIAG_BEGIN AH_ACTUAL_COMPLETION
++            self->diagnostic.authority(self->diagnostic.authorityCompletion,
++                                       bool(batch->actions.front()->build), result);
++// ARENA_CO_DIAG_END AH_ACTUAL_COMPLETION
+             // This may run on the Authority strand. Publish only
+             // scalars; the armed owner poll also observes them if
+             // posting a wake fails.
+@@ -1614,6 +1776,9 @@
+         nextActionLane = following;
+         refreshQueuedActions();
+         bool admissionFailed = false;
++// ARENA_CO_DIAG_BEGIN ACTUAL_BATCH
++        diagnostic.batch(roomOnly, batch->actions.size(), roomCommands, roomBytes);
++// ARENA_CO_DIAG_END ACTUAL_BATCH
+         try
+         {
+             auto submitted = roomOnly ? authority.submitRooms(
+@@ -1627,6 +1792,9 @@
+                                             deadline,
+                                             std::move(completion)
+                                         );
++// ARENA_CO_DIAG_BEGIN AH_ADMISSION
++            diagnostic.authority(diagnostic.authorityAdmission, roomOnly, submitted);
++// ARENA_CO_DIAG_END AH_ADMISSION
+             if (!submitted)
+             {
+                 admissionFailed = true;
+@@ -1640,11 +1808,17 @@
+         {
+             admissionFailed = true;
+             batch->receive(false, arena::rpc::OVERLOADED);
++// ARENA_CO_DIAG_BEGIN AH_ADMISSION_BADALLOC
++            Diagnostic::bump(diagnostic.stage[12]);
++// ARENA_CO_DIAG_END AH_ADMISSION_BADALLOC
+         }
+         catch (...)
+         {
+             admissionFailed = true;
+             batch->receive(false, arena::rpc::INTERNAL);
++// ARENA_CO_DIAG_BEGIN AH_ADMISSION_OTHER_EXCEPTION
++            Diagnostic::bump(diagnostic.stage[13]);
++// ARENA_CO_DIAG_END AH_ADMISSION_OTHER_EXCEPTION
+         }
+         if (admissionFailed)
+             requestPass();
+@@ -2341,6 +2515,9 @@
+                            1;
+         if (count > rw::kMaxOperations)
+         {
++// ARENA_CO_DIAG_BEGIN EXECUTE_OP_LIMIT
++            Diagnostic::bump(diagnostic.stage[14]);
++// ARENA_CO_DIAG_END EXECUTE_OP_LIMIT
+             done(id);
+             return;
+         }
+@@ -2407,6 +2584,9 @@
+         if (!image ||
+             reply.results_size() != static_cast<int>(commands.size()))
+         {
++// ARENA_CO_DIAG_BEGIN INVALID_PROPOSAL
++            Diagnostic::bump(diagnostic.stage[7]);
++// ARENA_CO_DIAG_END INVALID_PROPOSAL
+             done(id);
+             return;
+         }
+@@ -2434,6 +2614,9 @@
+             auto previous = rw::decodeImage(before.image.checkpoint);
+             if (!tick || !previous)
+             {
++// ARENA_CO_DIAG_BEGIN INVALID_REPLAY_DECODE
++                Diagnostic::bump(diagnostic.stage[8]);
++// ARENA_CO_DIAG_END INVALID_REPLAY_DECODE
+                 done(id);
+                 return;
+             }
+@@ -2442,6 +2625,9 @@
+             );
+             if (!segment)
+             {
++// ARENA_CO_DIAG_BEGIN INVALID_REPLAY_ENCODE
++                Diagnostic::bump(diagnostic.stage[9]);
++// ARENA_CO_DIAG_END INVALID_REPLAY_ENCODE
+                 done(id);
+                 return;
+             }
+@@ -2473,6 +2659,9 @@
+             // Decode expansion is separate. No oversized retained
+             // Action escapes this pre-copy application reservation.
+             dataCredits->reject();
++// ARENA_CO_DIAG_BEGIN INVALID_CAPTURE_EXPANSION
++            Diagnostic::bump(diagnostic.stage[10]);
++// ARENA_CO_DIAG_END INVALID_CAPTURE_EXPANSION
+             done(id);
+             return;
+         }

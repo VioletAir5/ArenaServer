@@ -1,0 +1,3 @@
+from pathlib import Path
+root=Path.cwd();s=(root/'.cache/day34-authority/run_readiness_pg.py').read_text();s=s.replace('test.readiness_probe_isolation','test.busy_probe_preserves_bounded_observation').replace("tag='readiness-'","tag='busy-formal-'").replace("test.report.get('readiness_isolation')","test.report.get('busy_probe')");(root/'.cache/day34-authority/run_busy_formal_pg.py').write_text(s)
+p=root/'.cache/day34-authority/run_readiness_regression.py';s=p.read_text();s=s.replace("[('RuntimeConfigPython',60),('StorageRpcAcceptance',120),('RuntimeConfigDiscovery',300)]","[('RuntimeConfigPython',60),('StorageRpcAcceptance',120)]");(root/'.cache/day34-authority/run_busy_probe_regression.py').write_text(s)

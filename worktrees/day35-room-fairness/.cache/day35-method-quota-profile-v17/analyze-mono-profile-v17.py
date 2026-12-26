@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Bounded OFFLINE perf decode. No recording, attachment, workload or clock changes."""
+from pathlib import Path
+import argparse,collections,hashlib,json,re,struct,subprocess,time,os,selectors,signal
+BASE=Path(__file__).resolve().parent
+PLAN=BASE/'analysis-plan.json'
+def sha(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for block in iter(lambda:f.read(1048576),b''):h.update(block)
+    return h.hexdigest()
+def exact_ns(text):
+    seconds,fraction=text.split('.',1)
+    if len(fraction)>9:raise ValueError('timestamp precision exceeds nanoseconds')
+    return int(seconds)*1000000000+int(fraction.ljust(9,'0'))
+
+def frame_symbol(line):
+    match=re.match(r'^\s*([0-9a-f]+)\s+(.+)$',line)
+    if not match:return None
+    body=match[2].strip();name=body.rsplit(' (',1)[0] if body.endswith(')') else body
+    dso=body[len(name)+2:-1] if name!=body else ''
+    return {'ip':match[1],'symbol':name,'dso':dso}
+
+PREFIXES={'AHState':'service::lobby::LobbyAuthority::State::',
+          'CoState':'service::lobby::RoomCoordinator::State::',
+          'Journal':'arena::persistence::AtomicJournal::State::'}
+
+def exact_role(symbol):
+    return next((role for role,prefix in PREFIXES.items() if symbol.startswith(prefix)),None)
+
+def perf_attrs(path):
+    with path.open('rb') as source:
+        header=source.read(104)
+        if header[:8]!=b'PERFILE2':raise ValueError('unsupported perf magic/endian')
+        header_size,attr_size,attr_offset,attr_section_size=struct.unpack_from('<QQQQ',header,8)
+        if not 128<=attr_size<=4096 or attr_section_size%attr_size:raise ValueError('invalid perf attr section')
+        if attr_section_size//attr_size>16:raise ValueError('unexpected event cardinality')
+        result=[]
+        for index in range(attr_section_size//attr_size):
+            source.seek(attr_offset+index*attr_size);raw=source.read(attr_size)
+            event_type,size=struct.unpack_from('<II',raw,0)
+            if size<96 or size>len(raw)-16:raise ValueError('unsupported attr ABI size')
+            flags=struct.unpack_from('<Q',raw,40)[0]
+            result.append({'event_type':event_type,'attr_size':size,'flags_hex':hex(flags),
+              'use_clockid':bool(flags&(1<<25)),'clockid':struct.unpack_from('<i',raw,92)[0]})
+        return result
+
+
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument('--execute-offline-analysis',action='store_true');ap.add_argument('--out-dir',required=True,type=Path);args=ap.parse_args()
+    assert args.execute_offline_analysis,'Explicit Root offline grant required'
+    plan=json.loads(PLAN.read_text());assert sha(__file__)==plan['script_sha256'];run=Path(plan['run']);out=args.out_dir.resolve()
+    assert out.parent==BASE and not out.exists(),'Use a unique analysis directory directly under this cache'
+    out.mkdir();result={'status':'OFFLINE_STARTED','commands':[],'gaps':[],'measurement_started':False,'no_business_execution':True}
+    def save():
+        data=json.dumps(result,indent=2)+'\n';assert len(data.encode())<=8*1024*1024
+        (out/'analysis.json').write_text(data)
+    for path,wanted in plan['input_sha256'].items():assert sha(path)==wanted,('Bound input changed',path)
+    wrapper=json.loads((run/'evidence.json').read_text());native_path=Path(plan['native_evidence']);native=json.loads(native_path.read_text())
+    assert wrapper['status']=='PROFILE_DIAGNOSTIC_TERMINAL_ORIGINAL_GATES_PRESERVED' and all(wrapper['final_owned_gone'].values())
+    assert native['native_exit'] is not None and not native['raw_files_may_still_grow'] and native['all_processes_gone'] and native['all_threads_gone'] and native['group_gone']
+    target=next(x for x in wrapper['owned_children'] if x['role']=='native_owned_by_this_supervisor');assert target['pid']==plan['owner_tid']==native['native_identity']['pid']
+    data=run/'perf.data';auto=native.get('automatic_instance');markers=[];errors=[]
+    for line in (native_path.parent/'native.log').read_text().splitlines():
+        if line.startswith('AUTOMATIC_INSTANCE '):
+            markers.append({k:int(v) for k,v in (x.split('=',1) for x in line.split()[1:])})
+        if line.startswith(('BRIDGE_ERROR','CLOSE_FAILURE')):errors.append(line)
+    assert markers==([auto] if auto is not None else [])
+    warm=T0=T1=None
+    if auto:
+        warm,T0,T1=(int(auto[k]) for k in ['warm_start_ns','T0_ns','T1_ns']);assert T0-warm==10000000000 and T1-T0==60000000000
+    result.update(source_commit=native['source_commit'],native_identity=target,owner_tid=plan['owner_tid'],owner_tid_provenance=plan['owner_tid_provenance'],planned_windows_MONO_ns=auto,original_result=native.get('result'),original_capture=native.get('capture'),original_hot_capture=native.get('hot_capture'),original_hot_final=native.get('hot_final'),error_lines=errors,collector_errors_semantics='Original bitmask retained: Arm bit512 is not a count of512 errors.',profile_partial=wrapper.get('profile_partial'),observer_gaps=wrapper.get('observer_gaps'),input_sha256=plan['input_sha256'])
+    result['measurement_started']=bool(native.get('capture') and native.get('hot_capture'))
+    # Every child runs in its own group; caps apply while reading, not after buffering.
+    def tool(label,argv,consume=None,max_stdout=8*1024*1024):
+        begin=time.monotonic();p=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+        def birth(pid):
+            try:return Path('/proc',str(pid),'stat').read_text().rsplit(')',1)[1].split()[19]
+            except OSError:return None
+        token=birth(p.pid);sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ,'stdout');sel.register(p.stderr,selectors.EVENT_READ,'stderr')
+        sizes=collections.Counter();chunks={'stdout':bytearray(),'stderr':bytearray()};pending=bytearray();failure=None;lines=0
+        try:
+            while sel.get_map():
+                if time.monotonic()-begin>45:raise RuntimeError('decoder_timeout45s')
+                for key,_ in sel.select(.1):
+                    block=os.read(key.fileobj.fileno(),65536)
+                    if not block:sel.unregister(key.fileobj);continue
+                    name=key.data;sizes[name]+=len(block)
+                    if sizes[name]>(max_stdout if name=='stdout' else 2*1024*1024):raise RuntimeError('decoder_output_bound_'+name)
+                    if name=='stdout' and consume:
+                        pending.extend(block)
+                        while b'\n' in pending:
+                            line,_,pending=pending.partition(b'\n');assert len(line)<=65536,'decoder_line_bound64KiB';consume(line.decode('utf-8','replace'));lines+=1
+                        assert len(pending)<=65536,'decoder_line_bound64KiB'
+                    else:chunks[name].extend(block)
+            if pending:consume(pending.decode('utf-8','replace'));lines+=1
+            rc=p.wait(timeout=max(.1,45-(time.monotonic()-begin)));assert rc==0,(label,rc)
+        except BaseException as exc:
+            failure=repr(exc)
+            # Signal only the still-owned decoder process group, never native/service groups.
+            if p.poll() is None and token is not None and birth(p.pid)==token and os.getpgid(p.pid)==p.pid:os.killpg(p.pid,signal.SIGKILL)
+            p.wait(timeout=3);raise
+        finally:
+            sel.close();p.stdout.close();p.stderr.close()
+            for name,body in chunks.items():(out/(label+'.'+name)).write_bytes(body)
+            result['commands'].append({'label':label,'argv':argv,'pid':p.pid,'starttoken':token,'pgid':p.pid,'rc':p.returncode,'elapsed_s':time.monotonic()-begin,'bytes':dict(sizes),'decoded_lines':lines,'failure':failure,'child_reaped':p.poll() is not None});save()
+        return bytes(chunks['stdout']).decode('utf-8','replace')
+    try:
+        perf=plan['perf'];attrs=perf_attrs(data)
+        header=tool('header',[perf,'report','--stdio','--header-only','-i',str(data)])
+        evlist=tool('evlist',[perf,'evlist','-v','-i',str(data)])
+        header_clock=[x for x in header.splitlines() if 'clockid' in x.lower() and not x.startswith('# missing features')]
+        verified=bool(attrs and all(x['use_clockid'] and x['clockid']==1 for x in attrs) and re.search(r'\buse_clockid\s*[:=]\s*1\b',evlist) and re.search(r'\bclockid\s*[:=]\s*1\b',evlist) and header_clock)
+        result['clock_verification']={'attrs':attrs,'header_clock_lines':header_clock,'verified':verified};save()
+        assert verified,'CLOCK_DOMAIN_UNVERIFIED_NO_PHASE_FILTER_ALLOWED'
+        footer=tool('sample-footer',[perf,'report','--stdio','--no-children','--percent-limit','100','--call-graph','none','-i',str(data)])
+        result['sample_footer_lines']=[x for x in footer.splitlines() if any(y in x for y in ['Total Lost Samples','Samples:','Event count'])]
+        phases=['bootstrap','warm','planned_measure_window','tail_close'] if auto else ['UNAVAILABLE_NO_AUTOMATIC_INSTANCE']
+        groups={s:{p:{'samples':0,'period':0,'leaf':collections.Counter(),'ancestor_period':collections.Counter(),'ancestor_samples':collections.Counter(),'quality':collections.Counter(),'tids':collections.Counter(),'bounds':None} for p in phases} for s in ['all_TGID','owner_TID']}
+        cur=None;stack=[];total=0;total_period=0;frames=0;lost_count=0;lost=[];invalid=[];symbols=set();name_truncations=0
+        def phase(ns):return 'UNAVAILABLE_NO_AUTOMATIC_INSTANCE' if not auto else 'bootstrap' if ns<warm else 'warm' if ns<T0 else 'planned_measure_window' if ns<T1 else 'tail_close'
+        def finish():
+            nonlocal cur,stack,total,total_period,frames
+            if cur is None:return
+            total+=1;total_period+=cur['period'];frames+=len(stack);assert total<=20000 and frames<=262144,'sample/frame analysis bound'
+            for scope in ['all_TGID']+(['owner_TID'] if cur['tid']==plan['owner_tid'] else []):
+                g=groups[scope][phase(cur['ns'])];g['samples']+=1;g['period']+=cur['period'];g['tids'][cur['tid']]+=cur['period']
+                g['bounds']=[cur['ns'],cur['ns']] if g['bounds'] is None else [min(g['bounds'][0],cur['ns']),max(g['bounds'][1],cur['ns'])]
+                q=g['quality'];q['empty_stacks']+=not stack;q['at_decode_depth32']+=len(stack)>=32;q['unknown_frames']+=sum('[unknown]' in x['symbol'] for x in stack);q['stacks_with_unknown']+=any('[unknown]' in x['symbol'] for x in stack)
+                if stack:g['leaf'][(stack[0]['dso'],stack[0]['symbol'])]+=cur['period']
+                for k in {(x['dso'],x['symbol']) for x in stack}:g['ancestor_period'][k]+=cur['period'];g['ancestor_samples'][k]+=1
+            cur=None;stack=[]
+        def add_frame(frame):
+            nonlocal name_truncations
+            if frame:
+                for field in ['symbol','dso']:
+                    if len(frame[field])>4096:name_truncations+=1;frame[field]=frame[field][:4000]+'...[sha256='+hashlib.sha256(frame[field].encode()).hexdigest()+']'
+                symbols.add((frame['dso'],frame['symbol']));assert len(symbols)<=8192,'distinct symbol bound';stack.append(frame);assert len(stack)<=64,'unexpected decoded stackdepth beyond bounded header-plus-callchain'
+        def consume(line):
+            nonlocal cur,lost_count
+            if 'PERF_RECORD_LOST' in line:
+                lost_count+=1
+                if len(lost)<32:lost.append(line[:2048])
+            if 'cpu-clock' in line:
+                finish();m=re.match(r'^\s*(.*?)\s+(\d+)\s*/\s*(\d+)\s+([0-9]+\.[0-9]+):\s*(\d+)\s+cpu-clock:u:',line)
+                if not m:
+                    if len(invalid)<16:invalid.append(line[:2048])
+                    return
+                assert int(m[2])==target['pid'],'Unexpected TGID'
+                cur={'tid':int(m[3]),'ns':exact_ns(m[4]),'period':int(m[5])};assert cur['period']>=0
+                add_frame(frame_symbol(line[m.end():]))
+            elif not line.strip():finish()
+            elif cur is not None:add_frame(frame_symbol(line))
+        tool('stack-stream',[perf,'script','-i',str(data),'--max-stack','32','--show-lost-events','--ns','-F','comm,pid,tid,time,event,period,ip,sym,dso'],consume,128*1024*1024);finish()
+        partitions={}
+        for scope,pp in groups.items():
+            partitions[scope]={}
+            for name,g in pp.items():
+                den=g['period'];percent=lambda v:100*v/den if den else None
+                partitions[scope][name]={'samples':g['samples'],'period':den,'time_bounds_ns':g['bounds'],'quality':dict(g['quality']),'leaf_self_top30':[{'dso':k[0],'symbol':k[1],'period':v,'percent_within_this_scope_phase':percent(v)} for k,v in g['leaf'].most_common(30)],'overlap_ancestor_top30_DO_NOT_ADD':[{'dso':k[0],'symbol':k[1],'role':exact_role(k[1]),'sample_count':g['ancestor_samples'][k],'period':v,'percent_within_this_scope_phase':percent(v)} for k,v in g['ancestor_period'].most_common(30)],'tid_periods':dict(g['tids'])}
+        record=(run/'perf-record.log').read_text();reported=re.search(r'\((\d+) samples\)',record)
+        result.update(total_decoded_samples=total,total_decoded_period=total_period,record_reported_samples=int(reported[1]) if reported else None,partition=partitions,lost_record_count=lost_count,lost_examples=lost,invalid_header_examples=invalid,display_name_truncations=name_truncations,decoded_frame_count=frames)
+        if invalid:result['gaps'].append('unparsed_sample_headers')
+        if not reported or int(reported[1])!=total:result['gaps'].append('reported_sample_total_unavailable_or_mismatch')
+        if lost_count or not any(re.search(r'Total Lost Samples:\s*0\b',x) for x in result['sample_footer_lines']):result['gaps'].append('lost_samples_present_or_zero_not_verified')
+        if wrapper.get('profile_partial'):result['gaps'].append('recording_partial')
+        if name_truncations:result['gaps'].append('display_name_truncations')
+        assert sum(x['samples'] for x in partitions['all_TGID'].values())==total
+        assert all(sha(p)==h for p,h in plan['input_sha256'].items()),'Original bound inputs changed'
+        result['semantics']=['Original planned MONO boundaries partition samples once; planned-window samples do not prove an armed/completed measurement. No AUTO means phase unavailable.','Owner and all-TGID tables use their own denominators. Owner is a subset; do not add the two.','Leaf periods are exclusive. Each exact ancestor is deduplicated once per sample; ancestor sample counts and periods overlap and cannot be summed as totalCPU.','cpu-clock:u samples provide user on-CPU statistical attribution only; no offCPU, fdatasync wall-wait duration, exact operation costs, CPU/MONO ratio or latency lower bound.','Unknown/inlined/missing/depth32 DWARF frames limit attribution; depth32 is a truncation candidate, not proof of complete callchains.','Collector512 is original Arm bitmask, not512 error events. Full1.2M/6M/finalACK/SLO unchanged and not established by this warmup failure. Profiler overhead unmeasured.']
+        result['status']='VERIFIED_MONO_OFFLINE_PROFILE_WITH_LIMITS';save()
+        print(json.dumps({'status':result['status'],'out':str(out),'samples':total,'warm_owner_samples':partitions['owner_TID'].get('warm',{}).get('samples'),'warm_all_TGID_samples':partitions['all_TGID'].get('warm',{}).get('samples'),'gaps':result['gaps']}));return 0
+    except BaseException as exc:
+        result['status']='OFFLINE_ANALYSIS_FAILED_PRESERVED';result['failure']=repr(exc);save();raise
+if __name__=='__main__':raise SystemExit(main())

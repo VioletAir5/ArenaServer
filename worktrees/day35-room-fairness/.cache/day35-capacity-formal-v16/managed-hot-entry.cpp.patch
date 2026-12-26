@@ -1,0 +1,172 @@
+--- v15/managed-hot-entry.cpp
++++ v16/managed-hot-entry.cpp
+@@ -21,6 +21,7 @@
+ #include <boost/asio/io_context.hpp>
+ 
+ #include "DueCohortCollector.candidate.h"
++#include "RoomCapacityPlan.h"
+ #include "auth/JwtTokens.h"
+ #include "lobby/ReplayArchiver.h"
+ #include "lobby/RoomCoordinator.h"
+@@ -30,15 +31,26 @@
+ using namespace service::lobby;
+ using Authority = LobbyAuthority;
+ using Mono = std::chrono::steady_clock;
+-// Same default maxBatch formula as LobbyService::coordinatorConfig.
+-std::size_t componentCoordinatorInflight()
++// One explicit same-deployment profile drives both real Workers and
++// the production Coordinator capacity derivation. It is not Health data.
++constexpr std::size_t DeploymentCommands = 1024;
++constexpr std::size_t DeploymentDataBytes = std::size_t{1} << 30;
++const std::array<RoomClient::WorkerProfile, 2>& deploymentProfiles()
+ {
+-    return RoomCoordinator::Config{}.maxInflight;
++    static const std::array<RoomClient::WorkerProfile, 2> profiles{{
++        {"room-a", 256, 16, 16 * 1024 * 1024, 65536,
++         4, 256 * 1024, 1028, 257},
++        {"room-b", 256, 16, 16 * 1024 * 1024, 65536,
++         4, 256 * 1024, 1028, 257}}};
++    return profiles;
+ }
+-std::size_t productionCoordinatorMaxBatch()
++service::lobby::detail::CapacityPlan deploymentCapacity()
+ {
+-    const Authority::Config defaults;
+-    return std::max<std::size_t>(1, defaults.directoryLimits.maxCommands / 2);
++    const auto plan = service::lobby::detail::CapacityPlan::derive(
++        deploymentProfiles(), DeploymentCommands, DeploymentDataBytes);
++    if (!plan)
++        throw std::runtime_error("invalid explicit deployment capacity");
++    return *plan;
+ }
+ // Compile the explicit smoke or formal profile; neither changes the
+ // collector.
+@@ -263,7 +275,9 @@
+                "worker_a_dropped,worker_b_dropped,authority_journal_conflicts,"
+                "authority_journal_rejected,authority_journal_io_failures,"
+                "authority_ingress_qos_rejected,authority_ingress_qos_activated,"
+-               "coordinator_queued_data_actions,coordinator_queued_control_actions\n";
++               "coordinator_queued_data_actions,coordinator_queued_control_actions,"
++               "coordinator_data_credit_bytes,coordinator_data_credit_peak,"
++               "coordinator_data_byte_rejected\n";
+     }
+     void sample(const char* phase)
+     {
+@@ -310,7 +324,10 @@
+                 << observedAuthority.ingressQosRejected << ','
+                 << observedAuthority.ingressQosActivated << ','
+                 << observedCoordinator.queuedDataActions << ','
+-                << observedCoordinator.queuedControlActions << '\n';
++                << observedCoordinator.queuedControlActions << ','
++                << observedCoordinator.dataBytes << ','
++                << observedCoordinator.dataBytesPeak << ','
++                << observedCoordinator.dataByteRejected << '\n';
+         samples.flush();
+     }
+     template <class P>
+@@ -342,6 +359,7 @@
+         c.registry.maxPlayers = TotalRooms * 2;
+         c.rooms.battleDurationTicks = BattleTicks;
+         c.directoryLimits.maxRooms = 1024;
++        c.directoryLimits.maxCommands = DeploymentCommands;
+         c.now = Authority::Clock::now;
+         c.wallNow = wallNow;
+         ReplayArchiveStore::Config store;
+@@ -358,7 +376,7 @@
+         if (observer)
+             c.onAutoAck = [observer](const auto& event) noexcept
+             { observer->observe(event); };
+-        const auto productionMaxBatch = productionCoordinatorMaxBatch();
++        const auto capacity = deploymentCapacity();
+         authority = std::make_unique<Authority>(
+             io.get_executor(),
+             std::move(c)
+@@ -383,10 +401,11 @@
+              {boost::asio::ip::address_v4::loopback(), a->port()}},
+             {"room-b",
+              {boost::asio::ip::address_v4::loopback(), b->port()}}};
+-        co.maxInflight = componentCoordinatorInflight();
+-        // Match LobbyService::coordinatorConfig maxBatch only. The
+-        // historical v5 helper inherited the Config default of 128.
+-        co.maxBatch = productionMaxBatch;
++        co.client.workerProfiles.assign(
++            deploymentProfiles().begin(), deploymentProfiles().end());
++        co.maxDataBytes = DeploymentDataBytes;
++        // I/R/B are resolved by the actual production constructor from
++        // these exact Worker profiles and the actual Authority budget.
+         co.policy.battleDurationTicks = BattleTicks;
+         co.now = Authority::Clock::now;
+         co.wallNow = wallNow;
+@@ -411,6 +430,18 @@
+             archive,
+             std::move(policy)
+         );
++        std::cout << "CAPACITY_CONFIG owner_generation=" << ownerGeneration
++                  << " worker_profile_count=" << deploymentProfiles().size()
++                  << " authority_commands=" << DeploymentCommands
++                  << " coordinator_inflight_model=" << capacity.inflight
++                  << " coordinator_data_model=" << capacity.data
++                  << " coordinator_control_model=" << capacity.control
++                  << " coordinator_admin_model=" << capacity.admin
++                  << " coordinator_rpc_model=" << capacity.transports
++                  << " coordinator_batch_model=" << capacity.batch
++                  << " coordinator_data_bytes=" << capacity.dataBytes
++                  << " data_credit_is_rss=0"
++                  << " profiles_are_health_advertisements=0" << std::endl;
+         sample(automatic ? "auto_open" : "bootstrap_open");
+     }
+     void open()
+@@ -422,6 +453,29 @@
+             c.token = std::string(48, 'R');
+             c.directory = output / "state" / node;
+             c.maxRooms = 1024;
++            const auto& profiles = deploymentProfiles();
++            const auto found = std::find_if(
++                profiles.begin(), profiles.end(),
++                [&](const auto& profile) { return profile.nodeId == node; });
++            if (found == profiles.end())
++                throw std::runtime_error("missing actual Worker profile");
++            c.maxInflight = found->maxInflight;
++            c.computeThreads = found->computeThreads;
++            c.maxPendingBytes = found->maxPendingBytes;
++            c.maxPendingOperations = found->maxPendingOperations;
++            c.maxRoomJobs = found->maxRoomJobs;
++            c.maxRoomPendingBytes = found->maxRoomPendingBytes;
++            c.maxRoomPendingOperations = found->maxRoomPendingOperations;
++            c.messageBudget = found->messageBudget;
++            std::cout << "CAPACITY_WORKER node=" << c.nodeId
++                      << " max_inflight=" << c.maxInflight
++                      << " compute_threads=" << c.computeThreads
++                      << " pending_bytes=" << c.maxPendingBytes
++                      << " pending_operations=" << c.maxPendingOperations
++                      << " room_jobs=" << c.maxRoomJobs
++                      << " room_bytes=" << c.maxRoomPendingBytes
++                      << " room_operations=" << c.maxRoomPendingOperations
++                      << " message_budget=" << c.messageBudget << std::endl;
+             return std::make_unique<service::room::RoomWorker>(
+                 io.get_executor(),
+                 std::move(c)
+@@ -1301,6 +1355,9 @@
+                   << " coordinator_rejected=" << co.rejected
+                   << " queued_data_actions=" << co.queuedDataActions
+                   << " queued_control_actions=" << co.queuedControlActions
++                  << " data_credit_bytes=" << co.dataBytes
++                  << " data_credit_peak=" << co.dataBytesPeak
++                  << " data_byte_rejected=" << co.dataByteRejected
+                   << " authority_present=" << bool(authority)
+                   << " authority_journal_conflicts=" << au.journal.conflicts
+                   << " authority_journal_rejected=" << au.journal.rejected
+@@ -1535,6 +1592,13 @@
+                   << (finalCoordinatorObserved ? finalCoordinator.queuedDataActions : 0)
+                   << " queued_control_actions="
+                   << (finalCoordinatorObserved ? finalCoordinator.queuedControlActions : 0)
++                  << " data_credit_observed=" << finalCoordinatorObserved
++                  << " data_credit_bytes="
++                  << (finalCoordinatorObserved ? finalCoordinator.dataBytes : 0)
++                  << " data_credit_peak="
++                  << (finalCoordinatorObserved ? finalCoordinator.dataBytesPeak : 0)
++                  << " data_byte_rejected="
++                  << (finalCoordinatorObserved ? finalCoordinator.dataByteRejected : 0)
+                   << " worker_a_present=" << bool(a)
+                   << " worker_b_present=" << bool(b)
+                   << " worker_a_dropped=" << wa.dropped

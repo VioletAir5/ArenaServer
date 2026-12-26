@@ -1,0 +1,3 @@
+from pathlib import Path
+import subprocess,json,hashlib,time
+out=Path('.cache/day34-real/lobby-probe-fence');cmd=['build/tests/lobby/arena_lobby_service_tests','--gtest_filter=LobbyServiceProbeFence.*','--gtest_output=xml:'+str(out/'ordinary-red.xml')];start=time.monotonic();r=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=30);(out/'ordinary-red.log').write_text(r.stdout);(out/'ordinary-red.json').write_text(json.dumps(dict(exit_code=r.returncode,seconds=time.monotonic()-start,binary_sha256=hashlib.sha256(Path(cmd[0]).read_bytes()).hexdigest(),scope='original native fake dependencies+real RPC; old positive held acrossConfigStore publish'),indent=2)+'\n');print(r.stdout)

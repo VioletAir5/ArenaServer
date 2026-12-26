@@ -1,0 +1,9 @@
+--- services/lobby/src/RoomCoordinator.cpp
++++ services/lobby/src/RoomCoordinator.cpp
+@@ -2617,4 +2636,6 @@
+         action->cost = retire ? 2 : 1;
+         action->room = id;
++        const auto traceCutoff = tracedReady ? before.inbox[count - 1].sequence : 0;
++        action->readyTraceCutoff = traceCutoff;
+         action->deadline = config.now() + std::chrono::seconds(1);
+         const bool

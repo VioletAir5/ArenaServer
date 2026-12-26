@@ -1,0 +1,640 @@
+--- services/lobby/src/LobbyService.cpp
++++ .cache/ready-status-current/sources/LobbyService.cpp
+@@ -1,8 +1,8 @@
++#include "MatchStageDiagnostic.h"
++namespace trace = arena_day35_match_trace;
+ /** @file
+  * @brief Keeps all external effects outside durable owner mutations.
+  */
+-#include "lobby/LobbyService.h"
+-
+ #include <algorithm>
+ #include <atomic>
+ #include <charconv>
+@@ -27,6 +27,7 @@
+ #include "NormalAckObserver.h"
+ #include "RoomCapacityPlan.h"
+ #include "RoomIngress.h"
++#include "lobby/LobbyService.h"
+ #include "lobby/Protocol.h"
+ #include "lobby/RoomCoordinator.h"
+ #include "room/RoomQuery.h"
+@@ -1321,6 +1322,15 @@
+         RoomIdentity room;
+         std::string operationId;
+         std::vector<std::uint64_t> revoked;
++        bool diagnosticQuerySeen{false},
++            diagnosticQueryDeferred{false};
++        bool traceMatch() const noexcept
++        {
++            return kind == Kind::Execute &&
++                   (execute.message().has_match_status_request() ||
++                    execute.message().has_room_ready_request() ||
++                    execute.message().has_room_status_request());
++        }
+         ~Job()
+         {
+             if (execute.has_message() &&
+@@ -1428,6 +1438,13 @@
+         if (job->notified)
+             return;
+         job->notified = true;
++        if (job->traceMatch())
++            trace::record(
++                trace::Phase::ServiceFailure,
++                job->id,
++                static_cast<unsigned>(status),
++                static_cast<unsigned>(job->roomWait)
++            );
+         try
+         {
+             if (job->executeComplete)
+@@ -1464,6 +1481,8 @@
+         if (!job->notified)
+         {
+             job->notified = true;
++            if (job->traceMatch())
++                trace::record(trace::Phase::ServiceReply, job->id);
+             try
+             {
+                 if constexpr (std::is_same_v<
+@@ -1538,6 +1557,28 @@
+                 nextJob == UINT64_MAX)
+                 return std::unexpected(rpc::OVERLOADED);
+             job->id = ++nextJob;
++            if (job->traceMatch())
++            {
++                trace::start();
++                trace::record(
++                    trace::Phase::ServiceAdmitted,
++                    job->id,
++                    job->execute.connection_id(),
++                    job->execute.message().request_id()
++                );
++                trace::record(
++                    trace::Phase::ServiceKind,
++                    job->id,
++                    job->execute.message().msg_id(),
++                    static_cast<std::uint64_t>(
++                        std::chrono::duration_cast<
++                            std::chrono::nanoseconds>(
++                            job->context.deadline.time_since_epoch()
++                        )
++                            .count()
++                    )
++                );
++            }
+             jobs.emplace(job->id, job);
+             active = jobs.size();
+         }
+@@ -1549,6 +1590,11 @@
+                 {
+                     try
+                     {
++                        if (job->traceMatch())
++                            trace::record(
++                                trace::Phase::ServiceTurn,
++                                job->id
++                            );
+                         const auto status = self->abandoned(job);
+                         if (status != rpc::OK)
+                         {
+@@ -1953,6 +1999,10 @@
+             }
+             mutation(work, std::move(capture));
+         };
++        const auto id = job->traceMatch() ? job->id : 0;
++        if (id)
++            trace::record(trace::Phase::ServicePostAuthority, id);
++        const trace::Dispatch dispatch(id);
+         auto mode = tick ? LobbyAuthority::MutationMode::Tick
+                          : LobbyAuthority::MutationMode::Control;
+         if (!tick && job->kind == Job::Kind::Execute &&
+@@ -1968,6 +2018,13 @@
+                  complete = std::move(complete)](auto result) mutable
+                 {
+                     job->transaction = {};
++                    if (job->traceMatch())
++                        trace::record(
++                            trace::Phase::ServiceAuthorityDone,
++                            job->id,
++                            result ? result->committed->revision : 0,
++                            result ? 0 : 1
++                        );
+                     if (!result)
+                     {
+                         self->retire(
+@@ -2777,6 +2834,13 @@
+ )
+ {
+     job->transaction = {};
++    if (job->traceMatch())
++        trace::record(
++            trace::Phase::ReadyIngressCommitted,
++            job->id,
++            result ? result->commit.committed->revision : 0,
++            result && result->receipt ? result->receipt->sequence : 0
++        );
+     if (!result)
+     {
+         retire(job, authorityError(result.error()));
+@@ -2794,6 +2858,13 @@
+         job->roomWait = Job::RoomWait::Command;
+         job->room = result->receipt->room;
+         job->operationId = std::to_string(result->receipt->sequence);
++        if (job->traceMatch())
++            trace::record(
++                trace::Phase::ReadyReceipt,
++                job->id,
++                job->room.room,
++                result->receipt->sequence
++            );
+         coordinator.wake();
+         pollRoom(job);
+         return;
+@@ -2876,6 +2947,10 @@
+     std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+         accepted;
+     const auto before = selected ? hotNanos(Clock::now()) : 0;
++    const auto traceId = job->traceMatch() ? job->id : 0;
++    if (traceId)
++        trace::record(trace::Phase::ReadyIngressBegin, traceId);
++    const trace::Dispatch dispatch(traceId);
+     try
+     {
+         accepted = authority.submitIngress(
+@@ -2902,6 +2977,13 @@
+         throw;
+     }
+     const auto after = selected ? hotNanos(Clock::now()) : 0;
++    if (traceId)
++        trace::record(
++            trace::Phase::ReadyIngressReturn,
++            traceId,
++            bool(accepted),
++            accepted ? 0 : static_cast<unsigned>(accepted.error())
++        );
+     if (selected)
+     {
+         hotOffers->recordBracket(token.sequence, before, after);
+@@ -3366,6 +3448,12 @@
+                 admitted->kind != Job::RoomWait::None)
+             {
+                 job->roomWait = admitted->kind;
++                if (job->traceMatch())
++                    trace::record(
++                        trace::Phase::ServiceWaitRoom,
++                        job->id,
++                        committed.committed->revision
++                    );
+                 job->room = admitted->room;
+                 job->operationId = std::to_string(admitted->sequence);
+                 self->coordinator.wake();
+@@ -3510,6 +3598,16 @@
+         now,
+         wall
+     );
++    if (job->traceMatch() && !job->diagnosticQuerySeen)
++    {
++        job->diagnosticQuerySeen = true;
++        trace::record(
++            trace::Phase::QueryFirstImage,
++            job->id,
++            snapshot->revision,
++            route->identity.room
++        );
++    }
+     arena::room::CommandResult result;
+     const auto permitted = service::room::authorizeRoomQuery(
+         *image->second,
+@@ -3522,10 +3620,43 @@
+         );
+     else if (!queryImageCurrent(*image->second, context))
+     {
++        if (job->traceMatch() && !job->diagnosticQueryDeferred)
++        {
++            job->diagnosticQueryDeferred = true;
++            trace::record(
++                trace::Phase::QueryDeferred,
++                job->id,
++                snapshot->revision,
++                image->second->logicalCutoff
++            );
++            trace::record(
++                trace::Phase::QueryRosterSizes,
++                job->id,
++                image->second->actor.players.size(),
++                context.roster.size()
++            );
++            trace::record(
++                trace::Phase::QueryPhase,
++                job->id,
++                image->second->managed
++                    ? static_cast<unsigned>(
++                          image->second->managed->phase
++                      )
++                    : 0,
++                route->identity.room
++            );
++        }
+         job->roomWait = Job::RoomWait::Query;
+         coordinator.wake();
+         return;
+     }
++    else if (job->traceMatch() && job->diagnosticQueryDeferred)
++        trace::record(
++            trace::Phase::QueryUnblocked,
++            job->id,
++            snapshot->revision,
++            image->second->logicalCutoff
++        );
+     finish(encodeRoomReply(command, result, *image->second));
+ }
+ void LobbyService::State::pollRoom(const std::shared_ptr<Job>& job)
+@@ -3572,6 +3703,12 @@
+                 service::match::TicketState::Assigned &&
+             found->active && !found->roomId)
+             return;
++        if (job->traceMatch())
++            trace::record(
++                trace::Phase::ServiceRoomCleared,
++                job->id,
++                snapshot->revision
++            );
+         job->roomWait = Job::RoomWait::None;
+         mutate(job);
+         return;
+@@ -3613,6 +3750,13 @@
+     }
+     if (!receipt->second.applied)
+         return;
++    if (job->traceMatch())
++        trace::record(
++            trace::Phase::ReadyApplied,
++            job->id,
++            snapshot->revision,
++            receipt->second.sequence
++        );
+     Envelope reply;
+     if (!reply.ParseFromString(receipt->second.response) ||
+         reply.payload_case() == Envelope::PAYLOAD_NOT_SET)
+@@ -3629,6 +3773,7 @@
+ }
+ void LobbyService::State::poll()
+ {
++    const trace::Runtime runtime(trace::Phase::ServicePollRuntime);
+     try
+     {
+         if (normalAck)
+--- services/lobby/src/LobbyAuthority.cpp
++++ .cache/ready-status-current/sources/LobbyAuthority.cpp
+@@ -1,9 +1,9 @@
++#include "MatchStageDiagnostic.h"
++namespace trace = arena_day35_match_trace;
+ /** @file
+  * @brief Syncs complete disposable Lobby candidates before
+  * publication and replies.
+  */
+-#include "lobby/LobbyAuthority.h"
+-
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -32,6 +32,7 @@
+ #include "MetadataFirstIndex.h"
+ #include "RoomIngress.h"
+ #include "lobby/LegacyRoomImport.h"
++#include "lobby/LobbyAuthority.h"
+ #include "lobby/ReplayArchive.h"
+ #include "room/RoomWire.h"
+ #include "storage.pb.h"
+@@ -1127,6 +1128,7 @@
+         /// Exact-generation credit survives the physical callback
+         /// body.
+         std::optional<detail::IngressQos::Loan> ingressQosLoan;
++        std::uint64_t traceId{0};
+     };
+     struct ScheduledAdmission
+     {
+@@ -1312,6 +1314,7 @@
+     }
+     struct Batch
+     {
++        unsigned diagnosticClass{0};
+         std::shared_ptr<Snapshot> snapshot;
+         std::optional<RoomMigration::Candidate> directoryCandidate;
+         std::vector<std::shared_ptr<Job>> jobs;
+@@ -2166,6 +2169,35 @@
+                     .count()
+             );
+             ++applied;
++            if (cell.pending->ordinal <= 4)
++            {
++                trace::record(
++                    trace::Phase::AutoAck,
++                    id.room,
++                    batch.snapshot->revision,
++                    cell.pending->ordinal
++                );
++                trace::record(
++                    trace::Phase::AutoAckDue,
++                    id.room,
++                    static_cast<std::uint64_t>(
++                        std::chrono::duration_cast<
++                            std::chrono::nanoseconds>(
++                            cell.pending->due.time_since_epoch()
++                        )
++                            .count()
++                    ),
++                    cell.firstDue
++                        ? static_cast<std::uint64_t>(
++                              std::chrono::duration_cast<
++                                  std::chrono::nanoseconds>(
++                                  cell.firstDue->time_since_epoch()
++                              )
++                                  .count()
++                          )
++                        : 0
++                );
++            }
+             if (config.onAutoAck && cell.firstDue)
+             {
+                 const AutoAckObservation observation{
+@@ -2651,6 +2683,21 @@
+             if (!budget.tryAccept(*cost))
+                 continue;
+             roomChanges.push_back(std::move(accepted));
++            if (logical <= 4)
++            {
++                trace::record(
++                    trace::Phase::GeneratedCutoff,
++                    id.room,
++                    base->revision + 1,
++                    logical
++                );
++                trace::record(
++                    trace::Phase::GeneratedCutoffClock,
++                    id.room,
++                    static_cast<std::uint64_t>(nanos(now)),
++                    static_cast<std::uint64_t>(wall) * 1000
++                );
++            }
+             if (cell.observedDue > cell.admitted)
+                 scheduled.push_back(
+                     {id,
+@@ -3164,12 +3211,38 @@
+             batch->expectedWrites.end(),
+             [](const auto& a, const auto& b) { return a.key < b.key; }
+         );
++        trace::record(
++            trace::Phase::AuthoritySubmit,
++            0,
++            batch->snapshot->revision,
++            proofBytes
++        );
++        trace::record(
++            trace::Phase::AuthorityClass,
++            0,
++            batch->snapshot->revision,
++            batch->diagnosticClass
++        );
++        for (const auto& job : batch->jobs)
++            if (job->traceId)
++                trace::record(
++                    trace::Phase::AuthoritySubmit,
++                    job->traceId,
++                    batch->snapshot->revision,
++                    proofBytes
++                );
+         const auto accepted = store->commit(
+             batch->snapshot->revision - 1,
+             std::move(mutations),
+             [self = shared_from_this(),
+              batch](AtomicJournal::Result result)
+             {
++                trace::record(
++                    trace::Phase::AuthorityCallback,
++                    0,
++                    batch->snapshot->revision,
++                    bool(result)
++                );
+                 self->writing = false;
+                 {
+                     std::lock_guard lock(self->mutex);
+@@ -3234,6 +3307,11 @@
+                         self->fail();
+                         return;
+                     }
++                    trace::record(
++                        trace::Phase::AuthorityPublished,
++                        0,
++                        batch->snapshot->revision
++                    );
+                     self->notifyPublication();
+                     logRoomPublications(batch->roomEvents);
+                     for (const auto binding : batch->revoked)
+@@ -3329,6 +3407,12 @@
+                 throw std::invalid_argument(
+                     "authority revision exhausted"
+                 );
++            trace::record(
++                trace::Phase::AuthorityBuild,
++                0,
++                source->revision + 1,
++                tick
++            );
+             WorkingState::Auxiliary frozen;
+             frozen.now = config.now();
+             frozen.wall = config.wallNow();
+@@ -3821,6 +3905,38 @@
+                      source->m_domain->core->encodedCore}
+                 );
+             auto batch = std::make_shared<Batch>();
++            batch->diagnosticClass = (tick ? 1u : 0u) |
++                                     (roomOnly ? 2u : 0u) |
++                                     (queueLocalMaintenance ? 4u : 0u
++                                     ) |
++                                     (ingressBatch ? 8u : 0u) |
++                                     (!jobs.empty() &&
++                                              bool(jobs.front()
++                                                       ->roomBuilder)
++                                          ? 16u
++                                          : 0u) |
++                                     (queuedTickets ? 32u : 0u) |
++                                     (std::any_of(
++                                          jobs.begin(),
++                                          jobs.end(),
++                                          [](const auto& job) {
++                                              return job->traceId !=
++                                                     0;
++                                          }
++                                      )
++                                          ? 64u
++                                          : 0u) |
++                                     (shareCutoffs ? 128u : 0u);
++            for (const auto& change : changes)
++                if (const auto* value = std::get_if<RoomApply>(&change
++                    );
++                    value && value->image.logicalTick <= 4)
++                    trace::record(
++                        trace::Phase::PreparedApply,
++                        value->room.room,
++                        next->revision,
++                        value->image.logicalTick
++                    );
+             batch->snapshot = next;
+             batch->scheduled = std::move(scheduled);
+             batch->cutoffAfter = after;
+@@ -3905,6 +4021,9 @@
+     void pump()
+     try
+     {
++        const trace::Runtime runtime(
++            trace::Phase::AuthorityPumpRuntime
++        );
+         if (writing)
+             return;
+         if (stopping.load())
+@@ -4024,6 +4143,14 @@
+             }
+         }
+         lastWasTick = tick;
++        for (const auto& job : jobs)
++            if (job->traceId)
++                trace::record(
++                    trace::Phase::AuthorityPicked,
++                    job->traceId,
++                    source->revision + 1,
++                    tick
++                );
+         for (auto it = jobs.begin(); it != jobs.end();)
+             if (expired(**it))
+             {
+@@ -4033,6 +4160,11 @@
+                     std::lock_guard lock(mutex);
+                     ++counts.cancelled;
+                 }
++                if (job->traceId)
++                    trace::record(
++                        trace::Phase::AuthorityExpired,
++                        job->traceId
++                    );
+                 deliver(job, std::unexpected(Error::Cancelled));
+             }
+             else
+@@ -4809,6 +4941,7 @@
+         mode == MutationMode::Tick,
+         mode == MutationMode::MatchStatus});
+     const bool atTick = job->atTick;
++    job->traceId = trace::matchDispatch;
+     Cancellation cancel = [cancelled]
+     { cancelled->store(true, std::memory_order_release); };
+     auto state = m_state;
+@@ -4845,6 +4978,13 @@
+         }
+         (atTick ? state->roomJobs : state->controlJobs)
+             .push_back(job);
++        if (job->traceId)
++            trace::record(
++                trace::Phase::AuthorityEnqueue,
++                job->traceId,
++                state->controlJobs.size(),
++                state->roomJobs.size()
++            );
+         if (atTick)
+             state->lastRoomSequence = job->roomSequence;
+         ++state->counts.pending;
+@@ -4895,6 +5035,7 @@
+     job->ingress = std::move(ingress);
+     job->ingressComplete = std::move(completion);
+     job->externalCancellation = std::move(externalCancellation);
++    job->traceId = trace::matchDispatch;
+     Cancellation cancel = [cancelled]
+     { cancelled->store(true, std::memory_order_release); };
+     const auto state = m_state;
+@@ -4932,6 +5073,13 @@
+         try
+         {
+             state->roomJobs.push_back(job);
++            if (job->traceId)
++                trace::record(
++                    trace::Phase::AuthorityEnqueue,
++                    job->traceId,
++                    state->controlJobs.size(),
++                    state->roomJobs.size()
++                );
+         }
+         catch (...)
+         {
+--- shared/src/persistence/AtomicJournal.cpp
++++ .cache/ready-status-current/sources/AtomicJournal.cpp
+@@ -1,9 +1,9 @@
++#include "MatchStageDiagnostic.h"
++namespace trace = arena_day35_match_trace;
+ /** @file
+  * @brief Writes checksummed authority batches on one disk owner and
+  * recovers CAS state.
+  */
+-#include "persistence/AtomicJournal.h"
+-
+ #include <fcntl.h>
+ #include <sys/file.h>
+ #include <sys/stat.h>
+@@ -32,6 +32,8 @@
+ #include <boost/crc.hpp>
+ 
+ #include "os/FileDescriptor.h"
++
++#include "persistence/AtomicJournal.h"
+ 
+ namespace arena::persistence
+ {
+@@ -1059,6 +1061,11 @@
+ 
+     Result process(Job& job)
+     {
++        trace::record(
++            trace::Phase::JournalBegin,
++            0,
++            job.expected + 1
++        );
+         {
+             std::lock_guard gate(mutex);
+             if (counts.poisoned)
+@@ -1138,15 +1145,34 @@
+             ),
+             spliceCount
+         );
++        trace::record(
++            trace::Phase::JournalEncoded,
++            0,
++            next->revision,
++            bytes.size()
++        );
+         if (image)
+         {
+             if (!replaceJournal(*image))
+                 return uncertain();
+             offset = image->size();
+         }
+-        if (!writeAll(journal.get(), bytes, offset) ||
+-            !syncFile(journal.get()))
++        if (!writeAll(journal.get(), bytes, offset))
+             return uncertain();
++        trace::record(
++            trace::Phase::JournalWrote,
++            0,
++            next->revision,
++            bytes.size()
++        );
++        if (!syncFile(journal.get()))
++            return uncertain();
++        trace::record(
++            trace::Phase::JournalSynced,
++            0,
++            next->revision,
++            bytes.size()
++        );
+         published.store(std::move(next), std::memory_order_release);
+         {
+             std::lock_guard gate(mutex);

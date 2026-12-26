@@ -1,0 +1,203 @@
+--- a/tests/lobby/LobbyAuthorityTest.cpp
++++ b/tests/lobby/LobbyAuthorityTest.cpp
+@@ -7984,3 +7984,200 @@
+     EXPECT_FALSE(unknown.activated);
+     EXPECT_EQ(policy.retainedMembers(), 1u);
+ }
++
++#include "../../services/lobby/src/MetadataFirstIndex.h"
++
++TEST_F(
++    MetadataRoomIndexTest,
++    UnorderedManagedRegistryNormalizesOnlyAfterWalAndReopens
++)
++{
++    const auto last = seedThousand();
++    const auto original = authority->snapshot();
++    const auto canonicalCore = encodeCoreCheckpoint(original->core);
++    ASSERT_TRUE(canonicalCore);
++    const auto canonicalMeta = original->meta.SerializeAsString();
++    auto shuffled = original->core;
++    std::reverse(
++        shuffled.registry.entries.begin(),
++        shuffled.registry.entries.end()
++    );
++    std::reverse(
++        shuffled.registry.rooms.begin(),
++        shuffled.registry.rooms.end()
++    );
++    for (auto& room : shuffled.registry.rooms)
++        std::reverse(room.players.begin(), room.players.end());
++    ASSERT_TRUE(OnlineRegistry::validateCheckpoint(
++        shuffled.registry,
++        config.registry
++    ));
++    const auto shuffledCore = encodeCoreCheckpoint(shuffled);
++    ASSERT_TRUE(shuffledCore);
++    ASSERT_NE(*shuffledCore, *canonicalCore);
++    close();
++
++    std::map<std::string, std::string> expectedValues;
++    {
++        AtomicJournal journal(context.get_executor(), config.journal);
++        for (const auto& [key, value] : journal.snapshot()->values)
++            expectedValues.emplace(key, value);
++        ASSERT_EQ(
++            expectedValues.at("authority/core"),
++            *canonicalCore
++        );
++        ASSERT_EQ(expectedValues.at("authority/meta"), canonicalMeta);
++        const auto seeded = std::make_shared<
++            std::optional<AtomicJournal::Result>>();
++        ASSERT_TRUE(journal.commit(
++            journal.snapshot()->revision,
++            {{"authority/core", *shuffledCore}},
++            [seeded](auto result)
++            { seeded->emplace(std::move(result)); }
++        ));
++        ASSERT_TRUE(until([&] { return seeded->has_value(); }));
++        ASSERT_TRUE(**seeded);
++        journal.stop();
++        ASSERT_TRUE(until([&] { return journal.stats().closed; }));
++    }
++    open();
++    const auto recovered = authority->snapshot();
++    ASSERT_EQ(recovered->roomImages.size(), 1000U);
++    ASSERT_EQ(recovered->meta.transports_size(), 2000);
++    ASSERT_EQ(encodeCoreCheckpoint(recovered->core), shuffledCore);
++    ASSERT_EQ(recovered->meta.SerializeAsString(), canonicalMeta);
++    ASSERT_EQ(
++        recovered->core.registry.entries.front().snapshot.playerId,
++        original->core.registry.entries.back().snapshot.playerId
++    );
++    ASSERT_EQ(
++        recovered->core.registry.rooms.front().roomId,
++        original->core.registry.rooms.back().roomId
++    );
++    {
++        std::lock_guard lock(syncMutex);
++        releaseSync = false;
++        syncHeld = false;
++        holdNextSync = true;
++    }
++    struct ReleaseHeldWal
++    {
++        ~ReleaseHeldWal()
++        {
++            unblockSync();
++        }
++    } releaseHeldWal;
++    auto pending = submit([](auto&, auto capture) { capture(pong()); }
++    );
++    ASSERT_TRUE(until([] { return syncHeld.load(); }));
++    EXPECT_FALSE(pending.result->has_value());
++    EXPECT_EQ(authority->snapshot(), recovered);
++    EXPECT_EQ(encodeCoreCheckpoint(recovered->core), shuffledCore);
++    unblockSync();
++    const auto committed = await(pending);
++    ASSERT_TRUE(committed);
++    const auto normalized = committed->committed;
++    EXPECT_EQ(normalized->revision, recovered->revision + 1);
++    EXPECT_EQ(encodeCoreCheckpoint(normalized->core), canonicalCore);
++    EXPECT_EQ(normalized->meta.SerializeAsString(), canonicalMeta);
++    EXPECT_EQ(
++        normalized->directory->find(last)->image,
++        recovered->directory->find(last)->image
++    );
++    EXPECT_EQ(encodeCoreCheckpoint(recovered->core), shuffledCore);
++    const auto keys = lastWalKeys(directory / "authority.wal");
++    EXPECT_TRUE(keys.contains("authority/core"));
++    EXPECT_TRUE(keys.contains("authority/meta"));
++    close();
++    open();
++    EXPECT_EQ(
++        encodeCoreCheckpoint(authority->snapshot()->core),
++        canonicalCore
++    );
++    EXPECT_EQ(
++        authority->snapshot()->meta.SerializeAsString(),
++        canonicalMeta
++    );
++    EXPECT_EQ(authority->snapshot()->roomImages.size(), 1000U);
++    close();
++    {
++        AtomicJournal journal(context.get_executor(), config.journal);
++        const std::map<std::string, std::string> actualValues(
++            journal.snapshot()->values.begin(),
++            journal.snapshot()->values.end()
++        );
++        EXPECT_EQ(actualValues, expectedValues);
++        journal.stop();
++        EXPECT_TRUE(until([&] { return journal.stats().closed; }));
++    }
++}
++
++TEST(
++    MetadataFirstIndexTest,
++    FixedSeedFirstOccurrenceMatchesEmplaceWithoutReordering
++)
++{
++    using Row = std::pair<std::uint64_t, std::uint64_t>;
++    const auto max = std::numeric_limits<std::uint64_t>::max();
++    std::vector<std::vector<std::uint64_t>> keys{
++        {},
++        {max},
++        {0, max, 0, max},
++        {9, 3, 9, 1, 3, 9},
++        {max, max - 1, 1, max, 0, max - 1}};
++    std::mt19937_64 random(0x37f1a7ULL);
++    for (unsigned sample = 0; sample < 256; ++sample)
++    {
++        std::vector<std::uint64_t> values;
++        const auto size = random() % 129;
++        for (std::size_t i = 0; i < size; ++i)
++        {
++            const auto value = random();
++            values.push_back(value % 7 == 0 ? max : value % 31);
++        }
++        keys.push_back(std::move(values));
++    }
++    std::size_t lookups = 0;
++    for (std::size_t sample = 0; sample < keys.size(); ++sample)
++    {
++        SCOPED_TRACE(sample);
++        std::vector<Row> source;
++        for (const auto key : keys[sample])
++            source.emplace_back(key, source.size());
++        const auto unchanged = source;
++        std::map<std::uint64_t, const Row*> oracle;
++        for (const auto& value : source)
++            oracle.emplace(value.first, &value);
++        const service::lobby::detail::MetadataFirstIndex<Row> index(
++            source,
++            [](const Row& value) { return value.first; }
++        );
++        auto queries = keys[sample];
++        for (std::uint64_t key = 0; key < 33; ++key)
++            queries.push_back(key);
++        queries.insert(queries.end(), {max, max - 1, max - 2});
++        for (const auto key : queries)
++        {
++            ++lookups;
++            const auto expected = oracle.find(key);
++            const auto actual = index.find(key);
++            if (expected == oracle.end())
++                EXPECT_EQ(actual, index.end()) << key;
++            else
++            {
++                ASSERT_NE(actual, index.end()) << key;
++                EXPECT_EQ(actual->first, key);
++                EXPECT_EQ(actual->second, expected->second);
++            }
++        }
++        EXPECT_EQ(source, unchanged);
++    }
++    ::testing::Test::RecordProperty(
++        "fixed_seed_arrays",
++        std::to_string(keys.size())
++    );
++    ::testing::Test::RecordProperty(
++        "first_occurrence_lookups",
++        std::to_string(lookups)
++    );
++}

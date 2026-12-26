@@ -1,0 +1,261 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/services/lobby/src/RoomCoordinator.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-hot-service-wiring/.cache/day35-hot-service-wiring/co-worker-flow-diagnostic/RoomCoordinatorDiagnostic.cpp
+@@ -3,6 +3,7 @@
+  * transaction owner.
+  */
+ #include "lobby/RoomCoordinator.h"
++#include "Day35FlowDiagnostic.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -691,6 +692,7 @@
+             workView->qualified == qualified &&
+             currentWorkView(*workView, snapshot, now))
+             return workView;
++        day35_flow_diag::hotCounts[day35_flow_diag::ViewRebuild].fetch_add(day35_flow_diag::enabled.load()?1:0);
+         const auto previous = workView;
+         auto next = std::make_shared<WorkView>();
+         next->revision = snapshot->revision;
+@@ -712,6 +714,7 @@
+                 route->lifecycle == RoomRouteLifecycle::Retired ||
+                 manualPending(*snapshot, id))
+                 continue;
++            day35_flow_diag::hot(day35_flow_diag::ViewSeen,id.room,id.incarnation,route->image.cursor,route->inbox.size());
+             if (route->handoff && !terminal(route->handoff->phase))
+             {
+                 next->items.push_back(
+@@ -825,6 +828,7 @@
+                                         route->owner &&
+                                     grant->second.epoch ==
+                                         route->ownerEpoch;
++                day35_flow_diag::hot(active?day35_flow_diag::Active:day35_flow_diag::Cold,id.room,id.incarnation,route->ownerEpoch,snapshot->revision);
+                 next->items.push_back(
+                     {id,
+                      active ? WorkKind::Execute : WorkKind::Activate,
+@@ -1145,6 +1149,9 @@
+         Completion completion)
+     {
+         const auto token = currentJob;
++        const auto* diagnosticKey = running.find(token);
++        constexpr unsigned diagnosticMethod = std::is_same_v<Reply, pb::HealthReply> ? day35_flow_diag::Probe : std::is_same_v<Reply, pb::StageReceipt> ? day35_flow_diag::Stage : std::is_same_v<Reply, pb::CacheReceipt> ? day35_flow_diag::Activate : std::is_same_v<Reply, pb::ExecuteReply> ? day35_flow_diag::Execute : day35_flow_diag::Other;
++        day35_flow_diag::Meta diagnostic{static_cast<std::uint8_t>(diagnosticMethod),static_cast<std::uint8_t>(diagnosticMethod==day35_flow_diag::Stage ? day35_flow_diag::destinationNode : diagnosticKey ? day35_flow_diag::node(diagnosticKey->owner) : day35_flow_diag::probeNode),day35_flow_diag::selected(id.room,id.incarnation),false};
+         const auto foundLoan = dataLoans.find(token);
+         const auto loan = foundLoan == dataLoans.end()
+                               ? std::shared_ptr<
+@@ -1171,6 +1178,7 @@
+             /// returned.
+             Completion handler;
+             std::optional<RoomClient::Result<Reply>> result;
++            day35_flow_diag::Meta diagnostic;
+             /** @brief Builds one explicit credit-last callback owner.
+              * @param[in] tail Lifetime reservation for every actual
+              * RPC class.
+@@ -1216,6 +1224,7 @@
+             token,
+             std::move(completion)
+         );
++        capture->diagnostic=diagnostic;
+         if (nextRpcDelivery == UINT64_MAX)
+         {
+             JobScope scope(*this, token);
+@@ -1239,6 +1248,7 @@
+             --self->transports;
+             try
+             {
++                day35_flow_diag::record(capture->diagnostic,capture->diagnostic.synthetic?day35_flow_diag::SyntheticDone:day35_flow_diag::RealDone,*capture->result?0:static_cast<unsigned>(capture->result->error()));
+                 capture->handler(std::move(*capture->result));
+             }
+             catch (...)
+@@ -1290,14 +1300,18 @@
+         );
+         try
+         {
++            if(diagnosticMethod!=day35_flow_diag::Other) { try { const auto observed=jobClient().stats(); day35_flow_diag::peek(&jobClient()==&client?0:&jobClient()==&controlClient?1:2,observed.inflight,observed.physicalCalls,config.client.maxInflight); } catch(...) {} }
++            day35_flow_diag::record(capture->diagnostic,day35_flow_diag::Start);
+             admitted = start(received);
+         }
+         catch (...)
+         {
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
++        day35_flow_diag::record(capture->diagnostic,admitted?day35_flow_diag::Admit:day35_flow_diag::SyncRejected,admitted?0:static_cast<unsigned>(admitted.error()));
+         if (!admitted)
+         {
++            capture->diagnostic.synthetic=true;
+             // Synthetic and real results use the same
+             // claim-before-write gate.
+             received(RoomClient::Result<Reply>(
+@@ -1825,6 +1839,7 @@
+             auto admission = reserveRpc(node, RpcClass::Probe);
+             if (!admission.allowed)
+                 continue;
++            day35_flow_diag::probeNode=day35_flow_diag::node(node);
+             current.probing = true;
+             current.due = Mono::now() + config.probe;
+             rpc<pb::HealthReply>(
+@@ -1841,9 +1856,12 @@
+                     if (found == self->health.end())
+                         return;
+                     auto& state = found->second;
++                    const bool diagnosticBefore=state.ready;
++                    const bool diagnosticChanged=result&&!state.worker.empty()&&state.worker!=result->worker_id();
+                     state.probing = false;
+                     state.ready = result && result->ready() &&
+                                   version == self->runtimeVersion();
++                    day35_flow_diag::probe(day35_flow_diag::node(node),diagnosticBefore,state.ready,diagnosticChanged,result?0:static_cast<unsigned>(result.error()));
+                     state.version = version;
+                     if (state.ready)
+                         state.worker = result->worker_id();
+@@ -2149,6 +2167,8 @@
+             complete(false);
+             return;
+         }
++        day35_flow_diag::Destination diagnosticDestination(owner);
++        try {const auto diagnosticObserved=controlClient.stats();day35_flow_diag::stagePeek(diagnosticObserved.inflight,diagnosticObserved.physicalCalls,config.client.maxInflight);}catch(...){}
+         pb::StageRequest request;
+         request.set_version(1);
+         request.set_worker_id(owner);
+@@ -2385,9 +2405,11 @@
+                         route
+                     ))
+                 {
++                    day35_flow_diag::hot(day35_flow_diag::ActivateStale,route.identity.room,route.identity.incarnation);
+                     self->done(route.identity, true);
+                     return;
+                 }
++                day35_flow_diag::hot(day35_flow_diag::Installed,route.identity.room,route.identity.incarnation,route.ownerEpoch,snapshot->revision);
+                 // Invalidate before allocation or partial grant
+                 // assignment.
+                 self->workView.reset();
+@@ -2423,6 +2445,7 @@
+         );
+         if (final == route.inbox.end())
+         {
++            day35_flow_diag::hot(day35_flow_diag::ExecuteNoTick,id.room,id.incarnation);
+             done(id, true);
+             return;
+         }
+@@ -2500,10 +2523,12 @@
+     )
+     {
+         const auto id = before.identity;
++        day35_flow_diag::hot(day35_flow_diag::Proposal,id.room,id.incarnation,before.image.cursor,count);
+         auto image = rw::unpackImage(reply.image());
+         if (!image ||
+             reply.results_size() != static_cast<int>(commands.size()))
+         {
++            day35_flow_diag::hot(day35_flow_diag::ProposalBad,id.room,id.incarnation);
+             done(id);
+             return;
+         }
+@@ -2595,6 +2620,8 @@
+                 const auto* current = snapshot.directory->find(
+                     before.identity
+                 );
++                day35_flow_diag::hot(day35_flow_diag::ApplyBuild,before.identity.room,before.identity.incarnation,before.image.cursor,current?current->image.cursor:0);
++                if (!sameBase(current,before)) day35_flow_diag::hot(day35_flow_diag::ApplyBaseBad,before.identity.room,before.identity.incarnation);
+                 if (!sameBase(current, before) ||
+                     current->inbox.size() < count ||
+                     (current->handoff &&
+@@ -2603,8 +2630,8 @@
+                          RoomMigrationPhase::Preparing))
+                     return false;
+                 for (std::size_t index = 0; index < count; ++index)
+-                    if (current->inbox[index] != before.inbox[index])
+-                        return false;
++                    if (current->inbox[index] != before.inbox[index]) {day35_flow_diag::hot(day35_flow_diag::ApplyPrefixBad,before.identity.room,before.identity.incarnation);return false;}
++                day35_flow_diag::hot(day35_flow_diag::ApplyBuilt,before.identity.room,before.identity.incarnation);
+                 changes.push_back(apply);
+                 return true;
+             };
+@@ -2668,8 +2695,9 @@
+             };
+         }
+         action->complete =
+-            [self = shared_from_this(), id](bool ok, Status)
+-        {
++            [self = shared_from_this(), id](bool ok, Status diagnosticStatus)
++        {
++            day35_flow_diag::hot(ok?day35_flow_diag::ApplyDoneOk:day35_flow_diag::ApplyDoneBad,id.room,id.incarnation,static_cast<unsigned>(diagnosticStatus));
+             self->done(id, ok);
+             if (ok)
+             {
+@@ -2677,6 +2705,7 @@
+                 ++self->counts.applied;
+             }
+         };
++        day35_flow_diag::hot(day35_flow_diag::ApplyQueued,id.room,id.incarnation,action->parallelSafe);
+         enqueue(std::move(action));
+     }
+     void progress(const RoomRouteRecord& route)
+@@ -2709,6 +2738,8 @@
+                 deferRpc(id);
+                 return;
+             }
++            day35_flow_diag::Destination diagnosticDestination(h.target);
++            try {const auto diagnosticObserved=controlClient.stats();day35_flow_diag::stagePeek(diagnosticObserved.inflight,diagnosticObserved.physicalCalls,config.client.maxInflight);} catch(...) {}
+             pb::StageRequest request;
+             request.set_version(1);
+             request.set_worker_id(h.target);
+@@ -2795,15 +2826,13 @@
+      */
+     bool available(detail::RoomJobKeyView key) const noexcept
+     {
+-        if (running.contains(key))
+-            return false;
++        if (running.contains(key)) {day35_flow_diag::hot(day35_flow_diag::Running,key.room.room,key.room.incarnation);return false;}
+         if (running.size(key.lane) >= (key.lane == Lane::Data
+                                            ? 2 * config.maxInflight
+                                            : config.maxInflight))
+             return false;
+         const auto found = retry.find(key);
+-        if (found != retry.end() && Mono::now() < found->second)
+-            return false;
++        if (found != retry.end() && Mono::now() < found->second) {day35_flow_diag::hot(day35_flow_diag::Retry,key.room.room,key.room.incarnation);return false;}
+         return nextToken != UINT64_MAX;
+     }
+     bool eligible(
+@@ -2939,12 +2968,12 @@
+             do
+             {
+                 const auto& item = *current;
++                day35_flow_diag::hot(day35_flow_diag::Candidate,item.room.room,item.room.incarnation,static_cast<unsigned>(item.kind));
+                 if (++current == items.end())
+                     current = items.begin();
+                 const bool data = item.kind == WorkKind::Activate ||
+                                   item.kind == WorkKind::Execute;
+-                if (data && !dataAvailable)
+-                    continue;
++                if (data && !dataAvailable) {day35_flow_diag::hot(day35_flow_diag::DataFull,item.room.room,item.room.incarnation);continue;}
+                 const auto lane = data ? Lane::Data : Lane::Control;
+                 const auto limit = lane == Lane::Data
+                                        ? 2 * config.maxInflight
+@@ -2972,8 +3001,11 @@
+                         progress(*route);
+                     break;
+                 case WorkKind::Recover:
+-                    if (eligible(item.room))
++                    if (eligible(item.room)) {
++                        day35_flow_diag::hot(day35_flow_diag::Recover,item.room.room,item.room.incarnation,route->ownerEpoch,snapshot->revision);
++                        day35_flow_diag::event(1,2,day35_flow_diag::Other,day35_flow_diag::node(route->owner),0,route->ownerEpoch,snapshot->revision,item.room.room,item.room.incarnation);
+                         recoverOwner(*route, item.target);
++                    }
+                     break;
+                 case WorkKind::Prune:
+                     if (eligible(item.room))
+@@ -3294,6 +3326,7 @@
+      */
+     void requestPass(bool external = false) noexcept
+     {
++        if(day35_flow_diag::enabled.load())day35_flow_diag::hotCounts[day35_flow_diag::PassRequested].fetch_add(1);
+         {
+             std::lock_guard lock(mutex);
+             if (counts.stopped || (external && stopping.load()) ||
+@@ -3328,6 +3361,7 @@
+     }
+     void pass() noexcept
+     {
++        if(day35_flow_diag::enabled.load())day35_flow_diag::hotCounts[day35_flow_diag::Pass].fetch_add(1);
+         {
+             std::lock_guard lock(mutex);
+             if (counts.stopped)

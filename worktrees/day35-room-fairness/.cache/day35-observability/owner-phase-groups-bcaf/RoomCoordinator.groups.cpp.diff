@@ -1,0 +1,207 @@
+--- SOURCE/services/lobby/src/RoomCoordinator.cpp@bcaf
++++ CACHE/RoomCoordinator.groups.cpp
+@@ -1,3 +1,8 @@
++#include "PhaseTiming.hpp"
++extern "C" std::uint64_t day35_coordinator_phase_variant_marker() noexcept
++{
++    return 0xd350c00000000004ULL;
++}
+ /** @file
+  * @brief Joins exact Room worker proposals to the single Lobby
+  * transaction owner.
+@@ -25,6 +30,23 @@
+ #include "lobby/Protocol.h"
+ #include "room/RoomWire.h"
+ 
++// Cache-only status bucket provenance; OTHER retains unrecognized values.
++static_assert(
++    arena::rpc::OK == 0 &&
++    arena::rpc::INVALID_ARGUMENT == 1 &&
++    arena::rpc::NOT_FOUND == 2 &&
++    arena::rpc::UNAVAILABLE == 3 &&
++    arena::rpc::OVERLOADED == 4 &&
++    arena::rpc::DEADLINE_EXCEEDED == 5 &&
++    arena::rpc::CANCELLED == 6 &&
++    arena::rpc::CONFLICT == 7 &&
++    arena::rpc::INTERNAL == 8 &&
++    arena::rpc::OUTCOME_UNKNOWN == 9 &&
++    arena::rpc::UNAUTHENTICATED == 10 &&
++    arena::rpc::INCOMPATIBLE_VERSION == 11 &&
++    arena::rpc::CALL_CYCLE == 12
++);
++
+ namespace service::lobby
+ {
+ namespace
+@@ -653,6 +675,10 @@
+             return;
+         if (!success)
+         {
++            if (key->lane == Lane::Data)
++                ::arena::day35_phase::add(
++                    ::arena::day35_phase::dataDoneFalse, 1
++                );
+             try
+             {
+                 retry.insert_or_assign(
+@@ -686,7 +712,9 @@
+         ++transports;
+         auto self = shared_from_this();
+         const auto token = currentJob;
+-        auto received = [self, id, handler, token](
++        const auto* probeKey = running.find(token);
++        const bool dataProbe = probeKey && probeKey->lane == Lane::Data;
++        auto received = [self, id, handler, token, dataProbe](
+                             RoomClient::Result<Reply> result
+                         ) mutable
+         {
+@@ -696,9 +724,15 @@
+                  id,
+                  handler,
+                  token,
++                 dataProbe,
+                  result = std::move(result)]() mutable
+                 {
+                     JobScope scope(*self, token);
++                    if (dataProbe)
++                        ::arena::day35_phase::dataStatus(
++                            ::arena::day35_phase::DataStage::Completion,
++                            result ? 0 : static_cast<int>(result.error())
++                        );
+                     --self->transports;
+                     try
+                     {
+@@ -725,6 +759,11 @@
+             // accounting drains.
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
++        if (dataProbe)
++            ::arena::day35_phase::dataStatus(
++                ::arena::day35_phase::DataStage::Admission,
++                admitted ? 0 : static_cast<int>(admitted.error())
++            );
+         if (!admitted)
+         {
+             --transports;
+@@ -742,13 +781,22 @@
+     }
+     void enqueue(std::shared_ptr<Action> action)
+     {
++        const auto* probeKey = running.find(currentJob);
++        const bool dataProbe = probeKey && probeKey->lane == Lane::Data;
+         auto completion = std::move(action->complete);
+         action->complete = [self = shared_from_this(),
+                             token = currentJob,
++                            dataProbe,
+                             completion = std::move(completion
+                             )](bool ok, Status status)
+         {
+             JobScope scope(*self, token);
++            if (dataProbe)
++                ::arena::day35_phase::dataStatus(
++                    ok ? ::arena::day35_phase::DataStage::ActionTrue
++                       : ::arena::day35_phase::DataStage::ActionFalse,
++                    static_cast<int>(status)
++                );
+             completion(ok, status);
+         };
+ 
+@@ -805,6 +853,8 @@
+      * Authority WAL. */
+     void flush()
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorFlush};
+         if (writing || actions.empty())
+             return;
+         auto batch = std::make_shared<
+@@ -1662,6 +1712,8 @@
+         pb::ExecuteReply reply
+     )
+     {
++        ::arena::day35_phase::OwnerScope day35OwnerScope{
++            ::arena::day35_phase::OwnerGroup::CoordinatorProposal};
+         const auto id = before.identity;
+         auto image = rw::unpackImage(reply.image());
+         if (!image ||
+@@ -1942,6 +1994,16 @@
+         std::uint64_t epoch = 0
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorEligible};
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::EligibleRunningSum, running.size()
++        );
++        ::arena::day35_phase::maximum(
++            ::arena::day35_phase::counters[static_cast<unsigned>(
++                ::arena::day35_phase::Counter::EligibleRunningMax
++            )], running.size()
++        );
+         if (lane == Lane::Control && owner.empty())
+         {
+             const auto snapshot = authority.snapshot();
+@@ -1956,16 +2018,36 @@
+         }
+         JobKey key{id, std::move(owner), epoch, lane};
+         if (running.contains(key))
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleDuplicate
++            );
+             return false;
++        }
+         if (running.size(lane) >= (lane == Lane::Data
+                                        ? 2 * config.maxInflight
+                                        : config.maxInflight))
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleCapacity
++            );
+             return false;
++        }
+         const auto found = retry.find(key);
+         if (found != retry.end() && Mono::now() < found->second)
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleRetry
++            );
+             return false;
++        }
+         if (nextToken == UINT64_MAX)
++        {
++            ::arena::day35_phase::count(
++                ::arena::day35_phase::Counter::EligibleToken
++            );
+             return false;
++        }
+         const auto token = nextToken + 1;
+         if (!running.insert(token, std::move(key)))
+             return false;
+@@ -1973,12 +2055,17 @@
+         // consumed.
+         retry.erase(*running.find(token));
+         currentJob = nextToken = token;
++        ::arena::day35_phase::count(
++            ::arena::day35_phase::Counter::EligibleAccepted
++        );
+         return true;
+     }
+     void schedule(
+         const std::shared_ptr<const Authority::Snapshot>& snapshot
+     )
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorSchedule};
+         if (!snapshot || !snapshot->directory)
+             return;
+         std::erase_if(
+@@ -2339,6 +2426,8 @@
+     }
+     void pass() noexcept
+     {
++        ::arena::day35_phase::Scope day35Scope{
++            ::arena::day35_phase::Phase::CoordinatorPass};
+         try
+         {
+             if (stopping.load())

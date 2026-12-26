@@ -1,0 +1,88 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-typed-ingress-product-build/product.py
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-ingress-business-errors-product-build/product.py
+@@ -96,24 +96,41 @@
+             except ProcessLookupError:pass
+     return sent
+ def main():
+-    ap=argparse.ArgumentParser();ap.add_argument("--source-commit",required=True);ap.add_argument("--run",action="store_true")
++    ap=argparse.ArgumentParser();ap.add_argument("--source-commit",required=True);ap.add_argument("--run",action="store_true");ap.add_argument("--bind",action="store_true")
+     args=ap.parse_args();plan=json.loads((HERE/"plan.json").read_text());r=Path(plan["root"]);b=Path(plan["build"])
+-    assert args.source_commit==plan["source_commit"],"not frozen source commit"
++    assert not (args.bind and args.run), "Binding never builds"
++    if args.bind:
++        assert plan["source_commit"] is None, "Already bound; do not rewrite frozen plan"
++        assert git(r,"rev-parse","HEAD")==args.source_commit and not git(r,"status","--porcelain","--untracked-files=no")
++        assert set(git(r,"diff","--name-only",plan["baseline_commit"],args.source_commit).splitlines())==set(plan["candidate_pins"])
++        for name,expected in plan["candidate_pins"].items():assert sha(r/name)==expected,name
++        plan.update(source_commit=args.source_commit,tracked_pins=tracked(r),status="FROZEN_PREPARED_NOT_RUN",script_sha256=sha(Path(__file__)))
++        (HERE/"plan.json").write_text(json.dumps(plan,indent=2)+"\n")
++        print(json.dumps({"status":"BOUND_NOT_RUN","plan_sha256":sha(HERE/"plan.json"),"source_commit":args.source_commit}));return 0
++    assert plan["source_commit"] and args.source_commit==plan["source_commit"],"actual tested commit binding required"
++    assert sha(Path(__file__))==plan["script_sha256"],"frozen builder changed"
+     if not args.run:print(json.dumps({"status":"PREPARED_NOT_RUN","argv":plan["argv"]}));return 0
+     assert git(r,"rev-parse","HEAD")==args.source_commit and not git(r,"status","--porcelain","--untracked-files=no")
+     src=tracked(r);assert src==plan["tracked_pins"],"tracked pins changed"
+     bp=Path(plan["baseline_evidence"]);assert sha(bp)==plan["baseline_sha256"]
+     prior=json.loads(bp.read_text());assert prior["status"]=="BUILT_NOT_RUN" and prior["source_commit"]==plan["baseline_commit"]
+-    for path,v in prior["products"].items():assert sha(b/path)==v["sha256"],"baseline product changed"
++    for name,v in prior["products_after"].items():
++        if v["file"]:assert sha(Path(v["path"]))==v["file"]["sha256"],"baseline product changed: "+name
+     assert "CMAKE_BUILD_TYPE:STRING=Release" in (b/"CMakeCache.txt").read_text()
+     before=closure(b);commands=db(b);header=str(r/"services/lobby/include/lobby/LobbyAuthority.h")
+     beforeobjects={p:state(Path(p)) for p in before["objects"]}
+     beforeusers=[p for p in before["objects"] if header in deps(p,commands)]
++    changed={str((r/p).resolve()) for p in plan["changed_linked_inputs"]}
++    beforedeps={p:{v:sha(Path(v)) for v in deps(p,commands)} for p in before["objects"]}
++    required=[p for p in before["objects"] if changed.intersection(beforedeps[p])]
++    assert {str(Path(commands[p]["file"]).resolve()) for p in required}=={str(r/p) for p in plan["expected_required_sources"]},"changed-input dependency intersection differs"
++
+     out=HERE/("build-"+datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"));out.mkdir()
+     parents=resource();prods=products(b)
+     e={"status":"STARTING","source_commit":args.source_commit,"argv":plan["argv"],"plan_sha256":sha(HERE/"plan.json"),
+        "script_sha256":sha(Path(__file__)),"sources_before":src,"before_closure":before,"objects_before":beforeobjects,
+-       "header_users_before":beforeusers,"products_before":prods,"resources_before":parents,"baseline":str(bp),
++       "header_users_before":beforeusers,"required_fresh_objects":required,"changed_linked_inputs":sorted(changed),
++       "dependencies_before":beforedeps,"products_before":prods,"resources_before":parents,"baseline":str(bp),
+        "business_run":False,"forced":False,"signals":[]}
+     process=None;owned={};start=time.monotonic();code=None
+     try:
+@@ -133,15 +150,21 @@
+             code=process.wait();e["exit"]=code
+         assert not members(process.pid),"build group remains";assert code==0,"build failed"
+         after=closure(b);commands=db(b);afterobjects={p:state(Path(p)) for p in after["objects"]}
+-        users=[p for p in after["objects"] if header in deps(p,commands)];fresh=[]
+-        for obj in users:
++        users=[p for p in after["objects"] if header in deps(p,commands)];fresh=[];reused=[]
++        assert set(after["objects"])==set(before["objects"]),"unexpected linked object membership change"
++        afterdeps={p:{v:sha(Path(v)) for v in deps(p,commands)} for p in after["objects"]}
++        for obj in after["objects"]:
+             old=beforeobjects.get(obj);new=afterobjects[obj];entry=commands[obj]
+-            assert old is None or old["mtime_ns"]!=new["mtime_ns"],"header user not rebuilt: "+obj
+-            assert "-O3" in entry["argv"] and "-DNDEBUG" in entry["argv"]
+-            assert not any("-fsanitize" in flag for flag in entry["argv"])
+-            fresh.append({"object":obj,"source":entry["file"],"state":new,"compile":entry,"dep_sha256":sha(Path(obj+".d"))})
+-        expected={str(r/p) for p in plan["required_header_sources"]}
+-        assert expected<={str(Path(v["source"]).resolve()) for v in fresh},"required header user missing"
++            rebuilt=old is None or old["mtime_ns"]!=new["mtime_ns"]
++            if obj in required:assert rebuilt,"changed dependency user not rebuilt: "+obj
++            if rebuilt:
++                assert "-O3" in entry["argv"] and "-DNDEBUG" in entry["argv"]
++                assert not any("-fsanitize" in flag for flag in entry["argv"])
++                fresh.append({"object":obj,"source":entry["file"],"required_by_changed_input":obj in required,
++                    "changed_dependencies":sorted(changed.intersection(afterdeps[obj])),"state":new,"compile":entry,"dep_sha256":sha(Path(obj+".d"))})
++            else:
++                assert old==new and beforedeps[obj]==afterdeps[obj],"reused object or its dependencies changed: "+obj
++                reused.append({"object":obj,"source":entry["file"],"state":new,"all_dependency_bytes_unchanged":True})
+         ah=next(v for v in after["archives"] if Path(v["path"]).name=="libarena_lobby_authority.a")
+         assert collections.Counter(v["name"] for v in ah["members"])==collections.Counter(plan["expected_ah_members"])
+         nowproducts=products(b)
+@@ -149,7 +172,8 @@
+             if name!="ArenaLobby":assert nowproducts.get(name)==v,"other product touched "+name
+         assert nowproducts["ArenaLobby"]["file"]
+         e.update({"status":"BUILT_NOT_RUN","after_closure":after,"objects_after":afterobjects,"header_users_after":users,
+-          "actual_fresh_AH_header_users":fresh,"actual_AH_archive":ah,"products_after":nowproducts,
++          "actual_fresh_linked_objects":fresh,"actual_fresh_AH_header_users":[v for v in fresh if v["object"] in users],
++          "actual_reused_linked_objects":reused,"dependencies_after":afterdeps,"actual_AH_archive":ah,"products_after":nowproducts,
+           "actual_compile_output_scope":re.findall(r"Building CXX object ([^\r\n]+\.o)",(out/"build.log").read_text(errors="replace")),
+           "unavailable_product_names":sorted(set(plan["expected_products"])-set(nowproducts)),
+           "other_existing_products_unchanged":True,"actual_AH_header_sha256":sha(Path(header)),

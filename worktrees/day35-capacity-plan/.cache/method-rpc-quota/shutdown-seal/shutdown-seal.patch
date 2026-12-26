@@ -1,0 +1,249 @@
+--- green/services/lobby/src/RoomCoordinator.cpp
++++ candidate/services/lobby/src/RoomCoordinator.cpp
+@@ -814,13 +814,19 @@
+         counts.ready = !counts.stopping && healthy && snapshot &&
+                        snapshot->core.rooms.actors.empty() &&
+                        authority.stats().ready;
+-        counts.stopped = counts.stopping && !timerPending &&
+-                         !submissionCount && dataActions.empty() &&
++        counts.stopped = counts.stopping && stopEntered &&
++                         !timerPending && !submissionCount &&
++                         dataActions.empty() &&
+                          controlActions.empty() && running.empty() &&
+                          !transports && !counts.migrations &&
+                          !wakePosted.load() && !dataCredits->used() &&
+                          rpcDeliveries.empty() &&
+                          !workerRpcPending() && !rpcTails->used();
++        // A wake can be admitted between the earlier arm() and this
++        // seal. Install a poll before unlocking, even if its post
++        // subsequently fails.
++        if (counts.stopping && !counts.stopped && !timerPending)
++            arm(true);
+     }
+     void done(RoomIdentity id, bool success = false)
+     {
+@@ -3044,10 +3050,11 @@
+             );
+         }
+     }
+-    void arm()
++    void arm(bool force = false)
+     {
+         if (timerPending ||
+-            (stopping.load() && !submissionCount &&
++            (!force && stopping.load() && stopEntered &&
++             !wakePosted.load() && !submissionCount &&
+              !dataCredits->used() && rpcDeliveries.empty() &&
+              !workerRpcPending() && !rpcTails->used()))
+             return;
+@@ -3064,30 +3071,11 @@
+         );
+         timerPending = true;
+     }
+-    /** @brief Posts a publication hint without synchronous owner
+-     * reentry. */
++    /** @brief Applies external wake admission to publication
++     * notifications. */
+     void publicationWake() noexcept
+     {
+-        std::lock_guard lock(mutex);
+-        if (stopping.load() || wakePosted.exchange(true))
+-            return;
+-        try
+-        {
+-            boost::asio::post(
+-                strand,
+-                [self = shared_from_this()]
+-                {
+-                    self->wakePosted.store(false);
+-                    self->pass();
+-                }
+-            );
+-        }
+-        catch (...)
+-        {
+-            // Publication owns no loan here; the existing poll
+-            // retries work.
+-            wakePosted.store(false);
+-        }
++        requestPass(true);
+     }
+     /** @brief Retries the optional slot only from an accepted owner
+      * pass. */
+@@ -3129,34 +3117,52 @@
+         if (cancel)
+             cancel();
+     }
+-    /** @brief Batches ready completions behind one existing owner
+-     * wake. */
+-    void requestPass() noexcept
+-    {
+-        if (wakePosted.exchange(true))
+-            return;
++    /** @brief Admits one tracked owner wake through the same gate as
++     * the final seal.
++     * @param[in] external Public/publication wakes are refused once
++     * stop begins.
++     */
++    void requestPass(bool external = false) noexcept
++    {
++        {
++            std::lock_guard lock(mutex);
++            if (counts.stopped || (external && stopping.load()) ||
++                wakePosted.exchange(true))
++                return;
++        }
+         try
+         {
+             boost::asio::post(
+                 strand,
+                 [self = shared_from_this()]
+                 {
+-                    self->wakePosted.store(false);
++                    {
++                        std::lock_guard lock(self->mutex);
++                        self->wakePosted.store(false);
++                    }
+                     self->pass();
+                 }
+             );
+         }
+         catch (...)
+         {
+-            wakePosted.store(false);
+-            // Owner completions may have queued actions; preserve
+-            // synchronous drain if posting cannot allocate.
+-            if (strand.running_in_this_thread())
++            {
++                std::lock_guard lock(mutex);
++                wakePosted.store(false);
++            }
++            // Never enter the owner while holding its admission/seal
++            // mutex.
++            if (!external && strand.running_in_this_thread())
+                 pass();
+         }
+     }
+     void pass() noexcept
+     {
++        {
++            std::lock_guard lock(mutex);
++            if (counts.stopped)
++                return;
++        }
+         if (passing)
+             return;
+         passing = true;
+@@ -3174,6 +3180,16 @@
+         } passExit{passing};
+         try
+         {
++            if (stopping.load() &&
++                stopPrepared.load(std::memory_order_acquire) &&
++                !stopEntered)
++            {
++                stopEntered = true;
++                boost::system::error_code ignored;
++                // Pending remains true until the real cancellation
++                // handler runs.
++                timer.cancel(ignored);
++            }
+             drainRpcDeliveries();
+             drainSubmissions();
+             pruneWorkerRpcBudgets();
+@@ -3288,6 +3304,12 @@
+     /// Prevents synchronous post-failure reentry during callbacks or
+     /// submission.
+     bool passing{false}, timerPending{false};
++    /// Owner-only stop entry follows all external Client-stop
++    /// attempts.
++    bool stopEntered{false};
++    /// Published only after external cancellation preparation; no
++    /// separate stop post.
++    std::atomic<bool> stopPrepared{false};
+     std::atomic<bool> stopping{false}, wakePosted{false};
+     mutable std::mutex mutex;
+     /// Protected with stop/post admission; the callable owns no
+@@ -3319,8 +3341,7 @@
+ void RoomCoordinator::wake() noexcept
+ {
+     const auto state = m_state;
+-    if (!state->stopping.load())
+-        state->requestPass();
++    state->requestPass(true);
+ }
+ std::expected<RoomCoordinator::Cancellation, Status>
+ RoomCoordinator::startMigration(
+@@ -3425,25 +3446,30 @@
+             return;
+         cancel = std::move(state->publicationCancellation);
+     }
+-    if (cancel)
+-        cancel();
+     try
+     {
+-        state->client.stop();
+-        state->controlClient.stop();
+-        state->hintClient.stop();
+-        boost::asio::post(
+-            state->strand,
+-            [state]
+-            {
+-                boost::system::error_code ignored;
+-                state->timer.cancel(ignored);
+-                state->pass();
+-            }
+-        );
++        if (cancel)
++            cancel();
+     }
+     catch (...)
+     {
+-    }
++        // Stopping already fences new publication wakes.
++    }
++    for (auto* client :
++         {&state->client, &state->controlClient, &state->hintClient})
++    {
++        try
++        {
++            client->stop();
++        }
++        catch (...)
++        {
++            // Try every Client even if one cancellation post cannot
++            // allocate. Its existing physical operations remain
++            // visible until completion.
++        }
++    }
++    state->stopPrepared.store(true, std::memory_order_release);
++    state->requestPass();
+ }
+ } // namespace service::lobby--- green/services/lobby/src/RoomCapacityPlan.h
++++ candidate/services/lobby/src/RoomCapacityPlan.h
+@@ -218,7 +218,7 @@
+         {
+             ledger->m_used.fetch_sub(
+                 amount,
+-                std::memory_order_relaxed
++                std::memory_order_release
+             );
+         }
+         Loan(const Loan&) = delete;
+@@ -253,6 +253,7 @@
+             if (m_used.compare_exchange_weak(
+                     before,
+                     before + bytes,
++                    std::memory_order_acquire,
+                     std::memory_order_relaxed
+                 ))
+                 break;
+@@ -298,7 +299,7 @@
+     /** @brief Reads currently retained reservation units. */
+     std::size_t used() const noexcept
+     {
+-        return m_used.load(std::memory_order_relaxed);
++        return m_used.load(std::memory_order_acquire);
+     }
+     /** @brief Reads the maximum reserved units, including rollback
+      * attempts. */

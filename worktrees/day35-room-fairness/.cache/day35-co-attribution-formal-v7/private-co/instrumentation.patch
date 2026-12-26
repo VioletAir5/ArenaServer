@@ -1,0 +1,162 @@
+--- /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/services/lobby/src/RoomCoordinator.cpp
++++ /home/wzt/ArenaServer/.cache/worktrees/day35-room-fairness/.cache/day35-co-attribution-formal-v7/private-co/RoomCoordinator.trace.cpp
+@@ -3,6 +3,9 @@
+  * transaction owner.
+  */
+ #include "lobby/RoomCoordinator.h"
++#define DAY35_CO_SOURCE_SHA "0bf866c2964979f219125d1a9eccd1f3c0cf3edd9b63bcdfaffe307de38dc04c"
++#define DAY35_CO_SOURCE_COMMIT "ceb46de5125722778d52c2e036627af251184cc3"
++#include "co-attribution.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -244,6 +247,11 @@
+     using Lane = detail::RoomJobLane;
+     using JobKey = detail::RoomJobKey;
+     using Token = detail::RoomJobIndex::Token;
++    unsigned diagnosticLane() const noexcept
++    {
++        const auto* key = running.find(currentJob);
++        return key ? static_cast<unsigned>(key->lane) : 2;
++    }
+     /** @brief Restores the exact physical loan across nested
+      * continuations. */
+     struct JobScope
+@@ -424,6 +432,7 @@
+     }
+     ~State()
+     {
++        diagnostics.dump(counts.rejected, counts.stopped, sizeof(State), sizeof(Action), this, &authority);
+         if (!config.client.token.empty())
+             OPENSSL_cleanse(
+                 config.client.token.data(),
+@@ -702,11 +711,16 @@
+                          running.empty() && !transports &&
+                          !counts.migrations && !wakePosted.load();
+     }
+-    void done(RoomIdentity id, bool success = false)
++    void done(RoomIdentity id, bool success = false,
++              std::source_location where = std::source_location::current())
+     {
+         auto key = running.release(currentJob, id);
+         if (!key)
+-            return;
++        {
++            ++diagnostics.releaseMiss;
++            return;
++        }
++        const auto diagnosticReleasedLane = static_cast<unsigned>(key->lane);
+         if (!success)
+         {
+             try
+@@ -723,7 +737,9 @@
+             }
+             std::lock_guard lock(mutex);
+             ++counts.rejected;
+-        }
++            diagnostics.reject(where.line(), diagnosticReleasedLane);
++        }
++        diagnostics.finished(currentJob, success);
+     }
+     RoomClient& jobClient()
+     {
+@@ -734,7 +750,8 @@
+     /** @brief Keeps the physical RPC loan until its owner
+      * continuation executes. */
+     template <class Reply, class Start, class Completion>
+-    void rpc(RoomIdentity id, Start start, Completion completion)
++    void rpc(RoomIdentity id, Start start, Completion completion,
++             std::source_location where = std::source_location::current())
+     {
+         auto handler = std::make_shared<Completion>(
+             std::move(completion)
+@@ -742,6 +759,7 @@
+         ++transports;
+         auto self = shared_from_this();
+         const auto token = currentJob;
++        diagnostics.rpcStart(token, where.line(), diagnosticLane());
+         auto received = [self, id, handler, token](
+                             RoomClient::Result<Reply> result
+                         ) mutable
+@@ -755,6 +773,7 @@
+                  result = std::move(result)]() mutable
+                 {
+                     JobScope scope(*self, token);
++                    day35co::Scope diagnosticScope(self->diagnostics, self->diagnostics.rpcResult(token, result ? 0u : static_cast<unsigned>(result.error())));
+                     --self->transports;
+                     try
+                     {
+@@ -781,9 +800,11 @@
+             // accounting drains.
+             admitted = std::unexpected(arena::rpc::INTERNAL);
+         }
++        diagnostics.rpcAdmission(token, where.line(), diagnosticLane(), bool(admitted), admitted ? 0u : static_cast<unsigned>(admitted.error()));
+         if (!admitted)
+         {
+             --transports;
++            day35co::Scope diagnosticScope(diagnostics, {4, static_cast<unsigned>(admitted.error()), 0, where.line()});
+             try
+             {
+                 (*handler)(RoomClient::Result<Reply>(
+@@ -796,8 +817,10 @@
+             }
+         }
+     }
+-    void enqueue(std::shared_ptr<Action> action)
+-    {
++    void enqueue(std::shared_ptr<Action> action, unsigned diagnosticKind = 0,
++                 std::source_location where = std::source_location::current())
++    {
++        diagnostics.actionStart(currentJob, where.line(), diagnosticKind, diagnosticLane());
+         auto completion = std::move(action->complete);
+         action->complete = [self = shared_from_this(),
+                             token = currentJob,
+@@ -805,6 +828,7 @@
+                             )](bool ok, Status status)
+         {
+             JobScope scope(*self, token);
++            day35co::Scope diagnosticScope(self->diagnostics, self->diagnostics.actionResult(token, ok, static_cast<unsigned>(status)));
+             completion(ok, status);
+         };
+ 
+@@ -916,6 +940,7 @@
+                 ) mutable
+                 {
+                     self->writing = false;
++                    self->diagnostics.authority(false, bool(batch->front()->build), bool(result), result ? 0u : 1u + static_cast<unsigned>(result.error()));
+                     const auto status = result ? arena::rpc::OK
+                                                : authorityStatus(
+                                                      result.error()
+@@ -992,6 +1017,7 @@
+                 deadline,
+                 std::move(completion)
+             );
++        diagnostics.authority(true, roomOnly, bool(submitted), submitted ? 0u : 1u + static_cast<unsigned>(submitted.error()));
+         if (!submitted)
+         {
+             writing = false;
+@@ -1009,6 +1035,7 @@
+     )
+     {
+         const auto id = route.identity;
++        const unsigned diagnosticKind = std::holds_alternative<RoomPruneReceipts>(command) ? 1u : 2u;
+         auto action = std::make_shared<Action>();
+         action->room = id;
+         action->deadline = config.now() + std::chrono::seconds(1);
+@@ -1057,7 +1084,7 @@
+             if (completed)
+                 completed(ok, status);
+         };
+-        enqueue(std::move(action));
++        enqueue(std::move(action), diagnosticKind);
+     }
+     void probeNodes()
+     {
+@@ -2535,6 +2562,7 @@
+     /// counts.
+     std::uint64_t countsVersion{0};
+     Stats counts;
++    day35co::Diagnostics diagnostics;
+ };
+ RoomCoordinator::RoomCoordinator(
+     boost::asio::any_io_executor executor,

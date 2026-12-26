@@ -1,0 +1,4 @@
+from pathlib import Path
+import json,hashlib
+root=Path.cwd();fault=root/'.cache/day34-migration/real-fault-matrix-20261104-115100';d=json.loads((fault/'report.json').read_text());print('fault_parent_fds',d.get('parent_fd_baseline'),d.get('parent_fd_final'))
+svg=Path('/mnt/c/Users/wuzhitao/.codex/visualizations/2026/10/10/01a12493-92b4-78b3-9e21-3d10b929bf67/day34-phases.svg');png=svg.with_suffix('.png');assert svg.read_bytes()==(fault/'phase-timeline.svg').read_bytes();(fault/'phase-timeline.png').write_bytes(png.read_bytes());(fault/'visual-qa.json').write_text(json.dumps(dict(renderer='installed Edge headless in private profile',source_sha256=hashlib.sha256(svg.read_bytes()).hexdigest(),png_sha256=hashlib.sha256(png.read_bytes()).hexdigest(),width=1400,height=910,inspected=True,findings='All12phase/victim rows, Chinese labels,0-10s scale andlegend visible; numeric anchorschecked against report'),indent=2)+'\n');print('phase timeline pixel QA preserved')

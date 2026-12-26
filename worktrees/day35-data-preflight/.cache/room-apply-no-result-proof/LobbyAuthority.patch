@@ -1,0 +1,93 @@
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -1440,25 +1440,77 @@
+         );
+         result->revision = source->revision + 1;
+         result->directory = source->directory;
+-        // This owner loaded the exact published source for this
+-        // transaction. Accept only appends inbox/receipt facts, and
+-        // Prune removes applied receipts, never an existing
+-        // Settlement witness. With the same immutable domain and
+-        // images, all metadata invariants therefore remain true. New
+-        // domains and every other command retain the full check.
++        // The exact published source already satisfies validMetadata.
++        // Accept/Prune preserve pending settlement witnesses. An
++        // Apply without an old or new result cannot affect a
++        // delivery: every delivery with an existing managed image
++        // requires its result. All other changes retain the complete
++        // metadata validation.
+         const bool inheritsMetadata =
+             result->m_domain == source->m_domain &&
+-            result->m_images == source->m_images &&
++            result->roomImages.size() == source->roomImages.size() &&
+             std::all_of(
+                 changes.begin(),
+                 changes.end(),
+-                [](const auto& command)
++                [&](const auto& command)
+                 {
+-                    return std::holds_alternative<RoomAccept>(command
+-                           ) ||
+-                           std::holds_alternative<RoomPruneReceipts>(
+-                               command
+-                           );
++                    if (std::holds_alternative<RoomAccept>(command) ||
++                        std::holds_alternative<RoomPruneReceipts>(
++                            command
++                        ))
++                        return true;
++                    const auto* apply = std::get_if<RoomApply>(
++                        &command
++                    );
++                    if (!apply)
++                        return false;
++                    const auto* before = source->directory->find(
++                        apply->room
++                    );
++                    const auto* after = planned->planned().find(
++                        apply->room
++                    );
++                    const auto oldImage = source->roomImages.find(
++                        apply->room
++                    );
++                    const auto newImage = result->roomImages.find(
++                        apply->room
++                    );
++                    if (!before || !after ||
++                        before->identity != after->identity ||
++                        before->identity != apply->room ||
++                        before->lifecycle != after->lifecycle ||
++                        oldImage == source->roomImages.end() ||
++                        newImage == result->roomImages.end() ||
++                        !oldImage->second || !newImage->second)
++                        return false;
++                    const auto& old = *oldImage->second;
++                    const auto& next = *newImage->second;
++                    if (old.actor.roomId.value() !=
++                            apply->room.room ||
++                        next.actor.roomId.value() !=
++                            apply->room.room ||
++                        old.actor.incarnation !=
++                            apply->room.incarnation ||
++                        next.actor.incarnation !=
++                            apply->room.incarnation ||
++                        bool(old.managed) != bool(next.managed))
++                        return false;
++                    if (!old.managed)
++                        return true;
++                    const auto safe = [](const auto& managed)
++                    {
++                        return !managed.result &&
++                               managed.phase !=
++                                   service::room::RuntimePhase::
++                                       Settling &&
++                               managed.phase !=
++                                   service::room::RuntimePhase::
++                                       Finished;
++                    };
++                    return old.managed->allocation ==
++                               next.managed->allocation &&
++                           safe(*old.managed) && safe(*next.managed);
+                 }
+             );
+         if (!inheritsMetadata &&

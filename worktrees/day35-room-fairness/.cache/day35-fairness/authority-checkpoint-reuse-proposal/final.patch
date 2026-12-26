@@ -1,0 +1,104 @@
+diff --git a/services/lobby/src/LobbyAuthority.cpp b/services/lobby/src/LobbyAuthority.cpp
+index e8e72f4..b6fe77a 100644
+--- a/services/lobby/src/LobbyAuthority.cpp
++++ b/services/lobby/src/LobbyAuthority.cpp
+@@ -742,7 +742,8 @@ Images projectImages(
+         {
+             const auto* old = previous->directory->find(id);
+             const auto image = previous->roomImages.find(id);
+-            if (old && old->image == route->image &&
++            // Shared immutable records already prove the same image.
++            if (old && (old == route || old->image == route->image) &&
+                 image != previous->roomImages.end())
+             {
+                 images.emplace(id, image->second);
+@@ -1583,9 +1584,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 nanos(candidate.now))
+                 receipts->DeleteSubrange(index, 1);
+     }
+-    void reconcileTransports(WorkingState& candidate)
++    void reconcileTransports(
++        WorkingState& candidate, const RegistryCheckpoint& registry
++    )
+     {
+-        const auto registry = candidate.online->checkpoint();
+         std::map<std::uint64_t, const RegistryEntryCheckpoint*>
+             entries;
+         for (const auto& entry : registry.entries)
+@@ -1629,6 +1631,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     }
+     void appendRoomCutoffs(
+         WorkingState& candidate,
++        const RegistryCheckpoint& registry,
+         std::vector<ScheduledAdmission>& scheduled,
+         std::vector<RoomIdentity>& blocked,
+         std::optional<RoomIdentity>& after
+@@ -1638,7 +1641,6 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+             candidate.roomChanges.size() >=
+                 config.directoryLimits.maxCommands)
+             return;
+-        const auto registry = candidate.online->checkpoint();
+         std::map<std::uint64_t, const OnlineSnapshot*> current;
+         std::map<std::uint64_t, std::vector<const OnlineSnapshot*>>
+             rosters;
+@@ -1883,13 +1885,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+     }
+     std::shared_ptr<Snapshot> freeze(
+         WorkingState& candidate,
++        RegistryCheckpoint registry,
+         std::uint64_t revision,
+         const Snapshot* previous = nullptr
+     )
+     {
+         auto result = std::make_shared<Snapshot>();
+         result->revision = revision;
+-        result->core.registry = candidate.online->checkpoint();
++        result->core.registry = std::move(registry);
+         result->core.queue = candidate.queue->checkpoint();
+         candidate.legacyRooms
+             .incarnationHighWater = candidate.meta
+@@ -2440,8 +2443,14 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                 blocked.reserve(schedules.size());
+                 if (maintenance)
+                     advance(*candidate);
++            }
++            // Reuse values captured after the final domain mutation.
++            auto registry = candidate->online->checkpoint();
++            if (tick)
++            {
+                 appendRoomCutoffs(
+                     *candidate,
++                    registry,
+                     scheduled,
+                     blocked,
+                     after
+@@ -2460,7 +2469,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     return;
+                 }
+             }
+-            reconcileTransports(*candidate);
++            reconcileTransports(*candidate, registry);
+             for (const auto& slot : slots)
+                 if (!slot->reply || slot->invalid ||
+                     (slot->reply->has_value() &&
+@@ -2472,6 +2481,7 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                     );
+             auto next = freeze(
+                 *candidate,
++                std::move(registry),
+                 source->revision + 1,
+                 source.get()
+             );
+@@ -2782,7 +2792,11 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
+                         "nonzero authority revision has no core"
+                     );
+                 auto candidate = working(nullptr);
+-                auto snapshot = freeze(*candidate, 1);
++                auto snapshot = freeze(
++                    *candidate,
++                    candidate->online->checkpoint(),
++                    1
++                );
+                 auto mutations = encode(*snapshot, candidate.get());
+                 auto batch = std::make_shared<Batch>();
+                 batch->snapshot = snapshot;

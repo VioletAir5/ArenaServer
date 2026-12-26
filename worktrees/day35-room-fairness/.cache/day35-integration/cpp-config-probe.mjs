@@ -1,0 +1,2 @@
+import fs from 'node:fs';import path from 'node:path';import{pathToFileURL}from'node:url';
+const core=await import(pathToFileURL('C:/Users/wuzhitao/Documents/Codex/tools/Understand-Anything-codex/understand-anything-plugin/packages/core/dist/index.js').href);console.log(JSON.stringify(core.builtinLanguageConfigs.map(c=>({id:c.id,name:c.name,extensions:c.extensions,treeSitter:c.treeSitter}))));

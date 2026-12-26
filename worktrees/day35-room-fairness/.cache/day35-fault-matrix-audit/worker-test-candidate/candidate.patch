@@ -1,0 +1,303 @@
+diff --git a/tests/room/RoomWorkerTest.cpp b/tests/room/RoomWorkerTest.cpp
+index cfadfdd..bc85f31 100644
+--- a/tests/room/RoomWorkerTest.cpp
++++ b/tests/room/RoomWorkerTest.cpp
+@@ -2110,3 +2110,298 @@ TEST(
+     EXPECT_EQ(h.worker->stats().pendingOperations, 0);
+     EXPECT_EQ(h.worker->stats().pendingBytes, 0);
+ }
++
++TEST(
++    RoomWorker,
++    NoBackoffOverloadStormRetainsCreditsWhileAnotherRoomAdvances
++)
++{
++    Harness h;
++    h.close();
++    h.start(8, 16, true, [](auto& c) { c.maxRoomJobs = 2; });
++    const auto hot = h.create(7), other = h.create(8);
++    for (const auto* image : {&hot, &other})
++        ASSERT_EQ(
++            h.call("room.activate", h.activation(*image)).status(),
++            arena::rpc::OK
++        );
++    struct Replies
++    {
++        std::array<std::optional<arena::rpc::Response>, 2> hot;
++        std::array<unsigned, 2> hotCalls{};
++        std::optional<arena::rpc::Response> other;
++        unsigned otherCalls{0};
++        std::array<std::optional<arena::rpc::Response>, 128> retries;
++        std::array<unsigned, 128> retryCalls{};
++    };
++    auto replies = std::make_shared<Replies>();
++    const auto first = h.execution(hot);
++    const auto queued = h.execution(hot, 1, {input(1)});
++    MailboxCpuPause paused(7);
++    auto submitHot = [&](const auto& request, std::size_t index)
++    {
++        return h.client->call(
++            h.request(
++                "room.execute",
++                unwrap(wire::serializeMessage(request))
++            ),
++            {},
++            [replies, index](auto response)
++            {
++                ++replies->hotCalls[index];
++                replies->hot[index] = std::move(response);
++            }
++        );
++    };
++    auto a = submitHot(first, 0);
++    ASSERT_TRUE(a);
++    ASSERT_TRUE(h.until([] { return pauseEntered.load(); }));
++    auto b = submitHot(queued, 1);
++    ASSERT_TRUE(b);
++    ASSERT_TRUE(h.until(
++        [&]
++        {
++            const auto stats = h.worker->stats();
++            return stats.activeJobs == 2 && stats.computing == 1 &&
++                   stats.pendingOperations == 3;
++        }
++    ));
++    const auto pressure = h.worker->mailboxPressure(7, 9);
++    ASSERT_EQ(pressure.jobs, 2);
++    ASSERT_EQ(pressure.operations, 3);
++    ASSERT_GT(pressure.bytes, 0);
++    const auto dropped = h.worker->stats().dropped;
++    // All retry attempts have exactly the same immutable Execute.
++    // Only an explicit remote OVERLOADED permits the next attempt;
++    // an unknown outcome, cancellation, or local rejection fails.
++    const auto request = h.request(
++        "room.execute",
++        unwrap(wire::serializeMessage(first))
++    );
++    const auto started = std::chrono::steady_clock::now();
++    const auto deadline = started + 3s;
++    std::optional<arena::internal_rpc::Call> otherCall;
++    for (std::size_t i = 0; i < replies->retries.size(); ++i)
++    {
++        auto retry = h.client->call(
++            request,
++            {},
++            [replies, i](auto response)
++            {
++                ++replies->retryCalls[i];
++                replies->retries[i] = std::move(response);
++            }
++        );
++        ASSERT_TRUE(retry);
++        // Pump transport immediately. There is no retry timer, sleep,
++        // recursive callback, or unbounded producer/result queue.
++        while (!replies->retries[i] &&
++               std::chrono::steady_clock::now() < deadline)
++        {
++            h.io.restart();
++            h.io.run_for(1ms);
++        }
++        ASSERT_TRUE(replies->retries[i]);
++        ASSERT_EQ(
++            replies->retries[i]->status(),
++            arena::rpc::OVERLOADED
++        );
++        EXPECT_EQ(replies->retryCalls[i], 1U);
++        const auto retained = h.worker->mailboxPressure(7, 9);
++        EXPECT_EQ(retained.jobs, pressure.jobs);
++        EXPECT_EQ(retained.operations, pressure.operations);
++        EXPECT_EQ(retained.bytes, pressure.bytes);
++        EXPECT_EQ(h.worker->stats().dropped, dropped + i + 1);
++        EXPECT_FALSE(replies->hot[0]);
++        EXPECT_FALSE(replies->hot[1]);
++        if (i == 15)
++        {
++            auto call = h.client->call(
++                h.request(
++                    "room.execute",
++                    unwrap(wire::serializeMessage(h.execution(other)))
++                ),
++                {},
++                [replies](auto response)
++                {
++                    ++replies->otherCalls;
++                    replies->other = std::move(response);
++                }
++            );
++            ASSERT_TRUE(call);
++            otherCall.emplace(std::move(*call));
++        }
++    }
++    // The other room must finish during the retry sequence, before
++    // any post-storm pumping or release of the hot CPU.
++    ASSERT_TRUE(replies->other);
++    EXPECT_EQ(replies->other->status(), arena::rpc::OK);
++    EXPECT_EQ(replies->otherCalls, 1U);
++    EXPECT_EQ(h.worker->stats().computing, 1);
++    EXPECT_EQ(h.worker->stats().activeJobs, 2);
++    EXPECT_EQ(h.worker->stats().maxRoundOperations, 1);
++    RecordProperty("no_backoff_remote_rejections", 128);
++    RecordProperty(
++        "no_backoff_elapsed_ns",
++        std::to_string(
++            std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - started
++            )
++                .count()
++        )
++    );
++    paused.release();
++    ASSERT_TRUE(
++        h.until([&] { return replies->hot[0] && replies->hot[1]; })
++    );
++    for (std::size_t i = 0; i < replies->hot.size(); ++i)
++    {
++        EXPECT_EQ(replies->hot[i]->status(), arena::rpc::OK);
++        EXPECT_EQ(replies->hotCalls[i], 1U);
++    }
++    for (const auto calls : replies->retryCalls)
++        EXPECT_EQ(calls, 1U);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).jobs, 0);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).operations, 0);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).bytes, 0);
++    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
++    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
++    EXPECT_EQ(h.worker->stats().computing, 0);
++    EXPECT_EQ(h.worker->stats().maxRoundOperations, 2);
++    EXPECT_EQ(h.worker->stats().dropped, dropped + 128);
++    h.worker->stop();
++    ASSERT_TRUE(h.until([&] { return h.worker->stats().stopped; }));
++    EXPECT_EQ(replies->otherCalls, 1U);
++    for (const auto calls : replies->hotCalls)
++        EXPECT_EQ(calls, 1U);
++    for (const auto calls : replies->retryCalls)
++        EXPECT_EQ(calls, 1U);
++}
++
++TEST(
++    RoomWorker, RetireWithPausedCpuAndQueuedExecuteFencesOnlyThatRoom
++)
++{
++    Harness h;
++    const auto hot = h.create(7), other = h.create(8);
++    for (const auto* image : {&hot, &other})
++        ASSERT_EQ(
++            h.call("room.activate", h.activation(*image)).status(),
++            arena::rpc::OK
++        );
++    struct Replies
++    {
++        std::array<std::optional<arena::rpc::Response>, 2> values;
++        std::array<unsigned, 2> calls{};
++    };
++    auto replies = std::make_shared<Replies>();
++    MailboxCpuPause paused(7);
++    auto submit = [&](const auto& request, std::size_t index)
++    {
++        return h.client->call(
++            h.request(
++                "room.execute",
++                unwrap(wire::serializeMessage(request))
++            ),
++            {},
++            [replies, index](auto response)
++            {
++                ++replies->calls[index];
++                replies->values[index] = std::move(response);
++            }
++        );
++    };
++    auto first = submit(h.execution(hot), 0);
++    ASSERT_TRUE(first);
++    ASSERT_TRUE(h.until([] { return pauseEntered.load(); }));
++    auto queued = submit(h.execution(hot, 1, {input(1)}), 1);
++    ASSERT_TRUE(queued);
++    ASSERT_TRUE(h.until(
++        [&]
++        {
++            const auto stats = h.worker->stats();
++            return stats.activeJobs == 2 && stats.computing == 1 &&
++                   stats.pendingOperations == 3;
++        }
++    ));
++    const auto pressure = h.worker->mailboxPressure(7, 9);
++    ASSERT_EQ(pressure.jobs, 2);
++    ASSERT_EQ(pressure.operations, 3);
++    ASSERT_GT(pressure.bytes, 0);
++    const auto journalBytes = h.worker->stats().journalFileBytes;
++    pb::HintRequest retire;
++    retire.set_version(1);
++    retire.set_worker_id(h.worker->stats().workerId);
++    retire.set_owner_epoch(1);
++    retire.set_directory_revision(2);
++    retire.set_room_id(7);
++    retire.set_incarnation(9);
++    // This retires a single cache route, not the worker. The real
++    // control WAL ACK must fence both the old CPU and its FIFO tail.
++    ASSERT_EQ(h.call("room.retire", retire).status(), arena::rpc::OK);
++    EXPECT_GT(h.worker->stats().journalFileBytes, journalBytes);
++    EXPECT_EQ(h.worker->stats().activeRoutes, 1);
++    EXPECT_FALSE(h.worker->stats().stopping);
++    const auto retained = h.worker->mailboxPressure(7, 9);
++    EXPECT_EQ(retained.jobs, pressure.jobs);
++    EXPECT_EQ(retained.operations, pressure.operations);
++    EXPECT_EQ(retained.bytes, pressure.bytes);
++    EXPECT_EQ(h.worker->stats().computing, 1);
++    EXPECT_FALSE(replies->values[0]);
++    EXPECT_FALSE(replies->values[1]);
++    ASSERT_EQ(
++        h.call("room.execute", h.execution(other)).status(),
++        arena::rpc::OK
++    );
++    EXPECT_EQ(h.worker->mailboxPressure(8, 9).jobs, 0);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).jobs, 2);
++    paused.release();
++    ASSERT_TRUE(h.until(
++        [&] { return replies->values[0] && replies->values[1]; }
++    ));
++    for (std::size_t i = 0; i < replies->values.size(); ++i)
++    {
++        EXPECT_EQ(replies->values[i]->status(), arena::rpc::CONFLICT);
++        EXPECT_EQ(replies->calls[i], 1U);
++    }
++    // The queued two-operation cutoff never reaches RoomRuntime.
++    EXPECT_EQ(h.worker->stats().maxRoundOperations, 1);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).jobs, 0);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).operations, 0);
++    EXPECT_EQ(h.worker->mailboxPressure(7, 9).bytes, 0);
++    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
++    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
++    EXPECT_EQ(h.worker->stats().computing, 0);
++    EXPECT_EQ(
++        h.call("room.execute", h.execution(hot)).status(),
++        arena::rpc::CONFLICT
++    );
++    EXPECT_EQ(
++        h.call("room.activate", h.activation(hot, 1, 3)).status(),
++        arena::rpc::CONFLICT
++    );
++    const auto replacement = h.create(7, 10);
++    ASSERT_EQ(
++        h.call("room.activate", h.activation(replacement, 1, 3))
++            .status(),
++        arena::rpc::OK
++    );
++    EXPECT_EQ(
++        h.call("room.execute", h.execution(replacement)).status(),
++        arena::rpc::OK
++    );
++    EXPECT_EQ(
++        h.call("room.execute", h.execution(other)).status(),
++        arena::rpc::OK
++    );
++    EXPECT_EQ(h.worker->stats().activeRoutes, 2);
++    EXPECT_EQ(h.worker->stats().maxRoundOperations, 1);
++    h.worker->stop();
++    ASSERT_TRUE(h.until([&] { return h.worker->stats().stopped; }));
++    EXPECT_TRUE(h.worker->stats().journalClosed);
++    EXPECT_EQ(h.worker->stats().activeJobs, 0);
++    EXPECT_EQ(h.worker->stats().pendingOperations, 0);
++    EXPECT_EQ(h.worker->stats().pendingBytes, 0);
++    for (const auto calls : replies->calls)
++        EXPECT_EQ(calls, 1U);
++}

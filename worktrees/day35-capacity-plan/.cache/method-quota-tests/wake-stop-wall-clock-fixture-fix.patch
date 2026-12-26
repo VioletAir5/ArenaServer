@@ -1,0 +1,26 @@
+--- RoomCoordinatorTest.before-wake-stop-wall-clock-fixture-fix.cpp
++++ RoomCoordinatorTest.cpp
+@@ -5584,6 +5584,7 @@
+         }
+     } cleanup{io, drive, worker, authority, coordinator, removable};
+     removable = false;
++    const auto wallNow = [] { return std::int64_t{1700000000}; };
+     service::room::RoomWorker::Config workerConfig;
+     workerConfig.nodeId = "wake-room";
+     workerConfig.token = std::string(48, 'R');
+@@ -5596,6 +5597,7 @@
+     Authority::Config authorityConfig;
+     authorityConfig.bootId = "wake-stop-fixture";
+     authorityConfig.autoTicks = false;
++    authorityConfig.wallNow = wallNow;
+     authorityConfig.journal.directory = directory / "authority";
+     authority = std::make_unique<Authority>(
+         io.get_executor(),
+@@ -5609,6 +5611,7 @@
+     for (unsigned round = 0; round < 4; ++round)
+     {
+         RoomCoordinator::Config config;
++        config.wallNow = wallNow;
+         config.client.token = workerConfig.token;
+         config.client.nodes = {
+             {workerConfig.nodeId,
