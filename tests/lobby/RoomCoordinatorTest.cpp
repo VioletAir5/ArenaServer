@@ -35,6 +35,7 @@
 #include <gtest/gtest.h>
 
 #include "../../services/lobby/src/RoomJobIndex.h"
+#include "lobby/LegacyRoomImport.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
 
@@ -6854,4 +6855,335 @@ TEST(
         s.stopCoordinator();
     }
     EXPECT_EQ(nativePrecheckDescriptors(), descriptors);
+}
+
+namespace
+{
+void exerciseNativeStageCapacity(bool cache, bool legacy)
+{
+    const auto descriptors = nativePrecheckDescriptors();
+    {
+        Stack s(6);
+        s.stopCoordinator();
+        // One original owner isolates Stage from live-owner recovery.
+        s.reload(true);
+        std::vector<RoomIdentity> ids;
+        if (!legacy)
+        {
+            s.openCoordinator();
+            for (std::uint64_t index = 0; index != 3; ++index)
+            {
+                qualifyMethodFixtureClock(s);
+                ids.push_back(s.manual(7 + index, 1 + index));
+            }
+            s.stopCoordinator();
+        }
+        ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+        struct Cleanup
+        {
+            Stack& stack;
+            ReplyProxy& a;
+            ReplyProxy& b;
+            ~Cleanup()
+            {
+                for (auto* proxy : {&a, &b})
+                {
+                    proxy->holdAllMatching = false;
+                    proxy->releaseAllMatching();
+                }
+                stack.stopCoordinator();
+            }
+        } cleanup{s, a, b};
+        s.proxyA = a.port();
+        s.proxyB = b.port();
+        s.reload(legacy);
+        s.coordinatorProbe = 1000ms;
+        s.coordinatorCache = {cache ? 1u : 0u, 100ms};
+        s.openCoordinator(1);
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto stats = s.coordinator->stats();
+                return stats.healthyWorkers == (legacy ? 1u : 2u) &&
+                       !stats.inflight && !stats.rpcInflight &&
+                       !stats.rpcPhysicalCalls && !stats.walInflight;
+            }
+        ));
+        for (auto* proxy : {&a, &b})
+        {
+            proxy->holdMethod = "room.stage";
+            proxy->holdAllMatching = true;
+        }
+        qualifyMethodFixtureClock(s);
+        const auto rejected = s.coordinator->stats().rejected;
+        if (legacy)
+        {
+            // Seed valid tick-zero legacy values through the real
+            // Authority transaction, preserving its policy and
+            // ledger.
+            s.transact(
+                [](auto& work, auto complete)
+                {
+                    const auto& policy = work.legacyRooms.policy;
+                    service::room::RuntimePolicy runtime{
+                        policy.actor,
+                        policy.maxPendingPerRoom,
+                        policy.battleDurationTicks,
+                        policy.readyTimeoutTicks,
+                        policy.resultRetention.count() * 1'000'000};
+                    for (std::uint64_t index = 0; index != 3; ++index)
+                    {
+                        const auto incarnation =
+                            work.meta.incarnation_high_water() + 1;
+                        auto image = service::room::RoomRuntime::
+                            create(
+                                arena::domain::RoomId{7 + index},
+                                incarnation,
+                                runtime
+                            );
+                        if (!image)
+                            throw std::runtime_error(
+                                "legacy Stage fixture image invalid"
+                            );
+                        work.meta.set_incarnation_high_water(
+                            incarnation
+                        );
+                        work.legacyRooms.actors.push_back(image->actor
+                        );
+                        work.legacyRooms.roomCounters.push_back(
+                            {image->actor.roomId, 0, true, {}}
+                        );
+                    }
+                    Stack::capture(complete);
+                }
+            );
+            for (const auto& actor :
+                 s.authority->snapshot()->core.rooms.actors)
+                ids.push_back(
+                    {actor.roomId.value(), actor.incarnation}
+                );
+        }
+        else
+        {
+            const auto target = s.b->stats().workerId;
+            s.transact(
+                [ids, target](auto& work, auto complete)
+                {
+                    const auto
+                        deadline = std::chrono::duration_cast<
+                                       std::chrono::nanoseconds>(
+                                       work.now.time_since_epoch() +
+                                       1s
+                        )
+                                       .count();
+                    for (auto id : ids)
+                    {
+                        const auto& route = *work.base->directory
+                                                 ->find(id);
+                        work.roomChanges.push_back(RoomPrepare{
+                            id,
+                            route.ownerEpoch,
+                            1,
+                            target,
+                            deadline});
+                        work.roomChanges.push_back(
+                            RoomFreeze{id, 1, true}
+                        );
+                    }
+                    Stack::capture(complete);
+                }
+            );
+        }
+        ASSERT_EQ(ids.size(), 3u);
+        const auto stageCount = [&]
+        { return a.stages.size() + b.stages.size(); };
+        const auto heldCount = [&]
+        { return a.heldMatching.size() + b.heldMatching.size(); };
+        ASSERT_TRUE(s.until([&] { return heldCount() == 1; }));
+        const auto blocked = s.authority->snapshot();
+        EXPECT_EQ(stageCount(), 1u);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        for (unsigned index = 0; index != 8; ++index)
+        {
+            s.coordinator->wake();
+            s.io.restart();
+            s.io.run_for(1ms);
+        }
+        // Counting wire frames alone would miss pre-TCP OVERLOADED
+        // churn. A full native client must also leave rejected
+        // intact.
+        EXPECT_EQ(s.authority->snapshot(), blocked);
+        EXPECT_EQ(stageCount(), 1u);
+        EXPECT_EQ(heldCount(), 1u);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        // inflight includes both room jobs and transport deliveries.
+        // rpcInflight is native logical work across three clients;
+        // unrelated hint tails must not be mistaken for extra Stages.
+        EXPECT_GE(s.coordinator->stats().rpcInflight, heldCount());
+
+        LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+        a.releaseMatching();
+        b.releaseMatching();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                return lobbySyncEntered.load() && stageCount() == 2 &&
+                       heldCount() == 1;
+            },
+            500ms
+        ));
+        // The first genuine Stage completion is awaiting fdatasync.
+        // The next candidate resumes against the identical source.
+        EXPECT_EQ(s.authority->snapshot(), blocked);
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        for (const auto* proxy : {&a, &b})
+            for (const auto& request : proxy->stages)
+            {
+                const RoomIdentity id{
+                    request.image().room_id(),
+                    request.image().incarnation()};
+                EXPECT_EQ(request.version(), 1u);
+                EXPECT_EQ(request.image().version(), 1u);
+                EXPECT_EQ(request.owner_epoch(), legacy ? 1u : 2u);
+                const auto transfer = std::string(
+                                          legacy ? "initial-"
+                                                 : "migration-"
+                                      ) +
+                                      std::to_string(id.room) + "-" +
+                                      std::to_string(id.incarnation) +
+                                      (legacy ? "" : "-1");
+                EXPECT_EQ(request.transfer_id(), transfer);
+                if (legacy)
+                {
+                    const auto values = splitLegacyRooms(
+                        blocked->core.rooms
+                    );
+                    ASSERT_TRUE(values);
+                    const auto found = std::find_if(
+                        values->images.begin(),
+                        values->images.end(),
+                        [&](const auto& image)
+                        {
+                            return image.actor.roomId.value() ==
+                                       id.room &&
+                                   image.actor.incarnation ==
+                                       id.incarnation;
+                        }
+                    );
+                    ASSERT_NE(found, values->images.end());
+                    const auto image = rw::packImage(*found, 0);
+                    ASSERT_TRUE(image);
+                    EXPECT_EQ(
+                        request.image().SerializeAsString(),
+                        image->SerializeAsString()
+                    );
+                    EXPECT_EQ(
+                        request.worker_id(),
+                        s.a->stats().workerId
+                    );
+                }
+                else
+                {
+                    const auto* route = blocked->directory->find(id);
+                    ASSERT_TRUE(route);
+                    EXPECT_EQ(
+                        request.worker_id(),
+                        route->handoff->target
+                    );
+                    EXPECT_EQ(
+                        request.image().opaque(),
+                        route->image.checkpoint
+                    );
+                    EXPECT_EQ(
+                        request.image().physical_tick(),
+                        route->image.tick
+                    );
+                    EXPECT_EQ(
+                        request.image().logical_tick(),
+                        route->image.logicalTick
+                    );
+                    EXPECT_EQ(
+                        request.image().cursor(),
+                        route->image.cursor
+                    );
+                    EXPECT_EQ(
+                        request.image().checksum(),
+                        route->image.checksum
+                    );
+                    EXPECT_EQ(
+                        request.image().fingerprint(),
+                        roomImageFingerprint(id, route->image)
+                    );
+                }
+            }
+        pause.release();
+        a.holdAllMatching = b.holdAllMatching = false;
+        a.releaseAllMatching();
+        b.releaseAllMatching();
+        ASSERT_TRUE(s.until(
+            [&]
+            {
+                const auto view = s.authority->snapshot();
+                const auto stats = s.coordinator->stats();
+                return std::all_of(
+                           ids.begin(),
+                           ids.end(),
+                           [&](auto id)
+                           {
+                               const auto* route = view->directory
+                                                       ->find(id);
+                               return route &&
+                                      (legacy ||
+                                       (route->ownerEpoch == 2 &&
+                                        route->handoff &&
+                                        route->handoff->phase ==
+                                            RoomMigrationPhase::
+                                                Committed));
+                           }
+                       ) &&
+                       !stats.inflight && !stats.rpcInflight &&
+                       !stats.rpcPhysicalCalls && !stats.walInflight;
+            }
+        ));
+        EXPECT_EQ(stageCount(), ids.size());
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected);
+        if (legacy)
+            EXPECT_TRUE(
+                s.authority->snapshot()->core.rooms.actors.empty()
+            );
+        // Probes share the full control client, so they are expected
+        // to resume only after Stage releases it.
+        const auto probes = a.probes + b.probes;
+        ASSERT_TRUE(
+            s.until([&] { return a.probes + b.probes > probes; })
+        );
+        s.stopCoordinator();
+    }
+    EXPECT_EQ(nativePrecheckDescriptors(), descriptors);
+}
+} // namespace
+
+TEST(
+    RoomCoordinator,
+    LegacyNativeN1DefersFrozenStageWithoutRejectedChurn
+)
+{
+    exerciseNativeStageCapacity(false, false);
+}
+TEST(RoomCoordinator, CachedNativeN1ResumesFrozenStageOnTheSameSource)
+{
+    exerciseNativeStageCapacity(true, false);
+}
+TEST(
+    RoomCoordinator, LegacyNativeN1DefersLegacyAdoptionBeforeEncoding
+)
+{
+    exerciseNativeStageCapacity(false, true);
+}
+TEST(
+    RoomCoordinator,
+    CachedNativeN1ResumesLegacyAdoptionOnTheSameSource
+)
+{
+    exerciseNativeStageCapacity(true, true);
 }
