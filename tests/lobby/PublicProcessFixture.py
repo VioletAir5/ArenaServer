@@ -148,8 +148,11 @@ class FixtureConfig:
     stop_timeout: float = 10
     max_run_seconds: float = 240
     observation_environment: dict = field(default_factory=dict)
+    storage_workers: int = 4
 
     def __post_init__(self):
+        require(type(self.storage_workers) is int and 1 <= self.storage_workers <= 16,
+                "invalid fixture Storage worker bound")
         for name in ("repository", "build", "python", "pg_bin", "root"):
             require(getattr(self, name).is_absolute(), "fixture paths must be absolute")
         for name in ("source_pins", "artifact_pins", "ports", "capacity_environment",
@@ -225,6 +228,7 @@ class PublicProcessFixture:
         self.manifest_serial = 0
         self.launcher_plan = None
         self.manifest = {"schema": 1, "scope": "fixture-only; no load or SLO verdict",
+                         "storage_workers": config.storage_workers,
                          "nonce": self.nonce, "source_commit": config.source_commit,
                          "source_pins": dict(config.source_pins),
                          "artifact_pins": dict(config.artifact_pins), "processes": []}
@@ -459,7 +463,8 @@ class PublicProcessFixture:
     def launcher_command(self):
         c = self.config
         command = [c.python, c.repository / "tools/runtime/RunServices.py", "--repo-root", c.repository,
-            "--build-dir", c.build, "--python", c.python, "--state-dir", c.root / "state",
+            "--build-dir", c.build, "--python", c.python,
+            "--storage-workers", str(c.storage_workers), "--state-dir", c.root / "state",
             "--log-dir", self.logs, "--descriptor", c.build / "shared/generated/rpc.desc",
             "--startup-timeout", str(c.startup_timeout), "--stop-timeout", str(c.stop_timeout),
             "--probe-timeout", ".25", "--kill-timeout", "2", "--restart-attempts", "0",
