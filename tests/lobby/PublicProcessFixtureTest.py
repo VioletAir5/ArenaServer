@@ -193,6 +193,172 @@ class PublicProcessFixtureTest(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs["close_fds"])
         self.assertEqual((instance.logs / "postgres.log").stat().st_mode & 0o777, 0o600)
         self.assertEqual(instance.manifest["processes"][0]["birth"], 123)
+        self.assertNotIn("process_attestation_failure", instance.manifest)
+
+    def test_spawn_bad_command_evidence_stays_rejected_with_private_diagnostics(self):
+        secret = "private-process-marker"
+        command = ("/bound/python3", "RunServices.py")
+        for kind in ("malformed", "empty", "command", "executable", "cwd"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                c = config(Path(temporary))
+                process = FakeProcess(500)
+                identity = fixture.ProcessIdentity(500, 123, os.getpid(), 500, 500, "S")
+                actual = dict(command=(command[0], secret) if kind == "command" else command,
+                    executable="/private/" + secret if kind == "executable" else command[0],
+                    cwd=str(c.root / secret) if kind == "cwd" else str(c.repository))
+                def read_details(pid):
+                    if kind not in ("malformed", "empty"):
+                        return actual
+                    raw = secret.encode() if kind == "malformed" else b""
+                    with patch.object(fixture, "bounded_bytes", return_value=raw), \
+                            patch.object(fixture.os, "readlink", side_effect=[command[0], str(c.repository)]):
+                        return fixture.process_details(pid)
+                details = Mock(side_effect=read_details)
+                instance = self.make(config=c, popen=Mock(return_value=process),
+                                     inspect=Mock(return_value=identity), details=details)
+                self.directories(instance)
+                message = "invalid process command evidence" if kind == "malformed" else \
+                          "process differs from bound executable/argv/source directory"
+                with self.assertRaisesRegex(fixture.FixtureError, message):
+                    instance._spawn("launcher", command, {"PRIVATE_TEST_TOKEN": secret})
+                details.assert_called_once_with(500)
+                self.assertIs(instance.launcher, instance.owned[0])
+                self.assertEqual(instance.launcher["identity"], identity)
+                self.assertEqual(instance.manifest["processes"][0]["identity_status"], "verified")
+                self.assertNotIn("details", instance.launcher)
+                self.assertNotIn("owner_runtime", instance.manifest)
+                failure = instance.manifest["process_attestation_failure"]
+                if kind == "malformed":
+                    self.assertEqual(failure, dict(stage="initial_spawn", category="invalid_evidence", errno=None))
+                else:
+                    self.assertEqual(set(failure), {"stage", "category", "errno", "argv_equal", "exe_equal",
+                        "cwd_equal", "actual_argc", "expected_argc", "actual_argv_sha256", "expected_argv_sha256"})
+                    self.assertEqual((failure["stage"], failure["category"], failure["errno"]),
+                                     ("initial_spawn", "bound_mismatch", None))
+                    self.assertEqual((failure["argv_equal"], failure["exe_equal"], failure["cwd_equal"]),
+                                     (kind not in ("empty", "command"), kind != "executable", kind != "cwd"))
+                    self.assertEqual((failure["actual_argc"], failure["expected_argc"]),
+                                     (0 if kind == "empty" else 2, 2))
+                    self.assertRegex(failure["actual_argv_sha256"], r"^[0-9a-f]{64}$")
+                    self.assertRegex(failure["expected_argv_sha256"], r"^[0-9a-f]{64}$")
+                    self.assertEqual(failure["actual_argv_sha256"] == failure["expected_argv_sha256"],
+                                     kind not in ("empty", "command"))
+                self.assertNotIn(secret, json.dumps(instance.manifest))
+                self.assertNotIn("PRIVATE_TEST_TOKEN", json.dumps(instance.manifest))
+                self.assertEqual(process.events, [])
+                self.assertIsNone(process.poll())
+
+    def test_detail_errors_keep_original_exception_and_registered_ownership(self):
+        secret = "private-detail-error-marker"
+        cases = ((fixture.FixtureError(secret), "invalid_evidence", None),
+                 (PermissionError(13, secret), "os_error", 13),
+                 (ValueError(secret), "unexpected_error", None))
+        for error, category, number in cases:
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as temporary:
+                process = FakeProcess(500)
+                identity = fixture.ProcessIdentity(500, 123, os.getpid(), 500, 500, "S")
+                details = Mock(side_effect=error)
+                instance = self.make(config=config(Path(temporary)), popen=Mock(return_value=process),
+                                     inspect=Mock(return_value=identity), details=details)
+                self.directories(instance)
+                with self.assertRaises(type(error)) as caught:
+                    instance._spawn("launcher", ("/bound/python3", "RunServices.py"), {})
+                self.assertIs(caught.exception, error)
+                details.assert_called_once_with(500)
+                self.assertIs(instance.launcher, instance.owned[0])
+                self.assertEqual(instance.launcher["identity"], identity)
+                self.assertNotIn("owner_runtime", instance.manifest)
+                self.assertEqual(instance.manifest["process_attestation_failure"], dict(
+                    stage="initial_spawn", category=category, errno=number))
+                self.assertNotIn(secret, json.dumps(instance.manifest))
+                self.assertEqual(process.events, [])
+        partial = object.__new__(fixture.PublicProcessFixture)
+        partial.root_owned = True
+        for instance in (partial, self.make()):
+            instance._details = Mock(side_effect=error)
+            with self.assertRaises(type(error)) as caught:
+                instance._read_process_details(500, stage="initial_spawn")
+            self.assertIs(caught.exception, error)
+            self.assertNotIn("process_attestation_failure", getattr(instance, "manifest", {}))
+        self.assertFalse((self.root / "run").exists())
+
+    def test_diagnostic_failures_surrogates_and_repetition_preserve_the_fence(self):
+        secret = "private-diagnostic-marker"
+        for target in ("hash", "summary_path", "comparison_path", "surrogate"):
+            with self.subTest(target=target):
+                instance = self.make()
+                instance.root_owned = True
+                command = ("/bound/python3", os.fsdecode(b"private-diagnostic-marker-\xff")
+                           if target == "surrogate" else "RunServices.py")
+                actual = dict(command=command if target in ("comparison_path", "surrogate") else
+                              (command[0], secret), executable=command[0], cwd=str(self.root / "foreign"))
+                error = OSError(5, secret)
+                patcher = (patch.object(fixture.hashlib, "sha256", side_effect=ValueError(secret))
+                           if target == "hash" else patch.object(Path, "resolve", side_effect=error)
+                           if target in ("summary_path", "comparison_path") else contextlib.nullcontext())
+                with patcher, self.assertRaises(OSError if target == "comparison_path" else
+                                               fixture.FixtureError) as caught:
+                    instance._require_process_details(actual, command)
+                failure = instance.manifest["process_attestation_failure"]
+                if target == "comparison_path":
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(failure, dict(stage="live_capture", category="os_error", errno=5))
+                else:
+                    self.assertEqual(str(caught.exception), "process differs from bound executable/argv/source directory")
+                    self.assertEqual(failure["category"], "bound_mismatch")
+                    if target == "hash":
+                        self.assertIsNone(failure["actual_argv_sha256"])
+                        self.assertIsNone(failure["expected_argv_sha256"])
+                    elif target == "summary_path":
+                        self.assertIsNone(failure["exe_equal"])
+                        self.assertIsNone(failure["cwd_equal"])
+                    else:
+                        self.assertRegex(failure["actual_argv_sha256"], r"^[0-9a-f]{64}$")
+                        self.assertEqual(failure["actual_argv_sha256"], failure["expected_argv_sha256"])
+                self.assertNotIn(secret, json.dumps(instance.manifest))
+                original = json.dumps(instance.manifest, sort_keys=True)
+                instance._details = Mock(side_effect=PermissionError(13, secret))
+                for _ in range(20):
+                    with self.assertRaises(PermissionError):
+                        instance._read_process_details(500, stage="live_capture")
+                    self.assertIs(instance.manifest["process_attestation_failure"], failure)
+                    self.assertEqual(json.dumps(instance.manifest, sort_keys=True), original)
+
+    def test_live_detail_errors_keep_boundary_ownership_and_role_publication_order(self):
+        for boundary in ("live", "capture"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as temporary:
+                error = FileNotFoundError(2, "private-live-detail-marker")
+                details = Mock(side_effect=error)
+                instance = self.make(config=config(Path(temporary)), details=details)
+                self.directories(instance)
+                identity = fixture.ProcessIdentity(900, 100, os.getpid(), 900, 900, "S")
+                instance.launcher = dict(process=FakeProcess(900), identity=identity)
+                instance.postgres = dict(process=FakeProcess(800))
+                instance.owned = [instance.launcher, instance.postgres]
+                owned = list(instance.owned)
+                command = ("/bound/python3", "RunServices.py")
+                if boundary == "live":
+                    instance._inspect = Mock(return_value=identity)
+                    with self.assertRaisesRegex(fixture.FixtureError, "fixture live process attestation changed"):
+                        instance._attest_live(identity, command)
+                    details.assert_called_once_with(900)
+                else:
+                    instance._rows = Mock(return_value=[dict(event="started", role="storage", pid=1000, attempt=0)])
+                    instance.launcher_plan = types.SimpleNamespace(specs=(types.SimpleNamespace(
+                        role="storage", command=("/bound/storage",)),))
+                    instance._inspect = Mock(return_value=fixture.ProcessIdentity(1000, 2000, 900, 1000, 1000, "S"))
+                    with self.assertRaises(FileNotFoundError) as caught:
+                        instance._capture_roles()
+                    self.assertIs(caught.exception, error)
+                    details.assert_called_once_with(1000)
+                self.assertEqual(instance.attestation_failed, boundary == "live")
+                self.assertEqual(instance.owned, owned)
+                self.assertEqual(instance.roles, {})
+                self.assertNotIn("role_runtime", instance.manifest)
+                self.assertEqual(instance.manifest["process_attestation_failure"], dict(
+                    stage="live_capture", category="os_error", errno=2))
+                self.assertNotIn("private-live-detail-marker", json.dumps(instance.manifest))
+                self.assertTrue(all(not row["process"].events for row in owned))
 
     def test_changed_birth_refuses_to_signal_without_touching_process(self):
         process = FakeProcess(500)
@@ -231,6 +397,7 @@ class PublicProcessFixtureTest(unittest.TestCase):
         instance._inspect = lambda pid: fixture.ProcessIdentity(pid, pid * 2, 900, pid, pid, "S")
         self.assertTrue(instance._capture_roles())
         self.assertEqual(tuple(instance.roles), roles)
+        self.assertNotIn("process_attestation_failure", instance.manifest)
         self.assertEqual(len(instance.roles), 6)
         for event in ("unexpected_exit", "restart_scheduled", "restart_budget_admitted",
                       "degraded", "forced_kill", "join_timeout", "failure", "recovered"):
