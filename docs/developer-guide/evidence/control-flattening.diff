@@ -1,0 +1,108 @@
+commit b8f00ac5835d39ed681de31fca5c5d96a879414d
+Author: wzt <1715356715@qq.com>
+Date:   Sat Oct 24 01:20:43 2026 +0800
+
+    refactor(gateway): flatten connection controls and remove legacy adapters
+
+diff --git a/services/gateway/include/net/ConnectionChannel.h b/services/gateway/include/net/ConnectionChannel.h
+index 1db5207..9830320 100644
+--- a/services/gateway/include/net/ConnectionChannel.h
++++ b/services/gateway/include/net/ConnectionChannel.h
+@@ -15,17 +15,25 @@ class ConnectionChannel;
+ using ConnectionAction = std::function<void(ConnectionChannel&)>;
+ using ConnectionPost = std::function<bool(ConnectionAction)>;
+ 
+-/** @brief Offers protocol I/O and bounded delivery to a connection
+- * owner.
++/** @brief Identifies independent causes that must all clear before
++ * reading. */
++enum class ReadPauseReason : std::uint32_t
++{
++    Backpressure = 1,
++    Application = 2
++};
++
++/** @brief Offers protocol and policy controls with bounded delivery
++ * to a connection owner.
+  *
+- * All operations require the owner thread, except immutable id(),
+- * post(), and poster(). Protocols retain poster(), never a borrowed
++ * All operations require the owner thread, except immutable id() and
++ * poster(). Protocols retain poster(), never a borrowed
+  * channel reference, when completing work on a foreign thread.
+  */
+-class ConnectionChannel : public IConnectionControl
++class ConnectionChannel
+ {
+ public:
+-    ~ConnectionChannel() override = default;
++    virtual ~ConnectionChannel() = default;
+     /** @brief Returns the immutable process-wide connection
+      * identifier. */
+     virtual std::uint64_t id() const noexcept = 0;
+@@ -46,26 +54,27 @@ public:
+      * already-admitted request replies.
+      */
+     virtual bool acceptingInput() const noexcept = 0;
+-    /** @brief Pauses application input independently of other pause
+-     * reasons. */
+-    virtual void pauseRead() = 0;
+-    /** @brief Clears the application's read pause reason. */
+-    virtual void resumeRead() = 0;
+-    /** @brief Runs on owner or queues within the connection's mailbox
+-     * limit.
+-     *
+-     * Returns false for an empty action, closed channel, full
+-     * mailbox, or scheduler failure. Accepted queued actions become
+-     * no-ops after closure. An owner-thread call executes immediately
+-     * and is reentrant.
++    /** @brief Sets or clears one read pause cause without changing
++     * other causes. */
++    virtual void setReadPaused(ReadPauseReason, bool) = 0;
++    /** @brief Returns immutable metadata and the owner's
++     * authentication context. */
++    virtual const ConnectionContext& context() const noexcept = 0;
++    /** @brief Schedules an owner callback only while the host remains
++     * open. Reset the returned token on owner to cancel;
++     * already-ready callbacks also check host lifetime and logical
++     * closure before running.
+      */
+-    virtual bool post(ConnectionAction) = 0;
++    virtual ConnectionTimer
++        scheduleAt(ConnectionClock::time_point, ConnectionAction) = 0;
+     /** @brief Returns a thread-safe posting handle valid after host
+      * teardown.
+      *
+      * The handle does not retain the host, transport, or owner
+-     * executor after teardown. Calling it after closure returns
+-     * false.
++     * executor after teardown. The handle executes immediately on
++     * owner (and is reentrant), or queues within the foreign-action
++     * limit. An empty action, closure, capacity or enqueue failure
++     * returns false; queued actions become no-ops after closure.
+      */
+     virtual ConnectionPost poster() const = 0;
+ };
+diff --git a/services/gateway/include/net/ConnectionHost.h b/services/gateway/include/net/ConnectionHost.h
+index a6f8d7a..33ef029 100644
+--- a/services/gateway/include/net/ConnectionHost.h
++++ b/services/gateway/include/net/ConnectionHost.h
+@@ -54,17 +54,11 @@ public:
+     void close() override;
+     bool connected() const noexcept override;
+     bool acceptingInput() const noexcept override;
+-    void pauseRead() override;
+-    void resumeRead() override;
+-    std::size_t pendingBytes() const noexcept override;
+     void setReadPaused(ReadPauseReason, bool) override;
+-    void requestClose() override;
+     const ConnectionContext& context() const noexcept override;
+     ConnectionTimer scheduleAt(
+-        ConnectionClock::time_point,
+-        std::function<void(IConnectionControl&)>
++        ConnectionClock::time_point, ConnectionAction
+     ) override;
+-    bool post(ConnectionAction) override;
+     ConnectionPost poster() const override;
+ 
+ private:

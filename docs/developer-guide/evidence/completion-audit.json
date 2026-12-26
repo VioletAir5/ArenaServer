@@ -1,0 +1,152 @@
+{
+  "date": "2026-10-25",
+  "objective": "按原始任务在Obsidian编写当前源码级开发手册与64天工程教程",
+  "requirements": [
+    {
+      "section": 1,
+      "evidence": [
+        "README.md的12项接手问题",
+        "exercises/独立开发练习.md"
+      ],
+      "assessment": "教材与独立接手练习已提供；不声称读者已完成个人训练"
+    },
+    {
+      "section": 2,
+      "evidence": [
+        "evidence/事实索引.md",
+        "evidence/源码文件索引.md",
+        "evidence/plan-days.json",
+        "evidence/计划任务与源码映射.md",
+        "evidence/architecture-commits.log"
+      ],
+      "assessment": "源码、构建、测试、协议、工具、计划与重要历史分别作为证据；219文件清单不单独证明解释质量"
+    },
+    {
+      "section": 3,
+      "evidence": [
+        "00–14共15章",
+        "daily/Day01.md至Day64.md",
+        "exercises/",
+        "evidence/publish-manifest.json"
+      ],
+      "assessment": "仓库副本与指定Vault副本齐全；正文相对跳转、源码链接适配WSL不同卷"
+    },
+    {
+      "section": 4,
+      "evidence": [
+        "03–10核心机制章",
+        "evidence/审查结果.md"
+      ],
+      "assessment": "设计、字段、逐函数调用、线程/寿命、失败、测试与练习均经源码人工复核；105实际片段自动核对"
+    },
+    {
+      "section": 5,
+      "evidence": [
+        "64篇每日A–I",
+        "evidence/daily-late-audit.json",
+        "evidence/verification.json"
+      ],
+      "assessment": "64天结构完整，每天4个自测，步骤/核心原理/当前差异/失败验收与独立任务齐全，缺失功能明确待实现"
+    },
+    {
+      "section": 6,
+      "evidence": [
+        "03 Reactor",
+        "04 Asio与WS",
+        "05 Gateway",
+        "07认证",
+        "08 RPC",
+        "09业务"
+      ],
+      "assessment": "六专项覆盖，旧Runtime/SessionManager与未来RPC等不冒充当前系统"
+    },
+    {
+      "section": 7,
+      "evidence": [
+        "12-完整请求生命周期.md"
+      ],
+      "assessment": "15步骤涵盖入口/线程/状态/回收；生产首次登录缺口、测试fixture与未来RPC分开"
+    },
+    {
+      "section": 8,
+      "evidence": [
+        "13-独立功能开发指南.md"
+      ],
+      "assessment": "8个案例均含切入、接口、分层、不变量、测试/回归与调试链"
+    },
+    {
+      "section": 9,
+      "evidence": [
+        "核心章节人工交叉复核",
+        "各日设计取舍、失败时序与练习"
+      ],
+      "assessment": "按原理—设计—实现—流程—边界—验证教学；不以模板/字数代替语义审查"
+    },
+    {
+      "section": 10,
+      "evidence": [
+        "audit-snippets.json",
+        "source-inventory.json",
+        "plan-source-manifest.json",
+        "验证记录.md"
+      ],
+      "assessment": "当前事实附路径/符号/片段，旧提交不虚构每日过程，测试未全绿如实保留"
+    },
+    {
+      "section": 11,
+      "evidence": [
+        "事实索引",
+        "00–14",
+        "64 daily",
+        "端到端/扩展",
+        "两份最终审查报告"
+      ],
+      "assessment": "五阶段已产生实际文档与核验结果"
+    },
+    {
+      "section": 12,
+      "evidence": [
+        "git status仅docs/developer-guide未跟踪",
+        "业务范围git diff --exit-code为0",
+        "原始计划和诊断SHA256"
+      ],
+      "assessment": "未修改业务代码、协议、测试或原计划；未自动提交"
+    },
+    {
+      "section": 13,
+      "evidence": [
+        "README 12项问题映射",
+        "独立开发练习10项",
+        "14当前状态与技术债"
+      ],
+      "assessment": "每个接手问题均有学习/实践入口；未实现工程和本轮未跑的长期门槛明确列出"
+    }
+  ],
+  "runtime_verification": {
+    "build": "gcc15构建成功",
+    "default_tests": "591/593通过；2个fd耗尽场景Sanitizer内部pipe失败，原配置复跑同样",
+    "isolated_tests": "独立ARENA_ENABLE_UBSAN=OFF构建中同2项通过",
+    "not_run": [
+      "ASan/TSan",
+      "Release",
+      "fuzz",
+      "长期chaos/soak",
+      "perf/gdb",
+      "数据库/RPC多进程演练"
+    ]
+  },
+  "static_verification": {
+    "daily": 64,
+    "core_chapters": 15,
+    "questions_per_day": 4,
+    "extension_cases": 8,
+    "source_excerpts": 105,
+    "source_links": 637,
+    "mermaid": 24,
+    "errors": 0,
+    "warnings": 0,
+    "mermaid_limit": "仅静态检查，未完整parser/渲染"
+  },
+  "publication": "由publish-guide.py最终写入并逐文件比较；最终权威清单见publish-manifest.json",
+  "original_request_sha256": "3966eaabd765eab72d86bd8e0a6f1d2f751b07771e951bdf72bc9af751b34c64"
+}

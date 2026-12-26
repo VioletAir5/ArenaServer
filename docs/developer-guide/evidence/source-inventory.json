@@ -1,0 +1,1319 @@
+{
+  "head": "b8f00ac5835d39ed681de31fca5c5d96a879414d",
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "bytes": 5426,
+      "lines": 50,
+      "sha256": "3921447acbad44152556de25dde96521c4bc1c47d60dbbf4bc2264149b6e3a26"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "bytes": 956,
+      "lines": 34,
+      "sha256": "350ded4e848561c47fe1c4ed041dd35a99d61b7fc275f843e5cc4b6e713581ba"
+    },
+    {
+      "path": "CMakePresets.json",
+      "bytes": 3767,
+      "lines": 123,
+      "sha256": "97f8f62c343c10267fe1af0756e1a8c0ed0793b4f2536ab1b6e4ca60736d2591"
+    },
+    {
+      "path": "CONTEXT.md",
+      "bytes": 1313,
+      "lines": 29,
+      "sha256": "9d1394c134c13c45aaa13d80fbf21d3fe3c743cea5d025ef3ac4591231af860f"
+    },
+    {
+      "path": "domain/CMakeLists.txt",
+      "bytes": 321,
+      "lines": 7,
+      "sha256": "63bb48b181786282c7199ad6c3ffdf9ee2825c41ed4f0d63c0f5945e5576a8cb"
+    },
+    {
+      "path": "domain/include/arena/domain/Battle.h",
+      "bytes": 1682,
+      "lines": 69,
+      "sha256": "330e5a1c2f7cd4cf1f70683921ecaca50d14a5c582c49447f2505ae27b15ecce"
+    },
+    {
+      "path": "domain/include/arena/domain/Entity.h",
+      "bytes": 1736,
+      "lines": 70,
+      "sha256": "0b90228db49bca0807ff95fcc3b07faba24982b0c2e4384db0e0ab397db22d11"
+    },
+    {
+      "path": "domain/include/arena/domain/Identity.h",
+      "bytes": 958,
+      "lines": 42,
+      "sha256": "47303742c20470fda8d27531f8b0d9b1a83661d535c2d7d34e8c2192ca8ff4b9"
+    },
+    {
+      "path": "domain/include/arena/domain/Player.h",
+      "bytes": 1492,
+      "lines": 57,
+      "sha256": "315892d849be61351f5abd9ab2a0724dd60ba4ca0687a53e756786ecff3d4280"
+    },
+    {
+      "path": "domain/include/arena/domain/Room.h",
+      "bytes": 2177,
+      "lines": 85,
+      "sha256": "5c3e4ae481f0a4a4ef2c4c8c1a54132ed80ccbb6e1ce5fa76fab95e8c833e8ce"
+    },
+    {
+      "path": "domain/include/arena/domain/Session.h",
+      "bytes": 2042,
+      "lines": 82,
+      "sha256": "0ef2725b3a0052278d6bd0215bf7c1506f445260241b0a72f63930e66232cdf7"
+    },
+    {
+      "path": "domain/include/arena/domain/Settlement.h",
+      "bytes": 2280,
+      "lines": 93,
+      "sha256": "d5a1867b1baefa439d04070ba585fb67678f6e7208818b8c024670982dc0e7d0"
+    },
+    {
+      "path": "domain/include/arena/domain/Ticket.h",
+      "bytes": 2373,
+      "lines": 93,
+      "sha256": "48f727627e8643bba8d2b71072f5bfef759dea7cfd1869567f8c2f25f9e26464"
+    },
+    {
+      "path": "domain/README.md",
+      "bytes": 936,
+      "lines": 17,
+      "sha256": "bc75c4f4f00be8701ae207a958d5d9bc9afcdb4f07601242280458c8fb0dc55d"
+    },
+    {
+      "path": "services/auth/CMakeLists.txt",
+      "bytes": 454,
+      "lines": 7,
+      "sha256": "7923c316ad8eb1003a45413e6887025bcebf82b26896d36061e94a268265221e"
+    },
+    {
+      "path": "services/auth/include/auth/JwtTokens.h",
+      "bytes": 1471,
+      "lines": 62,
+      "sha256": "86a2247dfd0e8340e47cfe534c030e51f9f2e58c33ffac238815d7234a025600"
+    },
+    {
+      "path": "services/auth/include/auth/LoginAuthenticator.h",
+      "bytes": 1271,
+      "lines": 52,
+      "sha256": "ce101ae83c65a88f90e4bade3f34a7e33c61262b0c7e10eae9d9cf8b168defc7"
+    },
+    {
+      "path": "services/auth/include/auth/PasswordDigest.h",
+      "bytes": 1094,
+      "lines": 45,
+      "sha256": "f3638f6724a0465354bddfe40dd85f0da99c616086463ebeac74a6643fc68446"
+    },
+    {
+      "path": "services/auth/README.md",
+      "bytes": 5325,
+      "lines": 87,
+      "sha256": "d05415171489113d65ea3eed1ab48db7e36dbad041912f61e0435470c7369b4e"
+    },
+    {
+      "path": "services/auth/src/JwtTokens.cpp",
+      "bytes": 10527,
+      "lines": 337,
+      "sha256": "8e122625d4db40b994b4ca1dd2b8e5b735c747eb3424fc968671c9bdc32d257a"
+    },
+    {
+      "path": "services/auth/src/LoginAuthenticator.cpp",
+      "bytes": 1293,
+      "lines": 41,
+      "sha256": "1c69dd62dc885e7b53cc933c388868e57adc24e613390a47c0ffc56019193dfe"
+    },
+    {
+      "path": "services/gateway/app/CMakeLists.txt",
+      "bytes": 392,
+      "lines": 19,
+      "sha256": "a8993ef6f44e198143942dc0a09492f4e6b8434fb1c29f1af8c73d22192feea9"
+    },
+    {
+      "path": "services/gateway/app/main.cpp",
+      "bytes": 19387,
+      "lines": 623,
+      "sha256": "298b4d9535091abfa3e788bfc71890748abfa1c5c78aa01def6c1b72dcbb2bca"
+    },
+    {
+      "path": "services/gateway/CMakeLists.txt",
+      "bytes": 805,
+      "lines": 33,
+      "sha256": "02abb6cbb8218d7f236d19cc03b7b5c5df06cd14d1b048220d5182118da7102b"
+    },
+    {
+      "path": "services/gateway/include/net/Acceptor.h",
+      "bytes": 1687,
+      "lines": 63,
+      "sha256": "2ad61ec2a7725da34c642f7930f7f271ff24d93b01acd9102fafa953dc8b8659"
+    },
+    {
+      "path": "services/gateway/include/net/AdmissionController.h",
+      "bytes": 2484,
+      "lines": 88,
+      "sha256": "92174554388bc13081ce7cedea6ef8367ea9dc581516984738a2a1c31ae33559"
+    },
+    {
+      "path": "services/gateway/include/net/ArenaProtocol.h",
+      "bytes": 1728,
+      "lines": 54,
+      "sha256": "4946c65565600fbeaac831644df429f994610dcf9a49784a67b02e90186952f8"
+    },
+    {
+      "path": "services/gateway/include/net/AsioConnect.h",
+      "bytes": 6126,
+      "lines": 186,
+      "sha256": "cd5448d4d980b1663a9dad74fe30427e78dc466836f6043fef706eeb0dd7a86d"
+    },
+    {
+      "path": "services/gateway/include/net/AsioTcpServer.h",
+      "bytes": 1964,
+      "lines": 60,
+      "sha256": "f137a8b9f96306186295efb297ae92fd4c06c212bc6543cf1b12aaadd5be0977"
+    },
+    {
+      "path": "services/gateway/include/net/BackpressureFeature.h",
+      "bytes": 1252,
+      "lines": 40,
+      "sha256": "ac06db7186a701bd5c668a17a8711e2810b766e4efb888ebaa22c4af92a95e00"
+    },
+    {
+      "path": "services/gateway/include/net/Channel.h",
+      "bytes": 2460,
+      "lines": 95,
+      "sha256": "cefd50db6adc06386ceb817c7215cbe85e948c4ed29c24cb7f9c1fa67e8cb46c"
+    },
+    {
+      "path": "services/gateway/include/net/ConnectionChannel.h",
+      "bytes": 2985,
+      "lines": 81,
+      "sha256": "a36ca2b4f0073345b6530cb2c258c4b80f5ceb3608c30a0f214270191641ba7f"
+    },
+    {
+      "path": "services/gateway/include/net/ConnectionContext.h",
+      "bytes": 3931,
+      "lines": 115,
+      "sha256": "7149fcb09aa0d96adabeda542fba6719622e8eefc03f7909993d668f3e393515"
+    },
+    {
+      "path": "services/gateway/include/net/ConnectionFeature.h",
+      "bytes": 3357,
+      "lines": 104,
+      "sha256": "bb4ad977909cfd5bde776173a15f9712318d5f5fadb2b564908290a4970a63aa"
+    },
+    {
+      "path": "services/gateway/include/net/ConnectionHandler.h",
+      "bytes": 1931,
+      "lines": 59,
+      "sha256": "4c2a37b63542e00af902eb077e0403d9e3727cd185647a2d2cd8c3814c0cbd98"
+    },
+    {
+      "path": "services/gateway/include/net/ConnectionHost.h",
+      "bytes": 4350,
+      "lines": 122,
+      "sha256": "3424bae77dfc17f148ef5ecd0217baf4ef9f23085a3fc9f88caab5c8a1c7defb"
+    },
+    {
+      "path": "services/gateway/include/net/ConnectionSchedulers.h",
+      "bytes": 723,
+      "lines": 19,
+      "sha256": "65c572dc57263a3ad4a8aca4ef505720385401345e3459550df3251073c48602"
+    },
+    {
+      "path": "services/gateway/include/net/EpollPoller.h",
+      "bytes": 936,
+      "lines": 41,
+      "sha256": "f2d67a6d0faae1df5aa4b432a01264ee542dcd421d6022cc61b390a26bdd351f"
+    },
+    {
+      "path": "services/gateway/include/net/EventLoop.h",
+      "bytes": 3508,
+      "lines": 103,
+      "sha256": "7b22e2009498449e8e9f757a4c9ec2c68c9735959cee4f216cedc29f3317a43f"
+    },
+    {
+      "path": "services/gateway/include/net/EventLoopThread.h",
+      "bytes": 2685,
+      "lines": 77,
+      "sha256": "3c86e460002b2feb096ad29131005bfb8d3d43b698facb751af4b5d9c51be073"
+    },
+    {
+      "path": "services/gateway/include/net/EventLoopThreadPool.h",
+      "bytes": 2383,
+      "lines": 70,
+      "sha256": "7468b1cca1386171b5fd63952cf6e41ec90428bd1f0b647db0dd37a6a55c2a74"
+    },
+    {
+      "path": "services/gateway/include/net/FrameProtocol.h",
+      "bytes": 1294,
+      "lines": 46,
+      "sha256": "30839a929acdbe8c3dd9f4f9af1953305ab6a85bcc5be37b81fed1f47cbac83c"
+    },
+    {
+      "path": "services/gateway/include/net/InetAddress.h",
+      "bytes": 1007,
+      "lines": 42,
+      "sha256": "7da029ba45109ae49c609e7388864577eb0018b2fba07deb591f85666ccc8de3"
+    },
+    {
+      "path": "services/gateway/include/net/ITcpServer.h",
+      "bytes": 1851,
+      "lines": 49,
+      "sha256": "d1c2d30a99ae06973cfb8e1ce0d68378aad3554771905fe5489b42825fdf36f8"
+    },
+    {
+      "path": "services/gateway/include/net/ITransport.h",
+      "bytes": 2317,
+      "lines": 64,
+      "sha256": "31d9e7654acb016c1091b488a4a372d6c9d5d2fcd4db92c635b3545a59475ecb"
+    },
+    {
+      "path": "services/gateway/include/net/LoginHandler.h",
+      "bytes": 1099,
+      "lines": 35,
+      "sha256": "db0ea03dfc75db100e77413b6abec1c45c672f426ad8efc48911daecd68bc8b8"
+    },
+    {
+      "path": "services/gateway/include/net/MatchHandler.h",
+      "bytes": 736,
+      "lines": 28,
+      "sha256": "8ba145571f0936aa6f464f0286d6dd0d720aaa036091e23ef0c91eb81b502745"
+    },
+    {
+      "path": "services/gateway/include/net/MatchmakingService.h",
+      "bytes": 3036,
+      "lines": 91,
+      "sha256": "81825ab083a8e5080bd921bd62f4d5173589a73676926774f54a4123bf1fcd90"
+    },
+    {
+      "path": "services/gateway/include/net/MessageRegistry.h",
+      "bytes": 3132,
+      "lines": 114,
+      "sha256": "3aa6571dc5d1a28f1abec3440d05efd0ac95f7db7691c03e41ca00b553292820"
+    },
+    {
+      "path": "services/gateway/include/net/OnlineRegistry.h",
+      "bytes": 7614,
+      "lines": 230,
+      "sha256": "32238d5fb48f3aed8d14d4c4a72411d065a5543e122a6f8e059d091cc921b8db"
+    },
+    {
+      "path": "services/gateway/include/net/OnlineRegistryMaintenance.h",
+      "bytes": 1965,
+      "lines": 63,
+      "sha256": "77f16fb04cebe3b130a8d7a88b9a55fb85671f604c412760fe2fc5086559598e"
+    },
+    {
+      "path": "services/gateway/include/net/PacketBuffer.h",
+      "bytes": 1277,
+      "lines": 39,
+      "sha256": "b67a148c117f9024f2eba954cbb06ef51a1c9e0232edf5414a55ccae494988e9"
+    },
+    {
+      "path": "services/gateway/include/net/PacketEcho.h",
+      "bytes": 416,
+      "lines": 16,
+      "sha256": "42ae3c58a40710a0b3a361e233588475e1c9c95f114dbc35410bc2d336a6232b"
+    },
+    {
+      "path": "services/gateway/include/net/PacketPolicy.h",
+      "bytes": 2073,
+      "lines": 86,
+      "sha256": "26acc5f05881b99f05d42a1dc05878f809b7fb8c674f18655a396ed52a99f645"
+    },
+    {
+      "path": "services/gateway/include/net/PacketRatePolicy.h",
+      "bytes": 1239,
+      "lines": 43,
+      "sha256": "6b4c4126f4e6c4f6b3dfa70702e57773ec048c39cda9f0983a12b31f4fb4dd1c"
+    },
+    {
+      "path": "services/gateway/include/net/PacketTypePolicy.h",
+      "bytes": 611,
+      "lines": 24,
+      "sha256": "19ac0ba714c885bf0b5540d13ff67ebcd1406a7170214a5ba4d37bfc036162d0"
+    },
+    {
+      "path": "services/gateway/include/net/PreLoginHandshake.h",
+      "bytes": 527,
+      "lines": 20,
+      "sha256": "94772435cf6b140f9c113bccfcf6db6d2b4c43f693c6b4a01d3f660a151f4497"
+    },
+    {
+      "path": "services/gateway/include/net/RejectionCounters.h",
+      "bytes": 1581,
+      "lines": 57,
+      "sha256": "0d902a51389211ce2892ca3da39b9ebb0dd59e9060e6c05e3d9b2b443800b036"
+    },
+    {
+      "path": "services/gateway/include/net/RequestDispatcher.h",
+      "bytes": 2440,
+      "lines": 79,
+      "sha256": "63c90ffe2c39e97284e6e4df9d68cf5efc634b6b8b701ee4288beaf8dc78d54f"
+    },
+    {
+      "path": "services/gateway/include/net/RoomHandler.h",
+      "bytes": 676,
+      "lines": 27,
+      "sha256": "a241218246062576e98473c52c3330878be140b7a62b1de8c5e981fe7c1fcdf2"
+    },
+    {
+      "path": "services/gateway/include/net/RoomService.h",
+      "bytes": 4115,
+      "lines": 120,
+      "sha256": "1e393a1579b662a8a1af61349160339f8e35b0d17f1b621aa478559a50d4c1c9"
+    },
+    {
+      "path": "services/gateway/include/net/Socket.h",
+      "bytes": 1129,
+      "lines": 49,
+      "sha256": "ae0f1750ba4fc01771918ed88662ff881684e08411a521fb5e4f732dcdf7a407"
+    },
+    {
+      "path": "services/gateway/include/net/TcpConnection.h",
+      "bytes": 5828,
+      "lines": 168,
+      "sha256": "af7fe2e3b7ebf6fd3925268914dd9f7db0d16a62b8ba4dfee5b51262d5e76a26"
+    },
+    {
+      "path": "services/gateway/include/net/TcpServer.h",
+      "bytes": 4515,
+      "lines": 128,
+      "sha256": "2a4c9a957d7e96ad4df932ddf5d5bf710a0bc058bec0284f91ec9e5d91495b32"
+    },
+    {
+      "path": "services/gateway/include/net/Timer.h",
+      "bytes": 1447,
+      "lines": 75,
+      "sha256": "8658254afc41110b83e7d139dfd967c07d574ad21b86290333ffbea5c26ceeff"
+    },
+    {
+      "path": "services/gateway/include/net/TimerQueue.h",
+      "bytes": 1930,
+      "lines": 67,
+      "sha256": "08e152a75a3fccce3d2ef406fb0af85ed1342f36d027af82929631fa5bf6923b"
+    },
+    {
+      "path": "services/gateway/include/net/WebSocketServer.h",
+      "bytes": 1900,
+      "lines": 61,
+      "sha256": "a4ca8309ef03086fbcf780295689c50a9b82485156f3ec36204f8db43b4c2b75"
+    },
+    {
+      "path": "services/gateway/README.md",
+      "bytes": 14369,
+      "lines": 241,
+      "sha256": "8bbea2c1423abede96d1e08531b05c94e8ac994d1afdd872c27ae1aa0dbfcd5c"
+    },
+    {
+      "path": "services/gateway/src/net/Accptor.cpp",
+      "bytes": 4321,
+      "lines": 197,
+      "sha256": "5cbaf3c82191f98c56d0b955163659c251a2f00560acf69152aefe35fd6d395d"
+    },
+    {
+      "path": "services/gateway/src/net/AdmissionController.cpp",
+      "bytes": 3449,
+      "lines": 134,
+      "sha256": "090e7819967dab8013630ff8be3eba238a722f08a4a1222a9299b6c2ef357835"
+    },
+    {
+      "path": "services/gateway/src/net/ArenaProtocol.cpp",
+      "bytes": 11276,
+      "lines": 322,
+      "sha256": "5dbf22263494cc04e2fab0488a86ba113c39550a18d08d0485fff07990bdf8b9"
+    },
+    {
+      "path": "services/gateway/src/net/AsioConnect.cpp",
+      "bytes": 15467,
+      "lines": 620,
+      "sha256": "e42a509306244c57ae359286b465c44f217c0750c4b3e0062bf4a75dffe59f26"
+    },
+    {
+      "path": "services/gateway/src/net/AsioTcpServer.cpp",
+      "bytes": 25190,
+      "lines": 865,
+      "sha256": "59bfd3602ff243d0c14f67b1e0a88ac8203ea56327f4516f5257057035265fa3"
+    },
+    {
+      "path": "services/gateway/src/net/BackpressureFeature.cpp",
+      "bytes": 1595,
+      "lines": 59,
+      "sha256": "206daec147233eb51820c282d081fa2b1cdf8f712fdffd9a1da6ebb6970b28c0"
+    },
+    {
+      "path": "services/gateway/src/net/Channel.cpp",
+      "bytes": 2522,
+      "lines": 162,
+      "sha256": "df47b14e8a94520ab9f5e93fe38e4daa2e8623e784750690b4e0defdd08ee64f"
+    },
+    {
+      "path": "services/gateway/src/net/CMakeLists.txt",
+      "bytes": 163,
+      "lines": 3,
+      "sha256": "5c31360686045fedfbd1884b88e74ffab07237ca0a4684b45812248e6e4c8ab1"
+    },
+    {
+      "path": "services/gateway/src/net/ConnectionContext.cpp",
+      "bytes": 3882,
+      "lines": 169,
+      "sha256": "8f1788d893a2712647f250c64d5864511986fce26d3fc96fa6a98dd3cfac88ca"
+    },
+    {
+      "path": "services/gateway/src/net/ConnectionHost.cpp",
+      "bytes": 14250,
+      "lines": 538,
+      "sha256": "58bcaca2ba84f5498c93793d3f41ce0171fb4d2a1ff7dbd9c337916918b2394f"
+    },
+    {
+      "path": "services/gateway/src/net/ConnectionId.cpp",
+      "bytes": 944,
+      "lines": 38,
+      "sha256": "bf688b0d8cc7f55c602548d32af7cb6fc60981fda4617609d5d377cd33dcb4af"
+    },
+    {
+      "path": "services/gateway/src/net/ConnectionId.h",
+      "bytes": 274,
+      "lines": 11,
+      "sha256": "13c5b33bae02749aaf914641e1526473c454d75babe481b6964e9b43f26547b9"
+    },
+    {
+      "path": "services/gateway/src/net/ConnectionSchedulers.cpp",
+      "bytes": 2085,
+      "lines": 74,
+      "sha256": "fcae7103896305005c58b4693d82b358b4422776d1c9ef2837b6ec383f61458f"
+    },
+    {
+      "path": "services/gateway/src/net/EpollPoller.cpp",
+      "bytes": 2622,
+      "lines": 132,
+      "sha256": "cd550e307f397362c21299e5cd4666cd769158e37866342a3869ce8cec3a1335"
+    },
+    {
+      "path": "services/gateway/src/net/EventLoop.cpp",
+      "bytes": 6173,
+      "lines": 284,
+      "sha256": "b9ed130465a535dcaad14f93b9ead23f80ae0eb4f07b663eb10c006255419019"
+    },
+    {
+      "path": "services/gateway/src/net/EventLoopThread.cpp",
+      "bytes": 3952,
+      "lines": 167,
+      "sha256": "cfd4f4bbb0385a007bcd790b6fe0d9869cd6469a1c8ed424ac9f45c0a4fc3684"
+    },
+    {
+      "path": "services/gateway/src/net/EventLoopThreadPool.cpp",
+      "bytes": 3940,
+      "lines": 182,
+      "sha256": "28058863220078d7382c49b33c8c36c6d884cc34173e9089f43150a8418c95ef"
+    },
+    {
+      "path": "services/gateway/src/net/FrameProtocol.cpp",
+      "bytes": 2624,
+      "lines": 83,
+      "sha256": "ddbcaf9af3d4aa497d45d0e24a8aa63782c745957fb40ccbe0b113921362c65f"
+    },
+    {
+      "path": "services/gateway/src/net/InetAddress.cpp",
+      "bytes": 1494,
+      "lines": 78,
+      "sha256": "571e1a01a055d34244e10510b21a310515d3b0b956cc2e3f8caa12b7a30167fb"
+    },
+    {
+      "path": "services/gateway/src/net/LoginHandler.cpp",
+      "bytes": 8940,
+      "lines": 261,
+      "sha256": "d1deff60955f1171282bc7013b2ce1e1cf79b607d749cdc3a4acd5215a6276e2"
+    },
+    {
+      "path": "services/gateway/src/net/MatchHandler.cpp",
+      "bytes": 6558,
+      "lines": 207,
+      "sha256": "8511a86a65940f6cc7c9b7b8ccf6570d393e1bf4bb0ea53014cfc4d9cbe2a029"
+    },
+    {
+      "path": "services/gateway/src/net/MatchmakingService.cpp",
+      "bytes": 15033,
+      "lines": 504,
+      "sha256": "011faf309c286a0fc685ac15dac31bc128d6e522aab415da28f19027e09add99"
+    },
+    {
+      "path": "services/gateway/src/net/MessageRegistry.cpp",
+      "bytes": 3050,
+      "lines": 92,
+      "sha256": "270042c458ec96e9b8fdb16851990021c07745892aac066da5571046c0a4f948"
+    },
+    {
+      "path": "services/gateway/src/net/OnlineRegistry.cpp",
+      "bytes": 20913,
+      "lines": 689,
+      "sha256": "4cb73104878a91ae4313dda03668ec63b9120571705ae8928f0c1b8904be43cf"
+    },
+    {
+      "path": "services/gateway/src/net/OnlineRegistryMaintenance.cpp",
+      "bytes": 3806,
+      "lines": 147,
+      "sha256": "284fd37cad0214ceb594c913e52ff931c22a8e65da1cf57e3319861b4152dd72"
+    },
+    {
+      "path": "services/gateway/src/net/PacketBuffer.cpp",
+      "bytes": 554,
+      "lines": 29,
+      "sha256": "dc8f6111e8e81a4a25d021a7484b79de20c8c1577ca8743825f9dbf780b840ac"
+    },
+    {
+      "path": "services/gateway/src/net/PacketEcho.cpp",
+      "bytes": 1269,
+      "lines": 45,
+      "sha256": "cc8a6aceb1f29e332bb710dac6a2494f8a253df174dd8fa04fec68f88fbca6b4"
+    },
+    {
+      "path": "services/gateway/src/net/PacketRatePolicy.cpp",
+      "bytes": 1368,
+      "lines": 51,
+      "sha256": "89042d2b5887dc3528416538b65f773fdb13b5ffcb1880a29fa006f8b8d02fd0"
+    },
+    {
+      "path": "services/gateway/src/net/PacketTypePolicy.cpp",
+      "bytes": 836,
+      "lines": 33,
+      "sha256": "e125ea554a451b8fade8bbc78b685d934afad2156548e399652e3069902e229e"
+    },
+    {
+      "path": "services/gateway/src/net/PreLoginHandshake.cpp",
+      "bytes": 1571,
+      "lines": 56,
+      "sha256": "4c70de4908f6da195e6b6068e8fc5e9026bd3d65353aa58053cc06baa807371a"
+    },
+    {
+      "path": "services/gateway/src/net/RejectionCounters.cpp",
+      "bytes": 1482,
+      "lines": 51,
+      "sha256": "05402dde5e7019aa3abf2b30949d8ac8ed653b511d1b0e06b34ae6f12b67c361"
+    },
+    {
+      "path": "services/gateway/src/net/RequestDispatcher.cpp",
+      "bytes": 8906,
+      "lines": 304,
+      "sha256": "b9ba9f4998cc3ea78bb66e64582325da6301bf01090b656cd9361e14c95c68e4"
+    },
+    {
+      "path": "services/gateway/src/net/RoomHandler.cpp",
+      "bytes": 6414,
+      "lines": 189,
+      "sha256": "cc3e618734be6235a1f59acaaad1e96b4203a6c446aca5886ddc70513b258d8c"
+    },
+    {
+      "path": "services/gateway/src/net/RoomService.cpp",
+      "bytes": 20206,
+      "lines": 648,
+      "sha256": "2919032f27887b784577c9200f8f122e08c84523110ecb8f8c2e3c54a8197e9b"
+    },
+    {
+      "path": "services/gateway/src/net/Socket.cpp",
+      "bytes": 3915,
+      "lines": 217,
+      "sha256": "11b434e9daaabcbfb41445f746dae63b3bcef1873b2a75113ac6b31e429925bf"
+    },
+    {
+      "path": "services/gateway/src/net/TcpConnection.cpp",
+      "bytes": 16145,
+      "lines": 701,
+      "sha256": "177cd05796039b9cad7e89f931b9909d2078a94d76969965d28d388fb762218b"
+    },
+    {
+      "path": "services/gateway/src/net/TcpServer.cpp",
+      "bytes": 17046,
+      "lines": 637,
+      "sha256": "68447f56fffbbefe70b1de524aacc84194b13d205d72cbd8e090996a886f2f25"
+    },
+    {
+      "path": "services/gateway/src/net/TimerQueue.cpp",
+      "bytes": 6952,
+      "lines": 307,
+      "sha256": "d41569274480e3ee9bc41be1d50818c343c9fdfa120639c7d740755bd6edd9a3"
+    },
+    {
+      "path": "services/gateway/src/net/WebSocketServer.cpp",
+      "bytes": 29259,
+      "lines": 939,
+      "sha256": "00e80bb837b6c70bd3be5f01e91c3f3e1574ab4065c63dfcbe96d1cb6c5fa96b"
+    },
+    {
+      "path": "services/lobby/README.md",
+      "bytes": 294,
+      "lines": 5,
+      "sha256": "8d6ac44f23505a45fba7d3d08cac3ccdd1757a7feb26725d5388cc383ef8a6ee"
+    },
+    {
+      "path": "services/match/CMakeLists.txt",
+      "bytes": 394,
+      "lines": 6,
+      "sha256": "7d00b9049798d375c4e00829d619df4f941e6b746c87c1b483ce5d10891111ef"
+    },
+    {
+      "path": "services/match/include/match/MatchQueue.h",
+      "bytes": 7271,
+      "lines": 210,
+      "sha256": "2ef3925c21910edb5ae6c41384c837e17bce1c6036a36cf7b223874fed543cd8"
+    },
+    {
+      "path": "services/match/README.md",
+      "bytes": 4061,
+      "lines": 75,
+      "sha256": "51b41ac725559395b89f672cce72a83aed081e2b3f7cd7a1d674297d54c43a6e"
+    },
+    {
+      "path": "services/match/src/MatchQueue.cpp",
+      "bytes": 31064,
+      "lines": 949,
+      "sha256": "ed6ca568c79f2c2275cebfd97f61b026876a9522a483f813f2e197ff8c4a35d6"
+    },
+    {
+      "path": "services/room/CMakeLists.txt",
+      "bytes": 309,
+      "lines": 7,
+      "sha256": "58148d1c7db9ce04b59cf0ab77f3a434ba577578d3f2e0e6c307687b749fc8c5"
+    },
+    {
+      "path": "services/room/include/room/RoomActor.h",
+      "bytes": 6409,
+      "lines": 206,
+      "sha256": "92012d5bac72bf5d34f52e87ba81b1298f7e0a411f8ec32747f73a8cd219f633"
+    },
+    {
+      "path": "services/room/README.md",
+      "bytes": 8102,
+      "lines": 152,
+      "sha256": "512d6e11a94a6969a50591ee87626550f6354c1e2c1b364e007f818a0f083f93"
+    },
+    {
+      "path": "services/room/src/RoomActor.cpp",
+      "bytes": 16665,
+      "lines": 524,
+      "sha256": "2407ad366ac9e2c59e6bc189e5c2a8a11015d4b136196dce47751af6e06b8cb9"
+    },
+    {
+      "path": "services/storage/README.md",
+      "bytes": 309,
+      "lines": 5,
+      "sha256": "b5824b252f67414490a2e18c47994b9376d18cba4a6303f37ee6b03b5fab327c"
+    },
+    {
+      "path": "shared/CMakeLists.txt",
+      "bytes": 1369,
+      "lines": 44,
+      "sha256": "f7b15af9bad675f3d65e847696c9eeab0e1e6974d377afe39eb19352b3903d83"
+    },
+    {
+      "path": "shared/include/concurrent/BlockingQueue.h",
+      "bytes": 3696,
+      "lines": 157,
+      "sha256": "9f3779dff0a2936a2b2b7795ba665c03b41230a35589fce374073da50ca57092"
+    },
+    {
+      "path": "shared/include/concurrent/ThreadPool.h",
+      "bytes": 3169,
+      "lines": 134,
+      "sha256": "bd1f752dc2b4625113f733ce6281c5f05f701b44c42e3de17c1da23e55e2d9cc"
+    },
+    {
+      "path": "shared/include/os/FileDescriptor.h",
+      "bytes": 965,
+      "lines": 44,
+      "sha256": "ed597cbf61f6bd11232d07ebc67d321b40d9032bc1c7eb9c9be6a4d6d5279c03"
+    },
+    {
+      "path": "shared/include/protocol/Buffer.hpp",
+      "bytes": 1671,
+      "lines": 55,
+      "sha256": "8edf0e8e71a4e7ac219903cdc1e25b8a50525bff25b57d871e4d18389973c055"
+    },
+    {
+      "path": "shared/include/protocol/EnvelopeCodec.hpp",
+      "bytes": 797,
+      "lines": 32,
+      "sha256": "5fbbba9ee7ab6e78db53b0e8b2dba1ff9a3b3f3041a82c8248d19a3de3562e2c"
+    },
+    {
+      "path": "shared/include/protocol/PacketCodec.hpp",
+      "bytes": 2381,
+      "lines": 67,
+      "sha256": "722e81e25d439254033ee391a5530b511250c3d21db953281105e15fe78a1803"
+    },
+    {
+      "path": "shared/include/protocol/PacketHeader.hpp",
+      "bytes": 2088,
+      "lines": 52,
+      "sha256": "659f62e7019858f2550a341beea5f58ea8c0a3c6cfc9c6ea6070d13f6c121281"
+    },
+    {
+      "path": "shared/include/protocol/PacketHeaderCodec.hpp",
+      "bytes": 1629,
+      "lines": 57,
+      "sha256": "700f91028ef6bd57b16f1ab9efe60378148da06f044a83e99047398f9773a6c9"
+    },
+    {
+      "path": "shared/include/state/OwnedStateMachine.h",
+      "bytes": 4573,
+      "lines": 144,
+      "sha256": "ef46a32348ce3a434806dee1828d8ae15ac18ba3c553b02e57ff0713ab8e890d"
+    },
+    {
+      "path": "shared/proto/envelope.proto",
+      "bytes": 6664,
+      "lines": 262,
+      "sha256": "9555341570eb8933690e7b86543b2e5747d8cfd4723619c99df4c5392eb9bdf7"
+    },
+    {
+      "path": "shared/README.md",
+      "bytes": 499,
+      "lines": 5,
+      "sha256": "b64ac590f3a9e5ae46a8a562f416dbbc60ba88205bbe3fd583fae88834a54ec7"
+    },
+    {
+      "path": "shared/src/concurrent/CMakeLists.txt",
+      "bytes": 137,
+      "lines": 3,
+      "sha256": "dea99e7fc8dfb73a1d62a8998ba6d84537ab07fd1a44c2e260291c5adb53c014"
+    },
+    {
+      "path": "shared/src/concurrent/ThreadPool.cpp",
+      "bytes": 2086,
+      "lines": 109,
+      "sha256": "fcd3e7568f8a23447ea2b6ea207cf1ea174a4770c58d33c95e2ac93a6c8a723f"
+    },
+    {
+      "path": "shared/src/os/CMakeLists.txt",
+      "bytes": 138,
+      "lines": 3,
+      "sha256": "932b72a8801aba2026071d718af1a034dce8b77f520d0809b89238289b546d7b"
+    },
+    {
+      "path": "shared/src/os/FileDescriptor.cpp",
+      "bytes": 697,
+      "lines": 49,
+      "sha256": "532ef9eadbd648c5e4892306fc0d9705cea96d086ecf611581fafeccb4cdabff"
+    },
+    {
+      "path": "shared/src/protocol/Buffer.cpp",
+      "bytes": 3705,
+      "lines": 157,
+      "sha256": "e8c7d17c5f817d59f078050a8aef12a982aef5978de03fe9571be0454be12f73"
+    },
+    {
+      "path": "shared/src/protocol/CMakeLists.txt",
+      "bytes": 141,
+      "lines": 3,
+      "sha256": "9f69f5879520f1bc72c8ca9ee38019a6505c47296f425f21b3c2a266f0518332"
+    },
+    {
+      "path": "shared/src/protocol/EnvelopeCodec.cpp",
+      "bytes": 3253,
+      "lines": 108,
+      "sha256": "9428a4fcc009858eb45d003098850440b3a802fa431ee404e2acd3ea71bf36fb"
+    },
+    {
+      "path": "shared/src/protocol/PacketCodec.cpp",
+      "bytes": 4630,
+      "lines": 165,
+      "sha256": "8010b32f2168f6247964da8297f25926a2156bce35057420f07cfe481994dd4c"
+    },
+    {
+      "path": "shared/src/protocol/PacketHeaderCodec.cpp",
+      "bytes": 5064,
+      "lines": 181,
+      "sha256": "3620864af1771484649eb6c164a001996a822801e46b6698bc0e01d768ac4e97"
+    },
+    {
+      "path": "tests/auth/AccountLoginIntegrationTest.py",
+      "bytes": 9304,
+      "lines": 232,
+      "sha256": "c8766fcdf424018b73881b332cf3c83e6719c36c6213fa1e885dd70a31a274e2"
+    },
+    {
+      "path": "tests/auth/AuthSessionTest.cpp",
+      "bytes": 24147,
+      "lines": 828,
+      "sha256": "f6a78d34b3137d133bb449e9caa39eea58a8b5d50d4387c5ad942f543e7344b6"
+    },
+    {
+      "path": "tests/auth/CMakeLists.txt",
+      "bytes": 2563,
+      "lines": 47,
+      "sha256": "186d83a30ccd1f7e3b98392771d2cbb62fe6a54df0ca87a87abfe568919eec6c"
+    },
+    {
+      "path": "tests/auth/OnlinePresenceIntegrationTest.py",
+      "bytes": 10521,
+      "lines": 268,
+      "sha256": "65c2dc8f35fe2e6f4a9527d35dc0c03f64176e6674bc7a0a2f2034597f840122"
+    },
+    {
+      "path": "tests/auth/OnlineProtocolTest.cpp",
+      "bytes": 18030,
+      "lines": 643,
+      "sha256": "390bd05154e27f071f474534f0815d8dc9e585dfa2b51925cb19384f5891889d"
+    },
+    {
+      "path": "tests/auth/OnlineRegistryMaintenanceTest.cpp",
+      "bytes": 6693,
+      "lines": 258,
+      "sha256": "973b7939b43768ce1ce58f0de42fa653a7d3be02e5e0a2a22faf9b4919d0f0e9"
+    },
+    {
+      "path": "tests/auth/OnlineRegistryTest.cpp",
+      "bytes": 24762,
+      "lines": 840,
+      "sha256": "eb99405dadd45ab6b271eb18b9dda75390a9e7760059a528d64f60c8037e1645"
+    },
+    {
+      "path": "tests/CMakeLists.txt",
+      "bytes": 1554,
+      "lines": 65,
+      "sha256": "a080a7131ff2b14a1a51397e1da700cf02d1468785052e4bbfdb37aa7a825b19"
+    },
+    {
+      "path": "tests/domain/CMakeLists.txt",
+      "bytes": 514,
+      "lines": 17,
+      "sha256": "6470ca414027bf80540bb77965612dda6a69ae1eef24790cb8809f8fe3b1b5d0"
+    },
+    {
+      "path": "tests/domain/LifecycleTest.cpp",
+      "bytes": 21016,
+      "lines": 657,
+      "sha256": "9ad054dc3098764d6bb1a840cef32141f4d7b2a781fbfe302a2e3a9253c3d55e"
+    },
+    {
+      "path": "tests/gateway/net/AdmissionControllerTest.cpp",
+      "bytes": 4867,
+      "lines": 161,
+      "sha256": "fe1db052da58044d8690b2028f0c62d1d6639a80a84ca48868e5545cc3f38ebc"
+    },
+    {
+      "path": "tests/gateway/net/AdmissionServerTest.cpp",
+      "bytes": 16262,
+      "lines": 533,
+      "sha256": "c025c30e2d8e2a71a0e0a85a30b524771a7ce9584d767204a16a790085767243"
+    },
+    {
+      "path": "tests/gateway/net/ApplicationLifecycleIntegrationTest.py",
+      "bytes": 7930,
+      "lines": 205,
+      "sha256": "d482a89222421befd291d3687ad64c15b25db0adc398be6a280e0571ee0cf8a6"
+    },
+    {
+      "path": "tests/gateway/net/AsioConnectTest.cpp",
+      "bytes": 16829,
+      "lines": 622,
+      "sha256": "e2de92c9c84049186e4d17ea3f25635b473b290c21188fa6a510fb0c86eb8a7b"
+    },
+    {
+      "path": "tests/gateway/net/AsioTcpServerTest.cpp",
+      "bytes": 5476,
+      "lines": 210,
+      "sha256": "85840edb97f786d7fd86565a351799d8b7f7740f19a64ecaab41361dcf75465e"
+    },
+    {
+      "path": "tests/gateway/net/AsioTcpServerTestHost.cpp",
+      "bytes": 3878,
+      "lines": 138,
+      "sha256": "f0c5e363328f304afbf4817fb15b8332ec56f02f580f404fe860554c4a8764bc"
+    },
+    {
+      "path": "tests/gateway/net/AuthTestProfile.h",
+      "bytes": 4874,
+      "lines": 148,
+      "sha256": "62f15777637c53fd370005c4c88cc7d9d633c1f5bf1e928953d61c5b5079e0c7"
+    },
+    {
+      "path": "tests/gateway/net/ChannelTest.cpp",
+      "bytes": 3700,
+      "lines": 154,
+      "sha256": "2f789c8b13471bef749060343f8f8ea504faf78d42c94722deb5c687e92aa3b7"
+    },
+    {
+      "path": "tests/gateway/net/ChaosRun.py",
+      "bytes": 23367,
+      "lines": 551,
+      "sha256": "f85f0d9a53c73c0d1b5987c5a9256c8d7c8eed1f4181efb61869aa24256c48f3"
+    },
+    {
+      "path": "tests/gateway/net/ChaosRunFramingTest.py",
+      "bytes": 1108,
+      "lines": 31,
+      "sha256": "1f6e6818962029de9cfc5de578fa8f84314c1c7bf9eb6f958fc9b1876d4da1ac"
+    },
+    {
+      "path": "tests/gateway/net/ChaosTestProfile.h",
+      "bytes": 894,
+      "lines": 28,
+      "sha256": "60795b357ca5855eb1d0875e28ce6e81c4844bfdcd16ddaeaf54df84b4224715"
+    },
+    {
+      "path": "tests/gateway/net/CMakeLists.txt",
+      "bytes": 13025,
+      "lines": 303,
+      "sha256": "b690e521e786409d4f910451ed908dab23dc3765e0c2b42e331567c7eb817420"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionContextIntegrationTest.py",
+      "bytes": 3532,
+      "lines": 97,
+      "sha256": "87abff7d563188cdf046a93154ba8422db4637b3245b16f31778eb81f921588d"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionContextTest.cpp",
+      "bytes": 11780,
+      "lines": 412,
+      "sha256": "bc313a7128ee3e579373d37446a5731b62cdf7ae6b412fc8c93d705176a7090b"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionContextTestHandler.h",
+      "bytes": 2346,
+      "lines": 61,
+      "sha256": "c71e23a82cb4b614a695b0a852ee25aca983653a9fa70abc573e255bf5adce67"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionHostTest.cpp",
+      "bytes": 20326,
+      "lines": 729,
+      "sha256": "cc31ea25b70df5c42783240bc600d56fb176d0de72e7caf3124a24e8099ea92a"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionHostTestSupport.h",
+      "bytes": 1702,
+      "lines": 63,
+      "sha256": "e43d1996974461bccdad0f6e50c0688d0fc25140c19dd4af729baddfc5ba61c2"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionLifecycleTest.cpp",
+      "bytes": 27422,
+      "lines": 1018,
+      "sha256": "218c2da60d84863ce021a4c0bb7fb66c0f28d21b5fd05a805f22d21fdad011f9"
+    },
+    {
+      "path": "tests/gateway/net/ConnectionOwnershipTest.cpp",
+      "bytes": 10770,
+      "lines": 421,
+      "sha256": "d818d98df2a387834711cef958bfdba23ef41d18cfc41c19b947d90e4915187e"
+    },
+    {
+      "path": "tests/gateway/net/EpollPollerPerformanceTest.cpp",
+      "bytes": 3874,
+      "lines": 134,
+      "sha256": "84c385b62b8acd6d2a3795735ff7bfcf7a0d155b919e2ee477367b29b03b8362"
+    },
+    {
+      "path": "tests/gateway/net/EpollPollerTest.cpp",
+      "bytes": 5552,
+      "lines": 230,
+      "sha256": "8afe1d2c89d8ea3b4708f66e95cf3702988728adf2594d688b7c1c49fda78c03"
+    },
+    {
+      "path": "tests/gateway/net/EventLoopTest.cpp",
+      "bytes": 6359,
+      "lines": 223,
+      "sha256": "99edfb21d316314d9eb404f861dc6ca1fe8ebf763005a0bc3263390a67e9e648"
+    },
+    {
+      "path": "tests/gateway/net/EventLoopThreadPoolTest.cpp",
+      "bytes": 13590,
+      "lines": 485,
+      "sha256": "8cd9ce21f71d2a6c755f6640f962196241fb13c8f0d8b8ac85ba24f53ccdb965"
+    },
+    {
+      "path": "tests/gateway/net/EventLoopThreadTest.cpp",
+      "bytes": 12385,
+      "lines": 471,
+      "sha256": "54b8ad8432bde3c94013c710c86aee082a519899f4eb967fe34144ddf28c00a1"
+    },
+    {
+      "path": "tests/gateway/net/FrameProtocolTest.cpp",
+      "bytes": 4396,
+      "lines": 174,
+      "sha256": "875a5c9f7cf3a648184bd9897ecedd1192bbdc62739e2d5014846cdd2bb94ca2"
+    },
+    {
+      "path": "tests/gateway/net/ITransportTest.cpp",
+      "bytes": 6877,
+      "lines": 250,
+      "sha256": "449833b01aa8661c058e001bee86719fe5447a721d75871f15be7f0e33ca5f5f"
+    },
+    {
+      "path": "tests/gateway/net/MessageDispatchIntegrationTest.py",
+      "bytes": 10197,
+      "lines": 249,
+      "sha256": "3dbd9e44f99fa88ac47186fc14b5e2c25d1f1f995319e4a5ae7705353abcda86"
+    },
+    {
+      "path": "tests/gateway/net/MessageDispatchTest.cpp",
+      "bytes": 28447,
+      "lines": 979,
+      "sha256": "fc816bdc810dba66b64faea8470cd62472bbde574516242ef084188abd5b6330"
+    },
+    {
+      "path": "tests/gateway/net/MessageDispatchTestProfile.h",
+      "bytes": 3379,
+      "lines": 98,
+      "sha256": "fd5a1420bead9b5b6efd5c25f777d02abaeb38683941633f4721314197e6dfe4"
+    },
+    {
+      "path": "tests/gateway/net/PacketBufferTest.cpp",
+      "bytes": 5190,
+      "lines": 236,
+      "sha256": "4d70b6428809fe71a559ec9106acdfe2be2717f5f746c56fca8407ac3d0fe0ac"
+    },
+    {
+      "path": "tests/gateway/net/PacketCodecIntegrationTest.py",
+      "bytes": 7178,
+      "lines": 172,
+      "sha256": "4c98dc542000d92d9753c84aa2ea2a6214f7ea79649205ea3bf7ccd3b02e5537"
+    },
+    {
+      "path": "tests/gateway/net/PacketPolicyIntegrationTest.py",
+      "bytes": 4699,
+      "lines": 135,
+      "sha256": "e4b8d678940da40b197c1041f6bbd9a0c2dddf0d101908cd01f763c7779f3eb6"
+    },
+    {
+      "path": "tests/gateway/net/PacketPolicyTest.cpp",
+      "bytes": 6131,
+      "lines": 223,
+      "sha256": "4f5c59232c83d254aec5721f3b0cdb3edc7d74b54ce7a04601257a4fdabfabdb"
+    },
+    {
+      "path": "tests/gateway/net/PacketPolicyTestProfile.h",
+      "bytes": 1318,
+      "lines": 49,
+      "sha256": "822cbb4f996b2f6044d95816e2509688bfe9b1191b20fb8184dbca6d9b8caa37"
+    },
+    {
+      "path": "tests/gateway/net/ProtocolTestHarness.h",
+      "bytes": 2429,
+      "lines": 101,
+      "sha256": "4d65ca3f7c2474994bf66cea4526002fe9a009d9bc8f9704ea5f90d61fcc8277"
+    },
+    {
+      "path": "tests/gateway/net/SecurityPolicyIntegrationTest.py",
+      "bytes": 5329,
+      "lines": 153,
+      "sha256": "7ba999f00f818a7da01996ec59751ffaa34c13327fef2e4a5eab3af69135379e"
+    },
+    {
+      "path": "tests/gateway/net/SecurityPolicyTest.cpp",
+      "bytes": 7962,
+      "lines": 300,
+      "sha256": "a0997d04e16de919437689afcf3cb23a621e94ffb150a1cc004e85906f7cd6c2"
+    },
+    {
+      "path": "tests/gateway/net/SecurityPolicyTestProfile.h",
+      "bytes": 4712,
+      "lines": 130,
+      "sha256": "d16839dc320da8e8e2d7cf383e2fcdf30a8227fb1c22f181046dc462fe9df610"
+    },
+    {
+      "path": "tests/gateway/net/SocketTest.cpp",
+      "bytes": 4082,
+      "lines": 209,
+      "sha256": "0d941655d0a3c993f3fc58778f7c63a7945697fbfc357a25c22ccbb825af7995"
+    },
+    {
+      "path": "tests/gateway/net/TcpServerChurnDashboard.html",
+      "bytes": 12037,
+      "lines": 117,
+      "sha256": "9c08a1dad3649b022cf8cbfe013efa9e5b1308aecf734f2ae3f41429187de974"
+    },
+    {
+      "path": "tests/gateway/net/TcpServerChurnMonitor.py",
+      "bytes": 23984,
+      "lines": 531,
+      "sha256": "7946b10783711d270006868f83048e9d397d971f4b6247b829bcb516377d8854"
+    },
+    {
+      "path": "tests/gateway/net/TcpServerIntegrationTest.py",
+      "bytes": 17702,
+      "lines": 427,
+      "sha256": "305212fd7906ea4e2fb71f1968dbb12a281f65ec027f4aa0a64b756b16186e96"
+    },
+    {
+      "path": "tests/gateway/net/TcpServerTestHost.cpp",
+      "bytes": 5609,
+      "lines": 186,
+      "sha256": "ec863d9caa992329fa8619aad1a2b9f4d2c4035cb359858c8a4bd126519a9f93"
+    },
+    {
+      "path": "tests/gateway/net/TcpServerWorkerTest.cpp",
+      "bytes": 8130,
+      "lines": 318,
+      "sha256": "b349c26f3cf305d3b2f754abef467119b53708b8910895e6e36c56249f26cd26"
+    },
+    {
+      "path": "tests/gateway/net/TimerQueueTest.cpp",
+      "bytes": 7747,
+      "lines": 274,
+      "sha256": "8154b639b001870f22f8a27e83db5515d5a24fa2b5ad7e5cdc69bac3a0aa38b2"
+    },
+    {
+      "path": "tests/gateway/net/TransportTestProfile.h",
+      "bytes": 3657,
+      "lines": 111,
+      "sha256": "b619e72025b4a70c05e1102413c917d74a8cd3450f28c84b7de835864c411375"
+    },
+    {
+      "path": "tests/gateway/net/WebSocketIntegrationTest.py",
+      "bytes": 9790,
+      "lines": 279,
+      "sha256": "925aa6cc79ba2e9b13ffe2c30156a28f59ee74af2d9e47bce689dbb7839ce167"
+    },
+    {
+      "path": "tests/gateway/net/WebSocketTestHost.cpp",
+      "bytes": 5701,
+      "lines": 187,
+      "sha256": "6505e5c81137237b5f9377f2101b9aa8c95ac53c90a1bdecdb8dbd79e532b14c"
+    },
+    {
+      "path": "tests/match/CMakeLists.txt",
+      "bytes": 1643,
+      "lines": 33,
+      "sha256": "f475b6e044a8e713d3545dd372ab0e20b68b15d4b63eb1128749200417ed8783"
+    },
+    {
+      "path": "tests/match/MatchmakingIntegrationTest.py",
+      "bytes": 10015,
+      "lines": 208,
+      "sha256": "816badff5e1641ff1d651b9870a33dcdc47c3c60c9ab964d5542db2558caea81"
+    },
+    {
+      "path": "tests/match/MatchmakingServiceTest.cpp",
+      "bytes": 23312,
+      "lines": 846,
+      "sha256": "e16f2b17093ce3efeaa2e89294812829fd829ce7b8e30f10a0921cd1a4f5964c"
+    },
+    {
+      "path": "tests/match/MatchQueueTest.cpp",
+      "bytes": 24653,
+      "lines": 871,
+      "sha256": "80e561656bfaa8697e41d768e2d0ed3be6bbfc32db410f840adc25ab2ccab2cf"
+    },
+    {
+      "path": "tests/room/CMakeLists.txt",
+      "bytes": 1581,
+      "lines": 33,
+      "sha256": "1fc5592cdc3dcc4a0f6be27483452fa122f78da91aaca7af1551db211538ce10"
+    },
+    {
+      "path": "tests/room/RoomActorTest.cpp",
+      "bytes": 21261,
+      "lines": 696,
+      "sha256": "870a50911aeaee16b248ee79c93a4ba9800073f3c10720a77ffaeef2ee25c3a1"
+    },
+    {
+      "path": "tests/room/RoomIntegrationTest.py",
+      "bytes": 10906,
+      "lines": 256,
+      "sha256": "4c38f2daba8c253edc3b4a8b529a72be24f77289c72e7e74645d89ce6dc3dfe5"
+    },
+    {
+      "path": "tests/room/RoomServiceTest.cpp",
+      "bytes": 22269,
+      "lines": 826,
+      "sha256": "c721df9bc86da40771c5b451e9057944b9d0e211429e1d4703ca341d40d6a9df"
+    },
+    {
+      "path": "tests/shared/concurrent/BlockingQueuePerformanceTest.cpp",
+      "bytes": 4151,
+      "lines": 163,
+      "sha256": "21593f77d9dcd646c33468688a42cd5e4f4db152569cda210379c31c95a810ef"
+    },
+    {
+      "path": "tests/shared/concurrent/BlockingQueueTest.cpp",
+      "bytes": 10470,
+      "lines": 497,
+      "sha256": "d6e097e60d4a17100eaca429b387bda7e89233716a2edb5aedc69899666d5593"
+    },
+    {
+      "path": "tests/shared/concurrent/CMakeLists.txt",
+      "bytes": 22,
+      "lines": 1,
+      "sha256": "840032e0d2ac0ba38e2482d38eacdb7312b7100596397712dfdd10ccad724b85"
+    },
+    {
+      "path": "tests/shared/concurrent/ThreadPoolPerformanceTest.cpp",
+      "bytes": 9605,
+      "lines": 349,
+      "sha256": "afaa95f96a3900b21a6aa7a0d076eb7a7d1354f5ce5b699145a4ff2d8b7ca216"
+    },
+    {
+      "path": "tests/shared/concurrent/ThreadPoolTest.cpp",
+      "bytes": 12269,
+      "lines": 570,
+      "sha256": "3b439fa267472ff97d54292098e06ef47065129747947887073ebeddb4e012b2"
+    },
+    {
+      "path": "tests/shared/os/CMakeLists.txt",
+      "bytes": 22,
+      "lines": 1,
+      "sha256": "840032e0d2ac0ba38e2482d38eacdb7312b7100596397712dfdd10ccad724b85"
+    },
+    {
+      "path": "tests/shared/os/FileDescriptorTest.cpp",
+      "bytes": 3689,
+      "lines": 179,
+      "sha256": "db92b1d04841500169984af9a38731a4284843156f9c801bbd7deb2e0d48bf1b"
+    },
+    {
+      "path": "tests/shared/protocol/CMakeLists.txt",
+      "bytes": 1046,
+      "lines": 25,
+      "sha256": "1b132d4fdaaa7782c5c74ad9c8d270a73cd8be330984766204003b8e5ce43caf"
+    },
+    {
+      "path": "tests/shared/protocol/compat/legacy_envelope.proto",
+      "bytes": 662,
+      "lines": 41,
+      "sha256": "6989c703433d62e6329b0a6aff21696875bd5ab26fa8bfa6dbb0bd6eee888e09"
+    },
+    {
+      "path": "tests/shared/protocol/EnvelopeCodecTest.cpp",
+      "bytes": 24874,
+      "lines": 795,
+      "sha256": "3762b890c1d47a48d81adef407129b496f9526b7534ea0a5b39422aa37d5190c"
+    },
+    {
+      "path": "tests/shared/protocol/PacketCodecTest.cpp",
+      "bytes": 7293,
+      "lines": 290,
+      "sha256": "12c82dfc5aae06ebbfcb866b21e3f73746ace2da7891650b3703d1bb4cf3f43b"
+    },
+    {
+      "path": "tests/shared/protocol/PacketHeaderCodecTest.cpp",
+      "bytes": 19134,
+      "lines": 603,
+      "sha256": "8ffbc8e4d5e86890e1a6f304c93f03b8b078e0acc20155a838ed1ad095628e65"
+    },
+    {
+      "path": "tools/gateway_inspect/capture.py",
+      "bytes": 19156,
+      "lines": 376,
+      "sha256": "57bc7b4e040a7293cbc5420671fe1959d10d3899d93998d7cda93c50dd831faa"
+    },
+    {
+      "path": "tools/gateway_inspect/capture_gdb.py",
+      "bytes": 10488,
+      "lines": 239,
+      "sha256": "c269de91fd50a7bcd3d7abde8069820bd2dea94763d5406bf1e2685c1f64358b"
+    },
+    {
+      "path": "tools/gateway_inspect/dashboard.html",
+      "bytes": 32996,
+      "lines": 126,
+      "sha256": "22e48f6b8f8840bc04b575d9108625eff840bcabdb8ce0146c726f6f22f21448"
+    }
+  ]
+}

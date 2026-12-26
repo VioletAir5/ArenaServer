@@ -1,0 +1,225 @@
+commit 3893123df8366154e7f6a3512b9dc54d5c8df177
+Author: wzt <1715356715@qq.com>
+Date:   Wed Oct 21 21:53:04 2026 +0800
+
+    feat(gateway): separate connection roles and add reconnect presence
+    
+    Split transport, lifecycle, framing and request dispatch; share admission leases and drain pending requests before output shutdown. Add stable online sessions, bounded room rosters, monotonic disconnect grace and JWT recovery with proactive reclamation. Update service READMEs and the request protocol documentation.
+    
+    Validated with 511 ordinary regression tests, 509 ASan/LSan/UBSan cases and 49 TSan cases.
+
+diff --git a/services/gateway/include/net/ConnectionChannel.h b/services/gateway/include/net/ConnectionChannel.h
+new file mode 100644
+index 0000000..1db5207
+--- /dev/null
++++ b/services/gateway/include/net/ConnectionChannel.h
+@@ -0,0 +1,72 @@
++/** @file
++ * @brief Defines the explicit owner-thread channel exposed to
++ * protocols.
++ */
++#pragma once
++
++#include <functional>
++#include <span>
++
++#include "net/ConnectionFeature.h"
++
++namespace service::gateway
++{
++class ConnectionChannel;
++using ConnectionAction = std::function<void(ConnectionChannel&)>;
++using ConnectionPost = std::function<bool(ConnectionAction)>;
++
++/** @brief Offers protocol I/O and bounded delivery to a connection
++ * owner.
++ *
++ * All operations require the owner thread, except immutable id(),
++ * post(), and poster(). Protocols retain poster(), never a borrowed
++ * channel reference, when completing work on a foreign thread.
++ */
++class ConnectionChannel : public IConnectionControl
++{
++public:
++    ~ConnectionChannel() override = default;
++    /** @brief Returns the immutable process-wide connection
++     * identifier. */
++    virtual std::uint64_t id() const noexcept = 0;
++    /** @brief Copies reply bytes into the transport on its owner
++     * thread. */
++    virtual void send(std::span<const std::byte>) = 0;
++    /** @brief Quiesces protocol input, drains pending requests and
++     * output. The transport write half shuts down only after protocol
++     * drain finishes.
++     */
++    virtual void shutdown() = 0;
++    /** @brief Requests an idempotent deferred transport close. */
++    virtual void close() = 0;
++    /** @brief Reports owner-thread connection availability. */
++    virtual bool connected() const noexcept = 0;
++    /** @brief Reports whether new protocol input may be admitted on
++     * the owner. Draining channels remain connected for
++     * already-admitted request replies.
++     */
++    virtual bool acceptingInput() const noexcept = 0;
++    /** @brief Pauses application input independently of other pause
++     * reasons. */
++    virtual void pauseRead() = 0;
++    /** @brief Clears the application's read pause reason. */
++    virtual void resumeRead() = 0;
++    /** @brief Runs on owner or queues within the connection's mailbox
++     * limit.
++     *
++     * Returns false for an empty action, closed channel, full
++     * mailbox, or scheduler failure. Accepted queued actions become
++     * no-ops after closure. An owner-thread call executes immediately
++     * and is reentrant.
++     */
++    virtual bool post(ConnectionAction) = 0;
++    /** @brief Returns a thread-safe posting handle valid after host
++     * teardown.
++     *
++     * The handle does not retain the host, transport, or owner
++     * executor after teardown. Calling it after closure returns
++     * false.
++     */
++    virtual ConnectionPost poster() const = 0;
++};
++} // namespace service::gateway
+diff --git a/services/gateway/include/net/FrameProtocol.h b/services/gateway/include/net/FrameProtocol.h
+new file mode 100644
+index 0000000..9592762
+--- /dev/null
++++ b/services/gateway/include/net/FrameProtocol.h
+@@ -0,0 +1,46 @@
++/** @file
++ * @brief Adapts transport byte chunks to complete frames and packet
++ * policies.
++ */
++#pragma once
++
++#include <string_view>
++
++#include "net/ConnectionHandler.h"
++#include "net/PacketPolicy.h"
++#include "protocol/PacketHeader.hpp"
++
++namespace service::gateway
++{
++/** @brief Borrows one frame only for the duration of its callback. */
++struct FrameContext
++{
++    /// Explicit protocol channel, never a concrete socket adapter.
++    ConnectionChannel& connection;
++    /// Borrowed parsed wire metadata.
++    const protocol::PacketHeader& header;
++    /// Borrowed frame body, invalid after the callback returns.
++    std::string_view payload;
++    /// Counter recorded when the callback rejects this frame.
++    RejectionReason rejectionReason{RejectionReason::HandlerRejected};
++};
++
++enum class FrameResult
++{
++    Handled,
++    Reject
++};
++
++using FrameHandler = std::function<FrameResult(FrameContext&)>;
++
++/** @brief Creates one bounded frame decoder and policy chain per
++ * connection.
++ * @param[in] policies Fresh policies, configured before construction.
++ */
++ConnectionMessageCallback makeFrameProtocolHandler(
++    FrameHandler handler,
++    std::size_t maxBodySize,
++    RejectionCounters::Ptr counters = defaultRejectionCounters(),
++    PacketPolicyChain policies = {}
++);
++} // namespace service::gateway
+diff --git a/services/gateway/include/net/RequestDispatcher.h b/services/gateway/include/net/RequestDispatcher.h
+new file mode 100644
+index 0000000..62d4f02
+--- /dev/null
++++ b/services/gateway/include/net/RequestDispatcher.h
+@@ -0,0 +1,79 @@
++/** @file
++ * @brief Manages owner-thread request admission, deadlines and
++ * once-only completion.
++ */
++#pragma once
++
++#include <memory>
++
++#include <spdlog/spdlog.h>
++
++#include "net/ConnectionChannel.h"
++#include "net/MessageRegistry.h"
++
++namespace service::gateway
++{
++/** @brief Carries correlation data from protocol decoding to reply
++ * encoding. */
++struct ReplyMetadata
++{
++    /// Owning request retained until completion, timeout or
++    /// disconnect.
++    std::shared_ptr<const RequestMessage> request;
++    /// Outer 32-bit correlation ID preserved independently of
++    /// protobuf ID.
++    std::uint32_t wireRequestId;
++    /// Legacy clients require zero response msg_id when it was
++    /// omitted.
++    bool explicitMsgId;
++};
++
++// The protocol owns encoding; return the error actually sent for
++// structured logs.
++using ReplySink = std::function<ErrorCode(
++    ConnectionChannel&, const ReplyMetadata&, MessageReply
++)>;
++
++/** @brief Tracks owner-thread requests without retaining a socket or
++ * channel.
++ *
++ * Business completions retain a weak state and bounded owner posting
++ * handle. Duplicate or late completions cannot finish a reused
++ * request ID. Mailbox saturation leaves the request pending until its
++ * existing deadline expires; the count bound does not constrain
++ * memory allocated by a business handler.
++ */
++class RequestDispatcher final
++{
++public:
++    static constexpr std::size_t kMaxPendingRequests = 64;
++    RequestDispatcher(
++        ConnectionContext::Ptr,
++        std::shared_ptr<const MessageRegistry>,
++        ReplySink,
++        std::shared_ptr<spdlog::logger> logger = {}
++    );
++    ~RequestDispatcher();
++    RequestDispatcher(const RequestDispatcher&) = delete;
++    RequestDispatcher& operator=(const RequestDispatcher&) = delete;
++
++    /** @brief Admits a decoded request on the connection owner. */
++    void
++    dispatch(ConnectionChannel&, ReplyMetadata, bool validRequest);
++    /** @brief Refuses new requests and notifies after pending replies
++     * enqueue.
++     * @param[in] drained Owner-thread callback; repeated drain calls
++     * are ignored.
++     */
++    void drain(std::function<void()> drained);
++    /** @brief Cancels pending work before the channel and scheduler
++     * disappear. */
++    void stop() noexcept;
++
++private:
++    struct State;
++    /// Pending requests retained only by the owner; completion
++    /// callbacks are weak.
++    std::shared_ptr<State> m_state;
++};
++} // namespace service::gateway

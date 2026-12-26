@@ -1,0 +1,17 @@
+[
+  {
+    "name": "ctest.md",
+    "heading": "## 当前源码手册的可复现回归入口",
+    "text": "## 当前源码手册的可复现回归入口\n\n环境为Ubuntu WSL、仓库根目录，先完成对应构建。本项目实际使用过的完整与定向入口：\n\n~~~bash\ncmake --build --preset gcc15\nctest --preset gcc15 --output-log docs/developer-guide/evidence/ctest-gcc15.log\nctest --test-dir build -R '^TcpServer(RecoversFrom|StopsDuring)FdExhaustion$' --output-on-failure\nctest --test-dir build-no-ubsan -R '^TcpServer(RecoversFrom|StopsDuring)FdExhaustion$' --output-on-failure\n~~~\n\npreset排除名称含Performance的测试；-R只证明所选名称的行为，先用-N确认非空。发现顺序改变会令编号变化，记录名称、配置和原始日志。普通gcc15默认仍带UBSan；独立no-ubsan目录必须实际配置构建，不能只改环境变量以为关闭插桩。低RLIMIT失败需同时看宿主临时日志和CTest，不据server退出0宣称通过。具体本轮结果与限制见[源码手册验证记录](../architecture/developer-guide/evidence/验证记录.md)。"
+  },
+  {
+    "name": "tcp-integration-harness.md",
+    "heading": "## fd耗尽场景与插桩配置分离",
+    "text": "## fd耗尽场景与插桩配置分离\n\n当前tests/gateway/net/TcpServerIntegrationTest.py由CTest传入隔离宿主路径；fd_limit与fd_limit_stop对子进程设RLIMIT_NOFILE=64，等待真实EMFILE，再验证恢复或退出。实际可用入口：\n\n~~~bash\nctest --test-dir build-no-ubsan -R '^TcpServer(RecoversFrom|StopsDuring)FdExhaustion$' --output-on-failure\n~~~\n\n先构建该目录的arena_tcp_server_test_host。脚本保存/tmp/arena-tcp-integration-*.log并检查/proc/<pid>/fd，主要测资源回收与故障行为，不是业务容量压测。插桩运行时自身也可能需要fd；SanitizerTool内部pipe CHECK和项目UB栈应分开。原配置失败与独立未插桩成功都保留，不能合并成Sanitizer通过。详见[手册验证边界](../architecture/developer-guide/evidence/验证记录.md)。"
+  },
+  {
+    "name": "undefinedbehaviorsanitizer.md",
+    "heading": "## 文档核验时保留默认配置与资源专项",
+    "text": "## 文档核验时保留默认配置与资源专项\n\ngcc15默认启用ARENA_ENABLE_UBSAN。对低fd限额的资源场景，可用独立目录区分运行时自身fd依赖，实际执行的配置/构建入口是：\n\n~~~bash\ncmake -S . -B build-no-ubsan -DARENA_ENABLE_UBSAN=OFF -DCMAKE_C_COMPILER=/usr/bin/gcc-15 -DCMAKE_CXX_COMPILER=/usr/bin/g++-15 -DCMAKE_BUILD_TYPE=Debug\ncmake --build build-no-ubsan --target arena_tcp_server_test_host -j4\n~~~\n\n随后运行该目录的fd专项，保留默认目录失败日志。ARENA_ENABLE_UBSAN控制编译插桩；环境变量不能为未插桩程序添加检查，也不能代替重编译去除检查。内部pipe(fds) CHECK不提供有效的项目UB源码结论，需记录并另验资源路径。未插桩专项成功不表示UBSan通过；具体记录见[源码教材验证记录](../architecture/developer-guide/evidence/验证记录.md)。"
+  }
+]

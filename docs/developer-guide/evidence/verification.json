@@ -1,0 +1,141 @@
+{
+  "date": "2026-10-25T17:43:59.376262+08:00",
+  "head": "b8f00ac5835d39ed681de31fca5c5d96a879414d",
+  "pages": 89,
+  "daily_pages": 64,
+  "local_links_checked": 1505,
+  "mermaid_blocks": [
+    {
+      "file": "01-整体架构与设计决策.md",
+      "line": 9,
+      "kind": "flowchart TD"
+    },
+    {
+      "file": "01-整体架构与设计决策.md",
+      "line": 56,
+      "kind": "flowchart LR"
+    },
+    {
+      "file": "01-整体架构与设计决策.md",
+      "line": 75,
+      "kind": "classDiagram"
+    },
+    {
+      "file": "02-工程目录与构建系统.md",
+      "line": 26,
+      "kind": "flowchart TD"
+    },
+    {
+      "file": "03-Linux与Reactor底层.md",
+      "line": 91,
+      "kind": "flowchart TD"
+    },
+    {
+      "file": "04-Transport与连接生命周期.md",
+      "line": 27,
+      "kind": "flowchart LR"
+    },
+    {
+      "file": "04-Transport与连接生命周期.md",
+      "line": 46,
+      "kind": "stateDiagram-v2"
+    },
+    {
+      "file": "04-Transport与连接生命周期.md",
+      "line": 154,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "05-Gateway与连接治理.md",
+      "line": 132,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "06-协议编解码与消息分发.md",
+      "line": 132,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "07-认证与Session管理.md",
+      "line": 83,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "08-RPC与服务间通信.md",
+      "line": 57,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "09-游戏业务服务架构.md",
+      "line": 107,
+      "kind": "flowchart LR"
+    },
+    {
+      "file": "10-并发调度与线程安全.md",
+      "line": 128,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "12-完整请求生命周期.md",
+      "line": 30,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "12-完整请求生命周期.md",
+      "line": 88,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "daily/Day13.md",
+      "line": 39,
+      "kind": "stateDiagram-v2"
+    },
+    {
+      "file": "daily/Day30.md",
+      "line": 31,
+      "kind": "flowchart LR"
+    },
+    {
+      "file": "daily/Day34.md",
+      "line": 61,
+      "kind": "stateDiagram-v2"
+    },
+    {
+      "file": "daily/Day35.md",
+      "line": 62,
+      "kind": "flowchart LR"
+    },
+    {
+      "file": "daily/Day39.md",
+      "line": 61,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "daily/Day42.md",
+      "line": 62,
+      "kind": "stateDiagram-v2"
+    },
+    {
+      "file": "daily/Day51.md",
+      "line": 61,
+      "kind": "sequenceDiagram"
+    },
+    {
+      "file": "daily/Day55.md",
+      "line": 61,
+      "kind": "stateDiagram-v2"
+    }
+  ],
+  "errors": [],
+  "warnings": [],
+  "limits": [
+    "Static checks do not establish prose correctness or runtime feature completion.",
+    "Mermaid checks identify basic structure; parser/render review is tracked separately.",
+    "Source symbol and excerpt audit is a separate artifact.",
+    "ASan/TSan/performance/soak were not rerun."
+  ],
+  "vault": {
+    "path": "C:\\Users\\wuzhitao\\Documents\\Obsidian Vault\\ArenaServer\\architecture\\developer-guide",
+    "missing_markdown": []
+  }
+}

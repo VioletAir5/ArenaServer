@@ -1,0 +1,728 @@
+{
+  "destination": "C:\\Users\\wuzhitao\\Documents\\Obsidian Vault\\ArenaServer\\architecture\\developer-guide",
+  "files": [
+    {
+      "path": "00-项目阅读指南.md",
+      "source_sha256": "8ce4279fa6171683a31677a8d4933430e859e6399f6e8489aa28953d50dc6ba1",
+      "vault_sha256": "8ce4279fa6171683a31677a8d4933430e859e6399f6e8489aa28953d50dc6ba1",
+      "source_links_adapted": false
+    },
+    {
+      "path": "01-整体架构与设计决策.md",
+      "source_sha256": "452399807df1dc722c373767feaa52da50f9e21d4491cabc569e3274d257553c",
+      "vault_sha256": "11ce1da0f912aa9ecaa2a15546bd2e260de41b1e957e1591c3dc2cc48a99de76",
+      "source_links_adapted": true
+    },
+    {
+      "path": "02-工程目录与构建系统.md",
+      "source_sha256": "e19bbfad2e92ac6fc25bba1b35f11306a063ff1e440228d10382a8069fafb315",
+      "vault_sha256": "8cb1abe500183f1d00a3fbd52d7ab5eee6dd5d5871a2488ba86bcc74f56e5dbd",
+      "source_links_adapted": true
+    },
+    {
+      "path": "03-Linux与Reactor底层.md",
+      "source_sha256": "03c477cc5e91063c4f274525d37213d0914cc11028a6475f05305b9fcfc0e310",
+      "vault_sha256": "95b6f162a775c6ecc4f5b0b89b16366b53c1f633435eecd9d4449ae82f4a8dc7",
+      "source_links_adapted": true
+    },
+    {
+      "path": "04-Transport与连接生命周期.md",
+      "source_sha256": "b386afe5bf89f1b3d3bd2c26c0e4e933b5a2376f57ccd290f0f367a716cd9eca",
+      "vault_sha256": "3ae433d2f9ae33044cfe9d63c3c39ac8c68b59844b2a3520f3cad194d599d605",
+      "source_links_adapted": true
+    },
+    {
+      "path": "05-Gateway与连接治理.md",
+      "source_sha256": "fca9e395f862930dbd2e92bc7484659e2d524b8c202a6f5ff03bdc21382b64e3",
+      "vault_sha256": "e461226278e5d30671e2ac3af443659e69bff951bb03c55ad3e58170a73b9d33",
+      "source_links_adapted": true
+    },
+    {
+      "path": "06-协议编解码与消息分发.md",
+      "source_sha256": "3081b6976209af894aa3cec90664ffd0f03c084e45fbfc237b458d58e432dc82",
+      "vault_sha256": "3784968a3672ddb265ac5c98c3a306f9d5de42f2e845540760138cb06d3c55ea",
+      "source_links_adapted": true
+    },
+    {
+      "path": "07-认证与Session管理.md",
+      "source_sha256": "8ca3fbff6acb84e10dee0d19fec1dbefdda43f7957c85057aaf44479838284f1",
+      "vault_sha256": "f0827212a3624d30974862ee5bb30257307643966d7148a62ecc8976fa836b2e",
+      "source_links_adapted": true
+    },
+    {
+      "path": "08-RPC与服务间通信.md",
+      "source_sha256": "7ad7d4e8a6ae8dec5ea80f44d8be765e313ec43b39ced21fcbdf4c3fb13dfc97",
+      "vault_sha256": "c9abfacab58929d0a4e426ff059f555485fb1aa8bc70c74635fe5a7c965c153f",
+      "source_links_adapted": true
+    },
+    {
+      "path": "09-游戏业务服务架构.md",
+      "source_sha256": "2325380c162db1d953480b5757d8a53708f6fbfc54618979d87bb8294f264305",
+      "vault_sha256": "641140be97d81ef3df39068e3ea7bd360e52415b90590a9ee939885c2e39705b",
+      "source_links_adapted": true
+    },
+    {
+      "path": "10-并发调度与线程安全.md",
+      "source_sha256": "ff5b3c45245f667cdf3f12d98a0844f9ab377f1574610e406ce8fadaefb2b246",
+      "vault_sha256": "52fd314d5c1f60bbeb5f6a58371aa16231e0260c600e5b1c9da2059497695d4a",
+      "source_links_adapted": true
+    },
+    {
+      "path": "11-测试性能与故障排查.md",
+      "source_sha256": "21a8727493634f06689803d97a75875f43596bb98d2d42669da8ada78546a10f",
+      "vault_sha256": "21a8727493634f06689803d97a75875f43596bb98d2d42669da8ada78546a10f",
+      "source_links_adapted": false
+    },
+    {
+      "path": "12-完整请求生命周期.md",
+      "source_sha256": "5dc4a97d3eaf541973ea6f36b4e17f6847c25099823169ab64e9047f7ee91cfb",
+      "vault_sha256": "7af408fd428869f535358f540367c2fa9d36348cd997ea3ae6d373790d93c3c2",
+      "source_links_adapted": true
+    },
+    {
+      "path": "13-独立功能开发指南.md",
+      "source_sha256": "f98f51a104942948540bdcc8b4282d9733ea02962f38438222078c0042c156f0",
+      "vault_sha256": "a1a0c3d6f7ea2bd5a44ef2ccb1ec80d130073ff144dd02693a92f3d8a0e6b8d4",
+      "source_links_adapted": true
+    },
+    {
+      "path": "14-当前实现状态与技术债.md",
+      "source_sha256": "7c124b9c74aaf078cf62c63f4d64be7a83c82bea9a8e4529fa952e529865276d",
+      "vault_sha256": "7c124b9c74aaf078cf62c63f4d64be7a83c82bea9a8e4529fa952e529865276d",
+      "source_links_adapted": false
+    },
+    {
+      "path": "daily/Day01.md",
+      "source_sha256": "1b0b29bafdeeba7c809e93cc348d0367c60b850ae5469487fd7bd3b89743c07c",
+      "vault_sha256": "7882aa879799395773598740def2f6c879f5c09e5260fdfc5a78f9e20d4bdda1",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day02.md",
+      "source_sha256": "436d6aed7e9d43c831a21b0108a580980187cd4af96581cd84da6361ddbfa53a",
+      "vault_sha256": "52cd17b4b1cb7d6f22060e0ae129b393308402599248165eda8b90418d034bfc",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day03.md",
+      "source_sha256": "fe8b12f4804a9948876b5a5cba8c4cb3ada7f76e0c6cb5adb6e4030804fcd69b",
+      "vault_sha256": "acb660976d3157799043c466c44540ed76c8a5b853628d65bf05f79f3296f3f9",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day04.md",
+      "source_sha256": "5a0ff1881e4bc1ac1564883bafae59de068586f1b8aec7843c9c23e0ea56dd28",
+      "vault_sha256": "358634a2f8778bf734c5033dc01f24c204a9cce501a5293a852ecdf40006f493",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day05.md",
+      "source_sha256": "63c31965a47988be5c47969b329444fb1e553e75fd16c168b54ff05dd973f265",
+      "vault_sha256": "7a5dc5b18593f9a0aa9a9f5ecfd7bac9cbe2c9d8e72ff5230f87a1e4ad0cd77e",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day06.md",
+      "source_sha256": "569b3c2035e3ce2eb6fa2a4d089cb7b2cddd0a69e40e1ef1f212f7299c83da79",
+      "vault_sha256": "36c82f05b514e67d83100735987220702f46d67bafc5872b67cc83ad451e8e02",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day07.md",
+      "source_sha256": "1320feaca6d2ed9374d21d5a48a59d9a3784f0f66a0572f0051a0b4939867dfc",
+      "vault_sha256": "5ced0917bf1577e52d399d7624bcb05d617fb3f9f233c33d46153423c2348aeb",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day08.md",
+      "source_sha256": "9f61ec4bbced93c8a5649acb3dda01d6e834eab15e89edee90b9e55d18cc78ae",
+      "vault_sha256": "a52c1732f9d2a85ca4208022f782087cf0cc64a176b871230d9d3ed50819c8e1",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day09.md",
+      "source_sha256": "90bf19e2fed48b1effa4d106dd1cab4b08b3899f7974173f1c3e6799d41b478d",
+      "vault_sha256": "dcd1de8add9b9d15390d090a29b41ce3309882b40aa27ed7d524feb29ffb4219",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day10.md",
+      "source_sha256": "15c0fee38e5da52ff877aa9fb5c522646f0e798172197c3887f04d3298f9fd44",
+      "vault_sha256": "a43d58d4e85a678a8247f16e15457aff2f91e971cc8b1d6804e2331b0e1894c4",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day11.md",
+      "source_sha256": "48328250a550abbee2232080257ce28356b32ce950df09bd07aca3185f717f87",
+      "vault_sha256": "5f780ce7c4b6cb70fdcd0dd012b3b4af7114b6117ad8333af61bff85a705cf78",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day12.md",
+      "source_sha256": "d465187a81be5d9d16bcafe62b4554de36c905e914d2e5d7c6e504586f042f76",
+      "vault_sha256": "3b719adc50de9956449879c90f5c0fe7e5de9d583c7880e74f5f2b399b2582f3",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day13.md",
+      "source_sha256": "91fb01df747db1c28fca5c9702e18bb5250f9bb67f0a4c20102355ae81a64c9e",
+      "vault_sha256": "9fcf1409e4ff2de5fae08c54ce5ce42eeb792c30e4f9629344d49eb8269ebbf0",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day14.md",
+      "source_sha256": "cd22c55747b66f7c84689b6098a54237f2fa7af7db5c64ab6501a5c8176bdeda",
+      "vault_sha256": "25ec462758de462668aa645977ec9186c7fe3d83637846f207650e1eb4e7e9ed",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day15.md",
+      "source_sha256": "5df8c22e7392fa2916effc37ca7efb4182a9ab9e222020b69126661626d2c16f",
+      "vault_sha256": "f546f87bb0d501384eca980ff4d4b4ab4db6ae7a6f28d8db4ec4442b0e9a814d",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day16.md",
+      "source_sha256": "d1be9860e4266b1e632586c30c2751a7a791e542ad32867c9cf7f2507de549a4",
+      "vault_sha256": "258b6b55d5568be7fa738b77cf0c74dff383dffb367d59d8f17d68fcf560b16c",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day17.md",
+      "source_sha256": "e6f481309e0d98d6e001147306c71ed5b07f9ca69f87964bf4f09b6a946a62d7",
+      "vault_sha256": "16f85c2778e7a42c6466d32b5da42aad7f14d45eebea9ae82d1173b960de7e15",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day18.md",
+      "source_sha256": "3f51940e0373d9f846b952d58b438e5cefcd68c3c176ac0e8980898fa1909b6d",
+      "vault_sha256": "3ed323bc39b987c188f6365323706d4ae1952a101c0ef1baf18ec6df8b348ed0",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day19.md",
+      "source_sha256": "5dd8580a5c75f843f0e6cd46b0f7b263382cabf2b371ab61650f8c22ef356ab8",
+      "vault_sha256": "d75ab834bb7a0bef949f1bb098ae493208ef1ccb03b180b1d1e57c81e8d1d794",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day20.md",
+      "source_sha256": "c98323b759a151ea9acdc45ee35c503c113beba5e77d6b42c11c4f90ea6f0114",
+      "vault_sha256": "639af2aace9b0349435284f435fb8315a7d7dbc360ab4480f2bb0b7c3c620d1a",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day21.md",
+      "source_sha256": "f5d94f0db440b170d8c6dc1c1d666924ae9ddf77b7c69978a3f5b41882294423",
+      "vault_sha256": "d3ed6aedfb11158df24e3a34263aba1a3254411feb4698d39a11203490ffeb9e",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day22.md",
+      "source_sha256": "f009044e3e8f97c261c3156169029e20c1f9333d1364147c7910c9e548b51c30",
+      "vault_sha256": "ae36c04da938cf23d395b7ba1193c091eacc6f03ab874b4913d5f8cd90703654",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day23.md",
+      "source_sha256": "af287e0c5ae4e6d5500aae2fa8ea88d09e635c2ea36f531440b05e21d7898ad9",
+      "vault_sha256": "057a9adf0201af816bd3a3948d57145b80b5010d59d9d16b60ac041a46be660c",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day24.md",
+      "source_sha256": "07fe917884bc7dbed3c9873e8bb247bc380223dd229aff319061173392769298",
+      "vault_sha256": "6af453c34a808618f21c9b3eab4cee304bb46b9a1955d45b630baf6a821a401f",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day25.md",
+      "source_sha256": "431dba41e258063835a8f1dad122497fe22adfefa44c19a1a363c1ab7e3a6ba1",
+      "vault_sha256": "a99dde3ff63d86726dca8c4b407cb462cd087acb164a8f19ae5e204f9a4ba48f",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day26.md",
+      "source_sha256": "ab4954d92c74a0719245f68779141188c4a46248a85ab5aa8df944a3436a102b",
+      "vault_sha256": "46ce32458534ad70ba2f88435c7971fd4a2c0a76cc97898ae5f3e5659b1e9f23",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day27.md",
+      "source_sha256": "cd287f2b1b6dcca0a95e0747ae4c0f77bf5f79262e8c24491a67071b85fa0199",
+      "vault_sha256": "61e68098bbdcfe916269cece627fbea109c345ba6c75bf66305d21446cd25e0b",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day28.md",
+      "source_sha256": "8e8c91f982760cc4109a404fe812a5c9c3b850b29465439feea6f03fb3acd0a6",
+      "vault_sha256": "4e737ed78a2f3f6c31ece2c0659052fe779928be2a416daa210be23e6bef4d47",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day29.md",
+      "source_sha256": "92861634b5b7991ea72958a32a61ad32b04d7ad2a058ed94de4235b4d107853d",
+      "vault_sha256": "3e00ef6f66d820b815386ffa27c7033d7a9ccffd48bc7681845ddca87f2e6e97",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day30.md",
+      "source_sha256": "4e9a7b3e06f0bdb54d06363d8820805c224ed27b660d3957c5c29b87ff935df4",
+      "vault_sha256": "edee3ae52233e85ac198d9d45aae7d989c8b74a862141e22205d36cbb6b82bce",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day31.md",
+      "source_sha256": "743302e7f110b38c9379ea552c9e2e576f0c79df73aa02748956dda87ed67e6c",
+      "vault_sha256": "e44a92cb4ebbee953081cf2e27f9ec1cc049c88699bf245dcee84f8d279ab94e",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day32.md",
+      "source_sha256": "4395ad743a177ec03d51f084dbb07a7478ec426f487d94539909cdb112dde1d1",
+      "vault_sha256": "cbb0d3cc0d2b538645a0e032ae7bbd262453d046e001bb6596cc5bd215cd0cc9",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day33.md",
+      "source_sha256": "c434eda480987de2ef57060f2a78812ad8ad0414aa4211d72e38545b7831bb0f",
+      "vault_sha256": "778153c722acef4fdc98a35c6e9b698bd295339bbe073bbad2e9eb35483269bb",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day34.md",
+      "source_sha256": "5519d4b860cc0a1d4aeb4bb32ade2705f1e703418cb0809c3fb3258b61b35dfd",
+      "vault_sha256": "642b612e26e5d840c018b5a6eb023cf1665ffdccb1c09c10421bcd14b20b9f7f",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day35.md",
+      "source_sha256": "019b5507fd3848956bb0e72451d97b0b5b596a66fe94f4bf2e5516f6dfcd6c08",
+      "vault_sha256": "22bc032ff6e0ba13208faa1c9b838a78567abfded172b610214fd9306937812b",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day36.md",
+      "source_sha256": "6139090f77645998232f45672feb07c88ebb6e3051429df88636cae09c26ec5f",
+      "vault_sha256": "9c8050de9541ff39dcb13285d60c0dc9b72068fcdabc534034d7bb0ecc86ce3b",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day37.md",
+      "source_sha256": "26113bb4ba443a266bb3f344598b3e937b0bcab3a943cc121f0fd20b2ebf34e1",
+      "vault_sha256": "25164643c7f6acdd2262fcec0740ce5cc04a6a53dc35cd9cb4f928c4f61a3347",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day38.md",
+      "source_sha256": "bb802970b08f28c970ebd0264ef578ec97be72040176afc257c5ecfadb8ace69",
+      "vault_sha256": "614a1cc520b843a40488bfb4e39238d5bbec179404ed343a0b6162e036f2c447",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day39.md",
+      "source_sha256": "e6c727acdb3cfa53402c33b03abfe764c360e14385a5595d8fb3ac24509ae90e",
+      "vault_sha256": "3918b49b88abceb18e74c383e5a70bd2057cfdbc8f85c4d4119d09b0a7fe1112",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day40.md",
+      "source_sha256": "792a069b66ee57b92bf16ca9a75ebd6bdc83bcee2fdd3b3bda63e4f33b4f5d4b",
+      "vault_sha256": "0831a6b2b312df42c11109307446917bdf0a6af8da38315d753ebc26d45a06a6",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day41.md",
+      "source_sha256": "bde1317815aa95dfdd68fdf9458f605d069b49272ac322c5cd498f3fb8da2450",
+      "vault_sha256": "951f9595b9b2e5ae4ea445ab04a63a5dc5b9f4887a0060a0b75402be417243e8",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day42.md",
+      "source_sha256": "0d89a5225ded02d1737a7a3f6e30fc715c4f88da30a81d91d62636dd6d8e671b",
+      "vault_sha256": "304e7096e6f6564e190c1dd19140f27b88e26c68583efffe053595afe6860f86",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day43.md",
+      "source_sha256": "c1bba9dda1248f1faac73777a3b770bec491d70efa35278bc482b97c2c74e8bf",
+      "vault_sha256": "cc0f09e987d77694b27934adccc1145564586f452d0d42263a1a6fac591ae8be",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day44.md",
+      "source_sha256": "54493753d3c6107132c924372fc5635b7a1d9fc2354ab0be99cd064b8bc433dd",
+      "vault_sha256": "8554cfdbaadf6acd545a22fad25b107a92bad73743c105b3b6089b2260cdadb8",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day45.md",
+      "source_sha256": "7df6e493b1f794d99e4bdbe4d5f15799b2264083d740f164e12f4147e19b8339",
+      "vault_sha256": "6b128aad7204cd5ee3b053c6be0449172498354aedbc84a04d9e17ab2626ef85",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day46.md",
+      "source_sha256": "57d806197bf7ac77d49e708c58b9cedd9c3e5936ad9b0a4be2931b5eedb494b9",
+      "vault_sha256": "ba0edeb46433b36e7ebfacc71f6e0137d8c82274a8c4f7b4cb2942c2b66a07f9",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day47.md",
+      "source_sha256": "84cbe133145f24cfa7954d85fba35617a1abc5e3e9ef6fd1db3043529fa0cde7",
+      "vault_sha256": "2b295360d92db9dd14dcd074a7977ff82039ef35fff945ac790b73378efe48fc",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day48.md",
+      "source_sha256": "4b8ae38c793c7af866a1161ec5fdb484347e62df0bc10f607e1a40665529d08d",
+      "vault_sha256": "b85833851627b3c35162317a06448161a8de4e5bc437b925b7655162c92fd3f2",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day49.md",
+      "source_sha256": "9bb1b538128bbefb4fd8b55b46b8afbec4dcafcfee7029cfc47c2d7e815ca7bd",
+      "vault_sha256": "972ea7539e506f043b0fc988f05ef5149731a3655b46715be10d9f04d69ee980",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day50.md",
+      "source_sha256": "80ea38be4aaded6659bed7293e0dfa320ca78e2cdaa33a99367ef545bef2c1f5",
+      "vault_sha256": "bb43773afb680e4d72633f6388b54072907c0ff6f2649f94cf3e84a7d690d957",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day51.md",
+      "source_sha256": "efe1b343c7dab8ed9e5bb3503fac28ee4b293c2607d5571ba905f71c691f28af",
+      "vault_sha256": "ffe5636d58c0b4628a371e4c1f6fb951c7a630e5a7d31bf05c5f5657fdee7ed1",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day52.md",
+      "source_sha256": "ba734d370ad0b9c63f51694d9c3d39440d869ed26384dbc14c9bafe26e69a58e",
+      "vault_sha256": "84be537aa261c5b0b18d843b9b1af6349aab15358022eb2f2fd3a43772173a74",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day53.md",
+      "source_sha256": "8f7f2990992732cd6ebf80ca3c4c4ae382e74dbd8515bae39c725e487aeb4750",
+      "vault_sha256": "86a384da32234fcd2b45dffaa812688d6eb19e44554793890db2208a7fe7c631",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day54.md",
+      "source_sha256": "4d03a12369ca30c524697183a9f5b2993ad2cbdf01aa0638314e9bce4434f86e",
+      "vault_sha256": "e94e595c5e4d85027e9e5638d29209ce05bb51c4d1ca8729def1428691331b4f",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day55.md",
+      "source_sha256": "c1d777197989aa2673012c2bcd058c306b021d6e50895ecde6ceeae12aa0e9c6",
+      "vault_sha256": "08d1cbe55294aae20b7b3da7280b1f994acc0ddc9d7cd23214a3617b2c20629c",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day56.md",
+      "source_sha256": "c4c47d8662eb66735d8289e66634e58396011efbfb1f887700b86ac585ecf022",
+      "vault_sha256": "1b61dee7018e6ebfcfd694b42378482779ed9bb1780d36529f1a6cb0b6f88580",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day57.md",
+      "source_sha256": "18a534b6935379deac687c232a2d016bac8a0b4a0337387515444999cd54b1cd",
+      "vault_sha256": "fb0326c51d1b00a36bce109a1cc27a2899b18e9bf27361774e7ea8bec90c0eba",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day58.md",
+      "source_sha256": "3c2bc0f0cfdbce54a3c4c609547bad252635ea8f9e3c68443ee5e9bbade2c2bc",
+      "vault_sha256": "bd324985b2f5992d396d80ab4a04bea22d9f2bfc0a3087b6d2fab8b509a24aca",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day59.md",
+      "source_sha256": "1cd2b1a195438ff932655263e16fbb77b7cd228560eb9affc6f50e5c6033ef92",
+      "vault_sha256": "e47229a0e2689a096b0399c69f2171a518388d27d04c08d587cd9fb5a47c8aff",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day60.md",
+      "source_sha256": "c132ba9179a6374374582c5c8f740e43bce28046e89f5adab5879686c8fdb60f",
+      "vault_sha256": "0142d6936c1ba3569d7225a03747e54b3ada473311be27d681ebef21e4d6395f",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day61.md",
+      "source_sha256": "f9548b29b08bc22ca9e296f56a48c37388c9e286d00c4a72a8e236a8039d2df3",
+      "vault_sha256": "04ebdf6039aeae20b8a89731745644567f1348f2cf6c23878032430943086249",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day62.md",
+      "source_sha256": "a76d5b33417fb899f011bec030b77a804796bdb46becd46c89bc0e79c2abc1e0",
+      "vault_sha256": "0ebcb8c063e14802dfd5844f15cb4e9683cf8526138e2b05935bf386397c70b4",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day63.md",
+      "source_sha256": "1be152e3fe10a27b5c315ea1e47a9d5c87adde50aacb44600c0a4f85fcfc4249",
+      "vault_sha256": "1062c23387e163d26f4ff98a183a889d0013eac9fc1999d13278edcbfaedb4ae",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/Day64.md",
+      "source_sha256": "87a6eaccc533f7cc16c1922b27295fcda32dcfeb06aee06867b15c13f4cbf94d",
+      "vault_sha256": "76e5f55dbeb4748ece70a2e4ee2d6059ef162daa68ff95efc6181bb36c86f74c",
+      "source_links_adapted": true
+    },
+    {
+      "path": "daily/README.md",
+      "source_sha256": "d72a1be7b9b893d8ab09378bfc429fc1d189839b4aa6dde01d6082fa50d6bc6b",
+      "vault_sha256": "d72a1be7b9b893d8ab09378bfc429fc1d189839b4aa6dde01d6082fa50d6bc6b",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/architecture-commits.log",
+      "source_sha256": "48943f25ab64b31b12293108df30ed12aaf16cb81fcf435c6dca0c00f2ec4210",
+      "vault_sha256": "48943f25ab64b31b12293108df30ed12aaf16cb81fcf435c6dca0c00f2ec4210",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/audit-snippets.json",
+      "source_sha256": "18d510681db2d1bc1fdcb1426f70f7efd24992230ec59d5e2560183c6a5da486",
+      "vault_sha256": "18d510681db2d1bc1fdcb1426f70f7efd24992230ec59d5e2560183c6a5da486",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/audit-snippets.py",
+      "source_sha256": "9fe7f8fab2738221c0a937f46979142b31a4cc6d50f870ebe156adf86f85d04c",
+      "vault_sha256": "9fe7f8fab2738221c0a937f46979142b31a4cc6d50f870ebe156adf86f85d04c",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/build-gcc15.log",
+      "source_sha256": "4d3c31d05524496353bcf550ddc3684df082281a0848c45a48b548fa6ba73d44",
+      "vault_sha256": "4d3c31d05524496353bcf550ddc3684df082281a0848c45a48b548fa6ba73d44",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/build-no-ubsan.log",
+      "source_sha256": "f87b375b63f49388edabce11095860ef3fb1cc6ca74adfedd3d4b23a1805e496",
+      "vault_sha256": "f87b375b63f49388edabce11095860ef3fb1cc6ca74adfedd3d4b23a1805e496",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/completion-audit.json",
+      "source_sha256": "8e396ed1e08b3f8a29fd6753a7af87a778d0a275d1305336cf5207566a77e0fe",
+      "vault_sha256": "8e396ed1e08b3f8a29fd6753a7af87a778d0a275d1305336cf5207566a77e0fe",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/configure-no-ubsan.log",
+      "source_sha256": "a4d9083b75b9f9280759863ec6890dd9b9b40f5cd8b1257e3675af3a7c110592",
+      "vault_sha256": "a4d9083b75b9f9280759863ec6890dd9b9b40f5cd8b1257e3675af3a7c110592",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/control-flattening.diff",
+      "source_sha256": "03ccee11500eae0d459e70620a8412fc05a814be3ed47860f2c36413a5c10d1e",
+      "vault_sha256": "03ccee11500eae0d459e70620a8412fc05a814be3ed47860f2c36413a5c10d1e",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-console.log",
+      "source_sha256": "30cc8ec506e7d7f92de600ae459a61e9dce2fb070ec14bf1a3bbc0809e0c5a97",
+      "vault_sha256": "30cc8ec506e7d7f92de600ae459a61e9dce2fb070ec14bf1a3bbc0809e0c5a97",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-fd-no-ubsan-console.log",
+      "source_sha256": "12b6429fb2a584075b0b830e55409bfe392c46e56bdf44c71695032a95385e16",
+      "vault_sha256": "12b6429fb2a584075b0b830e55409bfe392c46e56bdf44c71695032a95385e16",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-fd-no-ubsan.log",
+      "source_sha256": "12b6429fb2a584075b0b830e55409bfe392c46e56bdf44c71695032a95385e16",
+      "vault_sha256": "12b6429fb2a584075b0b830e55409bfe392c46e56bdf44c71695032a95385e16",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-fd-retry-console.log",
+      "source_sha256": "aa92406664f21dff6c6a24188f703d6f4248d0f84af5ca74b741253a6f709e75",
+      "vault_sha256": "aa92406664f21dff6c6a24188f703d6f4248d0f84af5ca74b741253a6f709e75",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-fd-retry.log",
+      "source_sha256": "aa92406664f21dff6c6a24188f703d6f4248d0f84af5ca74b741253a6f709e75",
+      "vault_sha256": "aa92406664f21dff6c6a24188f703d6f4248d0f84af5ca74b741253a6f709e75",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-gcc15.log",
+      "source_sha256": "30cc8ec506e7d7f92de600ae459a61e9dce2fb070ec14bf1a3bbc0809e0c5a97",
+      "vault_sha256": "30cc8ec506e7d7f92de600ae459a61e9dce2fb070ec14bf1a3bbc0809e0c5a97",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/ctest-inventory.json",
+      "source_sha256": "92216b2502b5f89b86b4fe0efdfe5f0b2ad8b1d74036555d1294387c7ceaed4c",
+      "vault_sha256": "92216b2502b5f89b86b4fe0efdfe5f0b2ad8b1d74036555d1294387c7ceaed4c",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/daily-late-audit.json",
+      "source_sha256": "47989c390bdc97142137a8944c665c02b566c0785b9c47d1b83cc187ccdc0d26",
+      "vault_sha256": "47989c390bdc97142137a8944c665c02b566c0785b9c47d1b83cc187ccdc0d26",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/fd-sanitizer-recover-host.log",
+      "source_sha256": "3ec3841ec67c0005127fffbfdeecbcb6997003d5b77450e93d6f9779418e9dd9",
+      "vault_sha256": "3ec3841ec67c0005127fffbfdeecbcb6997003d5b77450e93d6f9779418e9dd9",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/fd-sanitizer-stop-host.log",
+      "source_sha256": "31a59f50abdac9ec736e4ab9e0c7c77a31a80e6a90ff65031d09a313c86488a6",
+      "vault_sha256": "31a59f50abdac9ec736e4ab9e0c7c77a31a80e6a90ff65031d09a313c86488a6",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/generate-indexes.py",
+      "source_sha256": "16ee9cb66484783e81c9bfe8ef093e7d9ea895bfffcb89b3e58d2f112937ea48",
+      "vault_sha256": "16ee9cb66484783e81c9bfe8ef093e7d9ea895bfffcb89b3e58d2f112937ea48",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/git-history.log",
+      "source_sha256": "93cbaafb896edaf7031a92a5a5280fd19d09de98f91bee16aa03c076a062107b",
+      "vault_sha256": "93cbaafb896edaf7031a92a5a5280fd19d09de98f91bee16aa03c076a062107b",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/git-tags.log",
+      "source_sha256": "b29a732262492345ade6d8c35cdc78bd049b50c3e379562d1f653033fd14d683",
+      "vault_sha256": "b29a732262492345ade6d8c35cdc78bd049b50c3e379562d1f653033fd14d683",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/layer-split-files.log",
+      "source_sha256": "ef74bb25463e5a05f5053661debcf6afd75bf34e0beeca19f6e480e834bdcd43",
+      "vault_sha256": "ef74bb25463e5a05f5053661debcf6afd75bf34e0beeca19f6e480e834bdcd43",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/layer-split-interfaces.diff",
+      "source_sha256": "9d3e95d815ea94388b0e87c673c860efcbde5030bbe1b9a6312a1f7b95770f3b",
+      "vault_sha256": "9d3e95d815ea94388b0e87c673c860efcbde5030bbe1b9a6312a1f7b95770f3b",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/plan-days.json",
+      "source_sha256": "10a83a93ba96a18defcc9e7f3bf103005e545825caf55a60b74a288eca24bb45",
+      "vault_sha256": "10a83a93ba96a18defcc9e7f3bf103005e545825caf55a60b74a288eca24bb45",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/plan-source-manifest.json",
+      "source_sha256": "be4aabbcea22fb8e38b5f1b2eb42ecbc6cacc690f221677558a73a5580aa48a0",
+      "vault_sha256": "be4aabbcea22fb8e38b5f1b2eb42ecbc6cacc690f221677558a73a5580aa48a0",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/publish-guide.py",
+      "source_sha256": "eb931643d4d3bd9c7a7b8c7336ee1657b51b75d3bb0ca54fb0763ddf5410e9b8",
+      "vault_sha256": "eb931643d4d3bd9c7a7b8c7336ee1657b51b75d3bb0ca54fb0763ddf5410e9b8",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/source-inventory.json",
+      "source_sha256": "bc953ad8859d9fe6270d9095ba4f2495a591329100ad8ff1b5cec8cb8b09f987",
+      "vault_sha256": "bc953ad8859d9fe6270d9095ba4f2495a591329100ad8ff1b5cec8cb8b09f987",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/tool-additions.json",
+      "source_sha256": "e77358e485c83f10eb1066e634fe5578e19fa1f924763d04ced82e06890b0d51",
+      "vault_sha256": "e77358e485c83f10eb1066e634fe5578e19fa1f924763d04ced82e06890b0d51",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/tracked-diff.log",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "vault_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/verification.json",
+      "source_sha256": "960619b5a1436a13ab574919d4ab6373dfac9312bded4d2aa90a19698f30c66a",
+      "vault_sha256": "960619b5a1436a13ab574919d4ab6373dfac9312bded4d2aa90a19698f30c66a",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/verify-guide.py",
+      "source_sha256": "546e043840f7071e6b09fa76be7495a8656267036caa802363f08fcd6e1998ca",
+      "vault_sha256": "546e043840f7071e6b09fa76be7495a8656267036caa802363f08fcd6e1998ca",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/事实索引.md",
+      "source_sha256": "4fc00e5aae2c49737335e969a4a9f28d68febd2b9abbbb17082d23e6b3015829",
+      "vault_sha256": "4fc00e5aae2c49737335e969a4a9f28d68febd2b9abbbb17082d23e6b3015829",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/任务边界与验收.md",
+      "source_sha256": "79bf779ac5432bf5137a687910be0fd2294510c1fbd2178a709f46db5eba8f20",
+      "vault_sha256": "79bf779ac5432bf5137a687910be0fd2294510c1fbd2178a709f46db5eba8f20",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/审查结果.md",
+      "source_sha256": "12436a613e3fad89c59f52c5ae10a2a9ae14b143d813b933085547c68464a475",
+      "vault_sha256": "12436a613e3fad89c59f52c5ae10a2a9ae14b143d813b933085547c68464a475",
+      "source_links_adapted": false
+    },
+    {
+      "path": "evidence/源码文件索引.md",
+      "source_sha256": "fdb9998c23b1ed82465097a68d6dfdd84fa75f67f45c7392fe826da315e6a55f",
+      "vault_sha256": "b817db78690a7e882f0258d089b142b3c55835c26b45166eab1ebe1539931a70",
+      "source_links_adapted": true
+    },
+    {
+      "path": "evidence/计划任务与源码映射.md",
+      "source_sha256": "31e52e94823a97d3237b8530170d35925f36330c6cf40c71d614b411d51cc02a",
+      "vault_sha256": "62ab4f6b1f72e074639c11e571246219f05f7627ee2a6abe7715922287b0d922",
+      "source_links_adapted": true
+    },
+    {
+      "path": "evidence/验证记录.md",
+      "source_sha256": "b4af364b9d20cfb8dbd8597d528e32ec67bb6a238d92a3b2c5ba43faa2811273",
+      "vault_sha256": "b4af364b9d20cfb8dbd8597d528e32ec67bb6a238d92a3b2c5ba43faa2811273",
+      "source_links_adapted": false
+    },
+    {
+      "path": "exercises/README.md",
+      "source_sha256": "c145b28d8d2896db7cad7ec82b24193407c2fef15295bc945706f396d91a9119",
+      "vault_sha256": "c145b28d8d2896db7cad7ec82b24193407c2fef15295bc945706f396d91a9119",
+      "source_links_adapted": false
+    },
+    {
+      "path": "exercises/独立开发练习.md",
+      "source_sha256": "fc45550f21dbb14c73d2cae4eb9ad34edfa732f7500ca0a2f83f6a3814ad578b",
+      "vault_sha256": "fc45550f21dbb14c73d2cae4eb9ad34edfa732f7500ca0a2f83f6a3814ad578b",
+      "source_links_adapted": false
+    },
+    {
+      "path": "README.md",
+      "source_sha256": "6e54884684ce5f9e4844dae2be2e303f2ae9148ebca6511c504e46df3a5111f8",
+      "vault_sha256": "6e54884684ce5f9e4844dae2be2e303f2ae9148ebca6511c504e46df3a5111f8",
+      "source_links_adapted": false
+    }
+  ],
+  "errors": [],
+  "internal_links": "Relative links retained; repository source links adapted to WSL file URLs.",
+  "original_plan_and_diagnostics_unchanged": true
+}
