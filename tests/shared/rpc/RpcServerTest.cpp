@@ -2158,5 +2158,402 @@ TEST(
     EXPECT_EQ(owner->stats().pendingHandlers, 0);
 }
 
+Server::Config strictWireConfig()
+{
+    auto result = config();
+    result.strictRequestWire = true;
+    result.maxPeers = result.maxActive = 1;
+    result.maxFrame = 17404;
+    return result;
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireAcceptsMaximumMetadataAndManifestSizedOpaquePayload
+)
+{
+    auto configured = strictWireConfig();
+    configured.service = std::string(32, 'a');
+    const auto caller = std::string(32, 'l');
+    const auto token = std::string(256, 's');
+    const auto methodName = std::string(64, 'm');
+    configured.callerTokens = {{caller, token}};
+    std::atomic<int> calls{0};
+    Server::Handlers handlers{
+        {methodName,
+         [&calls](auto input, auto, auto complete)
+             -> Server::Cancellation
+         {
+             ++calls;
+             auto output = response();
+             output.set_payload(input.payload());
+             complete(std::move(output));
+             return {};
+         }}};
+    RunningServer server(configured, std::move(handlers));
+    auto input = request();
+    input.set_request_id(UINT64_MAX);
+    input.set_correlation_id(std::string(64, 'c'));
+    input.set_method(methodName);
+    input.set_idempotency_key(std::string(128, 'k'));
+    input.set_service_token(token);
+    input.set_caller_service(caller);
+    input.set_target_service(configured.service);
+    input.clear_service_path();
+    for (unsigned index = 0; index < maxServiceHops - 2; ++index)
+        input.add_service_path(
+            std::string(31, 'p') + char('a' + index)
+        );
+    input.add_service_path(caller);
+    input.set_payload(std::string(16112, '\0'));
+    ASSERT_LE(input.ByteSizeLong(), configured.maxFrame);
+    RawPeer peer(server.port());
+    peer.send(input);
+    const auto output = peer.receive();
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->status(), arena::rpc::OK);
+    EXPECT_EQ(output->request_id(), UINT64_MAX);
+    EXPECT_EQ(output->correlation_id(), input.correlation_id());
+    EXPECT_EQ(output->payload(), input.payload());
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(server.server->stats().accepted, 1);
+    EXPECT_EQ(server.server->stats().rejected, 0);
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireAcceptsFragmentedFramesAndKeepsPayloadOpaque
+)
+{
+    std::atomic<int> calls{0};
+    RunningServer server(strictWireConfig(), echo(&calls));
+    auto input = request();
+    input.set_payload(std::string("\x7a\0\x7b\x7c\x08\x80", 6));
+    RawPeer peer(server.port());
+    peer.send(input, true);
+    const auto output = peer.receive();
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->status(), arena::rpc::OK);
+    EXPECT_EQ(output->payload(), input.payload());
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(server.server->stats().accepted, 1);
+    EXPECT_EQ(server.server->stats().rejected, 0);
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireRejectsLiteralAmplificationBeforeAnyJob
+)
+{
+    std::atomic<int> calls{0};
+    RunningServer server(strictWireConfig(), echo(&calls));
+    std::uint64_t rejected = 0;
+    // Literal protobuf fields: path(10, length0), unknown(15,
+    // length0), unknown(15, varint0). No protobuf parser builds these
+    // fixtures.
+    for (const auto key : {char(0x52), char(0x7a), char(0x78)})
+    {
+        std::string body;
+        body.reserve(17404);
+        for (unsigned index = 0; index < 8702; ++index)
+        {
+            body.push_back(key);
+            body.push_back('\0');
+        }
+        RawPeer peer(server.port());
+        peer.sendBody(body);
+        EXPECT_FALSE(peer.receive());
+        EXPECT_TRUE(peer.eof());
+        ++rejected;
+        ASSERT_TRUE(until(
+            [&]
+            {
+                const auto state = server.server->stats();
+                return state.rejected == rejected &&
+                       state.physicalPeers == 0;
+            }
+        ));
+        EXPECT_EQ(calls.load(), 0);
+        EXPECT_EQ(server.server->stats().accepted, 0);
+        EXPECT_EQ(server.server->stats().completed, 0);
+        EXPECT_EQ(server.server->stats().physicalJobs, 0);
+    }
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireRejectsMalformedFlatFieldsBeforeAnyJob
+)
+{
+    const auto valid = request().SerializeAsString();
+    const std::vector<std::string> malformed{
+        valid + std::string(
+                    "\x7a\0",
+                    2
+                ), // Unknown length-delimited field.
+        valid + std::string("\x7b\x7c", 2), // Unknown wire group.
+        valid + std::string("\x08\x48", 2), // Duplicate request_id.
+        valid + std::string("\x32\0\x32\0", 4), // Duplicate payload.
+        valid +
+            std::string("\x30\0", 2), // Payload with wrong wire type.
+        valid + std::string("\x60\x02", 2), // Boolean out of range.
+        std::string(1, '\0'),               // Field zero.
+        std::string(1, char(0x80)),         // Truncated key varint.
+        std::string("\x08\x80", 2),  // Truncated scalar varint.
+        std::string("\x32\x80", 2),  // Truncated length varint.
+        std::string("\x32\x02x", 3), // Declared length past frame.
+        std::string("\x08", 1) + std::string(9, char(0xff)) + char(2),
+        std::string("\x08", 1) + std::string(10, char(0x80)) +
+            char(0),
+        std::string("\x32", 1) + std::string(9, char(0xff)) + char(2),
+        std::string("\x40\x80\x80\x80\x80\x10", 6) // uint32 overflow.
+    };
+    std::atomic<int> calls{0};
+    RunningServer server(strictWireConfig(), echo(&calls));
+    std::uint64_t rejected = 0;
+    for (const auto& body : malformed)
+    {
+        SCOPED_TRACE(rejected);
+        RawPeer peer(server.port());
+        peer.sendBody(body);
+        EXPECT_FALSE(peer.receive());
+        ++rejected;
+        ASSERT_TRUE(until(
+            [&]
+            {
+                const auto state = server.server->stats();
+                return state.rejected == rejected &&
+                       state.physicalPeers == 0;
+            }
+        ));
+        EXPECT_EQ(calls.load(), 0);
+        EXPECT_EQ(server.server->stats().accepted, 0);
+        EXPECT_EQ(server.server->stats().physicalJobs, 0);
+    }
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireBoundsMetadataAndPreservesExistingHopBoundary
+)
+{
+    std::vector<arena::rpc::Request> oversized;
+    auto input = request();
+    input.set_correlation_id(std::string(65, 'c'));
+    oversized.push_back(input);
+    input = request();
+    input.set_method(std::string(65, 'm'));
+    oversized.push_back(input);
+    input = request();
+    input.set_idempotency_key(std::string(129, 'k'));
+    oversized.push_back(input);
+    input = request();
+    input.set_service_token(std::string(257, 's'));
+    oversized.push_back(input);
+    input = request();
+    input.set_caller_service(std::string(33, 'l'));
+    oversized.push_back(input);
+    input = request();
+    input.set_target_service(std::string(33, 'a'));
+    oversized.push_back(input);
+    input = request();
+    input.set_service_path(0, std::string(33, 'l'));
+    oversized.push_back(input);
+    input = request();
+    for (unsigned index = 0; index < maxServiceHops; ++index)
+        input.add_service_path("role" + std::to_string(index));
+    oversized.push_back(input);
+    std::atomic<int> calls{0};
+    RunningServer server(strictWireConfig(), echo(&calls));
+    std::uint64_t rejected = 0;
+    for (const auto& value : oversized)
+    {
+        SCOPED_TRACE(rejected);
+        RawPeer peer(server.port());
+        peer.send(value);
+        EXPECT_FALSE(peer.receive());
+        ++rejected;
+        ASSERT_TRUE(until(
+            [&]
+            {
+                const auto state = server.server->stats();
+                return state.rejected == rejected &&
+                       state.physicalPeers == 0;
+            }
+        ));
+        EXPECT_EQ(server.server->stats().accepted, 0);
+        EXPECT_EQ(server.server->stats().physicalJobs, 0);
+    }
+    // Exactly8paths pass the finite wire shape but retain the
+    // original semantic CALL_CYCLE response, rather than weakening
+    // that gate.
+    input = request();
+    input.clear_service_path();
+    for (unsigned index = 0; index < maxServiceHops - 1; ++index)
+        input.add_service_path("role" + std::to_string(index));
+    input.add_service_path("lobby");
+    RawPeer peer(server.port());
+    peer.send(input);
+    const auto output = peer.receive();
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->status(), arena::rpc::CALL_CYCLE);
+    EXPECT_EQ(calls.load(), 0);
+    EXPECT_EQ(server.server->stats().accepted, 0);
+    EXPECT_EQ(server.server->stats().physicalJobs, 0);
+}
+
+TEST(
+    RpcServerTest,
+    DefaultRequestWireRetainsUnknownDuplicateAndGroupCompatibility
+)
+{
+    auto configured = config();
+    EXPECT_FALSE(configured.strictRequestWire);
+    std::atomic<int> calls{0};
+    RunningServer server(configured, echo(&calls));
+    const std::array<std::string, 3> suffixes{
+        std::string("\x7a\0", 2),
+        std::string("\x08\x48", 2),
+        std::string("\x7b\x7c", 2)};
+    for (std::size_t index = 0; index < suffixes.size(); ++index)
+    {
+        RawPeer peer(server.port());
+        auto input = request();
+        input.set_payload("legacy-wire");
+        peer.sendBody(input.SerializeAsString() + suffixes[index]);
+        const auto output = peer.receive();
+        ASSERT_TRUE(output);
+        EXPECT_EQ(output->status(), arena::rpc::OK);
+        EXPECT_EQ(output->request_id(), index == 1 ? 72 : 71);
+        EXPECT_EQ(output->payload(), input.payload());
+        ASSERT_TRUE(until(
+            [&] { return server.server->stats().physicalJobs == 0; }
+        ));
+    }
+    EXPECT_EQ(calls.load(), 3);
+    EXPECT_EQ(server.server->stats().accepted, 3);
+    EXPECT_EQ(server.server->stats().rejected, 0);
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireClosesNewMalformedPeerWhileOldActualJobRetainsCredit
+)
+{
+    struct Held
+    {
+        std::mutex mutex;
+        Server::Completion completion;
+        void finish()
+        {
+            Server::Completion actual;
+            {
+                std::lock_guard lock(mutex);
+                actual = std::move(completion);
+            }
+            if (actual)
+                actual(response());
+        }
+    };
+    const auto held = std::make_shared<Held>();
+    std::atomic<int> calls{0}, cancellations{0};
+    RunningServer server(
+        strictWireConfig(),
+        {{"auth.echo",
+          [held, &calls, &cancellations](auto, auto, auto complete)
+              -> Server::Cancellation
+          {
+              {
+                  std::lock_guard lock(held->mutex);
+                  held->completion = std::move(complete);
+              }
+              ++calls;
+              return [&cancellations] { ++cancellations; };
+          }}}
+    );
+    server.release = [held] { held->finish(); };
+    RawPeer original(server.port());
+    original.send(request());
+    ASSERT_TRUE(until([&] { return calls.load() == 1; }));
+    original.close();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto state = server.server->stats();
+            return cancellations.load() == 1 &&
+                   state.physicalPeers == 0;
+        }
+    ));
+    EXPECT_EQ(server.server->stats().physicalJobs, 1);
+    {
+        RawPeer malformed(server.port());
+        malformed.sendBody(
+            request().SerializeAsString() + std::string("\x7a\0", 2)
+        );
+        EXPECT_FALSE(malformed.receive());
+        ASSERT_TRUE(until(
+            [&]
+            {
+                const auto state = server.server->stats();
+                return state.rejected == 1 &&
+                       state.physicalPeers == 0;
+            }
+        ));
+    }
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(server.server->stats().accepted, 1);
+    EXPECT_EQ(server.server->stats().physicalJobs, 1);
+    server.server->stop();
+    EXPECT_FALSE(server.server->stats().stopped);
+    held->finish();
+    ASSERT_TRUE(until([&] { return server.server->stats().stopped; })
+    );
+    EXPECT_EQ(server.server->stats().completed, 1);
+    EXPECT_EQ(server.server->stats().physicalJobs, 0);
+    EXPECT_EQ(server.server->stats().physicalPeers, 0);
+    EXPECT_EQ(server.server->stats().pendingHandlers, 0);
+}
+
+TEST(
+    RpcServerTest,
+    StrictRequestWireRevalidatesEverySequentialReuseCycle
+)
+{
+    auto configured = strictWireConfig();
+    configured.allowConnectionReuse = true;
+    std::atomic<int> calls{0};
+    RunningServer server(configured, echo(&calls));
+    RawPeer peer(server.port());
+    auto input = request();
+    input.set_keep_alive(true);
+    peer.send(input);
+    const auto first = peer.receive();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->status(), arena::rpc::OK);
+    EXPECT_TRUE(first->keep_alive());
+    ASSERT_TRUE(until(
+        [&] { return server.server->stats().physicalJobs == 0; }
+    ));
+    input = request();
+    input.set_keep_alive(true);
+    input.set_request_id(72);
+    peer.sendBody(
+        input.SerializeAsString() + std::string("\x7a\0", 2)
+    );
+    EXPECT_FALSE(peer.receive());
+    EXPECT_TRUE(peer.eof());
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto state = server.server->stats();
+            return state.rejected == 1 && state.physicalPeers == 0;
+        }
+    ));
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_EQ(server.server->stats().accepted, 1);
+    EXPECT_EQ(server.server->stats().completed, 1);
+    EXPECT_EQ(server.server->stats().physicalJobs, 0);
+}
+
 } // namespace
 } // namespace arena::internal_rpc

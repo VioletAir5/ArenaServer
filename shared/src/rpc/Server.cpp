@@ -101,6 +101,94 @@ bool secretEqual(std::string_view left, std::string_view right)
     return difference == 0;
 }
 
+/** @brief Consumes one uint64 varint without overflow or allocation.
+ */
+bool takeRequestVarint(
+    std::string_view& bytes, std::uint64_t& value
+) noexcept
+{
+    value = 0;
+    for (unsigned shift = 0; shift < 64; shift += 7)
+    {
+        if (bytes.empty())
+            return false;
+        const auto byte = static_cast<unsigned char>(bytes.front());
+        bytes.remove_prefix(1);
+        if (shift == 63 && byte > 1)
+            return false;
+        value |= std::uint64_t(byte & 127) << shift;
+        if (!(byte & 128))
+            return true;
+    }
+    return false;
+}
+
+/** @brief Bounds flat Request allocation before protobuf sees raw
+ * bytes. Authentication and semantic validation still run after
+ * decoding.
+ */
+bool validRequestWire(std::string_view bytes) noexcept
+{
+    unsigned seen = 0;
+    std::size_t paths = 0;
+    while (!bytes.empty())
+    {
+        std::uint64_t key = 0;
+        if (!takeRequestVarint(bytes, key))
+            return false;
+        const auto field = key >> 3;
+        const auto wire = key & 7;
+        if (!field || field > 12)
+            return false;
+        const auto mask = 1U << field;
+        if (field != 10 && (seen & mask))
+            return false;
+        seen |= mask;
+        if (field == 1 || field == 3 || field == 8 || field == 12)
+        {
+            std::uint64_t value = 0;
+            if (wire != 0 || !takeRequestVarint(bytes, value) ||
+                (field == 8 && value > UINT32_MAX) ||
+                (field == 12 && value > 1))
+                return false;
+            continue;
+        }
+        std::uint64_t length = 0;
+        if (wire != 2 || !takeRequestVarint(bytes, length) ||
+            length > bytes.size())
+            return false;
+        std::size_t limit = bytes.size();
+        switch (field)
+        {
+        case 2:
+        case 4:
+            limit = 64;
+            break;
+        case 5:
+            limit = 128;
+            break;
+        case 7:
+            limit = 256;
+            break;
+        case 9:
+        case 10:
+        case 11:
+            limit = 32;
+            break;
+        default:
+            // Field6 is opaque: the existing frame limit bounds its
+            // single allocation; do not parse its application
+            // payload.
+            break;
+        }
+        if (length > limit ||
+            (field == 10 && ++paths > maxServiceHops))
+            return false;
+        bytes.remove_prefix(static_cast<std::size_t>(length));
+    }
+    return true;
+}
+
 /** @brief Scrubs owned payloads even when queued or duplicate
  * completions are discarded. */
 struct OwnedResponse final
@@ -389,6 +477,14 @@ struct ServerPeer : std::enable_shared_from_this<ServerPeer>
                                     return self->close();
                                 boost::system::error_code ignored;
                                 self->timer.cancel(ignored);
+                                if (state->config.strictRequestWire &&
+                                    !validRequestWire(self->input))
+                                {
+                                    eraseSecret(self->input);
+                                    std::string{}.swap(self->input);
+                                    ++state->rejected;
+                                    return self->close();
+                                }
                                 arena::rpc::Request request;
                                 const bool
                                     parsed = request.ParseFromString(

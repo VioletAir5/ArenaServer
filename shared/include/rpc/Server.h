@@ -77,6 +77,10 @@ public:
         /// Both peers must opt in; each socket still owns only one
         /// request at a time.
         bool allowConnectionReuse{false};
+        /// Rejects unknown/repeated-singular or oversized metadata
+        /// wire fields before protobuf allocation; opt-in
+        /// closed-schema mode.
+        bool strictRequestWire{false};
     };
 
     struct Stats
