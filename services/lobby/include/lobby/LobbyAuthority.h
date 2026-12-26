@@ -99,7 +99,9 @@ public:
             .perFile = {},
             .maxTotalTicks = 2000000,
             .maxTotalBytes = 256ULL * 1024 * 1024};
-        /// Control jobs, including undelivered completions.
+        /// Control jobs, including undelivered completions. Within
+        /// this total, min(2, maxPending - 1) slots are reserved from
+        /// generic admission for typed room publication progress.
         std::size_t maxPending{128};
         /// Tick jobs, including physical writes and completion
         /// delivery.

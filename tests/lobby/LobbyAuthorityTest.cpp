@@ -3478,6 +3478,269 @@ TEST_F(
 }
 TEST_F(
     LobbyAuthorityTest,
+    SaturatedGenericAdmissionLeavesRealApplyAndArchiveProgressCredit
+)
+{
+    config.maxPending = 3;
+    const auto id = archiveSource();
+    milliseconds += 50;
+    authority->requestTick();
+    ASSERT_TRUE(until(
+        [&]
+        {
+            const auto* route = authority->snapshot()
+                                    ->directory->find(id);
+            return std::any_of(
+                route->inbox.begin(),
+                route->inbox.end(),
+                [](const auto& input) {
+                    return input.operation.kind ==
+                           RoomIngressKind::Tick;
+                }
+            );
+        }
+    ));
+    const auto apply = prepareAcceptedCutoff(id);
+    const auto before = authority->snapshot();
+    holdWal();
+    std::vector<Pending> generic;
+    auto enqueueGeneric = [&]
+    {
+        Pending item{std::make_shared<std::optional<Result>>(), {}};
+        auto admitted = authority->submit(
+            [](auto& work, auto capture)
+            {
+                work.meta.set_reserved_epoch(
+                    work.meta.reserved_epoch() + 1
+                );
+                capture(pong());
+            },
+            Authority::Clock::now() + 3s,
+            [result = item.result](Result value)
+            { result->emplace(std::move(value)); }
+        );
+        if (admitted)
+        {
+            item.cancel = std::move(*admitted);
+            generic.push_back(std::move(item));
+        }
+        return admitted;
+    };
+    ASSERT_TRUE(enqueueGeneric());
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    // Fill to the actual generic API boundary on both
+    // implementations. The baseline has three generic jobs here, the
+    // reservation has one.
+    for (std::size_t n = 0; n < config.maxPending; ++n)
+    {
+        auto admitted = enqueueGeneric();
+        if (!admitted)
+        {
+            EXPECT_EQ(admitted.error(), Authority::Error::Capacity);
+            break;
+        }
+    }
+    RecordProperty(
+        "generic_admitted_at_capacity",
+        static_cast<int>(generic.size())
+    );
+    EXPECT_GE(authority->stats().rejected, 1U);
+    Pending applied{std::make_shared<std::optional<Result>>(), {}};
+    auto admitted = authority->submitRooms(
+        {1, config.journal.maxRecordBytes},
+        [apply](const auto&, auto, auto) {
+            return Authority::RoomDelta{{apply}, pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [result = applied.result](Result value)
+        { result->emplace(std::move(value)); }
+    );
+    // Keep running the baseline after its meaningful admission
+    // rejection, so a RED result releases the real WAL and drains
+    // every physical job.
+    EXPECT_TRUE(admitted);
+    RecordProperty("real_apply_admitted", bool(admitted));
+    startArchiver(archiverConfig());
+    const auto beforePublisher = generic.size() +
+                                 (admitted ? 1U : 0U);
+    EXPECT_TRUE(until(
+        [&]
+        {
+            return archives->stats().written == 1 &&
+                   (authority->stats().pending > beforePublisher ||
+                    archiver->stats().rejected > 0);
+        }
+    ));
+    const bool publisherAdmitted = authority->stats().pending >
+                                   beforePublisher;
+    EXPECT_TRUE(publisherAdmitted);
+    RecordProperty(
+        "real_archive_publisher_admitted",
+        publisherAdmitted
+    );
+    EXPECT_LE(authority->stats().pending, config.maxPending);
+    auto extraTyped = authority->submitRooms(
+        {1, 64},
+        [id](const auto&, auto, auto) {
+            return Authority::RoomDelta{
+                {RoomPruneReceipts{id}},
+                pong()};
+        },
+        Authority::Clock::now() + 3s,
+        [](Result)
+        { ADD_FAILURE() << "full control admission called back"; }
+    );
+    EXPECT_FALSE(extraTyped);
+    if (!extraTyped)
+        EXPECT_EQ(extraTyped.error(), Authority::Error::Capacity);
+    EXPECT_EQ(authority->snapshot(), before);
+    EXPECT_FALSE(applied.result->has_value());
+    EXPECT_FALSE(before->directory->archive(id));
+    // This cancellation occurs after real WAL admission: it cannot
+    // release the slot or turn a durable ACK into a cancellation.
+    generic.front().cancel();
+    EXPECT_EQ(authority->stats().pending, config.maxPending);
+    unblockSync();
+    std::uint64_t lastGenericRevision = 0;
+    for (auto& item : generic)
+    {
+        auto result = await(item);
+        EXPECT_TRUE(result);
+        if (result)
+            lastGenericRevision = result->committed->revision;
+    }
+    if (admitted)
+    {
+        auto result = await(applied);
+        ASSERT_TRUE(result);
+        EXPECT_GT(result->committed->revision, lastGenericRevision);
+        const auto* route = result->committed->directory->find(id);
+        EXPECT_EQ(route->image.cursor, apply.image.cursor);
+        EXPECT_EQ(route->image.checksum, apply.image.checksum);
+    }
+    EXPECT_TRUE(until(
+        [&]
+        {
+            return authority->snapshot()->directory->archive(id) &&
+                   archiver->stats().pending == 0 &&
+                   authority->stats().pending == 0;
+        }
+    ));
+    EXPECT_FALSE(archiver->stats().failed);
+    closeArchiver();
+}
+
+TEST_F(
+    LobbyAuthorityTest,
+    TypedCancellationRetainsAdmissionUntilItsCompletionReturns
+)
+{
+    config.maxPending = 3;
+    open();
+    const auto id = manual();
+    holdWal();
+    auto blocker = submit(
+        [](auto& work, auto capture)
+        {
+            work.meta.set_reserved_epoch(
+                work.meta.reserved_epoch() + 1
+            );
+            capture(pong());
+        }
+    );
+    ASSERT_TRUE(until([] { return syncHeld.load(); }));
+    auto genericRejected = [&]
+    {
+        auto rejected = authority->submit(
+            [](auto&, auto capture) { capture(pong()); },
+            Authority::Clock::now() + 3s,
+            [](Result)
+            { ADD_FAILURE() << "generic rejection called back"; }
+        );
+        EXPECT_FALSE(rejected);
+        if (!rejected)
+            EXPECT_EQ(rejected.error(), Authority::Error::Capacity);
+    };
+    genericRejected();
+    std::vector<Pending> typed;
+    for (unsigned n = 0; n < 2; ++n)
+    {
+        Pending item{std::make_shared<std::optional<Result>>(), {}};
+        auto admitted = authority->submitRooms(
+            {1, config.journal.maxRecordBytes},
+            [id](const auto&, auto, auto) {
+                return Authority::RoomDelta{
+                    {RoomPruneReceipts{id}},
+                    pong()};
+            },
+            Authority::Clock::now() + 3s,
+            [this, result = item.result, n](Result value)
+            {
+                if (n == 0)
+                {
+                    EXPECT_FALSE(value);
+                    if (!value)
+                        EXPECT_EQ(
+                            value.error(),
+                            Authority::Error::Cancelled
+                        );
+                    // Both typed jobs still count here. The generic
+                    // slot has drained, so one generic can enter but
+                    // not two.
+                    auto probe = authority->submit(
+                        [](auto&, auto capture) { capture(pong()); },
+                        Authority::Clock::now() + 3s,
+                        [](Result value) { EXPECT_TRUE(value); }
+                    );
+                    EXPECT_TRUE(probe);
+                    auto full = authority->submitRooms(
+                        {1, 64},
+                        [](const auto&, auto, auto) {
+                            return Authority::RoomDelta{{}, pong()};
+                        },
+                        Authority::Clock::now() + 3s,
+                        [](Result) {
+                            ADD_FAILURE()
+                                << "credit returned before callback";
+                        }
+                    );
+                    EXPECT_FALSE(full);
+                    if (!full)
+                        EXPECT_EQ(
+                            full.error(),
+                            Authority::Error::Capacity
+                        );
+                }
+                result->emplace(std::move(value));
+            }
+        );
+        ASSERT_TRUE(admitted);
+        item.cancel = std::move(*admitted);
+        typed.push_back(std::move(item));
+    }
+    typed.front().cancel();
+    EXPECT_EQ(authority->stats().pending, 3U);
+    genericRejected();
+    unblockSync();
+    EXPECT_TRUE(await(blocker));
+    auto cancelled = await(typed.front());
+    EXPECT_FALSE(cancelled);
+    if (!cancelled)
+        EXPECT_EQ(cancelled.error(), Authority::Error::Cancelled);
+    EXPECT_TRUE(await(typed.back()));
+    ASSERT_TRUE(until([&] { return authority->stats().pending == 0; })
+    );
+    // All typed counters returned, so the generic allowance is one
+    // again.
+    auto reused = submit([](auto&, auto capture) { capture(pong()); }
+    );
+    genericRejected();
+    EXPECT_TRUE(await(reused));
+    EXPECT_EQ(authority->stats().pending, 0U);
+}
+
+TEST_F(
+    LobbyAuthorityTest,
     ArchiverCapacityRetriesAreFiniteAndReleaseUnpublishedReceipt
 )
 {

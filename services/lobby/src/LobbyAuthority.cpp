@@ -1482,7 +1482,10 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
         std::lock_guard lock(mutex);
         --counts.pending;
         if (job->roomBuilder)
+        {
+            --pendingTyped;
             pendingRoomBytes -= job->roomBudget.bytes;
+        }
         if (job->atTick)
             --counts.roomPending;
     }
@@ -3780,6 +3783,9 @@ struct LobbyAuthority::State : std::enable_shared_from_this<State>
     /// Mutex-protected encoded-payload credit through completion
     /// delivery.
     std::size_t pendingRoomBytes{0};
+    /// Typed control credit, including physical writes and callback
+    /// delivery. Protected by mutex just like counts.pending.
+    std::size_t pendingTyped{0};
     std::uint64_t lastRoomSequence{0}, roomDueThrough{0};
     std::atomic<bool> stopping{false}, tickRequested{false};
     bool writing{false}, wakeQueued{false}, lastWasTick{false};
@@ -3901,9 +3907,20 @@ try
             return std::unexpected(Error::Unavailable);
         const auto controls = state->counts.pending -
                               state->counts.roomPending;
+        // Coordinator and Archiver each retain at most one typed
+        // publication. Keep their progress credit inside the existing
+        // control bound; a one-slot configuration retains its policy.
+        // All admitted controls retain the same shared FIFO.
+        const auto reserved = std::min<std::size_t>(
+            2,
+            state->config.maxPending - 1
+        );
+        const auto genericLimit = state->config.maxPending - reserved;
         if ((atTick && state->counts.roomPending >=
                            state->config.maxRoomPending) ||
-            (!atTick && controls >= state->config.maxPending))
+            (!atTick &&
+             (controls >= state->config.maxPending ||
+              controls - state->pendingTyped >= genericLimit)))
         {
             ++state->counts.rejected;
             return std::unexpected(Error::Capacity);
@@ -3992,6 +4009,7 @@ try
         }
         state->controlJobs.push_back(job);
         ++state->counts.pending;
+        ++state->pendingTyped;
         state->pendingRoomBytes += budget.bytes;
         try
         {
@@ -4001,6 +4019,7 @@ try
         {
             state->controlJobs.pop_back();
             --state->counts.pending;
+            --state->pendingTyped;
             state->pendingRoomBytes -= budget.bytes;
             return std::unexpected(Error::Capacity);
         }
