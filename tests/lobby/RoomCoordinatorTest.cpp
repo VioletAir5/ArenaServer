@@ -174,7 +174,7 @@ class ReplyProxy
                 boost::asio::buffer(header),
                 [self](auto error, auto)
                 {
-                    if (error)
+                    if (self->closed || error)
                     {
                         self->close();
                         return;
@@ -192,7 +192,7 @@ class ReplyProxy
                         [self](auto error, auto)
                         {
                             arena::rpc::Request parsed;
-                            if (error ||
+                            if (self->closed || error ||
                                 !parsed.ParseFromString(self->request
                                 ))
                             {
@@ -244,7 +244,7 @@ class ReplyProxy
                                 self->owner.target,
                                 [self](auto error)
                                 {
-                                    if (error)
+                                    if (self->closed || error)
                                     {
                                         self->close();
                                         return;
@@ -263,7 +263,7 @@ class ReplyProxy
                                         ),
                                         [self](auto error, auto)
                                         {
-                                            if (error)
+                                            if (self->closed || error)
                                             {
                                                 self->close();
                                                 return;
@@ -292,7 +292,7 @@ class ReplyProxy
                 boost::asio::buffer(header),
                 [self](auto error, auto)
                 {
-                    if (error)
+                    if (self->closed || error)
                     {
                         self->close();
                         return;
@@ -309,7 +309,7 @@ class ReplyProxy
                         boost::asio::buffer(self->response),
                         [self](auto error, auto)
                         {
-                            if (error)
+                            if (self->closed || error)
                             {
                                 self->close();
                                 return;
@@ -385,6 +385,8 @@ class ReplyProxy
         }
         void send()
         {
+            if (closed)
+                return;
             auto self = shared_from_this();
             response.insert(
                 0,
@@ -452,16 +454,18 @@ public:
     void accept()
     {
         auto peer = std::make_shared<Peer>(*this);
+        peers.insert(peer);
         acceptor.async_accept(
             peer->front,
-            [this, peer](auto error)
+            [peer](auto error)
             {
-                if (!error)
+                if (peer->closed || error)
                 {
-                    peers.insert(peer);
-                    peer->readRequest();
-                    accept();
+                    peer->close();
+                    return;
                 }
+                peer->readRequest();
+                peer->owner.accept();
             }
         );
     }
@@ -493,10 +497,45 @@ public:
         boost::system::error_code ignored;
         acceptor.close(ignored);
         held.reset();
+        // Closing sockets can leave successful completions queued on
+        // io. Mark the pending accept and every active peer closed
+        // first.
         while (!peers.empty())
             (*peers.begin())->close();
     }
 };
+TEST(ReplyProxyTest, ClosingWithBufferedRequestStopsQueuedCompletions)
+{
+    using Tcp = boost::asio::ip::tcp;
+    boost::asio::io_context io;
+    auto proxy = std::make_unique<ReplyProxy>(io, 0);
+    Tcp::socket client(io);
+    client.connect(
+        {boost::asio::ip::address_v4::loopback(), proxy->port()}
+    );
+    arena::rpc::Request request;
+    request.set_method("room.execute");
+    const auto body = request.SerializeAsString();
+    ASSERT_LT(body.size(), 256u);
+    const std::array<unsigned char, 4> size{
+        0,
+        0,
+        0,
+        static_cast<unsigned char>(body.size())};
+    const std::array buffers{
+        boost::asio::buffer(size),
+        boost::asio::buffer(body)};
+    boost::asio::write(client, buffers);
+
+    // Accept and read the header, leaving the successful body read
+    // queued.
+    ASSERT_EQ(io.run_one_for(500ms), 1u);
+    ASSERT_EQ(io.run_one_for(500ms), 1u);
+    ASSERT_TRUE(proxy->reuseRequests.empty());
+    proxy.reset();
+    EXPECT_GT(io.run_for(500ms), 0u);
+}
+
 struct Stack
 {
     boost::asio::io_context io;
@@ -5075,30 +5114,39 @@ TEST(
     s.coordinatorBatch = 64;
     s.coordinatorProbe = 1000ms;
     s.openCoordinator(128);
+    const auto advanceClock =
+        [&](std::chrono::milliseconds lead = 0ms)
+    {
+        const auto
+            elapsed = std::chrono::ceil<std::chrono::milliseconds>(
+                          Authority::Clock::now() - s.origin + lead
+            )
+                          .count();
+        s.elapsed = std::max(s.elapsed.load(), elapsed);
+    };
     std::vector<RoomIdentity> rooms;
+    const auto addPending = [&](auto& work, std::uint64_t room)
+    {
+        auto* pending = work.meta.add_pending_rooms();
+        pending->set_room_id(room);
+        pending->set_incarnation(
+            work.meta.incarnation_high_water() + 1
+        );
+        work.meta.set_incarnation_high_water(pending->incarnation());
+        pending->set_created_unix_ms(1700000000000);
+        pending->set_deadline_nanos(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                work.now.time_since_epoch() + 10s
+            )
+                .count()
+        );
+        rooms.push_back({room, pending->incarnation()});
+    };
     s.transact(
         [&](auto& work, auto complete)
         {
-            for (std::uint64_t room = 1; room <= 129; ++room)
-            {
-                auto* pending = work.meta.add_pending_rooms();
-                pending->set_room_id(room);
-                pending->set_incarnation(
-                    work.meta.incarnation_high_water() + 1
-                );
-                work.meta.set_incarnation_high_water(
-                    pending->incarnation()
-                );
-                pending->set_created_unix_ms(1700000000000);
-                pending->set_deadline_nanos(
-                    std::chrono::duration_cast<
-                        std::chrono::nanoseconds>(
-                        work.now.time_since_epoch() + 10s
-                    )
-                        .count()
-                );
-                rooms.push_back({room, pending->incarnation()});
-            }
+            for (std::uint64_t room = 1; room <= 128; ++room)
+                addPending(work, room);
             Stack::capture(complete);
         }
     );
@@ -5107,11 +5155,7 @@ TEST(
     ASSERT_TRUE(s.until(
         [&]
         {
-            s.elapsed = std::chrono::duration_cast<
-                            std::chrono::milliseconds>(
-                            Authority::Clock::now() - s.origin
-            )
-                            .count();
+            advanceClock();
             const auto current = s.authority->snapshot();
             return std::all_of(
                 rooms.begin(),
@@ -5193,13 +5237,28 @@ TEST(
     }();
     for (std::size_t i = 0; i < 128; ++i)
     {
-        s.elapsed = std::chrono::duration_cast<
-                        std::chrono::milliseconds>(
-                        Authority::Clock::now() - s.origin
-        )
-                        .count();
+        advanceClock();
         s.join(rooms[i], rooms[i].room);
     }
+    // This reservation starts after the large bootstrap. Its original
+    // production deadline remains valid for the measured migration.
+    advanceClock();
+    s.transact(
+        [&](auto& work, auto complete)
+        {
+            addPending(work, 129);
+            Stack::capture(complete);
+        }
+    );
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            advanceClock();
+            return s.authority->snapshot()->directory->find(
+                       rooms.back()
+                   ) != nullptr;
+        }
+    ));
     // Keep the actual pending reservation for room129. Authority's
     // existing manualPending guard excludes it from the pulse while
     // its already-created Active directory route can migrate.
@@ -5207,10 +5266,7 @@ TEST(
     // Authority deadlines use the real steady clock. Qualify the
     // injected domain clock after the large bootstrap, keeping every
     // unchanged one-second Action deadline in the real future.
-    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    Authority::Clock::now() - s.origin + 3s
-    )
-                    .count();
+    advanceClock(1s);
     ASSERT_GT(s.now() + 1s, Authority::Clock::now());
     const auto qualified = s.authority->snapshot();
     ASSERT_EQ(qualified->meta.pending_rooms_size(), 1);
@@ -5281,10 +5337,13 @@ TEST(
     ));
     // Complete a genuine first pulse with this same Coordinator and
     // proxies. Do not discard its installed-owner cache between the
-    // warm and measured pulses. Warm-up rejects remain observable.
+    // warm and measured pulses. Keep new work deadlines live while
+    // waiting for the real replies. The next tick still needs an
+    // explicit request because this fixture disables automatic ticks.
     ASSERT_TRUE(s.until(
         [&]
         {
+            advanceClock();
             const auto current = s.authority->snapshot();
             const auto stats = s.coordinator->stats();
             return stats.ready && stats.healthyWorkers == 2 &&
@@ -5301,7 +5360,8 @@ TEST(
                                       ->image.logicalTick == 1;
                        }
                    );
-        }
+        },
+        6s
     ));
     const auto warm = s.authority->snapshot();
     const auto warmStats = s.coordinator->stats();
@@ -5348,13 +5408,14 @@ TEST(
     ASSERT_EQ(warmStats.applied, 128u);
     ASSERT_TRUE(a.heldMatching.empty());
     ASSERT_TRUE(b.heldMatching.empty());
-    // Qualify a monotonic local candidate before changing the domain
-    // clock. The original reservation and receipt deadlines never
-    // renew.
+    // Queued Actions capture their deadline before the exclusive WAL
+    // is released. Allow instrumented callbacks to finish while
+    // preserving the original reservation and receipt deadlines.
+    constexpr auto measuredClockLead = 3s;
     const auto candidateElapsed = std::max<std::int64_t>(
         s.elapsed.load(),
         std::chrono::ceil<std::chrono::milliseconds>(
-            Authority::Clock::now() - s.origin
+            Authority::Clock::now() - s.origin + measuredClockLead
         )
             .count()
     );
@@ -5710,9 +5771,7 @@ TEST(
     s.stopCoordinator();
 }
 
-TEST(
-    RoomCoordinator, LocalDataPressureDoesNotDelayCanonicalCutoffs
-)
+TEST(RoomCoordinator, LocalDataPressureDoesNotDelayCanonicalCutoffs)
 {
     Stack s;
     const auto continuingA = s.manual(7, 1);
@@ -7095,7 +7154,8 @@ TEST(
         }
     ));
     // Release the fixture references after the coordinator stops.
-    // Keep its wrapper alive to exercise the late-public-call boundary.
+    // Keep its wrapper alive to exercise the late-public-call
+    // boundary.
     worker.reset();
     authority.reset();
     bool quiet = false;
@@ -7113,7 +7173,8 @@ TEST(
         if (index % 8 == 0)
             coordinator->stop();
     }
-    // All owners have drained; these public calls must add no ready handler.
+    // All owners have drained; these public calls must add no ready
+    // handler.
     io.restart();
     EXPECT_EQ(io.poll_one(), 0u);
     EXPECT_TRUE(coordinator->stats().stopped);

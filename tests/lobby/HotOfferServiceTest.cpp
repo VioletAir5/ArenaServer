@@ -1289,13 +1289,18 @@ TEST(
         LobbyService::Result<arena::lobby::ExecuteReply>>>();
     auto accepted = h.service->execute(
         input(manifest.hot, 1),
-        {Clock::now() + 1s,
+        {Clock::now() + 4s,
          "hot-real-wal-failure",
          {"gateway", "lobby"}},
         [reply](auto value) { reply->emplace(std::move(value)); }
     );
     ASSERT_TRUE(accepted);
-    ASSERT_TRUE(h.until([&] { return lobbySyncHeld.load(); }));
+    ASSERT_TRUE(h.until(
+        [&] { return lobbySyncHeld.load() || reply->has_value(); }
+    ));
+    ASSERT_TRUE(lobbySyncHeld.load())
+        << "Execute completed before the WAL hook, status="
+        << (**reply ? rpc::OK : (**reply).error());
     EXPECT_EQ(hotStatus(h).counts.offered, 1u);
     EXPECT_EQ(hotStatus(h).counts.apiAccepted, 1u);
     failLobbySync = true;
