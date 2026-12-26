@@ -2385,3 +2385,143 @@ TEST_F(
     ASSERT_EQ(room().inbox.size(), 1U);
     EXPECT_EQ(room().inbox.front().operation.id, "tail");
 }
+
+TEST_F(
+    RoomMigrationTest,
+    SparseUnorderedReceiptSequencesRemainCanonicalNearExhaustion
+)
+{
+    create();
+    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    arena::lobby_state::DirectoryRoom record;
+    ASSERT_TRUE(record.ParseFromString(
+        store->snapshot()->values.at(roomStorageKey())
+    ));
+    record.mutable_image()->set_cursor(maximum - 2);
+    record.mutable_image()->set_checkpoint("opaque-near-maximum");
+    record.set_next_sequence(maximum - 1);
+    const std::vector<std::pair<std::string, std::uint64_t>> receipts{
+        {"a-high", maximum - 3},
+        {"b-low", 3},
+        {"c-middle", maximum / 2},
+        {"d-near", maximum - 9}};
+    for (const auto& [id, sequence] : receipts)
+    {
+        auto* row = record.add_receipts();
+        row->set_id(id);
+        row->set_sequence(sequence);
+        row->set_fingerprint(std::string(32, 'f'));
+        row->set_expires_at(1000);
+        row->set_applied(true);
+        row->set_response("durable-result");
+    }
+    const auto canonical = record.SerializeAsString();
+    ASSERT_TRUE(write(
+        store->snapshot()->revision,
+        {{roomStorageKey(), canonical}}
+    ));
+    auto loaded = migration->load(*store);
+    ASSERT_TRUE(loaded);
+    committed = *loaded;
+    EXPECT_EQ(room().receipts.size(), receipts.size());
+    const auto revision = committed->revision();
+    commit({RoomPruneReceipts{key}}, 1);
+    EXPECT_EQ(committed->revision(), revision);
+    EXPECT_EQ(
+        store->snapshot()->values.at(roomStorageKey()),
+        canonical
+    );
+    const auto last = input("last-available");
+    commit({RoomAccept{key, 1, last}}, 1);
+    EXPECT_EQ(room().nextSequence, maximum);
+    ASSERT_EQ(room().inbox.size(), 1U);
+    EXPECT_EQ(room().inbox.front().sequence, maximum - 1);
+    const auto accepted = room();
+    const auto acceptedRevision = committed->revision();
+    // A retry is checked before exhaustion and must remain an exact
+    // no-op.
+    commit({RoomAccept{key, 1, last}}, 1);
+    EXPECT_EQ(committed->revision(), acceptedRevision);
+    EXPECT_EQ(room(), accepted);
+    const auto exhausted = migration->plan(
+        *committed,
+        {RoomAccept{key, 1, input("fresh-after-maximum")}},
+        1
+    );
+    ASSERT_FALSE(exhausted);
+    EXPECT_EQ(exhausted.error(), Error::Exhausted);
+    EXPECT_EQ(room(), accepted);
+    EXPECT_EQ(store->snapshot()->revision, acceptedRevision);
+    reopen();
+    EXPECT_EQ(room(), accepted);
+}
+
+TEST_F(
+    RoomMigrationTest,
+    DuplicateReceiptSequencesFailCanonicalLoadAndRepairExactly
+)
+{
+    create();
+    const auto originalBytes = store->snapshot()->values.at(
+        roomStorageKey()
+    );
+    const std::vector<std::vector<std::uint64_t>> duplicatePatterns{
+        {7, 7, 47, 91},
+        {7, 31, 47, 7}};
+    for (const auto& sequences : duplicatePatterns)
+    {
+        arena::lobby_state::DirectoryRoom record;
+        ASSERT_TRUE(record.ParseFromString(originalBytes));
+        record.mutable_image()->set_cursor(100);
+        record.set_next_sequence(101);
+        // Keep repeated rows in canonical ID order. Only the sequence
+        // uniqueness invariant is violated, at adjacent or distant
+        // rows.
+        for (std::size_t n = 0; n < sequences.size(); ++n)
+        {
+            auto* row = record.add_receipts();
+            row->set_id(std::string(1, static_cast<char>('a' + n)));
+            row->set_sequence(sequences[n]);
+            row->set_fingerprint(std::string(32, 'f'));
+            row->set_expires_at(1000);
+            row->set_applied(true);
+            row->set_response("saved");
+        }
+        const auto prior = committed;
+        const auto priorRoom = room();
+        ASSERT_TRUE(write(
+            store->snapshot()->revision,
+            {{roomStorageKey(), record.SerializeAsString()}}
+        ));
+        const auto invalid = migration->load(*store);
+        ASSERT_FALSE(invalid);
+        EXPECT_EQ(invalid.error(), Error::Invalid);
+        EXPECT_EQ(committed, prior);
+        EXPECT_EQ(room(), priorRoom);
+        record.mutable_receipts(1)->set_sequence(31);
+        record.mutable_receipts(3)->set_sequence(91);
+        const auto repaired = record.SerializeAsString();
+        ASSERT_TRUE(write(
+            store->snapshot()->revision,
+            {{roomStorageKey(), repaired}}
+        ));
+        const auto recovered = migration->load(*store);
+        ASSERT_TRUE(recovered);
+        committed = *recovered;
+        ASSERT_EQ(room().receipts.size(), 4U);
+        EXPECT_EQ(room().receipts.at("a").sequence, 7U);
+        EXPECT_EQ(room().receipts.at("b").sequence, 31U);
+        EXPECT_EQ(room().receipts.at("c").sequence, 47U);
+        EXPECT_EQ(room().receipts.at("d").sequence, 91U);
+        const auto revision = committed->revision();
+        commit({RoomPruneReceipts{key}}, 1);
+        EXPECT_EQ(committed->revision(), revision);
+        EXPECT_EQ(
+            store->snapshot()->values.at(roomStorageKey()),
+            repaired
+        );
+        const auto saved = room();
+        reopen();
+        EXPECT_EQ(room(), saved);
+    }
+}

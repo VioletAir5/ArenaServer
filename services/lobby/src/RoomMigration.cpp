@@ -5,10 +5,10 @@
 
 #include <algorithm>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <google/protobuf/message.h>
 #include <openssl/sha.h>
@@ -309,7 +309,9 @@ bool terminal(RoomMigrationPhase phase)
            phase == RoomMigrationPhase::Aborted;
 }
 bool validRoom(
-    const RoomRouteRecord& room, const RoomDirectoryLimits& limits
+    const RoomRouteRecord& room,
+    const RoomDirectoryLimits& limits,
+    std::vector<std::uint64_t>& sequences
 )
 {
     if (!identity(room.identity) || !label(room.owner) ||
@@ -327,17 +329,27 @@ bool validRoom(
         room.nextSequence - room.image.cursor - 1 !=
             room.inbox.size())
         return false;
-    std::set<std::uint64_t> sequences;
+    // Directory limits bound this scratch to at most
+    // 65531 sequences. Reserve once before the allocation-free
+    // pushes.
+    sequences.clear();
+    sequences.reserve(room.receipts.size());
     for (const auto& [id, r] : room.receipts)
+    {
         if (!label(id) || !r.sequence ||
             r.sequence >= room.nextSequence ||
-            !sequences.insert(r.sequence).second ||
             r.fingerprint.size() != SHA256_DIGEST_LENGTH ||
             r.expiresAt < 0 ||
             r.response.size() > limits.maxOperationBytes ||
             r.applied != (r.sequence <= room.image.cursor) ||
             (!r.applied && !r.response.empty()))
             return false;
+        sequences.push_back(r.sequence);
+    }
+    std::sort(sequences.begin(), sequences.end());
+    if (std::adjacent_find(sequences.begin(), sequences.end()) !=
+        sequences.end())
+        return false;
     auto cursor = room.image.cursor;
     auto tick = room.image.logicalTick;
     for (const auto& input : room.inbox)
@@ -393,6 +405,13 @@ bool validRoom(
     return room.image.cursor == h.cutoff &&
            h.frozenFingerprint ==
                roomImageFingerprint(room.identity, room.image);
+}
+bool validRoom(
+    const RoomRouteRecord& room, const RoomDirectoryLimits& limits
+)
+{
+    std::vector<std::uint64_t> sequences;
+    return validRoom(room, limits, sequences);
 }
 std::string
 encodeReplay(RoomIdentity id, const RoomReplayExtent& extent)
@@ -833,6 +852,7 @@ RoomMigration::plan(
         std::map<RoomIdentity, std::shared_ptr<RoomRouteRecord>>
             mutableRooms;
         wire::DirectoryRoom encodingScratch;
+        std::vector<std::uint64_t> receiptSequences;
         // Detach at most once, only after a real archive mutation
         // passes all gates.
         std::shared_ptr<RoomDirectory::ArchiveHeads> archiveChanges;
@@ -1509,7 +1529,8 @@ RoomMigration::plan(
             );
             if (!outcome)
                 return std::unexpected(outcome.error());
-            if (!room || !validRoom(*room, m_limits))
+            if (!room ||
+                !validRoom(*room, m_limits, receiptSequences))
                 return std::unexpected(Error::Invalid);
             const auto bytes = encodeRoom(*room, encodingScratch);
             if (bytes.size() > wireLimit)
