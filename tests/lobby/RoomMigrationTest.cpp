@@ -2777,3 +2777,273 @@ TEST_F(
     EXPECT_EQ(room().handoff->deadline, 63);
     EXPECT_EQ(second->handoff->deadline, 64);
 }
+
+TEST_F(
+    RoomEncodingScratchTest,
+    InterleavedRoomsAndIncarnationsKeepIndependentOperationDigests
+)
+{
+    create();
+    const RoomIdentity other{8, 20},
+        replacement{key.room, key.incarnation + 1};
+    commit({RoomCreate{other, "other", image()}});
+    const auto base = committed;
+    const auto before = room();
+    const RoomOperation left{
+        "same-id",
+        RoomIngressKind::Input,
+        0,
+        "left"};
+    const RoomOperation right{
+        "same-id",
+        RoomIngressKind::Input,
+        0,
+        "right"};
+    const RoomOperation fresh{
+        "same-id",
+        RoomIngressKind::Input,
+        0,
+        "new-life"};
+    const auto appliedImage = image(0, 1);
+    compareBatchAndSequential(
+        {RoomAccept{key, 1, left},
+         RoomAccept{other, 1, right},
+         RoomPruneReceipts{key},
+         RoomPruneReceipts{other},
+         RoomPruneReceipts{key},
+         RoomApply{key, "source", 1, appliedImage, {{1, "done"}}, {}},
+         RoomRetire{
+             key,
+             "source",
+             1,
+             1,
+             roomImageFingerprint(key, appliedImage)},
+         RoomCreate{replacement, "replacement", image()},
+         RoomAccept{replacement, 1, fresh},
+         RoomPruneReceipts{other},
+         RoomPruneReceipts{replacement}},
+        1
+    );
+    EXPECT_EQ(*base->find(key), before);
+    EXPECT_EQ(room().lifecycle, RoomRouteLifecycle::Retired);
+    const auto* peer = committed->find(other);
+    const auto* next = committed->find(replacement);
+    ASSERT_TRUE(peer);
+    ASSERT_TRUE(next);
+    ASSERT_EQ(peer->inbox.size(), 1U);
+    ASSERT_EQ(next->inbox.size(), 1U);
+    EXPECT_EQ(peer->inbox.front().sequence, 1U);
+    EXPECT_EQ(next->inbox.front().sequence, 1U);
+    EXPECT_EQ(peer->inbox.front().operation, right);
+    EXPECT_EQ(next->inbox.front().operation, fresh);
+}
+
+TEST_F(
+    RoomEncodingScratchTest,
+    PrunedOperationIdCanReturnWithNewSequenceAndPayload
+)
+{
+    close();
+    limits.receiptRetentionNanos = 10;
+    migration = std::make_unique<RoomMigration>(limits, "same-boot");
+    open();
+    create();
+    const RoomOperation old{
+        "reused",
+        RoomIngressKind::Input,
+        0,
+        "old"};
+    const RoomOperation fresh{
+        "reused",
+        RoomIngressKind::Input,
+        0,
+        "new"};
+    commit({RoomAccept{key, 1, old}}, 1);
+    const auto base = committed;
+    const auto before = room();
+    const auto conflict = migration->plan(
+        *base,
+        {RoomPruneReceipts{key}, RoomAccept{key, 1, fresh}},
+        100
+    );
+    ASSERT_FALSE(conflict);
+    EXPECT_EQ(conflict.error(), Error::Conflict);
+    EXPECT_EQ(room(), before);
+    compareBatchAndSequential(
+        {RoomPruneReceipts{key},
+         RoomApply{key, "source", 1, image(0, 1), {{1, "done"}}, {}},
+         RoomPruneReceipts{key},
+         RoomAccept{key, 1, fresh},
+         RoomPruneReceipts{key},
+         RoomAccept{key, 1, fresh}},
+        100
+    );
+    EXPECT_EQ(*base->find(key), before);
+    ASSERT_EQ(room().inbox.size(), 1U);
+    EXPECT_EQ(room().inbox.front().sequence, 2U);
+    EXPECT_EQ(room().inbox.front().operation, fresh);
+    ASSERT_EQ(room().receipts.size(), 1U);
+    EXPECT_EQ(room().receipts.at("reused").sequence, 2U);
+    EXPECT_FALSE(room().receipts.at("reused").applied);
+}
+
+TEST_F(
+    RoomMigrationTest,
+    NearMaximumCachedSequencesSurvivePrefixApplyAndExhaustion
+)
+{
+    create();
+    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    arena::lobby_state::DirectoryRoom record;
+    ASSERT_TRUE(record.ParseFromString(
+        store->snapshot()->values.at(roomStorageKey())
+    ));
+    record.mutable_image()->set_cursor(maximum - 3);
+    record.set_next_sequence(maximum - 2);
+    ASSERT_TRUE(write(
+        store->snapshot()->revision,
+        {{roomStorageKey(), record.SerializeAsString()}}
+    ));
+    reopen();
+    const RoomOperation first{
+        "first",
+        RoomIngressKind::Input,
+        0,
+        "a"};
+    const RoomOperation last{"last", RoomIngressKind::Input, 0, "b"};
+    const auto applied = image(0, maximum - 2);
+    commit(
+        {RoomAccept{key, 1, first},
+         RoomAccept{key, 1, last},
+         RoomPruneReceipts{key},
+         RoomApply{
+             key,
+             "source",
+             1,
+             applied,
+             {{maximum - 2, "ok"}},
+             {}},
+         RoomPruneReceipts{key},
+         RoomAccept{key, 1, last},
+         RoomPruneReceipts{key}},
+        1
+    );
+    EXPECT_EQ(room().nextSequence, maximum);
+    EXPECT_EQ(room().image.cursor, maximum - 2);
+    ASSERT_EQ(room().inbox.size(), 1U);
+    EXPECT_EQ(room().inbox.front().sequence, maximum - 1);
+    EXPECT_EQ(room().inbox.front().operation, last);
+    EXPECT_TRUE(room().receipts.at("first").applied);
+    EXPECT_FALSE(room().receipts.at("last").applied);
+    const auto saved = room();
+    const auto revision = committed->revision();
+    commit({RoomPruneReceipts{key}, RoomAccept{key, 1, last}}, 1);
+    EXPECT_EQ(committed->revision(), revision);
+    const auto exhausted = migration->plan(
+        *committed,
+        {RoomPruneReceipts{key},
+         RoomAccept{key, 1, input("fresh-after-maximum")}},
+        1
+    );
+    ASSERT_FALSE(exhausted);
+    EXPECT_EQ(exhausted.error(), Error::Exhausted);
+    EXPECT_EQ(room(), saved);
+    EXPECT_EQ(store->snapshot()->revision, revision);
+    reopen();
+    EXPECT_EQ(room(), saved);
+}
+
+TEST_F(
+    RoomMigrationTest,
+    FailedPlanDigestHistoryCannotEscapeOrHideCorruptRecovery
+)
+{
+    create();
+    const auto base = committed;
+    const auto before = room();
+    const auto durable = store->snapshot();
+    const RoomOperation abandoned{
+        "same",
+        RoomIngressKind::Input,
+        0,
+        "abandoned"};
+    const RoomOperation fresh{
+        "same",
+        RoomIngressKind::Input,
+        0,
+        "fresh"};
+    const RoomOperation siblingInput{
+        "same",
+        RoomIngressKind::Input,
+        0,
+        "sibling"};
+    auto sibling = plan({RoomAccept{key, 1, siblingInput}}, 1);
+    const auto siblingBefore = *sibling.planned().find(key);
+    const auto failed = migration->plan(
+        *base,
+        {RoomAccept{key, 1, abandoned},
+         RoomPruneReceipts{key},
+         RoomApply{
+             key,
+             "source",
+             1,
+             image(0, 1),
+             {{999, "invalid"}},
+             {}}},
+        1
+    );
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), Error::Invalid);
+    EXPECT_EQ(room(), before);
+    EXPECT_EQ(*sibling.planned().find(key), siblingBefore);
+    EXPECT_EQ(store->snapshot(), durable);
+    commit({RoomAccept{key, 1, fresh}, RoomPruneReceipts{key}}, 1);
+    ASSERT_EQ(room().inbox.size(), 1U);
+    EXPECT_EQ(room().inbox.front().sequence, 1U);
+    EXPECT_EQ(room().inbox.front().operation, fresh);
+    EXPECT_EQ(*base->find(key), before);
+    EXPECT_EQ(*sibling.planned().find(key), siblingBefore);
+    const auto saved = room();
+    const auto bytes = store->snapshot()->values.at(roomStorageKey());
+    for (unsigned damage = 0; damage < 2; ++damage)
+    {
+        const auto good = committed;
+        arena::lobby_state::DirectoryRoom corrupted;
+        ASSERT_TRUE(corrupted.ParseFromString(bytes));
+        ASSERT_EQ(corrupted.inbox_size(), 1);
+        ASSERT_EQ(corrupted.receipts_size(), 1);
+        if (damage == 0)
+        {
+            // The old digest no longer describes the operation on
+            // disk.
+            corrupted.mutable_inbox(0)
+                ->mutable_operation()
+                ->set_payload("changed-after-plan");
+        }
+        else
+        {
+            auto digest = corrupted.receipts(0).fingerprint();
+            ASSERT_EQ(digest.size(), 32U);
+            digest[0] = static_cast<char>(
+                static_cast<unsigned char>(digest[0]) ^ 1U
+            );
+            corrupted.mutable_receipts(0)->set_fingerprint(digest);
+        }
+        ASSERT_TRUE(write(
+            store->snapshot()->revision,
+            {{roomStorageKey(), corrupted.SerializeAsString()}}
+        ));
+        const auto invalid = migration->load(*store);
+        ASSERT_FALSE(invalid);
+        EXPECT_EQ(invalid.error(), Error::Invalid);
+        EXPECT_EQ(committed, good);
+        EXPECT_EQ(room(), saved);
+        EXPECT_EQ(*sibling.planned().find(key), siblingBefore);
+        ASSERT_TRUE(write(
+            store->snapshot()->revision,
+            {{roomStorageKey(), bytes}}
+        ));
+        reopen();
+        EXPECT_EQ(room(), saved);
+    }
+}
