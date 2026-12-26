@@ -2,6 +2,7 @@
 """Supervisor-only executable-fixture contracts; not real service acceptance."""
 import argparse
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -434,7 +437,7 @@ class ServiceSupervisorTest(unittest.TestCase):
                  (("--auth-port", str(self.ports["storage"])), None),
                  (("--probe-timeout", "nan"), None),
                  (("--stop-timeout", "0"), None),
-                 (("--restart-attempts", "11"), None),
+                 (("--restart-attempts", "1001"), None),
                  (("--restart-backoff-max", "nan"), None)]
         for missing in ("ARENA_JWT_KEY", "ARENA_LOBBY_TOKEN", "ARENA_ROOM_TOKEN", "PGHOST", "PGUSER"):
             environment = dict(self.environment)
@@ -544,6 +547,31 @@ class ServiceSupervisorTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=4), 2)
         self.assertFalse(any(row["event"] == "started" for row in self.rows()))
 
+    def test_global_budget_deferral_does_not_delay_operator_stop(self):
+        process = self.start(extra=("--restart-attempts", "1000",
+                                    "--restart-backoff-base", ".01",
+                                    "--restart-backoff-max", ".05"))
+        self.ready(process)
+        for pid in self.initial_pids().values():
+            os.kill(pid, signal.SIGKILL)
+        self.until(lambda: any(row["event"] == "restart_budget_deferred" for row in self.rows()))
+        self.until(lambda: sum(row["event"] == "recovered" for row in self.rows()) == 5)
+        rows = self.rows()
+        admitted = [row for row in rows if row["event"] == "restart_budget_admitted"]
+        self.assertEqual(len(admitted), 5)
+        deferred = [row for row in rows if row["event"] == "restart_budget_deferred"]
+        self.assertEqual(len(deferred), 1)
+        self.assertGreater(deferred[0]["retry_after_ms"], 50000)
+        self.assertEqual(deferred[0]["window_used"], 5)
+        times = [row["monotonic_seconds"] for row in rows]
+        self.assertEqual(times, sorted(times))
+        started = time.monotonic()
+        self.stop(process)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(sum(row["event"] == "restart_budget_admitted" for row in self.rows()), 5)
+        self.assert_joined()
+        self.assert_private_and_redacted()
+
     def test_public_log_directory_is_rejected_without_chmod_or_children(self):
         self.logs.mkdir()
         self.logs.chmod(0o755)
@@ -551,6 +579,172 @@ class ServiceSupervisorTest(unittest.TestCase):
         self.assertEqual(process.wait(timeout=4), 2)
         self.assertEqual(stat.S_IMODE(self.logs.stat().st_mode), 0o755)
         self.assertFalse(any(row["event"] == "started" for row in self.rows()))
+
+
+class RestartBudgetTest(unittest.TestCase):
+    """Deterministic owner-loop contracts; no processes, sockets, or real waits."""
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "arena_supervisor_budget_contract", ROOT / "tools/runtime/RunServices.py")
+        self.module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = self.module
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(self.module)
+        self.now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: self.now, time_ns=lambda: 1,
+                                sleep=Mock(side_effect=AssertionError("real wait in policy test")))
+        clock_patch = patch.object(self.module, "time", clock)
+        clock_patch.start(); self.addCleanup(clock_patch.stop)
+        self.select = Mock(return_value=([], [], []))
+        selector_patch = patch.object(self.module, "select", SimpleNamespace(select=self.select))
+        selector_patch.start(); self.addCleanup(selector_patch.stop)
+        probe_patch = patch.object(self.module, "HealthProbe", side_effect=lambda *_:
+                                   SimpleNamespace(result=True, close=Mock()))
+        probe_patch.start(); self.addCleanup(probe_patch.stop)
+        health_patch = patch.object(self.module, "health_ready", return_value=True)
+        health_patch.start(); self.addCleanup(health_patch.stop)
+        specs = tuple(self.module.ChildSpec(role, "room" if role.startswith("room-") else role,
+                                           role, (), {}, 1, False) for role in ROLES)
+        self.settings = SimpleNamespace(specs=specs, restart_attempts=1000,
+                                        restart_backoff_base=.01, restart_backoff_max=.05,
+                                        startup_timeout=2, probe_timeout=.1)
+        self.supervisor = self.module.Supervisor(self.settings)
+        self.supervisor.events = io.StringIO()
+        self.supervisor.stdout_open = False
+        self.supervisor.jitter = SimpleNamespace(uniform=lambda *_: 0)
+        self.supervisor.spawn = Mock(side_effect=self.spawn)
+        self.supervisor.running = True
+
+    def spawn(self, spec, attempt):
+        process = SimpleNamespace(pid=100 + len(self.supervisor.children), poll=lambda: None)
+        child = self.module.Child(spec, process, attempt)
+        self.supervisor.children.append(child)
+        self.supervisor.roles[spec.role].child = child
+        return child
+
+    def rows(self, event):
+        return [row for row in map(json.loads, self.supervisor.events.getvalue().splitlines())
+                if row["event"] == event]
+
+    def schedule_all(self):
+        for role in self.supervisor.roles.values():
+            self.supervisor.schedule_restart(role, self.now)
+
+    def test_shared_cross_role_limit_defers_sixth_without_consuming_lifetime(self):
+        self.schedule_all()
+        self.supervisor.monitor()
+        self.assertEqual(self.supervisor.spawn.call_count, 5)
+        deferred = self.supervisor.roles["gateway"]
+        self.assertEqual((deferred.phase, deferred.due, deferred.attempts), ("backoff", 160, 0))
+        self.assertEqual(len(self.rows("restart_budget_deferred")), 1)
+        self.assertIn("storage", [row["role"] for row in self.rows("restart_budget_admitted")])
+        # Existing probes complete while another role waits for a global slot.
+        for _ in range(20):
+            self.supervisor.monitor()
+        self.assertEqual(sum(role.phase == "healthy" for role in self.supervisor.roles.values()), 5)
+        self.assertEqual(len(self.rows("restart_budget_deferred")), 1)
+        self.now = 159.999
+        self.supervisor.monitor()
+        self.assertEqual(self.supervisor.spawn.call_count, 5)
+        self.now = 160.0
+        self.supervisor.monitor()
+        self.assertEqual(self.supervisor.spawn.call_count, 6)
+        self.assertEqual(deferred.attempts, 1)
+        self.assertEqual(self.rows("restart_budget_admitted")[-1]["window_used"], 1)
+
+    def test_exact_rolling_boundary_expires_only_the_oldest_slot(self):
+        budget = self.module.RestartBudget()
+        for now in range(100, 105):
+            self.assertIsNone(budget.admit(now))
+        self.assertEqual(budget.admit(159.999), 160)
+        self.assertIsNone(budget.admit(160))
+        self.assertEqual(budget.admit(160), 161)
+        self.assertIsNone(budget.admit(161))
+        self.assertEqual(budget.admit(161), 162)
+        self.assertEqual(len(budget.admissions), 5)
+        self.assertIsNone(budget.admit(1000))
+        self.assertEqual(len(budget.admissions), 1)
+
+    def test_failed_spawns_consume_shared_slots_and_do_not_spin_or_charge_deferrals(self):
+        self.supervisor.spawn.side_effect = OSError("injected spawn failure")
+        self.schedule_all()
+        self.supervisor.monitor()
+        self.assertEqual(self.supervisor.spawn.call_count, 5)
+        self.assertEqual(len(self.rows("restart_spawn_failed")), 5)
+        # Failed roles can retry, but all six now wait for the same rolling window.
+        self.supervisor.monitor()
+        count = len(self.rows("restart_budget_deferred"))
+        for _ in range(20):
+            self.supervisor.monitor()
+        self.assertEqual(self.supervisor.spawn.call_count, 5)
+        self.assertEqual(len(self.rows("restart_budget_deferred")), count)
+        self.assertEqual([role.attempts for role in self.supervisor.roles.values()], [1]*5 + [0])
+        self.now = 160
+        self.supervisor.monitor()
+        self.assertEqual(self.supervisor.spawn.call_count, 10)
+
+    def test_initial_startup_is_exempt_and_healthy_recovery_does_not_reset_lifetime(self):
+        self.supervisor.running = False
+        for spec in self.settings.specs:
+            self.supervisor.start(spec)
+        self.assertEqual(self.supervisor.spawn.call_count, 6)
+        self.assertFalse(self.supervisor.restart_budget.admissions)
+        self.assertFalse(self.rows("restart_budget_admitted"))
+        self.supervisor.running = True
+        role = self.supervisor.roles["auth"]
+        self.settings.restart_attempts = 1
+        self.supervisor.schedule_restart(role, self.now)
+        self.supervisor.monitor()
+        self.supervisor.monitor()
+        self.assertEqual((role.phase, role.attempts), ("healthy", 1))
+        self.supervisor.schedule_restart(role, self.now)
+        self.assertEqual(role.phase, "degraded")
+        self.assertEqual(len(self.supervisor.restart_budget.admissions), 1)
+        # A zero lifetime budget cannot consume even the first global slot.
+        self.settings.restart_attempts = 0
+        self.supervisor.schedule_restart(self.supervisor.roles["lobby"], self.now)
+        self.assertEqual(self.supervisor.roles["lobby"].phase, "degraded")
+        self.assertEqual(len(self.supervisor.restart_budget.admissions), 1)
+
+    def test_thousandth_lifetime_attempt_is_capped_finite_and_final(self):
+        role = self.supervisor.roles["auth"]
+        role.attempts = 999
+        self.supervisor.jitter = SimpleNamespace(uniform=lambda low, high: high)
+        self.supervisor.schedule_restart(role, self.now)
+        schedule = self.rows("restart_scheduled")[-1]
+        self.assertEqual(schedule["backoff_cap_ms"], 50)
+        self.assertEqual(schedule["backoff_ms"], 50)
+        self.assertEqual(role.due, 100.05)
+        self.assertEqual(role.attempts, 999)
+        self.now = role.due
+        self.supervisor.monitor()
+        self.supervisor.spawn.assert_called_once_with(role.spec, 1000)
+        self.assertEqual(role.attempts, 1000)
+        self.assertEqual(len(self.rows("restart_budget_admitted")), 1)
+        self.supervisor.monitor()
+        self.assertEqual((role.phase, role.attempts), ("healthy", 1000))
+        self.supervisor.schedule_restart(role, self.now)
+        self.supervisor.monitor()
+        self.assertEqual((role.phase, role.attempts), ("degraded", 1000))
+        self.assertEqual(self.supervisor.spawn.call_count, 1)
+        self.assertEqual(len(self.rows("restart_budget_admitted")), 1)
+
+    def test_stop_interrupts_deferred_roles_without_wait_or_extra_admission(self):
+        self.schedule_all()
+        self.supervisor.monitor()
+        selected = self.select.call_count
+        self.supervisor.signal(signal.SIGTERM, None)
+        with self.assertRaises(self.module.StopRequested):
+            self.supervisor.monitor()
+        self.assertEqual(self.select.call_count, selected)
+        self.assertEqual(self.supervisor.spawn.call_count, 5)
+
+    def test_lifecycle_events_record_monotonic_time(self):
+        self.supervisor.emit("first")
+        self.now = 101.25
+        self.supervisor.emit("second")
+        self.assertEqual(self.rows("first")[0]["monotonic_seconds"], 100)
+        self.assertEqual(self.rows("second")[0]["monotonic_seconds"], 101.25)
 
 
 if __name__ == "__main__":
