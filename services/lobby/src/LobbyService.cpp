@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -20,6 +21,8 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include "HotOfferAudit.h"
+#include "HotReceiptSweep.h"
 #include "NormalAckObserver.h"
 #include "RoomCapacityPlan.h"
 #include "RoomIngress.h"
@@ -237,7 +240,11 @@ LobbyService::Config validated(LobbyService::Config config)
                                    config.rooms.workerProfiles,
                                    config.rooms.nodes
                                ));
-    if (!profileValid || config.authority.archiveStore ||
+    if ((config.hotOfferObservation && !config.normalAckObservation
+        ) ||
+        !config.hotOfferPollBudget ||
+        config.hotOfferPollBudget > detail::HotOfferAudit::slots ||
+        !profileValid || config.authority.archiveStore ||
         !config.coordinatorDataBytes ||
         config.coordinatorDataBytes >
             detail::CapacityPlan::maxDataBytes ||
@@ -259,6 +266,564 @@ LobbyService::Config validated(LobbyService::Config config)
         );
     }
     return config;
+}
+
+using HotAudit = detail::HotOfferAudit;
+/** @brief Owns one audit without retaining Service, Jobs or
+ * snapshots. */
+struct HotOfferControl
+{
+    HotAudit audit;
+    std::optional<HotOfferReport> report;
+    HotOfferIdentity identity;
+    std::uint64_t otherPlayer{0};
+    std::array<HotOfferBracket, 128> bracketSamples{};
+    std::array<std::uint64_t, 2> bracketSeen{};
+    std::uint64_t bracketCount{0}, peakSlots{0}, peakAwaiting{0};
+    std::atomic<bool> pending{false}, reportReady{false};
+    std::atomic<std::uint64_t> cancelledCommand{0},
+        physicalCaptures{0}, peakCaptures{0};
+    std::atomic<bool> captureOverflow{false};
+    std::uint64_t nextCommand{0};
+    bool begun{false}, stopped{false}, finalized{false},
+        walClosed{false};
+    std::chrono::steady_clock::time_point start{}, end{};
+    std::weak_ptr<const RoomRouteRecord> record;
+    std::uint64_t lastWal{0}, turns{0}, lookups{0}, skips{0},
+        changes{0}, callExceptions{0};
+    detail::HotReceiptSweep sweep;
+    std::string key;
+    wire::Envelope decoded;
+
+    static void add(std::uint64_t& value, HotAudit& audit) noexcept
+    {
+        if (value == UINT64_MAX)
+            audit.exception();
+        else
+            ++value;
+    }
+    HotOfferStatus status() const noexcept
+    {
+        HotOfferStatus result;
+        result.enabled = true;
+        result.begun = begun;
+        result.stopRequested = stopped;
+        result.finalized = finalized;
+        result.authorityWalClosed = walClosed;
+        result.auditResolved = !audit.counts().callbacksPending &&
+                               !audit.liveSlots() &&
+                               !audit.awaitingCount();
+        result.conservation = audit.conservation();
+        result.originalHotGate = audit.originalHotGate() &&
+                                 !captureOverflow.load(
+                                     std::memory_order_acquire
+                                 );
+        result.start = start;
+        result.end = end;
+        result.observerErrors = audit.errors();
+        const auto& value = audit.counts();
+        auto& counts = result.counts;
+        counts.offered = value.offered;
+        counts.uniqueOffered = value.uniqueOffered;
+        counts.apiAccepted = value.apiAccepted;
+        counts.apiRejected = value.apiRejected;
+        counts.confirmedInWindow = value.confirmedInWindow;
+        counts.boundaryUnknown = value.boundaryUnknown;
+        counts.outsideWindow = value.outsideWindow;
+        counts.binBoundaryUnknown = value.binBoundaryUnknown;
+        counts.walAdmitted = value.walAdmitted;
+        counts.ingressRejected = value.ingressRejected;
+        counts.completionRejected = value.completionRejected;
+        counts.outcomeUnknown = value.outcomeUnknown;
+        counts.unknown = value.unknown;
+        counts.unknownReceipts = value.unknownReceipts;
+        counts.applied = value.applied;
+        counts.gap = value.gap;
+        counts.duplicate = value.duplicate;
+        counts.stale = value.stale;
+        counts.conflict = value.conflict;
+        counts.notMember = value.notMember;
+        counts.invalid = value.invalid;
+        counts.domainReject = value.domainReject;
+        counts.workerOverload = value.workerOverload;
+        counts.malformedReceipt = value.malformedReceipt;
+        counts.callbacksPending = value.callbacksPending;
+        counts.peakPending = value.peakPending;
+        counts.auditOverflow = value.auditOverflow;
+        counts.unresolved = value.unresolved;
+        counts.generatorMissed = value.generatorMissed;
+        counts.maxOfferLatenessNanos = value.maxOfferLatenessNanos;
+        counts.lastOfferedMono = value.lastOfferedMono;
+        counts.apiErrors = value.apiErrors;
+        counts.completionErrors = value.completionErrors;
+        counts.preAhFailures = value.preAhFailures;
+        result.physicalCaptures = physicalCaptures.load(
+            std::memory_order_acquire
+        );
+        result.peakPhysicalCaptures = peakCaptures.load(
+            std::memory_order_acquire
+        );
+        result.liveSlots = audit.liveSlots();
+        result.awaitingReceipts = audit.awaitingCount();
+        result.peakSlots = peakSlots;
+        result.peakAwaitingReceipts = peakAwaiting;
+        result.pollTurns = turns;
+        result.receiptLookups = lookups;
+        result.unchangedSkips = skips;
+        result.recordChanges = changes;
+        result.exceptionalApiCalls = callExceptions;
+        result.bracketSampleCount = bracketCount;
+        result.bracketSampleSeen = bracketSeen;
+        return result;
+    }
+    bool selected(const arena::lobby::ExecuteRequest& request
+    ) const noexcept
+    {
+        if (!begun || !request.has_message() ||
+            (!request.message().has_room_input_request() &&
+             !request.message().has_room_ready_request()))
+            return false;
+        return request.player_id() == identity.player ||
+               request.player_id() == otherPlayer ||
+               (request.connection_id() ==
+                    identity.externalConnection &&
+                request.gateway_instance() ==
+                    std::string_view(
+                        identity.gateway.data(),
+                        identity.gatewayLength
+                    ));
+    }
+    HotAudit::Token prepare(const LobbyAuthority::RoomIngress& intent
+    ) noexcept
+    {
+        HotAudit::Identity actual;
+        actual.room = {identity.room.room, intent.actorIncarnation};
+        actual.player = intent.player;
+        actual.externalConnection = intent.externalConnection;
+        actual.sessionEpoch = intent.sessionEpoch;
+        actual.membershipEpoch = intent.membershipEpoch;
+        actual.member = intent.player == otherPlayer ? 1 : 0;
+        if (intent.gatewayInstance.size() <= actual.gateway.size())
+        {
+            actual.gatewayLength = static_cast<std::uint16_t>(
+                intent.gatewayInstance.size()
+            );
+            std::copy(
+                intent.gatewayInstance.begin(),
+                intent.gatewayInstance.end(),
+                actual.gateway.begin()
+            );
+        }
+        auto token = audit.prepare(
+            actual,
+            intent.sequence,
+            intent.dx,
+            intent.dy
+        );
+        peakSlots = std::max<std::uint64_t>(
+            peakSlots,
+            audit.liveSlots()
+        );
+        return token;
+    }
+    void recordBracket(
+        std::uint64_t sequence,
+        std::int64_t before,
+        std::int64_t after
+    ) noexcept
+    {
+        std::size_t index = bracketSamples.size();
+        if (sequence && sequence <= 64)
+            index = static_cast<std::size_t>(sequence - 1);
+        else if (sequence >= HotAudit::offers - 63 && sequence <= HotAudit::offers)
+            index = static_cast<std::size_t>(
+                64 + sequence - (HotAudit::offers - 63)
+            );
+        if (index == bracketSamples.size())
+            return;
+        const auto mask = std::uint64_t{1} << (index % 64);
+        if (bracketSeen[index / 64] & mask)
+        {
+            audit.exception();
+            return;
+        }
+        bracketSeen[index / 64] |= mask;
+        ++bracketCount;
+        const auto origin = std::chrono::duration_cast<
+                                std::chrono::nanoseconds>(
+                                start.time_since_epoch()
+        )
+                                .count();
+        bracketSamples[index] = {
+            origin + static_cast<std::int64_t>(sequence - 1) *
+                         HotAudit::periodNanos,
+            before,
+            after};
+    }
+    void committed(
+        HotAudit::Token token,
+        const std::expected<
+            LobbyAuthority::IngressCommit,
+            LobbyAuthority::Error>& value
+    ) noexcept
+    {
+        if (!value)
+        {
+            audit.completeIngress(
+                token,
+                {HotAudit::Completion::Failed, value.error()}
+            );
+            return;
+        }
+        if (!value->commit.reply)
+        {
+            audit.completeIngress(
+                token,
+                {HotAudit::Completion::IngressRejected}
+            );
+            return;
+        }
+        audit.completeIngress(
+            token,
+            {HotAudit::Completion::WalAdmitted,
+             LobbyAuthority::Error::InvalidState,
+             value->receipt ? value->receipt->room : RoomIdentity{},
+             value->receipt ? value->receipt->sequence : 0}
+        );
+        peakAwaiting = std::max<std::uint64_t>(
+            peakAwaiting,
+            audit.awaitingCount()
+        );
+    }
+    HotAudit::Receipt classify(const RoomReceipt& receipt)
+    {
+        if (!receipt.applied)
+            return HotAudit::Receipt::Pending;
+        if (receipt.response.size() > 32 * 1024 ||
+            !decoded.ParseFromString(receipt.response))
+            return HotAudit::Receipt::Malformed;
+        if (decoded.has_room_input_response())
+        {
+            switch (decoded.room_input_response().result())
+            {
+            case wire::ROOM_INPUT_APPLIED:
+                return HotAudit::Receipt::Applied;
+            case wire::ROOM_INPUT_GAP:
+                return HotAudit::Receipt::Gap;
+            case wire::ROOM_INPUT_DUPLICATE:
+                return HotAudit::Receipt::Duplicate;
+            case wire::ROOM_INPUT_STALE:
+                return HotAudit::Receipt::Stale;
+            case wire::ROOM_INPUT_CONFLICT:
+                return HotAudit::Receipt::Conflict;
+            case wire::ROOM_INPUT_NOT_MEMBER:
+                return HotAudit::Receipt::NotMember;
+            case wire::ROOM_INPUT_INVALID:
+                return HotAudit::Receipt::Invalid;
+            default:
+                return HotAudit::Receipt::Malformed;
+            }
+        }
+        if (decoded.has_error())
+            return decoded.error().code() == wire::ERR_UNAVAILABLE
+                       ? HotAudit::Receipt::WorkerOverload
+                       : HotAudit::Receipt::DomainReject;
+        return HotAudit::Receipt::Malformed;
+    }
+    /** @brief Scans bounded independent WAL selectors, never public
+     * Job state. */
+    void poll(
+        const std::shared_ptr<const Snapshot>& snapshot,
+        std::size_t budget
+    ) noexcept
+    {
+        if (!begun || finalized || !snapshot ||
+            !snapshot->directory || !audit.awaitingCount())
+            return;
+        try
+        {
+            add(turns, audit);
+            auto current = snapshot->directory->weakRecord(
+                identity.room
+            );
+            const bool changed = record.owner_before(current) ||
+                                 current.owner_before(record);
+            const auto wal = audit.counts().walAdmitted;
+            if (changed || wal != lastWal)
+            {
+                if (changed)
+                    add(changes, audit);
+                record = current;
+                lastWal = wal;
+                sweep.begin(audit.awaitingCount());
+            }
+            if (!sweep.pending())
+            {
+                add(skips, audit);
+                return;
+            }
+            const auto* route = snapshot->directory->find(
+                identity.room
+            );
+            for (std::size_t checked = 0;
+                 checked < budget && sweep.pending() &&
+                 audit.awaitingCount();
+                 ++checked)
+            {
+                const auto position = sweep.next(audit.awaitingCount()
+                );
+                const auto selected = position
+                                          ? audit.awaiting(*position)
+                                          : std::nullopt;
+                if (!selected)
+                {
+                    audit.exception();
+                    return;
+                }
+                auto result = HotAudit::Receipt::Missing;
+                if (route)
+                {
+                    std::array<char, 20> digits{};
+                    const auto encoded = std::to_chars(
+                        digits.data(),
+                        digits.data() + digits.size(),
+                        selected->operationSequence
+                    );
+                    if (encoded.ec != std::errc{})
+                    {
+                        audit.exception();
+                        return;
+                    }
+                    key.assign(
+                        digits.data(),
+                        static_cast<std::size_t>(
+                            encoded.ptr - digits.data()
+                        )
+                    );
+                    const auto found = route->receipts.find(key);
+                    add(lookups, audit);
+                    if (found != route->receipts.end())
+                    {
+                        if (found->second.sequence !=
+                            selected->operationSequence)
+                        {
+                            audit.exception();
+                            return;
+                        }
+                        result = classify(found->second);
+                    }
+                }
+                const auto count = audit.awaitingCount();
+                audit.observeReceipt(
+                    selected->token,
+                    selected->room,
+                    selected->operationSequence,
+                    result
+                );
+                sweep.observed(count, audit.awaitingCount());
+            }
+        }
+        catch (...)
+        {
+            audit.exception(
+            ); // Observation must not fail business polling.
+        }
+    }
+    void finalize(const LobbyAuthority::Stats& source) noexcept
+    {
+        if (!begun || finalized ||
+            physicalCaptures.load(std::memory_order_acquire) ||
+            !source.stopped || source.writeInFlight ||
+            source.pending || source.roomPending ||
+            !source.journal.closed || !source.journal.writerStopped ||
+            source.journal.pending ||
+            source.journal.deliveryFailures ||
+            source.journal.reclaimPending)
+            return;
+        walClosed = true;
+        if (captureOverflow.load(std::memory_order_acquire))
+            audit.exception();
+        audit.producerDone();
+        audit.stop();
+        audit.finalize(true);
+        finalized = true;
+        const auto view = audit.exportFinal();
+        if (!view)
+            return;
+        report.emplace(HotOfferReport{
+            status(),
+            identity,
+            view->uniqueness,
+            view->offersPer10ms,
+            view->apiAcceptedPer10ms,
+            bracketSamples});
+        // The alias borrows inline arrays, never parser/key/route
+        // state.
+        {
+            wire::Envelope retired;
+            decoded.Swap(&retired);
+        }
+        std::string{}.swap(key);
+        record.reset();
+        reportReady.store(true, std::memory_order_release);
+    }
+};
+static_assert(sizeof(HotOfferReport) <= 1024);
+// Layout only: parser, allocator, commands and framework tails
+// require accounting.
+static_assert(sizeof(HotOfferControl) < 1024 * 1024);
+
+/** @brief Counts every physical completion copy, including its
+ * destructor tail. It owns no Service. Declaring it first makes
+ * charged callback payloads die before this lease releases; no owner
+ * post or audit mutation occurs here.
+ */
+struct HotCaptureLease
+{
+    std::shared_ptr<HotOfferControl> control;
+    HotCaptureLease() = default;
+    explicit HotCaptureLease(std::shared_ptr<HotOfferControl> value
+    ) noexcept
+        : control(std::move(value))
+    {
+        acquire();
+    }
+    HotCaptureLease(const HotCaptureLease& other) noexcept
+        : control(other.control)
+    {
+        acquire();
+    }
+    HotCaptureLease(HotCaptureLease&& other) noexcept
+        : control(std::move(other.control))
+    {
+    }
+    HotCaptureLease& operator=(const HotCaptureLease&) = delete;
+    HotCaptureLease& operator=(HotCaptureLease&&) = delete;
+    ~HotCaptureLease()
+    {
+        if (control)
+            control->physicalCaptures.fetch_sub(
+                1,
+                std::memory_order_release
+            );
+    }
+
+private:
+    void acquire() noexcept
+    {
+        if (!control)
+            return;
+        auto previous = control->physicalCaptures.load(
+            std::memory_order_relaxed
+        );
+        while (previous != UINT64_MAX &&
+               !control->physicalCaptures.compare_exchange_weak(
+                   previous,
+                   previous + 1,
+                   std::memory_order_acq_rel,
+                   std::memory_order_relaxed
+               ))
+        {
+        }
+        if (previous == UINT64_MAX)
+        {
+            control->captureOverflow.store(
+                true,
+                std::memory_order_release
+            );
+            control.reset();
+            return;
+        }
+        const auto current = previous + 1;
+        auto peak = control->peakCaptures.load(
+            std::memory_order_relaxed
+        );
+        while (peak < current &&
+               !control->peakCaptures.compare_exchange_weak(
+                   peak,
+                   current,
+                   std::memory_order_release,
+                   std::memory_order_relaxed
+               ))
+        {
+        }
+    }
+};
+
+struct HotPrepared
+{
+    HotAudit::Identity identity;
+    std::uint64_t otherPlayer;
+};
+std::int64_t hotNanos(Clock::time_point value) noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               value.time_since_epoch()
+    )
+        .count();
+}
+/** @brief Copies member0 from current Playing registry/transport
+ * proof. */
+std::optional<HotPrepared> prepareHotIdentity(
+    const Snapshot& snapshot,
+    RoomIdentity hot,
+    std::int64_t now,
+    std::int64_t wall
+)
+{
+    const auto found = snapshot.roomImages.find(hot);
+    if (!snapshot.directory || found == snapshot.roomImages.end() ||
+        !found->second->managed ||
+        found->second->managed->phase !=
+            service::room::RuntimePhase::Playing ||
+        found->second->actor.incarnation != hot.incarnation)
+        return std::nullopt;
+    const auto* route = snapshot.directory->find(hot);
+    if (!route || route->lifecycle != RoomRouteLifecycle::Active)
+        return std::nullopt;
+    const auto& members = found->second->managed->allocation.members;
+    const auto& member = members[0];
+    const auto entry = std::find_if(
+        snapshot.core.registry.entries.begin(),
+        snapshot.core.registry.entries.end(),
+        [&](const auto& value)
+        { return value.snapshot.playerId == member.playerId; }
+    );
+    if (entry == snapshot.core.registry.entries.end() ||
+        entry->snapshot.presence != Presence::Online ||
+        !entry->leaseValid || !entry->snapshot.roomId ||
+        entry->snapshot.roomId->value() != hot.room ||
+        entry->snapshot.sessionId != member.sessionId ||
+        entry->snapshot.roomEpoch != member.epoch ||
+        entry->binding.playerId != member.playerId ||
+        entry->binding.epoch != entry->snapshot.epoch ||
+        entry->binding.connectionId != entry->snapshot.connectionId)
+        return std::nullopt;
+    std::optional<HotPrepared> prepared;
+    for (const auto& transport : snapshot.meta.transports())
+    {
+        if (transport.player_id() != member.playerId.value() ||
+            transport.epoch() != entry->snapshot.epoch ||
+            transport.handle() != entry->binding.connectionId)
+            continue;
+        if (prepared || transport.token_expires_at_unix() <= wall ||
+            transport.lease_deadline_nanos() <= now)
+            return std::nullopt;
+        const auto identity = HotAudit::Identity::make(
+            hot,
+            member.playerId.value(),
+            transport.connection_id(),
+            entry->snapshot.epoch,
+            member.epoch,
+            transport.gateway_instance()
+        );
+        if (!identity)
+            return std::nullopt;
+        prepared.emplace(
+            HotPrepared{*identity, members[1].playerId.value()}
+        );
+    }
+    return prepared;
 }
 
 /** @brief Owns no Service or snapshot; the nested Authority strand
@@ -779,6 +1344,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                   ? std::make_shared<NormalAckControl>()
                   : nullptr
           )
+        , hotOffers(
+              config.hotOfferObservation
+                  ? std::make_shared<HotOfferControl>()
+                  : nullptr
+          )
         , authority(
               strand, observedAuthorityConfig(config, normalAck)
           )
@@ -980,11 +1550,23 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                         const auto status = self->abandoned(job);
                         if (status != rpc::OK)
                         {
+                            if (self->hotOffers &&
+                                self->hotOffers->selected(job->execute
+                                ))
+                                self->hotOffers->audit.preAhFailure(
+                                    HotAudit::PreAhFailure::Rpc
+                                );
                             self->retire(job, status);
                             return;
                         }
                         if (!self->authority.stats().ready)
                         {
+                            if (self->hotOffers &&
+                                self->hotOffers->selected(job->execute
+                                ))
+                                self->hotOffers->audit.preAhFailure(
+                                    HotAudit::PreAhFailure::Readiness
+                                );
                             self->retire(job, rpc::UNAVAILABLE);
                             return;
                         }
@@ -1096,6 +1678,92 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         sizeof(NormalAckControl) + sizeof(NormalCommand) <=
         detail::completeObserverHeapBudget
     );
+    /** @brief Makes the entire completion payload credit-last, not a
+     * nested guard. */
+    struct HotIngressCompletion
+    {
+        HotCaptureLease lease;
+        std::shared_ptr<State> self;
+        std::shared_ptr<Job> job;
+        HotAudit::Token token;
+        void operator()(std::expected<
+                        LobbyAuthority::IngressCommit,
+                        LobbyAuthority::Error> result) noexcept
+        {
+            // AH is a nested strand of this Service owner; this runs
+            // directly.
+            self->hotOffers->committed(token, result);
+            try
+            {
+                self->completeIngressBusiness(job, std::move(result));
+            }
+            catch (...)
+            {
+                try
+                {
+                    self->retire(job, rpc::INTERNAL);
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+    };
+    std::optional<HotPrepared>
+    prepareHotPair(const Snapshot& snapshot, RoomIdentity id) noexcept
+    {
+        try
+        {
+            if (config.authority.directoryLimits.maxOperationBytes >
+                32 * 1024)
+                return std::nullopt;
+            auto value = prepareHotIdentity(
+                snapshot,
+                id,
+                hotNanos(Clock::now()),
+                config.authority.wallNow()
+            );
+            if (!value)
+                return std::nullopt;
+            hotOffers->key.reserve(20);
+            if (hotOffers->key.capacity() > 64)
+                return std::nullopt;
+            return value;
+        }
+        catch (...)
+        {
+            return std::nullopt;
+        }
+    }
+    bool beginHotPair(
+        const HotPrepared& prepared, const NormalAckStatus& normal
+    ) noexcept
+    {
+        auto& hot = *hotOffers;
+        hot.begun = true;
+        hot.start = normal.start;
+        hot.end = normal.end;
+        hot.identity.room = prepared.identity.room;
+        hot.identity.player = prepared.identity.player;
+        hot.identity.externalConnection = prepared.identity
+                                              .externalConnection;
+        hot.identity.sessionEpoch = prepared.identity.sessionEpoch;
+        hot.identity.membershipEpoch = prepared.identity
+                                           .membershipEpoch;
+        hot.identity.gateway = prepared.identity.gateway;
+        hot.identity.gatewayLength = prepared.identity.gatewayLength;
+        hot.otherPlayer = prepared.otherPlayer;
+        if (normal.end - normal.start != 60s ||
+            !hot.audit
+                 .begin(prepared.identity, hotNanos(normal.start)))
+        {
+            hot.audit.exception();
+            hot.stopped = true;
+            return false;
+        }
+        return true;
+    }
+
     Admission normalCommand(
         NormalCommand::Kind kind,
         std::optional<NormalAckManifest> manifest,
@@ -1182,6 +1850,7 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                         {
                             const auto snapshot = self->authority
                                                       .snapshot();
+                            std::optional<HotPrepared> hotPrepared;
                             if (progress.begun ||
                                 progress.stopRequested)
                                 result = std::unexpected(rpc::CONFLICT
@@ -1195,6 +1864,11 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                                 result = std::unexpected(
                                     rpc::INVALID_ARGUMENT
                                 );
+                            else if (self->hotOffers &&
+                                     !(hotPrepared = self->prepareHotPair(*snapshot, command->manifest->hot)))
+                                result = std::unexpected(
+                                    rpc::INVALID_ARGUMENT
+                                );
                             else
                             {
                                 control.source = &self->authority;
@@ -1205,7 +1879,18 @@ struct LobbyService::State : std::enable_shared_from_this<State>
                                         command->manifest->normal,
                                         command->manifest->hot
                                     ))
-                                    result = control.status();
+                                {
+                                    if (self->hotOffers &&
+                                        !self->beginHotPair(
+                                            *hotPrepared,
+                                            control.status()
+                                        ))
+                                        result = std::unexpected(
+                                            rpc::INTERNAL
+                                        );
+                                    else
+                                        result = control.status();
+                                }
                                 else
                                     result = std::unexpected(
                                         rpc::INTERNAL
@@ -1356,6 +2041,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     void installLogin(const std::shared_ptr<Job>&);
     void prepareMatch(const std::shared_ptr<Job>&);
     void reject(const std::shared_ptr<Job>&, wire::ErrorCode);
+    void
+    completeIngressBusiness(const std::shared_ptr<Job>&, std::expected<LobbyAuthority::IngressCommit, LobbyAuthority::Error>);
     void ingress(const std::shared_ptr<Job>&);
     void mutate(const std::shared_ptr<Job>&);
     void poll();
@@ -1408,6 +2095,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
         stopApplied = true;
         if (normalAck)
             normalAck->observer.requestStop();
+        if (hotOffers)
+            hotOffers->stopped = true;
         std::vector<std::shared_ptr<Job>> pending;
         {
             std::lock_guard lock(mutex);
@@ -1477,6 +2166,8 @@ struct LobbyService::State : std::enable_shared_from_this<State>
     /// Shared by the ACK callback without owning this State or a
     /// snapshot.
     std::shared_ptr<NormalAckControl> normalAck;
+    /// Fixed HOT audit arrays are independent of public Job lifetime.
+    std::shared_ptr<HotOfferControl> hotOffers;
     LobbyAuthority authority;
     RoomCoordinator coordinator;
     /// Borrows the value member Authority until its physical pipeline
@@ -2071,11 +2762,47 @@ void LobbyService::State::reject(
         { self->executeReply(job, std::move(committed)); }
     );
 }
-void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
+void LobbyService::State::completeIngressBusiness(
+    const std::shared_ptr<Job>& job,
+    std::expected<
+        LobbyAuthority::IngressCommit,
+        LobbyAuthority::Error> result
+)
 {
+    job->transaction = {};
+    if (!result)
+    {
+        retire(job, authorityError(result.error()));
+        return;
+    }
     const auto status = abandoned(job);
     if (status != rpc::OK)
     {
+        retire(job, status);
+        return;
+    }
+    auto committed = std::move(result->commit);
+    if (committed.reply && result->receipt)
+    {
+        job->roomWait = Job::RoomWait::Command;
+        job->room = result->receipt->room;
+        job->operationId = std::to_string(result->receipt->sequence);
+        coordinator.wake();
+        pollRoom(job);
+        return;
+    }
+    executeReply(job, std::move(committed));
+}
+void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
+{
+    const auto selected = hotOffers &&
+                          hotOffers->selected(job->execute);
+    const auto status = abandoned(job);
+    if (status != rpc::OK)
+    {
+        if (selected)
+            hotOffers->audit.preAhFailure(HotAudit::PreAhFailure::Rpc
+            );
         retire(job, status);
         return;
     }
@@ -2105,49 +2832,82 @@ void LobbyService::State::ingress(const std::shared_ptr<Job>& job)
         intent.dx = value.dx();
         intent.dy = value.dy();
     }
-    // The alias keeps the existing immediate cancellation predicate
-    // alive without passing a Service callback or a borrowed Job into
-    // Authority.
+    // Original cancellation alias and deadline are prepared before
+    // the bracket.
     auto cancelled = std::shared_ptr<const std::atomic<int>>(
         job,
         &job->cancelled
     );
-    auto accepted = authority.submitIngress(
-        std::move(intent),
-        job->context.deadline,
-        guarded(
+    const auto deadline = job->context.deadline;
+    HotAudit::Token token;
+    LobbyAuthority::IngressCompletion complete;
+    if (selected)
+    {
+        token = hotOffers->prepare(intent);
+        try
+        {
+            complete = HotIngressCompletion{
+                HotCaptureLease{hotOffers},
+                shared_from_this(),
+                job,
+                token};
+        }
+        catch (...)
+        {
+            // Losing audit correlation cannot gate the original
+            // business call.
+            hotOffers->audit.abandonBeforeCall(token);
+            hotOffers->audit.exception();
+        }
+    }
+    if (!complete)
+        complete = guarded(
             job,
             [self = shared_from_this(), job](auto result)
-            {
-                job->transaction = {};
-                if (!result)
-                {
-                    self->retire(job, authorityError(result.error()));
-                    return;
-                }
-                const auto status = self->abandoned(job);
-                if (status != rpc::OK)
-                {
-                    self->retire(job, status);
-                    return;
-                }
-                auto committed = std::move(result->commit);
-                if (committed.reply && result->receipt)
-                {
-                    job->roomWait = Job::RoomWait::Command;
-                    job->room = result->receipt->room;
-                    job->operationId = std::to_string(
-                        result->receipt->sequence
-                    );
-                    self->coordinator.wake();
-                    self->pollRoom(job);
-                    return;
-                }
-                self->executeReply(job, std::move(committed));
-            }
-        ),
-        std::move(cancelled)
-    );
+            { self->completeIngressBusiness(job, std::move(result)); }
+        );
+    std::expected<LobbyAuthority::Cancellation, LobbyAuthority::Error>
+        accepted;
+    const auto before = selected ? hotNanos(Clock::now()) : 0;
+    try
+    {
+        accepted = authority.submitIngress(
+            std::move(intent),
+            deadline,
+            std::move(complete),
+            std::move(cancelled)
+        );
+    }
+    catch (...)
+    {
+        if (selected)
+        {
+            // As in the original helper, an unreturned API result is
+            // unknown, never a synthetic accepted/rejected result or
+            // successful offer.
+            HotOfferControl::add(
+                hotOffers->callExceptions,
+                hotOffers->audit
+            );
+            hotOffers->audit.abandonBeforeCall(token);
+            hotOffers->audit.exception();
+        }
+        throw;
+    }
+    const auto after = selected ? hotNanos(Clock::now()) : 0;
+    if (selected)
+    {
+        hotOffers->recordBracket(token.sequence, before, after);
+        hotOffers->audit.finishOffer(
+            token,
+            before,
+            after,
+            accepted ? std::optional<LobbyAuthority::Error>{}
+                     : std::optional<LobbyAuthority::Error>(
+                           accepted.error()
+                       )
+        );
+    }
     if (!accepted)
     {
         retire(job, authorityError(accepted.error()));
@@ -2857,6 +3617,11 @@ void LobbyService::State::poll()
                 progress.warmRooms == NormalAckManifest::roomCount)
                 observer.arm();
         }
+        if (hotOffers)
+            hotOffers->poll(
+                authority.snapshot(),
+                config.hotOfferPollBudget
+            );
         if ((archiver && archiver->stats().failed) ||
             (archive && archive->stats().poisoned))
         {
@@ -2921,10 +3686,22 @@ void LobbyService::State::poll()
             }
             if (!active.load() && !background.load() &&
                 (!normalAck ||
-                 !normalAck->pending.load(std::memory_order_acquire)))
+                 !normalAck->pending.load(std::memory_order_acquire)
+                ) &&
+                (!hotOffers || !hotOffers->physicalCaptures.load(
+                                   std::memory_order_acquire
+                               )))
             {
                 if (normalAck)
                     normalAck->finalize(authority.stats());
+                if (hotOffers)
+                {
+                    hotOffers->poll(
+                        authority.snapshot(),
+                        HotAudit::slots
+                    );
+                    hotOffers->finalize(authority.stats());
+                }
                 stopped = true;
                 keepAlive.reset();
                 return;
@@ -3680,6 +4457,47 @@ LobbyService::finalNormalAckReport() const noexcept
         !control->reportReady.load(std::memory_order_acquire))
         return {};
     return {control, &control->report};
+}
+LobbyService::Admission
+LobbyService::hotOfferStatus(Completion<HotOfferStatus> complete)
+{
+    if (!complete)
+        return std::unexpected(rpc::INVALID_ARGUMENT);
+    if (!m_state->hotOffers)
+        return std::unexpected(rpc::UNAVAILABLE);
+    return m_state->normalCommand(
+        State::NormalCommand::Kind::Status,
+        std::nullopt,
+        [weak = std::weak_ptr<State>(m_state),
+         complete = std::move(complete)](Result<NormalAckStatus> value
+        ) mutable
+        {
+            if (!value)
+            {
+                complete(std::unexpected(value.error()));
+                return;
+            }
+            const auto state = weak.lock();
+            if (!state)
+            {
+                complete(std::unexpected(rpc::UNAVAILABLE));
+                return;
+            }
+            auto status = state->hotOffers->status();
+            status.stopRequested = status.stopRequested ||
+                                   value->stopRequested;
+            complete(std::move(status));
+        }
+    );
+}
+std::shared_ptr<const HotOfferReport>
+LobbyService::finalHotOfferReport() const noexcept
+{
+    const auto control = m_state->hotOffers;
+    if (!control ||
+        !control->reportReady.load(std::memory_order_acquire))
+        return {};
+    return {control, &*control->report};
 }
 void LobbyService::stop() noexcept
 {
