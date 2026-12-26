@@ -1,17 +1,20 @@
 #include "lobby/RoomCoordinator.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -27,6 +30,74 @@
 #include "../../services/lobby/src/RoomJobIndex.h"
 #include "room/RoomWire.h"
 #include "room/RoomWorker.h"
+
+namespace
+{
+std::atomic<bool> pauseLobbySync{false}, lobbySyncEntered{false};
+std::mutex lobbySyncMutex;
+std::condition_variable lobbySyncChanged;
+dev_t lobbySyncDevice{};
+ino_t lobbySyncInode{};
+bool releaseLobbySync{true};
+/** @brief Pauses one real Authority WAL fdatasync, never a Worker
+ * WAL. */
+struct LobbyWalPause
+{
+    explicit LobbyWalPause(const std::filesystem::path& path)
+    {
+        struct stat info
+        {
+        };
+        if (::stat(path.c_str(), &info))
+            throw std::runtime_error("Lobby WAL pause target missing"
+            );
+        std::lock_guard lock(lobbySyncMutex);
+        lobbySyncDevice = info.st_dev;
+        lobbySyncInode = info.st_ino;
+        releaseLobbySync = false;
+        lobbySyncEntered = false;
+        pauseLobbySync = true;
+    }
+    void release() noexcept
+    {
+        std::lock_guard lock(lobbySyncMutex);
+        pauseLobbySync = false;
+        releaseLobbySync = true;
+        lobbySyncChanged.notify_all();
+    }
+    ~LobbyWalPause()
+    {
+        release();
+    }
+};
+} // namespace
+extern "C" int __real_fdatasync(int);
+extern "C" int __wrap_fdatasync(int descriptor)
+{
+    if (pauseLobbySync.load())
+    {
+        struct stat info
+        {
+        };
+        if (::fstat(descriptor, &info) == 0)
+        {
+            std::unique_lock lock(lobbySyncMutex);
+            if (pauseLobbySync.load() &&
+                info.st_dev == lobbySyncDevice &&
+                info.st_ino == lobbySyncInode &&
+                pauseLobbySync.exchange(false))
+            {
+                lobbySyncEntered = true;
+                lobbySyncChanged.notify_all();
+                lobbySyncChanged.wait(
+                    lock,
+                    [] { return releaseLobbySync; }
+                );
+            }
+        }
+    }
+    return __real_fdatasync(descriptor);
+}
 
 namespace
 {
@@ -3146,4 +3217,236 @@ TEST(RoomCoordinator, PendingTickDoesNotWaitForExpiredReceiptControl)
         before.image.logicalTick
     );
     s.stopCoordinator();
+}
+
+namespace
+{
+void exerciseQueuedPruneAfterRealApplyAck(bool changeHandoff)
+{
+    Stack s;
+    const auto id = s.manual();
+    const auto expired = s.input(id, 1);
+    s.tick(id);
+    s.elapsed += 100;
+    const auto fresh = s.input(id, 2);
+    s.stopCoordinator();
+    const auto before = *s.authority->snapshot()->directory->find(id);
+    ASSERT_TRUE(before.receipts.at(expired).applied);
+    ASSERT_FALSE(before.receipts.at(fresh).applied);
+    const auto expires = Authority::Clock::time_point(
+        std::chrono::nanoseconds(before.receipts.at(expired).expiresAt
+        )
+    );
+    s.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    expires - s.origin
+                )
+                    .count() -
+                1;
+    ReplyProxy a(s.io, s.a->port()), b(s.io, s.b->port());
+    struct StopBeforeProxies
+    {
+        Stack& stack;
+        ~StopBeforeProxies()
+        {
+            stack.stopCoordinator();
+        }
+    } stop{s};
+    a.holdMethod = b.holdMethod = "room.execute";
+    a.holdNext = b.holdNext = true;
+    s.proxyA = a.port();
+    s.proxyB = b.port();
+    s.reload();
+    s.coordinatorProbe = 1000ms;
+    s.openCoordinator();
+    ASSERT_TRUE(s.until([&] { return s.coordinator->stats().ready; })
+    );
+    s.authority->requestTick();
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until([&] { return bool(a.held) || bool(b.held); })
+    );
+    const auto planned = *s.authority->snapshot()->directory->find(id
+    );
+    ASSERT_EQ(planned.image, before.image);
+    ASSERT_TRUE(planned.receipts.contains(expired));
+    ASSERT_FALSE(planned.receipts.at(fresh).applied);
+    const auto rejected = s.coordinator->stats().rejected;
+    // Release a real calculated Data reply only after arming the
+    // exact Lobby inode. The Apply reaches fdatasync but cannot
+    // publish its image yet.
+    LobbyWalPause pause(s.directory / "lobby" / "authority.wal");
+    a.release();
+    b.release();
+    ASSERT_TRUE(s.until([] { return lobbySyncEntered.load(); }));
+    ASSERT_EQ(
+        s.authority->snapshot()->directory->find(id)->image,
+        before.image
+    );
+    s.elapsed += 2;
+    ASSERT_LT(
+        before.receipts.at(expired).expiresAt,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            s.now().time_since_epoch()
+        )
+            .count()
+    );
+    ASSERT_GT(
+        before.receipts.at(fresh).expiresAt,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            s.now().time_since_epoch()
+        )
+            .count()
+    );
+    s.coordinator->wake();
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto stats = s.coordinator->stats();
+            return stats.inflight == 2 && stats.rpcInflight == 0 &&
+                   stats.walInflight == 1;
+        }
+    ));
+    // One Data loan owns the blocked Apply and one Control loan owns
+    // the Prune captured from the preceding image. Neither is a fake
+    // callback.
+    auto intervening = std::make_shared<std::optional<Commit>>();
+    const auto next = s.authority->submit(
+        [id,
+         before,
+         changeHandoff,
+         target = before.owner == s.a->stats().workerId
+                      ? s.b->stats().workerId
+                      : s.a->stats().workerId](
+            auto& work,
+            auto complete
+        )
+        {
+            if (changeHandoff)
+            {
+                work.roomChanges.push_back(RoomPrepare{
+                    id,
+                    before.ownerEpoch,
+                    before.migrationWatermark + 1,
+                    target,
+                    std::chrono::duration_cast<
+                        std::chrono::nanoseconds>(
+                        work.now.time_since_epoch() + 8s
+                    )
+                        .count()});
+            }
+            else
+            {
+                const auto session = std::find_if(
+                    work.base->core.registry.entries.begin(),
+                    work.base->core.registry.entries.end(),
+                    [](const auto& entry)
+                    { return entry.snapshot.playerId.value() == 1; }
+                );
+                if (session == work.base->core.registry.entries.end())
+                    throw std::runtime_error(
+                        "pending input session missing"
+                    );
+                const auto& current = session->snapshot;
+                service::room::RuntimeCommand command;
+                command
+                    .kind = service::room::RuntimeCommandKind::Input;
+                command.caller = service::room::RuntimeAuthorization{
+                    {current.playerId,
+                     current.sessionId,
+                     current.roomEpoch},
+                    current.epoch,
+                    current.connectionId,
+                    true};
+                command.incarnation = id.incarnation;
+                command.sequence = 3;
+                command.dx = 1;
+                const auto encoded = rw::encodeCommand(command);
+                if (!encoded)
+                    throw std::runtime_error(
+                        "pending input encoding failed"
+                    );
+                work.roomChanges.push_back(RoomAccept{
+                    id,
+                    before.ownerEpoch,
+                    {"input/3", RoomIngressKind::Input, 0, *encoded}}
+                );
+            }
+            Stack::capture(complete);
+        },
+        s.now() + 3s,
+        [intervening](auto result)
+        { intervening->emplace(std::move(result)); }
+    );
+    ASSERT_TRUE(next);
+    pause.release();
+    ASSERT_TRUE(s.until([&] { return intervening->has_value(); }));
+    ASSERT_TRUE(**intervening);
+    ASSERT_TRUE(s.until(
+        [&]
+        {
+            const auto current = s.authority->snapshot();
+            const auto* route = current->directory->find(id);
+            return route->image.logicalTick >
+                       before.image.logicalTick &&
+                   (changeHandoff
+                        ? s.coordinator->stats().rejected > rejected
+                        : !route->receipts.contains(expired));
+        }
+    ));
+    const auto after = *s.authority->snapshot()->directory->find(id);
+    EXPECT_NE(after.image, before.image);
+    EXPECT_TRUE(after.receipts.at(fresh).applied);
+    EXPECT_EQ(
+        after.receipts.at(fresh).expiresAt,
+        before.receipts.at(fresh).expiresAt
+    );
+    EXPECT_EQ(
+        s.authority->snapshot()
+            ->roomImages.at(id)
+            ->actor.players.front()
+            .sequence,
+        2U
+    );
+    if (changeHandoff)
+    {
+        ASSERT_TRUE(after.handoff);
+        EXPECT_EQ(
+            after.handoff->phase,
+            RoomMigrationPhase::Preparing
+        );
+        EXPECT_EQ(after.owner, before.owner);
+        EXPECT_EQ(after.ownerEpoch, before.ownerEpoch);
+        EXPECT_TRUE(after.receipts.contains(expired));
+        EXPECT_EQ(s.coordinator->stats().rejected, rejected + 1);
+    }
+    else
+    {
+        EXPECT_FALSE(after.receipts.contains(expired));
+        ASSERT_TRUE(after.receipts.contains("input/3"));
+        EXPECT_FALSE(after.receipts.at("input/3").applied);
+        EXPECT_GT(
+            after.receipts.at("input/3").expiresAt,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                s.now().time_since_epoch()
+            )
+                .count()
+        );
+        EXPECT_EQ(after.owner, before.owner);
+        EXPECT_EQ(after.ownerEpoch, before.ownerEpoch);
+        EXPECT_EQ(after.handoff, before.handoff);
+        EXPECT_EQ(
+            s.coordinator->stats().rejected,
+            rejected
+        ) << "An image-only advance must not reject the queued Prune";
+    }
+}
+} // namespace
+
+TEST(RoomCoordinator, QueuedPruneUsesCurrentReceiptsAfterRealApplyAck)
+{
+    exerciseQueuedPruneAfterRealApplyAck(false);
+}
+
+TEST(RoomCoordinator, QueuedPruneStillRejectsAnInterveningHandoff)
+{
+    exerciseQueuedPruneAfterRealApplyAck(true);
 }
