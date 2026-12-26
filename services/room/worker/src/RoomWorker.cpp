@@ -1699,6 +1699,19 @@ struct RoomWorker::State : std::enable_shared_from_this<State>
             { self->releaseRecoveredImages(); }
         );
     }
+    /** @brief Reads one physical mailbox credit without changing it.
+     */
+    MailboxPressure observeMailbox(RoomKey room) const
+    {
+        std::lock_guard lock(mutex);
+        const auto found = credits.find(room);
+        if (found == credits.end())
+            return {};
+        return {
+            found->second.jobs,
+            found->second.operations,
+            found->second.bytes};
+    }
     Stats observe() const
     {
         const auto disk = journal->stats();
@@ -1786,6 +1799,12 @@ std::uint16_t RoomWorker::port() const noexcept
 RoomWorker::Stats RoomWorker::stats() const
 {
     return m_state->observe();
+}
+RoomWorker::MailboxPressure RoomWorker::mailboxPressure(
+    std::uint64_t room, std::uint64_t incarnation
+) const
+{
+    return m_state->observeMailbox({room, incarnation});
 }
 void RoomWorker::stop(std::chrono::milliseconds grace)
 {
